@@ -84,6 +84,8 @@ class PCSM:
         repl_num_workers=None,
         repl_bulk_ops_size=None,
         target_write_concern: str | None = None,
+        sync_users_and_roles: bool | None = None,
+        users_and_roles_sync_interval: str | None = None,
     ):
         """Start the PCSM service with the given parameters."""
         options: dict[str, bool | str | int | list[str]] = {
@@ -109,6 +111,10 @@ class PCSM:
             options["replNumWorkers"] = repl_num_workers
         if repl_bulk_ops_size is not None:
             options["replBulkOpsSize"] = repl_bulk_ops_size
+        if sync_users_and_roles is not None:
+            options["syncUsersAndRoles"] = sync_users_and_roles
+        if users_and_roles_sync_interval is not None:
+            options["usersAndRolesSyncInterval"] = users_and_roles_sync_interval
 
         res = requests.post(f"{self.uri}/start", json=options, timeout=DFL_REQ_TIMEOUT)
         res.raise_for_status()

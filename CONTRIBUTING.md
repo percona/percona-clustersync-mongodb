@@ -107,6 +107,9 @@ MONGO_VERSION="8.0.29-13" ./hack/rs/run.sh
 | `MONGO_VERSION` | `8.0.29-13` | Fallback image for both clusters and Go testcontainers |
 | `SRC_MONGO_VERSION` | unset | Source image override |
 | `TGT_MONGO_VERSION` | unset | Target image override |
+| `MONGO_IMAGE` | `percona/percona-server-mongodb` | Image repository for both clusters; `mongo` selects MongoDB Community (with e.g. `MONGO_VERSION=8.0`) |
+| `SRC_MONGO_IMAGE` | unset | Source repository override |
+| `TGT_MONGO_IMAGE` | unset | Target repository override |
 | `SRC_SHARDS` | `2` | Source shard count, up to 3 |
 | `TGT_SHARDS` | `2` | Target shard count, up to 3 |
 | `SRC_DEDICATED_CONFIGSVR` | `0` | `1` keeps a dedicated source config server on 8.x instead of converting it to a config shard |
@@ -241,6 +244,8 @@ Common options:
 | `PCSM_MONGODB_OPERATION_TIMEOUT` | `--mongodb-operation-timeout` | MongoDB operations |
 | `PCSM_CLONE_SEGMENT_SIZE` | `--clone-segment-size` | Start command |
 | `PCSM_CLONE_SKIP_PRESPLIT` | `--clone-skip-presplit` | Start command |
+| `PCSM_SYNC_USERS_AND_ROLES` | `--sync-users-and-roles` | Start command; see [users and roles sync](pcsm/README.md#users-and-roles-sync) |
+| `PCSM_USERS_AND_ROLES_SYNC_INTERVAL` | `--users-and-roles-sync-interval` | Start command, default 10s |
 | `PCSM_RECOVERY_CHECKPOINT_INTERVAL` | `--recovery-checkpoint-interval` | Hidden server option |
 
 Nonpositive checkpoint intervals use 15s. Only explicitly bound configuration
@@ -305,8 +310,14 @@ go test -race -v -run TestSanitizeConnString ./mdb
 
 `make test-integration` runs uncached Go tests with the
 `integration` build tag and a five-minute timeout across the root package,
-catalog, clone, replication, driver helpers, and HA. Docker/testcontainers must
-be available. `MONGO_VERSION` selects the test image.
+catalog, clone, replication, users and roles sync, driver helpers, and HA.
+Docker/testcontainers must be available. `MONGO_VERSION` selects the test
+image. The users and roles sync tests also honor `MONGO_IMAGE`, so they run
+against MongoDB Community too:
+
+```sh
+MONGO_IMAGE=mongo MONGO_VERSION=8.0 go test -v -tags integration ./pcsm/authsync/
+```
 
 ```sh
 go test -race -v -tags integration -run TestName ./pcsm/catalog/...
@@ -395,6 +406,20 @@ If Poetry reports `bad interpreter` after a Python change, use
 ```sh
 .venv/bin/pytest tests/test_documents.py::test_insert_one
 ```
+
+#### Run tests in Docker
+
+`hack/e2e/run.sh` builds PCSM and a pytest image, runs both on the network of a
+running topology, and removes the PCSM container on exit. It needs neither
+`/etc/hosts` entries nor Poetry:
+
+```sh
+MONGO_IMAGE=mongo MONGO_VERSION=8.0 ./hack/rs/run.sh
+./hack/e2e/run.sh rs tests/test_users_roles.py
+./hack/e2e/run.sh rs tests/test_documents.py -k insert   # any pytest arguments
+```
+
+Use `sh` for the sharded topology. `PCSM_ARGS` passes extra server flags.
 
 ### CI coverage and external QA
 

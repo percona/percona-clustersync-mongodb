@@ -39,6 +39,12 @@ type Config struct {
 
 	UseCollectionBulkWrite bool `mapstructure:"use-collection-bulk-write"`
 
+	// SyncUsersAndRoles enables the users and roles sync for a new run.
+	SyncUsersAndRoles bool `mapstructure:"sync-users-and-roles"`
+	// UsersAndRolesSyncInterval is the time between users and roles sync
+	// passes. Zero means [UsersAndRolesSyncInterval].
+	UsersAndRolesSyncInterval time.Duration `mapstructure:"users-and-roles-sync-interval"`
+
 	// TargetWriteConcern is the data write concern `pcsm start` requests for a
 	// new run. The server ignores it; a run without one uses majority.
 	TargetWriteConcern string `mapstructure:"target-write-concern"`
@@ -197,6 +203,9 @@ func bindEnvVars() {
 
 	_ = viper.BindEnv("use-collection-bulk-write", "PCSM_USE_COLLECTION_BULK_WRITE")
 	_ = viper.BindEnv("target-write-concern", "PCSM_TARGET_WRITE_CONCERN")
+
+	_ = viper.BindEnv("sync-users-and-roles", "PCSM_SYNC_USERS_AND_ROLES")
+	_ = viper.BindEnv("users-and-roles-sync-interval", "PCSM_USERS_AND_ROLES_SYNC_INTERVAL")
 
 	_ = viper.BindEnv("repl-num-workers", "PCSM_REPL_NUM_WORKERS")
 	_ = viper.BindEnv("repl-change-stream-batch-size", "PCSM_REPL_CHANGE_STREAM_BATCH_SIZE")

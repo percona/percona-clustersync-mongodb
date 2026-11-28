@@ -16,7 +16,7 @@ Percona ClusterSync for MongoDB (PCSM): Go service for initial clone plus contin
 |-- recovery.go           # Checkpoint claim/restore and single checkpoint writer
 |-- tenure.go             # ACTIVE tenure lifecycle controller
 |-- config/ ha/ mdb/      # Flags/env, lease+membership, driver boundary
-|-- pcsm/                 # Pipeline state machine; catalog/ clone/ repl/
+|-- pcsm/                 # Pipeline state machine; catalog/ clone/ repl/ authsync/
 |-- errors/ util/ sel/    # Global helpers (root-owned), namespace selection
 |-- log/ metrics/         # Structured logging, telemetry contract
 |-- hack/ tests/          # Local topologies/HA drill/monitoring, Python E2E
@@ -38,6 +38,7 @@ Deeper guidance owns local invariants; read it before changing that domain.
 | Target collections, indexes          | `pcsm/catalog/AGENTS.md`                               |                                      |
 | Initial copy, presplit               | `pcsm/clone/AGENTS.md`                                 |                                      |
 | Ordered replay, frontier             | `pcsm/repl/AGENTS.md`                                  |                                      |
+| Users and roles sync                 | `pcsm/authsync/AGENTS.md`                              | Opt-in; read `pcsm/README.md`        |
 | Logging                              | `log/AGENTS.md`                                        |                                      |
 | Metrics, Grafana panels              | `metrics/AGENTS.md`                                    |                                      |
 | Hosts, topologies, cleanup, HA drill | `hack/AGENTS.md`                                       |                                      |
@@ -105,6 +106,7 @@ make lint-py; make fmt-py
 make pytest             # live-cluster E2E; slow skipped unless --runslow
 ./hack/rs/run.sh       # one topology; sharded alternative: ./hack/sh/run.sh
 ./hack/cleanup.sh       # before switching topology
+./hack/e2e/run.sh rs    # PCSM + pytest in Docker on a running topology (no /etc/hosts)
 make metrics-up; make metrics-down
 ```
 

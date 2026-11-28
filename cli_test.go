@@ -452,6 +452,24 @@ func TestStartCommand(t *testing.T) {
 			},
 		},
 		{
+			name:         "sync-users-and-roles",
+			args:         []string{"start", "--sync-users-and-roles"},
+			expectedBody: map[string]any{"syncUsersAndRoles": true},
+		},
+		{
+			name:         "sync-users-and-roles explicit false",
+			args:         []string{"start", "--sync-users-and-roles=false"},
+			expectedBody: map[string]any{"syncUsersAndRoles": false},
+		},
+		{
+			name: "users-and-roles-sync-interval",
+			args: []string{"start", "--sync-users-and-roles", "--users-and-roles-sync-interval=30s"},
+			expectedBody: map[string]any{
+				"syncUsersAndRoles":         true,
+				"usersAndRolesSyncInterval": "30s",
+			},
+		},
+		{
 			name: "all flags including clone options",
 			args: []string{
 				"start",
@@ -740,6 +758,69 @@ func TestStartConfigPrecedence(t *testing.T) {
 		var actualBody map[string]any
 		require.NoError(t, json.Unmarshal(captured.Body, &actualBody))
 		assert.Equal(t, false, actualBody["cloneSkipPresplit"])
+	})
+}
+
+func TestStartUsersAndRolesConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("env var enables the users and roles sync", func(t *testing.T) {
+		t.Parallel()
+
+		server := newMockServer(t, mockResponse{Ok: true})
+		defer server.Close()
+
+		port := extractPort(server.URL)
+		_, stderr, err := runPCSM(
+			t,
+			[]string{"--port", port, "start"},
+			map[string]string{
+				"PCSM_SYNC_USERS_AND_ROLES":          "true",
+				"PCSM_USERS_AND_ROLES_SYNC_INTERVAL": "1m",
+			},
+		)
+		require.NoError(t, err, "stderr: %s", stderr)
+
+		var actualBody map[string]any
+		require.NoError(t, json.Unmarshal(server.request.Body, &actualBody))
+		assert.Equal(t, true, actualBody["syncUsersAndRoles"])
+		assert.Equal(t, "1m0s", actualBody["usersAndRolesSyncInterval"])
+	})
+
+	t.Run("flag takes precedence over env var", func(t *testing.T) {
+		t.Parallel()
+
+		server := newMockServer(t, mockResponse{Ok: true})
+		defer server.Close()
+
+		port := extractPort(server.URL)
+		_, stderr, err := runPCSM(
+			t,
+			[]string{"--port", port, "start", "--sync-users-and-roles=false"},
+			map[string]string{"PCSM_SYNC_USERS_AND_ROLES": "true"},
+		)
+		require.NoError(t, err, "stderr: %s", stderr)
+
+		var actualBody map[string]any
+		require.NoError(t, json.Unmarshal(server.request.Body, &actualBody))
+		assert.Equal(t, false, actualBody["syncUsersAndRoles"])
+	})
+
+	t.Run("an interval below the minimum is rejected before the request", func(t *testing.T) {
+		t.Parallel()
+
+		server := newMockServer(t, mockResponse{Ok: true})
+		defer server.Close()
+
+		port := extractPort(server.URL)
+		_, stderr, err := runPCSM(
+			t,
+			[]string{"--port", port, "start", "--sync-users-and-roles", "--users-and-roles-sync-interval=100ms"},
+			nil,
+		)
+		require.Error(t, err)
+		assert.Contains(t, stderr, "usersAndRolesSyncInterval must be at least 1s")
+		assert.Empty(t, server.request.Path, "no request is sent")
 	})
 }
 

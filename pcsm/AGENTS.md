@@ -17,6 +17,7 @@ Score 8; distinct orchestration domain. Owns the state machine and composes cata
 | Work on initial copy | `clone/` | Child guidance applies |
 | Work on change replay | `repl/` | Child guidance applies |
 | Work on target schema state | `catalog/` | Child guidance applies |
+| Work on users and roles sync | `authsync/` | Child guidance applies |
 
 ## CONVENTIONS
 
@@ -52,4 +53,5 @@ request completion. For tenure cancellation and recovery, read [HA](../ha/README
 - `Finalize` joins the captured run outside the lifecycle lock and rechecks the execution before scheduling catalog work.
 - Non-majority target data write concern is stored in the checkpoint and restored into clone/repl options; checkpoints, HA, and DDL stay majority.
 - `pauseOnInitialSync` and clone/repl tuning are stored as requested (zero stays auto, never the resolved values) and restored by `Recover`.
+- The users and roles sync (`usersAndRoles`) is nil unless the run enables it. Its first pass before a new clone fails the run; later passes run as a `run` monitor and only report errors; `startFinalize` runs a last pass before catalog finalization. A new `Start` carries the previous Syncer's managed set over.
 - The initial-sync pause happens once: `monitorInitialSync` clears `pauseOnInitialSync` with the pause, under one lock. A restored run can find the initial sync incomplete again (ticks don't move the resume checkpoint), so don't infer "already paused" from the frontier.

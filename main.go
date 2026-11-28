@@ -33,6 +33,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/metrics"
 	"github.com/percona/percona-clustersync-mongodb/pcsm"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/authsync"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
 	"github.com/percona/percona-clustersync-mongodb/util"
@@ -305,6 +306,19 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 				startOptions.UseCollectionBulkWrite = &v
 			}
 
+			if cmd.Flags().Changed("sync-users-and-roles") || cfg.SyncUsersAndRoles {
+				v := cfg.SyncUsersAndRoles
+				startOptions.SyncUsersAndRoles = &v
+			}
+			if cfg.UsersAndRolesSyncInterval != 0 {
+				err := config.ValidateUsersAndRolesSyncInterval(cfg.UsersAndRolesSyncInterval)
+				if err != nil {
+					return errors.Wrap(err, "invalid users and roles sync interval")
+				}
+				v := cfg.UsersAndRolesSyncInterval.String()
+				startOptions.UsersAndRolesSyncInterval = &v
+			}
+
 			return NewClient(cfg.Port).Start(cmd.Context(), startOptions)
 		},
 	}
@@ -356,6 +370,12 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 
 	cmd.Flags().Bool("use-collection-bulk-write", false,
 		"Use collection-level bulk write instead of client bulk write")
+
+	cmd.Flags().Bool("sync-users-and-roles", false,
+		"Sync users and user-defined roles from the source to the target")
+	cmd.Flags().Duration("users-and-roles-sync-interval", 0,
+		fmt.Sprintf("Time between users and roles sync passes (default: %s)",
+			config.UsersAndRolesSyncInterval))
 
 	return cmd
 }
@@ -1023,6 +1043,7 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res.Finalization = makeFinalizationResponse(status.FinalizeStatus)
+	res.UsersAndRoles = makeUsersAndRolesResponse(status.UsersAndRoles)
 
 	switch {
 	case status.State == pcsm.StateRunning && !status.Clone.IsFinished():
@@ -1081,6 +1102,13 @@ func buildStartOptions(cfg *config.Config) (*pcsm.StartOptions, error) {
 		}
 		startOpts.Clone.ReadBatchSizeBytes = batchSize
 	}
+
+	startOpts.SyncUsersAndRoles = cfg.SyncUsersAndRoles
+	err := config.ValidateUsersAndRolesSyncInterval(cfg.UsersAndRolesSyncInterval)
+	if err != nil {
+		return nil, errors.Wrap(err, "invalid users and roles sync interval")
+	}
+	startOpts.UsersAndRoles.Interval = cfg.UsersAndRolesSyncInterval
 
 	return startOpts, nil
 }
@@ -1174,6 +1202,23 @@ func resolveStartOptions(cfg *config.Config, params startRequest) (*pcsm.StartOp
 
 	if params.UseCollectionBulkWrite != nil {
 		options.Repl.UseCollectionBulkWrite = *params.UseCollectionBulkWrite
+	}
+
+	if params.SyncUsersAndRoles != nil {
+		options.SyncUsersAndRoles = *params.SyncUsersAndRoles
+	}
+
+	if params.UsersAndRolesSyncInterval != nil {
+		d, err := time.ParseDuration(*params.UsersAndRolesSyncInterval)
+		if err != nil {
+			return nil, errors.Wrapf(err, "invalid usersAndRolesSyncInterval value: %s",
+				*params.UsersAndRolesSyncInterval)
+		}
+		err = config.ValidateUsersAndRolesSyncInterval(d)
+		if err != nil {
+			return nil, errors.Wrap(err, "invalid users and roles sync interval")
+		}
+		options.UsersAndRoles.Interval = d
 	}
 
 	return options, nil
@@ -1626,6 +1671,12 @@ type startRequest struct {
 	// UseCollectionBulkWrite indicates whether to use collection-level bulk write
 	// instead of client bulk write.
 	UseCollectionBulkWrite *bool `json:"useCollectionBulkWrite,omitempty"`
+
+	// SyncUsersAndRoles enables the users and roles sync for the run.
+	SyncUsersAndRoles *bool `json:"syncUsersAndRoles,omitempty"`
+	// UsersAndRolesSyncInterval is the time between users and roles sync
+	// passes (e.g., "10s", "1m").
+	UsersAndRolesSyncInterval *string `json:"usersAndRolesSyncInterval,omitempty"`
 }
 
 // clientResponse is implemented by all API response types to allow
@@ -1694,8 +1745,58 @@ type statusResponse struct {
 	// Finalization contains the finalize stage status details.
 	Finalization *statusFinalizationResponse `json:"finalization,omitempty"`
 
+	// UsersAndRoles contains the users and roles sync status details. Omitted
+	// when the run does not sync users and roles.
+	UsersAndRoles *statusUsersAndRolesResponse `json:"usersAndRoles,omitempty"`
+
 	//nolint:embeddedstructfieldcheck // intentional: envelope must be last in JSON
 	*ResponseEnvelope
+}
+
+// statusUsersAndRolesResponse represents the users and roles sync status in
+// the /status response.
+type statusUsersAndRolesResponse struct {
+	// Users is the number of users kept in sync.
+	Users int `json:"users"`
+	// Roles is the number of user-defined roles kept in sync.
+	Roles int `json:"roles"`
+	// LastSyncTime is when the last pass without errors completed. Omitted
+	// before the first one.
+	LastSyncTime *time.Time `json:"lastSyncTime,omitempty"`
+	// UserConflicts lists source users not synced because the target has
+	// another user of the same name. Omitted when empty.
+	UserConflicts []string `json:"userConflicts,omitempty"`
+	// RoleConflicts lists source roles not synced because the target has
+	// another definition of them. Omitted when empty.
+	RoleConflicts []string `json:"roleConflicts,omitempty"`
+	// Err is the error of the last pass, omitted when it succeeded.
+	Err string `json:"error,omitempty"`
+}
+
+// makeUsersAndRolesResponse translates an [authsync.Status] into the wire
+// format. Returns nil when the run does not sync users and roles.
+func makeUsersAndRolesResponse(s *authsync.Status) *statusUsersAndRolesResponse {
+	if s == nil {
+		return nil
+	}
+
+	res := &statusUsersAndRolesResponse{
+		Users:         s.Users,
+		Roles:         s.Roles,
+		UserConflicts: s.UserConflicts,
+		RoleConflicts: s.RoleConflicts,
+	}
+
+	if !s.LastSyncTime.IsZero() {
+		t := s.LastSyncTime.UTC()
+		res.LastSyncTime = &t
+	}
+
+	if s.Err != nil {
+		res.Err = s.Err.Error()
+	}
+
+	return res
 }
 
 func (r statusResponse) IsOk() bool       { return r.Ok }

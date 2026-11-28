@@ -16,6 +16,7 @@ Score 5; retained below the creation threshold for the distinct live-system test
 | Add sharded-only coverage | `test_*_sharded.py` | Shard metadata and sharded DDL cases |
 | Change the sharded FCV startup test | `test_fcv_sharded.py` | Needs `TGT_DEDICATED_CONFIGSVR=1`; skips otherwise |
 | Add opt-in slow coverage | `test_slow.py` | Requires `--runslow` |
+| Users and roles sync | `test_users_roles.py` | Prefix-named users/roles; dropDatabase keeps users, so the module cleans them |
 | Work on Go benchmarks | `perf_test.go` | Separate from pytest discovery; uses MongoDB helpers |
 
 ## CONVENTIONS

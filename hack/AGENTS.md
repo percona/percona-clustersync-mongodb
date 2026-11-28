@@ -16,6 +16,7 @@ Score 6; retained below the creation threshold for the distinct operator-tooling
 | Inspect HA roles | `ha/status-group.sh` | Port, instance, role, state, and term |
 | Clean environments | `cleanup.sh` | Ordered removal of PCSM, RS, sharded, and HA resources |
 | Run metrics stack | `metrics/` | Prometheus and Grafana compose/config |
+| Run E2E in Docker | `e2e/run.sh` | PCSM + pytest containers on `rs_default`/`s1_default`; no `/etc/hosts` needed |
 | Ad hoc MongoDB tools | `*.py` | Change streams, write monitoring, data load/compare |
 
 ## CONVENTIONS
@@ -23,6 +24,7 @@ Score 6; retained below the creation threshold for the distinct operator-tooling
 - Shell topology scripts source `hack/util` for Docker Compose and mongosh helpers.
 - Sharded topology uses Compose project `s1` and network `s1_default`; RS uses `rs_default`. HA joins the selected existing network.
 - `SRC_SHARDS` and `TGT_SHARDS` select one to three shards independently.
+- `MONGO_IMAGE` (and `SRC_`/`TGT_` variants) selects the image repository; `mongo` runs MongoDB Community with `MONGO_VERSION` as its tag.
 - On 8.x, `hack/sh/run.sh` converts each config server to a config shard; `SRC_DEDICATED_CONFIGSVR=1` / `TGT_DEDICATED_CONFIGSVR=1` skips that so the FCV can be lowered.
 - Keep image precedence and advertised hostnames consistent with the local setup reference.
 - Host and container ports differ for target mongos: host `29017`, container `27017`.
