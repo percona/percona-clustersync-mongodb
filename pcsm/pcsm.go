@@ -28,6 +28,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/metrics"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/authsync"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
@@ -103,6 +104,9 @@ type Status struct {
 	// It is non-nil once /finalize has been triggered (states: finalizing, finalized,
 	// or failed after a finalize attempt).
 	FinalizeStatus *FinalizeStatus
+	// UsersAndRoles is the status of the users and roles sync. Nil when the
+	// run does not sync users and roles.
+	UsersAndRoles *authsync.Status
 }
 
 // FinalizeStatus describes the progress of a finalize run.
@@ -174,6 +178,8 @@ type PCSM struct {
 	// zero values still auto, so a checkpoint never pins the resolved values.
 	cloneOptions clone.Options
 	replOptions  repl.Options
+	// usersAndRolesOptions is nil when the run does not sync users and roles.
+	usersAndRolesOptions *authsync.Options
 
 	state State // Current state of the PCSM
 
@@ -181,6 +187,8 @@ type PCSM struct {
 	clone     Cloner           // Clone process
 	repl      Replicator       // Replication process
 	finalizer catalogFinalizer // Test seam for startFinalize; nil means catalog
+	// usersAndRoles syncs users and roles; nil when the run does not.
+	usersAndRoles *authsync.Syncer
 
 	// finalizeStatus tracks finalize-stage state. Nil until /finalize is triggered.
 	finalizeStatus *FinalizeStatus
@@ -230,9 +238,10 @@ type checkpoint struct {
 	// Options is absent in a checkpoint written before it was persisted.
 	Options *runOptions `bson:"options,omitempty"`
 
-	Catalog *catalog.Checkpoint `bson:"catalog,omitempty"`
-	Clone   *clone.Checkpoint   `bson:"clone,omitempty"`
-	Repl    *repl.Checkpoint    `bson:"repl,omitempty"`
+	Catalog       *catalog.Checkpoint  `bson:"catalog,omitempty"`
+	Clone         *clone.Checkpoint    `bson:"clone,omitempty"`
+	Repl          *repl.Checkpoint     `bson:"repl,omitempty"`
+	UsersAndRoles *authsync.Checkpoint `bson:"usersAndRoles,omitempty"`
 
 	State State `bson:"state"`
 	// Error preserves the failure message for status and diagnostics. Recovery
@@ -257,13 +266,18 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 	cp := &checkpoint{
 		NSInclude: p.nsInclude,
 		NSExclude: p.nsExclude,
-		Options:   newRunOptions(p.pauseOnInitialSync, &p.cloneOptions, &p.replOptions),
+		Options: newRunOptions(p.pauseOnInitialSync, &p.cloneOptions, &p.replOptions,
+			p.usersAndRolesOptions),
 
 		Catalog: p.catalog.Checkpoint(),
 		Clone:   p.clone.Checkpoint(),
 		Repl:    p.repl.Checkpoint(),
 
 		State: p.state,
+	}
+
+	if p.usersAndRoles != nil {
+		cp.UsersAndRoles = p.usersAndRoles.Checkpoint()
 	}
 
 	if p.targetWriteConcern != "majority" {
@@ -365,6 +379,12 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 		}
 	}
 
+	var usersAndRoles *authsync.Syncer
+	if opts := runOpts.usersAndRolesOptions(); opts != nil {
+		usersAndRoles = authsync.New(p.source, p.target, p.targetIsSharded, *opts)
+		usersAndRoles.Recover(cp.UsersAndRoles)
+	}
+
 	// Restore a minimal finalization status when the checkpoint represents a
 	// completed finalize, so operators that restart the server between finalize
 	// and reading /status still see at least Completed=true. StartedAt,
@@ -394,9 +414,11 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 	p.pauseOnInitialSync = runOpts.PauseOnInitialSync
 	p.cloneOptions = runOpts.cloneOptions()
 	p.replOptions = runOpts.replOptions()
+	p.usersAndRolesOptions = runOpts.usersAndRolesOptions()
 	p.catalog = cat
 	p.clone = cln
 	p.repl = rpl
+	p.usersAndRoles = usersAndRoles
 	p.finalizeStatus = finalizeStatus
 	p.state = cp.State
 	p.err = nil
@@ -460,6 +482,11 @@ func (p *PCSM) Status(ctx context.Context) *Status {
 		Repl:               p.repl.Status(),
 		FinalizeStatus:     copyFinalizeStatus(p.finalizeStatus),
 		PauseOnInitialSync: p.pauseOnInitialSync,
+	}
+
+	if p.usersAndRoles != nil {
+		usersAndRoles := p.usersAndRoles.Status()
+		s.UsersAndRoles = &usersAndRoles
 	}
 
 	switch {
@@ -546,6 +573,12 @@ type StartOptions struct {
 	Clone clone.Options
 	// Repl contains replication behavior options.
 	Repl repl.Options
+
+	// SyncUsersAndRoles enables the users and roles sync for the run.
+	SyncUsersAndRoles bool
+	// UsersAndRoles contains the users and roles sync options. Ignored unless
+	// SyncUsersAndRoles is set.
+	UsersAndRoles authsync.Options
 }
 
 // Start starts the replication process with the given options.
@@ -623,6 +656,19 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 		p.source, p.target, p.catalog, p.nsFilter, &replOptions,
 		p.sourceVer, p.sourceIsSharded, p.targetIsSharded,
 	)
+	previousUsersAndRoles := p.usersAndRoles
+	p.usersAndRolesOptions = nil
+	p.usersAndRoles = nil
+	if options.SyncUsersAndRoles {
+		usersAndRolesOptions := options.UsersAndRoles
+		p.usersAndRolesOptions = &usersAndRolesOptions
+		p.usersAndRoles = authsync.New(p.source, p.target, p.targetIsSharded, usersAndRolesOptions)
+		// The users and roles a previous run synced are still on the target:
+		// they stay PCSM's to update and drop.
+		if previousUsersAndRoles != nil {
+			p.usersAndRoles.Recover(previousUsersAndRoles.Checkpoint())
+		}
+	}
 	p.finalizeStatus = nil
 	p.state = StateRunning
 
@@ -810,6 +856,10 @@ func (p *PCSM) run(ctx context.Context) {
 
 	lg.Info("Starting Cluster Replication")
 
+	if !p.startUsersAndRolesSync(ctx, &monitors) {
+		return
+	}
+
 	cloneStatus, ok := p.runClone(ctx)
 	if !ok {
 		return
@@ -831,6 +881,41 @@ func (p *PCSM) run(ctx context.Context) {
 	if replStatus.Err != nil {
 		p.setFailed(errors.Wrap(replStatus.Err, "change replication"))
 	}
+}
+
+// startUsersAndRolesSync starts the users and roles sync of a run that has
+// it, and reports whether the run may continue. Before a new clone, the first
+// pass runs here and its failure fails the run: missing privileges show up
+// at once, not after the clone. A resumed or restored run starts it in the
+// background like every later pass, whose errors are reported in the status
+// and retried. The passes stop with the run.
+func (p *PCSM) startUsersAndRolesSync(ctx context.Context, monitors *sync.WaitGroup) bool {
+	syncer := p.usersAndRoles
+	if syncer == nil {
+		return true
+	}
+
+	immediate := true
+
+	cloneStatus := p.clone.Status()
+	if !cloneStatus.IsFinished() {
+		log.New("pcsm").Info("Syncing users and roles")
+
+		err := mdb.RunWithRetry(ctx, syncer.Sync, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+		if err != nil {
+			if ctx.Err() == nil {
+				p.setFailed(errors.Wrap(err, "sync users and roles"))
+			}
+
+			return false
+		}
+
+		immediate = false
+	}
+
+	monitors.Go(func() { syncer.Run(ctx, immediate) })
+
+	return true
 }
 
 // runClone runs the initial clone when it has not finished and reports
@@ -1258,6 +1343,7 @@ func (p *PCSM) startFinalize(parent context.Context, lg log.Logger) error {
 		finalizer = p.catalog
 	}
 
+	usersAndRoles := p.usersAndRoles
 	done := execution.done
 
 	go func() {
@@ -1272,6 +1358,13 @@ func (p *PCSM) startFinalize(parent context.Context, lg log.Logger) error {
 
 			close(done)
 		}()
+
+		if usersAndRoles != nil {
+			// The last pass picks up changes made since replication paused.
+			// Its error is reported in the users and roles status and does
+			// not stop the catalog finalization.
+			_ = usersAndRoles.Sync(execCtx)
+		}
 
 		unsuccessful := finalizer.Finalize(execCtx)
 

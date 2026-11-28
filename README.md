@@ -13,6 +13,7 @@ Percona ClusterSync for MongoDB includes the following **Features**:
 - Support for both replica sets and sharded clusters
 - Namespace filtering (include/exclude databases and collections)
 - Automatic index management on target cluster
+- Optional users and user-defined roles sync, passwords included (MongoDB Community, Enterprise, and Percona Server for MongoDB)
 - CLI tool as well as HTTP API
 
 ## Installation

@@ -13,6 +13,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/authsync"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
@@ -156,10 +157,12 @@ func TestRunOptionsKeepEveryOption(t *testing.T) {
 
 	var cloneIn clone.Options
 	var replIn repl.Options
+	var usersAndRolesIn authsync.Options
 	fillNonZero(t, reflect.ValueOf(&cloneIn).Elem())
 	fillNonZero(t, reflect.ValueOf(&replIn).Elem())
+	fillNonZero(t, reflect.ValueOf(&usersAndRolesIn).Elem())
 
-	data, err := bson.Marshal(newRunOptions(true, &cloneIn, &replIn))
+	data, err := bson.Marshal(newRunOptions(true, &cloneIn, &replIn, &usersAndRolesIn))
 	require.NoError(t, err)
 	var out runOptions
 	require.NoError(t, bson.Unmarshal(data, &out))
@@ -167,6 +170,22 @@ func TestRunOptionsKeepEveryOption(t *testing.T) {
 	assert.True(t, out.PauseOnInitialSync)
 	assert.Equal(t, cloneIn, out.cloneOptions())
 	assert.Equal(t, replIn, out.replOptions())
+	require.NotNil(t, out.usersAndRolesOptions())
+	assert.Equal(t, usersAndRolesIn, *out.usersAndRolesOptions())
+
+	// A run without the users and roles sync stores none, and restores none.
+	data, err = bson.Marshal(newRunOptions(false, &cloneIn, &replIn, nil))
+	require.NoError(t, err)
+	out = runOptions{}
+	require.NoError(t, bson.Unmarshal(data, &out))
+	assert.Nil(t, out.usersAndRolesOptions())
+
+	// Enabled with default options still records that the run syncs.
+	data, err = bson.Marshal(newRunOptions(false, &cloneIn, &replIn, &authsync.Options{}))
+	require.NoError(t, err)
+	out = runOptions{}
+	require.NoError(t, bson.Unmarshal(data, &out))
+	assert.Equal(t, &authsync.Options{}, out.usersAndRolesOptions())
 }
 
 // fillNonZero sets every field but WriteConcern, which the checkpoint stores

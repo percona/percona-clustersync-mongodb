@@ -55,6 +55,16 @@ const (
 	DefaultMongoDBOperationTimeout = 5 * time.Minute
 )
 
+// Users and roles sync settings.
+const (
+	// UsersAndRolesSyncInterval is the default time between two users and
+	// roles sync passes.
+	UsersAndRolesSyncInterval = 10 * time.Second
+	// MinUsersAndRolesSyncInterval is the shortest accepted interval between
+	// two users and roles sync passes.
+	MinUsersAndRolesSyncInterval = time.Second
+)
+
 // High-availability (active-standby) settings.
 const (
 	// MemberHeartbeatInterval is how often an instance refreshes its member document.

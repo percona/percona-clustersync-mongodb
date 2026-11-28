@@ -2,6 +2,7 @@ package config
 
 import (
 	"net"
+	"time"
 
 	"github.com/dustin/go-humanize"
 
@@ -43,6 +44,22 @@ func Validate(cfg *Config) error {
 		return errors.New("target URI is empty")
 	case cfg.Source == cfg.Target:
 		return errors.New("source URI and target URI are identical")
+	}
+
+	return nil
+}
+
+// ValidateUsersAndRolesSyncInterval validates the time between users and
+// roles sync passes. It allows 0 (default) or at least
+// [MinUsersAndRolesSyncInterval].
+func ValidateUsersAndRolesSyncInterval(interval time.Duration) error {
+	if interval == 0 {
+		return nil // 0 means default
+	}
+
+	if interval < MinUsersAndRolesSyncInterval {
+		return errors.Errorf("usersAndRolesSyncInterval must be at least %s, got %s",
+			MinUsersAndRolesSyncInterval, interval)
 	}
 
 	return nil

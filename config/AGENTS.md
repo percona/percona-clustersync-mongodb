@@ -24,6 +24,7 @@ Score 10; distinct configuration boundary. Owns defaults, env/flag binding, size
 - Deprecated env names remain accepted only where `WarnDeprecatedEnvVars` names the replacement (`PLM_MONGODB_CLI_OPERATION_TIMEOUT`, `PCSM_NO_COLOR`).
 - Only `bindEnvVars` keys have `PCSM_*` support. Namespace filters and `resume --from-failure` are command flags read in `main.go`, not config.
 - Hidden flags (`recovery-checkpoint-interval`, `start`, `reset-state`, `pause-on-initial-sync`, `clone-read-batch-size`) are declared and hidden in `main.go`; the checkpoint interval falls back to `RecoveryCheckpointingInternal` (15s).
+- `sync-users-and-roles` and `users-and-roles-sync-interval` (`PCSM_SYNC_USERS_AND_ROLES`, `PCSM_USERS_AND_ROLES_SYNC_INTERVAL`) are start options like `use-collection-bulk-write`: server env sets the default, `/start` overrides. The interval accepts zero (10s) or at least `MinUsersAndRolesSyncInterval`.
 - Target write concern (`write_concern.go`) accepts empty/`majority` or a positive int32 `w`; empty keeps majority for legacy checkpoints.
 - Compressor values are trimmed, allowlisted, and deduplicated.
 - Clone segment/read batch sizes accept human-readable units and zero as auto.

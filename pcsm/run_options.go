@@ -3,6 +3,7 @@ package pcsm
 import (
 	"time"
 
+	"github.com/percona/percona-clustersync-mongodb/pcsm/authsync"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
 )
@@ -16,6 +17,12 @@ type runOptions struct {
 	PauseOnInitialSync bool            `bson:"pauseOnInitialSync,omitempty"`
 	Clone              cloneRunOptions `bson:"clone"`
 	Repl               replRunOptions  `bson:"repl"`
+	// UsersAndRoles is present only when the run syncs users and roles.
+	UsersAndRoles *usersAndRolesRunOptions `bson:"usersAndRoles,omitempty"`
+}
+
+type usersAndRolesRunOptions struct {
+	Interval time.Duration `bson:"interval,omitempty"`
 }
 
 type cloneRunOptions struct {
@@ -39,9 +46,16 @@ type replRunOptions struct {
 }
 
 // newRunOptions captures the requested options. The caller passes them before
-// the components resolve their defaults in place.
-func newRunOptions(pauseOnInitialSync bool, c *clone.Options, r *repl.Options) *runOptions {
+// the components resolve their defaults in place. u is nil when the run does
+// not sync users and roles.
+func newRunOptions(pauseOnInitialSync bool, c *clone.Options, r *repl.Options, u *authsync.Options) *runOptions {
+	var usersAndRoles *usersAndRolesRunOptions
+	if u != nil {
+		usersAndRoles = &usersAndRolesRunOptions{Interval: u.Interval}
+	}
+
 	return &runOptions{
+		UsersAndRoles:      usersAndRoles,
 		PauseOnInitialSync: pauseOnInitialSync,
 		Clone: cloneRunOptions{
 			Parallelism:        c.Parallelism,
@@ -74,6 +88,16 @@ func (o *runOptions) cloneOptions() clone.Options {
 		ReadBatchSizeBytes: o.Clone.ReadBatchSizeBytes,
 		SkipPresplit:       o.Clone.SkipPresplit,
 	}
+}
+
+// usersAndRolesOptions returns the requested users and roles sync options, or
+// nil when the run does not sync them.
+func (o *runOptions) usersAndRolesOptions() *authsync.Options {
+	if o.UsersAndRoles == nil {
+		return nil
+	}
+
+	return &authsync.Options{Interval: o.UsersAndRoles.Interval}
 }
 
 // replOptions returns the requested repl tuning, without a write concern.
