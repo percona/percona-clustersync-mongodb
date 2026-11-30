@@ -72,6 +72,7 @@ type mockCatalog struct {
 	collectionUUIDExists bool
 
 	dropCollectionCalled bool
+	dropCollectionCalls  int
 	dropCollectionDB     string
 	dropCollectionColl   string
 	dropCollectionErr    error
@@ -131,6 +132,7 @@ func (m *mockCatalog) CollectionExists(_, _ string) bool {
 
 func (m *mockCatalog) DropCollection(_ context.Context, db, coll string) error {
 	m.dropCollectionCalled = true
+	m.dropCollectionCalls++
 	m.dropCollectionDB = db
 	m.dropCollectionColl = coll
 

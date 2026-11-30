@@ -17,8 +17,11 @@ import (
 func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 	t.Parallel()
 
-	// The benign DDL error filter matches these by name.
-	names := map[int32]string{26: "NamespaceNotFound", 215: "DatabaseDropPending", 13: "Unauthorized"}
+	// The benign DDL error filter matches the first two by name.
+	// NotWritablePrimary is transient on its own; the catalog already retried it.
+	names := map[int32]string{
+		26: "NamespaceNotFound", 215: "DatabaseDropPending", 13: "Unauthorized", 10107: "NotWritablePrimary",
+	}
 
 	for code, name := range names {
 		for _, path := range []string{"dml_gate", "ddl_gate", "release"} {
@@ -71,12 +74,46 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 				require.Zero(t, status.EventsApplied)
 				require.True(t, isTerminalDDLError(status.Err))
 				require.False(t, cat.createCollectionCalled)
+				if path == "ddl_gate" {
+					require.Equal(t, 1, cat.dropCollectionCalls)
+				}
 				if path == "release" {
 					require.Equal(t, 1, cat.releaseCalls)
 					require.Zero(t, cat.dropDatabaseCalls)
 				}
 			})
 		}
+	}
+}
+
+func TestCollision_RedeliveredDropDatabaseKeepsNewerGeneration(t *testing.T) {
+	t.Parallel()
+
+	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFail, catalog.CollisionDropDatabases} {
+		t.Run(string(resolution), func(t *testing.T) {
+			t.Parallel()
+			cat := &mockCatalog{resolution: resolution, recorded: map[string]struct{}{"shop": {}}}
+			r := &Repl{catalog: cat, nsFilter: sel.AllowAllFilter, recordedAt: map[string]bson.Timestamp{}}
+			r.syncRecorded(bson.Timestamp{})
+			drop := &ChangeEvent{
+				OperationType: DropDatabase, Namespace: catalog.Namespace{Database: "shop"},
+				ClusterTime: bson.Timestamp{T: 20},
+			}
+
+			// Given: the drop released shop, and an insert at T 30 used it again.
+			require.NoError(t, r.applyDDLChange(t.Context(), drop))
+			r.syncRecorded(drop.ClusterTime)
+			require.NoError(t, cat.UseDatabase(t.Context(), "shop"))
+			r.syncRecorded(bson.Timestamp{T: 30})
+
+			// When: a reconnect redelivers the drop.
+			require.NoError(t, r.applyDDLChange(t.Context(), drop))
+
+			// Then: the newer generation is neither dropped nor released.
+			require.Equal(t, 1, cat.releaseCalls)
+			require.Zero(t, cat.dropDatabaseCalls)
+			require.Contains(t, cat.RecordedDatabases(), "shop")
+		})
 	}
 }
 

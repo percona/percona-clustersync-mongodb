@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"runtime"
 	"strings"
 	"sync"
@@ -151,6 +152,11 @@ type Repl struct {
 	// cloneFinishTS ends the clone window: a source event after it is newer
 	// than everything the clone copied.
 	cloneFinishTS bson.Timestamp
+	// recordedAt is the dispatcher's view of the recorded target databases,
+	// each with the cluster time of the event that first used it in this run
+	// (zero when recorded before the run started). Only the dispatcher
+	// goroutine touches it.
+	recordedAt map[string]bson.Timestamp
 
 	lock sync.Mutex
 	err  error
@@ -819,7 +825,8 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 	}()
 
 	uuidMap := r.catalog.UUIDMap()
-	recorded := r.catalog.RecordedDatabases()
+	r.recordedAt = make(map[string]bson.Timestamp)
+	r.syncRecorded(bson.Timestamp{})
 
 	lg := log.New("repl")
 
@@ -884,7 +891,7 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 		// name, which a collection-level include does not select.
 		handled := r.nsFilter(change.Namespace.Database, change.Namespace.Collection)
 		if !handled && change.OperationType == DropDatabase {
-			_, handled = recorded[change.Namespace.Database]
+			_, handled = r.recordedAt[change.Namespace.Database]
 		}
 
 		if !handled {
@@ -904,12 +911,12 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 		case Insert, Update, Delete, Replace:
 			ns := findNamespaceByUUID(uuidMap, change)
 
-			if _, ok := recorded[ns.Database]; !ok {
+			if _, ok := r.recordedAt[ns.Database]; !ok {
 				if !r.useDatabase(ctx, ns.Database) {
 					return
 				}
 
-				recorded = r.catalog.RecordedDatabases()
+				r.syncRecorded(change.ClusterTime)
 			}
 
 			r.pool.Route(change, ns)
@@ -929,7 +936,7 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 			}
 
 			uuidMap = r.catalog.UUIDMap()
-			recorded = r.catalog.RecordedDatabases()
+			r.syncRecorded(change.ClusterTime)
 			lastRoutedTS = bson.Timestamp{} // barrier flushed everything
 		}
 	}
@@ -1065,6 +1072,25 @@ func (r *Repl) useDatabase(ctx context.Context, db string) bool {
 	}
 
 	return true
+}
+
+// syncRecorded refreshes the dispatcher's view of the recorded target
+// databases after a check or an applied DDL: a database recorded since the
+// last refresh was first used by the event at ts.
+func (r *Repl) syncRecorded(ts bson.Timestamp) {
+	current := r.catalog.RecordedDatabases()
+
+	maps.DeleteFunc(r.recordedAt, func(db string, _ bson.Timestamp) bool {
+		_, ok := current[db]
+
+		return !ok
+	})
+
+	for db := range current {
+		if _, ok := r.recordedAt[db]; !ok {
+			r.recordedAt[db] = ts
+		}
+	}
 }
 
 // applyTick reports the scanned frontier only while the worker pool has
@@ -1476,6 +1502,13 @@ func (r *Repl) applyDropDatabase(ctx context.Context, change *ChangeEvent) error
 	lg := log.Ctx(ctx)
 	db := change.Namespace.Database
 	_, recorded := r.catalog.RecordedDatabases()[db]
+	// A reconnect redelivers events from the resume floor on, after events
+	// already dispatched past it. A dropDatabase older than the run's current
+	// use of the database is such a redelivery: acting on it would drop the
+	// newer writes, and the ones below the advanced floor are not replayed.
+	if usedAt, ok := r.recordedAt[db]; ok && usedAt.After(change.ClusterTime) {
+		recorded = false
+	}
 	selected := r.nsFilter(db, "")
 	afterClone := change.ClusterTime.After(r.cloneFinishTS)
 

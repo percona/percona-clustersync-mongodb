@@ -218,9 +218,8 @@ def test_failover_preserves_collision_resolution(
         target_conn.drop_database("shop")
         promoted.client.resume(from_failure=True)
 
-    source_conn["control"]["marker"].insert_one({"_id": "after-collision"})
-    t.wait_target_count("control", "marker", 2)
-    assert target_conn["control"]["marker"].find_one({"_id": "after-collision"}) is not None
+    # Workers commit independently: wait for the frontier, not for another namespace.
+    r.wait_for_current_optime()
     testing.compare_namespace(source_conn, target_conn, "shop", "orders")
     if resolution == "dropColls":
         assert list(target_conn["shop"]["sentinel"].find()) == [{"_id": "foreign"}]
