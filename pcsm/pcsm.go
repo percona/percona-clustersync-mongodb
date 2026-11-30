@@ -58,6 +58,7 @@ type OnStateChangedFunc func(newState State)
 
 // Cloner defines the interface for the clone component.
 type Cloner interface {
+	Prepare(ctx context.Context) error
 	Start(ctx context.Context) error
 	Done() <-chan struct{}
 	Status() clone.Status
@@ -68,9 +69,9 @@ type Cloner interface {
 
 // Replicator defines the interface for the replication component.
 type Replicator interface {
-	Start(ctx context.Context, startAt bson.Timestamp) error
+	Start(ctx context.Context, startAt, cloneFinishTS bson.Timestamp) error
 	Pause(ctx context.Context) error
-	Resume(ctx context.Context) error
+	Resume(ctx context.Context, cloneFinishTS bson.Timestamp) error
 	Done() <-chan struct{}
 	Status() repl.Status
 	Checkpoint() *repl.Checkpoint
@@ -94,6 +95,8 @@ type Status struct {
 	// PauseOnInitialSync indicates whether the run pauses once the initial
 	// sync completes.
 	PauseOnInitialSync bool
+	// NSCollisionResolution is the run's namespace collision resolution.
+	NSCollisionResolution catalog.CollisionResolution
 
 	// Repl is the status of the replication process.
 	Repl repl.Status
@@ -166,6 +169,8 @@ type PCSM struct {
 	nsExclude []string
 	nsFilter  sel.NSFilter // Namespace filter
 
+	nsCollisionResolution catalog.CollisionResolution
+
 	onStateChanged OnStateChangedFunc // onStateChanged is invoked on each state change
 	saveTransition TransitionSaver
 	startPending   bool
@@ -229,6 +234,8 @@ type checkpoint struct {
 	TargetWriteConcern string   `bson:"targetWriteConcern,omitempty"`
 	NSInclude          []string `bson:"nsInclude,omitempty"`
 	NSExclude          []string `bson:"nsExclude,omitempty"`
+	// NSCollisionResolution is stored by every run, the default included.
+	NSCollisionResolution catalog.CollisionResolution `bson:"nsCollisionResolution"`
 	// Options is absent in a checkpoint written before it was persisted.
 	Options *runOptions `bson:"options,omitempty"`
 
@@ -263,9 +270,10 @@ func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
 	defer p.catalog.UnlockWrite()
 
 	cp := &checkpoint{
-		NSInclude: p.nsInclude,
-		NSExclude: p.nsExclude,
-		Options:   newRunOptions(p.pauseOnInitialSync, &p.cloneOptions, &p.replOptions),
+		NSInclude:             p.nsInclude,
+		NSExclude:             p.nsExclude,
+		NSCollisionResolution: p.nsCollisionResolution,
+		Options:               newRunOptions(p.pauseOnInitialSync, &p.cloneOptions, &p.replOptions),
 
 		Catalog: p.catalog.Checkpoint(),
 		Clone:   p.clone.Checkpoint(),
@@ -334,13 +342,18 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 		return errors.Wrap(err, "recover target write concern")
 	}
 
+	resolution, err := catalog.ParseCollisionResolution(string(cp.NSCollisionResolution))
+	if err != nil {
+		return errors.Wrap(err, "recover namespace collision resolution")
+	}
+
 	runOpts := cp.Options
 	if runOpts == nil {
 		runOpts = &runOptions{}
 	}
 
 	nsFilter := sel.MakeFilter(cp.NSInclude, cp.NSExclude)
-	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer)
+	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, resolution)
 	// Restore the run's data-write concern and requested tuning. The
 	// components resolve auto values in place, so they get their own copies.
 	cloneOptions := runOpts.cloneOptions()
@@ -400,6 +413,7 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 	p.targetWriteConcern = fmt.Sprint(wc.W)
 	p.nsExclude = cp.NSExclude
 	p.nsFilter = nsFilter
+	p.nsCollisionResolution = resolution
 	p.pauseOnInitialSync = runOpts.PauseOnInitialSync
 	p.cloneOptions = runOpts.cloneOptions()
 	p.replOptions = runOpts.replOptions()
@@ -464,11 +478,12 @@ func (p *PCSM) Status(ctx context.Context) *Status {
 	}
 
 	s := &Status{
-		State:              p.state,
-		Clone:              p.clone.Status(),
-		Repl:               p.repl.Status(),
-		FinalizeStatus:     copyFinalizeStatus(p.finalizeStatus),
-		PauseOnInitialSync: p.pauseOnInitialSync,
+		State:                 p.state,
+		Clone:                 p.clone.Status(),
+		Repl:                  p.repl.Status(),
+		FinalizeStatus:        copyFinalizeStatus(p.finalizeStatus),
+		PauseOnInitialSync:    p.pauseOnInitialSync,
+		NSCollisionResolution: p.nsCollisionResolution,
 	}
 
 	switch {
@@ -550,6 +565,9 @@ type StartOptions struct {
 	IncludeNamespaces []string
 	// ExcludeNamespaces are the namespaces to exclude.
 	ExcludeNamespaces []string
+	// NSCollisionResolution is what the run does on a namespace collision;
+	// empty means [catalog.CollisionFail].
+	NSCollisionResolution catalog.CollisionResolution
 
 	// Clone contains clone tuning options.
 	Clone clone.Options
@@ -758,13 +776,25 @@ func (p *PCSM) run(ctx context.Context) {
 // runClone runs the initial clone when it has not finished and reports
 // whether replication may start. A clone ended by the cancellation of the
 // tenure is not a failure: the pipeline is discarded with the tenure.
+//
+// The clone is prepared before it starts, so a namespace collision found by
+// the preparation leaves the clone unstarted and a new /start admitted.
 func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 	cloneStatus := p.clone.Status()
 	if cloneStatus.IsFinished() {
 		return cloneStatus, true
 	}
 
-	err := p.clone.Start(ctx)
+	err := p.clone.Prepare(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			p.setFailed(errors.Wrap(err, "prepare clone"))
+		}
+
+		return cloneStatus, false
+	}
+
+	err = p.clone.Start(ctx)
 	if err != nil {
 		p.setFailed(errors.Wrap(err, "start clone"))
 
@@ -797,9 +827,10 @@ func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 func (p *PCSM) startRepl(ctx context.Context, replStatus *repl.Status, cloneStatus *clone.Status) bool {
 	var err error
 	if replStatus.IsStarted() {
-		err = errors.Wrap(p.repl.Resume(ctx), "resume change replication")
+		err = errors.Wrap(p.repl.Resume(ctx, cloneStatus.FinishTS), "resume change replication")
 	} else {
-		err = errors.Wrap(p.repl.Start(ctx, cloneStatus.StartTS), "start change replication")
+		err = errors.Wrap(p.repl.Start(ctx, cloneStatus.StartTS, cloneStatus.FinishTS),
+			"start change replication")
 	}
 
 	if err == nil {

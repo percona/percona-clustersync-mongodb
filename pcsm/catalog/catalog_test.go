@@ -62,6 +62,7 @@ func TestMain(m *testing.M) {
 			Cmd: []string{
 				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
 				"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
+				"--setParameter", "enableTestCommands=1",
 			},
 			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
 		},
@@ -177,7 +178,7 @@ func TestCreateCollection_Idempotency(t *testing.T) {
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
-	cat := NewCatalog(client, client, mdb.ServerVersion{})
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections)
 
 	db := testDB + "_coll"
 	coll := "test_create_collection"
@@ -209,7 +210,7 @@ func TestCreateView_Idempotency(t *testing.T) {
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
-	cat := NewCatalog(client, client, mdb.ServerVersion{})
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections)
 
 	db := testDB + "_view"
 	sourceColl := "test_view_source"

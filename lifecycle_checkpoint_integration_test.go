@@ -24,6 +24,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/ha"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
 func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
@@ -79,7 +80,9 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 
 	start := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
-		const body = `{"includeNamespaces":["pcsm439.*"],"excludeNamespaces":["pcsm439.excluded"],"targetWriteConcern":"1"}`
+		// dropColls: the target decoy in the same database must survive.
+		const body = `{"includeNamespaces":["pcsm439.*"],"excludeNamespaces":["pcsm439.excluded"],` +
+			`"targetWriteConcern":"1","nsCollisionResolution":"dropColls"}`
 		rec := httptest.NewRecorder()
 		old.HandleStart(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/start", strings.NewReader(body)))
 		start <- rec
@@ -93,6 +96,7 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 	require.Equal(t, db+".*", initial.Data.Lookup("nsInclude", "0").StringValue())
 	require.Equal(t, db+".excluded", initial.Data.Lookup("nsExclude", "0").StringValue())
 	require.Equal(t, "1", initial.Data.Lookup("targetWriteConcern").StringValue())
+	require.Equal(t, "dropColls", initial.Data.Lookup("nsCollisionResolution").StringValue())
 	require.True(t, initial.Data.Lookup("clone").IsZero())
 	require.Equal(t, pcsm.State(pcsm.StateIdle), before.pipeline.Status(ctx).State)
 
@@ -114,6 +118,7 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 	defer closeTenure(ctx, active)
 	active.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
 	current := awaitTenure(t, ctx, active)
+	requireStatusNSCollisionResolution(t, ctx, active, catalog.CollisionDropCollections)
 	checkTakeoverAndFinalize(t, ctx, active, current, chosen, target.Database(db), targetDecoy)
 
 	active.observeOwnership(ctx, ha.Ownership{})
@@ -136,6 +141,19 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 	require.NotNil(t, status.FinalizeStatus)
 	require.True(t, status.FinalizeStatus.Completed)
 	require.False(t, reopened.Load())
+	requireStatusNSCollisionResolution(t, ctx, promoted, catalog.CollisionDropCollections)
+}
+
+func requireStatusNSCollisionResolution(
+	t *testing.T, ctx context.Context, s *server, want catalog.CollisionResolution,
+) {
+	t.Helper()
+
+	rec := httptest.NewRecorder()
+	s.HandleStatus(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/status", nil))
+	var status statusResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &status))
+	require.Equal(t, want, status.NSCollisionResolution)
 }
 
 func checkTakeoverAndFinalize(

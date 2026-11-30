@@ -1,8 +1,10 @@
 package repl //nolint
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -89,6 +91,15 @@ type mockCatalog struct {
 
 	droppedIndexes []string
 	dropIndexErrs  map[string]error
+
+	// resolution defaults to dropColls, which checks no target database.
+	resolution         catalog.CollisionResolution
+	recorded           map[string]struct{}
+	useDatabaseErr     error
+	releaseErr         error
+	releaseCalls       int
+	dropDatabaseCalls  int
+	releaseRecordCalls int
 }
 
 type mockPool struct {
@@ -167,7 +178,50 @@ func (m *mockCatalog) CollectionUUID(_, _ string) (*bson.Binary, bool) {
 	return m.collectionUUIDResult, m.collectionUUIDExists
 }
 
+func (m *mockCatalog) CollisionResolution() catalog.CollisionResolution {
+	return cmp.Or(m.resolution, catalog.CollisionDropCollections)
+}
+
+func (m *mockCatalog) RecordedDatabases() map[string]struct{} {
+	return maps.Clone(m.recorded)
+}
+
+func (m *mockCatalog) UseDatabase(_ context.Context, db string) error {
+	if m.useDatabaseErr != nil {
+		return m.useDatabaseErr
+	}
+
+	if m.recorded == nil {
+		m.recorded = make(map[string]struct{})
+	}
+
+	m.recorded[db] = struct{}{}
+
+	return nil
+}
+
+func (m *mockCatalog) ReleaseDatabase(_ context.Context, db string) error {
+	m.releaseCalls++
+	if m.releaseErr != nil {
+		return m.releaseErr
+	}
+
+	delete(m.recorded, db)
+
+	return nil
+}
+
+func (m *mockCatalog) ReleaseDatabaseRecord(_ context.Context, db string) bool {
+	m.releaseRecordCalls++
+	_, ok := m.recorded[db]
+	delete(m.recorded, db)
+
+	return ok
+}
+
 func (m *mockCatalog) DropDatabase(_ context.Context, _ string) error {
+	m.dropDatabaseCalls++
+
 	return nil
 }
 

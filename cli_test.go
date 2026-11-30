@@ -460,6 +460,16 @@ func TestStartCommand(t *testing.T) {
 			},
 		},
 		{
+			name:         "ns-collision-resolution dropDbs",
+			args:         []string{"start", "--ns-collision-resolution=dropDbs"},
+			expectedBody: map[string]any{"nsCollisionResolution": "dropDbs"},
+		},
+		{
+			name:         "ns-collision-resolution explicit fail",
+			args:         []string{"start", "--ns-collision-resolution", "fail"},
+			expectedBody: map[string]any{"nsCollisionResolution": "fail"},
+		},
+		{
 			name: "all flags including clone options",
 			args: []string{
 				"start",

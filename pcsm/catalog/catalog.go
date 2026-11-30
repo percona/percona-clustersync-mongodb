@@ -145,11 +145,15 @@ var _ BaseCatalog = (*Catalog)(nil)
 
 // Catalog manages the MongoDB catalog.
 type Catalog struct {
-	lock      sync.RWMutex
-	source    *mongo.Client
-	target    *mongo.Client
-	sourceVer mdb.ServerVersion
-	Databases map[string]databaseCatalog
+	lock       sync.RWMutex
+	source     *mongo.Client
+	target     *mongo.Client
+	sourceVer  mdb.ServerVersion
+	resolution CollisionResolution
+	Databases  map[string]databaseCatalog
+	// targetDBs records which source database each target database is used
+	// for. Unlike Databases it keeps a database without collections.
+	targetDBs map[string]string
 }
 
 type databaseCatalog struct {
@@ -178,18 +182,26 @@ func (i indexCatalogEntry) Unsuccessful() bool {
 }
 
 // NewCatalog creates a new Catalog.
-func NewCatalog(source, target *mongo.Client, sourceVer mdb.ServerVersion) *Catalog {
+func NewCatalog(
+	source, target *mongo.Client,
+	sourceVer mdb.ServerVersion,
+	resolution CollisionResolution,
+) *Catalog {
 	return &Catalog{
-		source:    source,
-		target:    target,
-		sourceVer: sourceVer,
-		Databases: make(map[string]databaseCatalog),
+		source:     source,
+		target:     target,
+		sourceVer:  sourceVer,
+		resolution: resolution,
+		Databases:  make(map[string]databaseCatalog),
+		targetDBs:  make(map[string]string),
 	}
 }
 
 // Checkpoint is the checkpoint data for the catalog as part of the recovery mechanism.
 type Checkpoint struct {
 	Catalog map[string]databaseCatalog `bson:"catalog"`
+	// TargetDatabases maps each target database the run uses to its source database.
+	TargetDatabases map[string]string `bson:"targetDatabases,omitempty"`
 }
 
 // LockWrite locks the catalog for writing.
@@ -209,11 +221,11 @@ func (c *Catalog) UnlockWrite() {
 func (c *Catalog) Checkpoint() *Checkpoint {
 	// do not call [sync.RWMutex.RLock] to avoid deadlock through recursive read-locking
 	// that may happen during clone or change replication
-	if len(c.Databases) == 0 {
+	if len(c.Databases) == 0 && len(c.targetDBs) == 0 {
 		return nil
 	}
 
-	return &Checkpoint{Catalog: c.Databases}
+	return &Checkpoint{Catalog: c.Databases, TargetDatabases: c.targetDBs}
 }
 
 // Recover restores the catalog from a checkpoint.
@@ -221,11 +233,17 @@ func (c *Catalog) Recover(cp *Checkpoint) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	if len(c.Databases) != 0 {
+	if len(c.Databases) != 0 || len(c.targetDBs) != 0 {
 		return errors.New("cannot restore")
 	}
 
-	c.Databases = cp.Catalog
+	if cp.Catalog != nil {
+		c.Databases = cp.Catalog
+	}
+
+	if cp.TargetDatabases != nil {
+		c.targetDBs = cp.TargetDatabases
+	}
 
 	return nil
 }
@@ -237,11 +255,16 @@ func (c *Catalog) CreateCollection(
 	coll string,
 	opts *CreateCollectionOptions,
 ) error {
-	if opts.ViewOn != "" {
-		if strings.HasPrefix(opts.ViewOn, TimeseriesPrefix) {
-			return errors.New("timeseries is not supported: " + db + "." + coll)
-		}
+	if strings.HasPrefix(opts.ViewOn, TimeseriesPrefix) {
+		return errors.New("timeseries is not supported: " + db + "." + coll)
+	}
 
+	err := c.UseDatabase(ctx, db)
+	if err != nil {
+		return err
+	}
+
+	if opts.ViewOn != "" {
 		return c.doCreateView(ctx, db, coll, opts)
 	}
 
@@ -351,7 +374,12 @@ func (c *Catalog) doCreateView(
 
 // DropCollection drops a collection in the target MongoDB.
 func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
-	err := runWithRetry(ctx, func(ctx context.Context) error {
+	err := c.UseDatabase(ctx, db)
+	if err != nil {
+		return err
+	}
+
+	err = runWithRetry(ctx, func(ctx context.Context) error {
 		err := c.target.Database(db).Collection(coll).Drop(ctx)
 
 		return errors.Wrapf(err, "drop collection %s.%s", db, coll)
@@ -476,6 +504,11 @@ func (c *Catalog) CreateIndexes(
 
 	if len(idxs) == 0 {
 		return nil
+	}
+
+	err := c.UseDatabase(ctx, db)
+	if err != nil {
+		return err
 	}
 
 	processedIdxs := make(map[string]error, len(idxs))
@@ -647,6 +680,11 @@ func (c *Catalog) ModifyCappedCollection(
 		cmd = append(cmd, bson.E{"cappedMax", maxDocs})
 	}
 
+	err := c.UseDatabase(ctx, db)
+	if err != nil {
+		return err
+	}
+
 	return runWithRetry(ctx, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
@@ -661,6 +699,11 @@ func (c *Catalog) ModifyView(ctx context.Context, db, view, viewOn string, pipel
 		{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 		{"viewOn", viewOn},
 		{"pipeline", pipeline},
+	}
+
+	err := c.UseDatabase(ctx, db)
+	if err != nil {
+		return err
 	}
 
 	return runWithRetry(ctx, func(ctx context.Context) error {
@@ -681,6 +724,11 @@ func (c *Catalog) ModifyChangeStreamPreAndPostImages(
 		{"collMod", coll},
 		{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 		{"changeStreamPreAndPostImages", bson.D{{"enabled", enabled}}},
+	}
+
+	err := c.UseDatabase(ctx, db)
+	if err != nil {
+		return err
 	}
 
 	return runWithRetry(ctx, func(ctx context.Context) error {
@@ -712,6 +760,11 @@ func (c *Catalog) ModifyValidation(
 		cmd = append(cmd, bson.E{"validationAction", validationAction})
 	}
 
+	err := c.UseDatabase(ctx, db)
+	if err != nil {
+		return err
+	}
+
 	return runWithRetry(ctx, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
@@ -731,7 +784,12 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 			}},
 		}
 
-		err := runWithRetry(ctx, func(ctx context.Context) error {
+		err := c.UseDatabase(ctx, db)
+		if err != nil {
+			return err
+		}
+
+		err = runWithRetry(ctx, func(ctx context.Context) error {
 			err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 			return errors.Wrapf(err, "modify index %s.%s.%s", db, coll, mods.Name)
@@ -780,6 +838,13 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl str
 		{"dropTarget", true},
 	}
 
+	for _, name := range []string{db, targetDB} {
+		err := c.UseDatabase(ctx, name)
+		if err != nil {
+			return err
+		}
+	}
+
 	err := runWithRetry(ctx, func(ctx context.Context) error {
 		err := c.target.Database("admin").RunCommand(ctx, opts).Err()
 
@@ -806,7 +871,12 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl str
 func (c *Catalog) DropIndex(ctx context.Context, db, coll, index string) error {
 	lg := log.Ctx(ctx)
 
-	err := runWithRetry(ctx, func(ctx context.Context) error {
+	err := c.UseDatabase(ctx, db)
+	if err != nil {
+		return err
+	}
+
+	err = runWithRetry(ctx, func(ctx context.Context) error {
 		err := c.target.Database(db).Collection(coll).Indexes().DropOne(ctx, index)
 
 		return errors.Wrapf(err, "drop index %s.%s.%s", db, coll, index)
@@ -1410,7 +1480,12 @@ func (c *Catalog) ShardCollection(
 		)
 	}
 
-	err := runWithRetry(ctx, func(ctx context.Context) error {
+	err := c.UseDatabase(ctx, db)
+	if err != nil {
+		return err
+	}
+
+	err = runWithRetry(ctx, func(ctx context.Context) error {
 		err := c.target.Database("admin").RunCommand(ctx, cmd).Err()
 
 		return errors.Wrap(err, "shard collection")
@@ -1423,6 +1498,11 @@ func (c *Catalog) ShardCollection(
 
 	c.lock.Lock()
 	databaseEntry := c.Databases[db]
+	// A collection renamed from an excluded name reaches shardCollection with
+	// no create event, so its database may have no entry yet.
+	if databaseEntry.Collections == nil {
+		databaseEntry.Collections = make(map[string]collectionCatalog)
+	}
 	collectionEntry := databaseEntry.Collections[coll]
 	collectionEntry.Sharded = true
 	collectionEntry.ShardKey = shardKey

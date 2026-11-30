@@ -59,6 +59,13 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 		return errors.Wrap(err, "start target write concern")
 	}
 
+	opts.NSCollisionResolution, err = catalog.ParseCollisionResolution(string(opts.NSCollisionResolution))
+	if err != nil {
+		p.lock.Unlock()
+
+		return errors.Wrap(err, "start")
+	}
+
 	save := p.saveTransition
 	if save == nil {
 		defer p.lock.Unlock()
@@ -68,10 +75,11 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 
 	// A fresh run has no catalog entries, clone progress or repl progress.
 	cp := &checkpoint{
-		NSInclude: opts.IncludeNamespaces,
-		NSExclude: opts.ExcludeNamespaces,
-		Options:   newRunOptions(opts.PauseOnInitialSync, &opts.Clone, &opts.Repl),
-		State:     StateRunning,
+		NSInclude:             opts.IncludeNamespaces,
+		NSExclude:             opts.ExcludeNamespaces,
+		NSCollisionResolution: opts.NSCollisionResolution,
+		Options:               newRunOptions(opts.PauseOnInitialSync, &opts.Clone, &opts.Repl),
+		State:                 StateRunning,
 	}
 	if wc.W != "majority" {
 		cp.TargetWriteConcern = fmt.Sprint(wc.W)
@@ -139,6 +147,7 @@ func (p *PCSM) launchStartLocked(parent context.Context, options StartOptions, w
 	p.nsInclude = options.IncludeNamespaces
 	p.nsExclude = options.ExcludeNamespaces
 	p.nsFilter = sel.MakeFilter(p.nsInclude, p.nsExclude)
+	p.nsCollisionResolution = options.NSCollisionResolution
 	p.pauseOnInitialSync = options.PauseOnInitialSync
 	p.cloneOptions = options.Clone
 	p.replOptions = options.Repl
@@ -147,7 +156,7 @@ func (p *PCSM) launchStartLocked(parent context.Context, options StartOptions, w
 	cloneOptions.WriteConcern = wc
 	replOptions := options.Repl
 	replOptions.WriteConcern = wc
-	p.catalog = catalog.NewCatalog(p.source, p.target, p.sourceVer)
+	p.catalog = catalog.NewCatalog(p.source, p.target, p.sourceVer, p.nsCollisionResolution)
 	p.clone = clone.NewClone(p.source, p.target, p.catalog, p.nsFilter, &cloneOptions, p.targetIsSharded)
 	p.repl = repl.NewRepl(
 		p.source, p.target, p.catalog, p.nsFilter, &replOptions,

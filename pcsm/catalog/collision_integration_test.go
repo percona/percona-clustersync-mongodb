@@ -1,0 +1,467 @@
+//go:build integration
+
+package catalog //nolint:testpackage // Integration tests inspect unexported catalog records.
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/percona/percona-clustersync-mongodb/config"
+	"github.com/percona/percona-clustersync-mongodb/mdb"
+)
+
+type collisionCommands struct {
+	lock sync.Mutex
+	raw  []bson.Raw
+}
+
+func (c *collisionCommands) started(_ context.Context, e *event.CommandStartedEvent) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.raw = append(c.raw, append(bson.Raw(nil), e.Command...))
+}
+
+func (c *collisionCommands) take() []bson.Raw {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	raw := c.raw
+	c.raw = nil
+
+	return raw
+}
+
+func collisionClient(t *testing.T, uri string) (*mongo.Client, *collisionCommands) {
+	t.Helper()
+	commands := &collisionCommands{}
+	client, err := mongo.Connect(options.Client().ApplyURI(uri).
+		SetServerSelectionTimeout(5 * time.Second).
+		SetTimeout(10 * time.Second).
+		SetMonitor(&event.CommandMonitor{Started: commands.started}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
+	require.NoError(t, client.Ping(t.Context(), nil))
+	commands.take()
+
+	return client, commands
+}
+
+func collisionCommandNames(t *testing.T, commands []bson.Raw) []string {
+	t.Helper()
+	names := make([]string, 0, len(commands))
+	for _, command := range commands {
+		elements, err := command.Elements()
+		require.NoError(t, err)
+		names = append(names, elements[0].Key())
+	}
+
+	return names
+}
+
+func assertCollisionListing(t *testing.T, command bson.Raw, db string) {
+	t.Helper()
+	assert.True(t, command.Lookup("nameOnly").Boolean())
+	assert.False(t, command.Lookup("authorizedDatabases").Boolean())
+	if db == "" {
+		filter := command.Lookup("filter")
+		if filter.Type != 0 {
+			elements, err := filter.Document().Elements()
+			require.NoError(t, err)
+			assert.Empty(t, elements)
+		}
+	} else {
+		assert.Equal(t, db, command.Lookup("filter", "name").StringValue())
+	}
+}
+
+func collisionDatabase(t *testing.T, client *mongo.Client) string {
+	t.Helper()
+	db := "collision_" + bson.NewObjectID().Hex()
+	t.Cleanup(func() { require.NoError(t, client.Database(db).Drop(context.Background())) })
+
+	return db
+}
+
+func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
+	t.Parallel()
+
+	for _, resolution := range []CollisionResolution{CollisionFail, CollisionDropDatabases, CollisionDropCollections} {
+		t.Run(string(resolution), func(t *testing.T) {
+			t.Parallel()
+
+			admin := connectToTargetMongoDB(t)
+			t.Cleanup(func() { require.NoError(t, admin.Disconnect(context.Background())) })
+			client, monitor := collisionClient(t, targetMongoURI)
+			dbs := make([]string, 0, 4)
+			for _, shape := range []string{"documents", "empty", "view", "system.views"} {
+				db := collisionDatabase(t, admin)
+				dbs = append(dbs, db)
+				switch shape {
+				case "documents":
+					_, err := admin.Database(db).Collection("foreign").InsertOne(t.Context(), bson.D{{"_id", 1}})
+					require.NoError(t, err)
+				case "empty":
+					require.NoError(t, admin.Database(db).CreateCollection(t.Context(), "foreign"))
+				case "view", "system.views":
+					require.NoError(t, admin.Database(db).CreateView(t.Context(), "foreign", "absent", mongo.Pipeline{}))
+					if shape == "system.views" {
+						require.NoError(t, admin.Database(db).Collection("foreign").Drop(t.Context()))
+					}
+				}
+				colls, err := admin.Database(db).ListCollectionNames(t.Context(), bson.D{})
+				require.NoError(t, err)
+				switch shape {
+				case "view":
+					assert.ElementsMatch(t, []string{"foreign", "system.views"}, colls)
+				case "system.views":
+					assert.Equal(t, []string{"system.views"}, colls)
+				default:
+					assert.Equal(t, []string{"foreign"}, colls)
+				}
+			}
+
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution)
+			err := cat.PrepareDatabases(t.Context(), dbs)
+			commands := monitor.take()
+			names := collisionCommandNames(t, commands)
+			switch resolution {
+			case CollisionFail:
+				require.Error(t, err)
+				assert.True(t, IsTargetDatabaseError(err))
+				var collision NamespaceCollisionError
+				require.ErrorAs(t, err, &collision)
+				assert.ElementsMatch(t, dbs, collision.Databases)
+				for _, db := range dbs {
+					assert.Contains(t, err.Error(), db)
+				}
+				assert.Empty(t, cat.RecordedDatabases())
+				assert.Equal(t, []string{"listDatabases"}, names)
+			case CollisionDropDatabases:
+				require.NoError(t, err)
+				assert.Equal(t, []string{"listDatabases", "dropDatabase", "dropDatabase", "dropDatabase", "dropDatabase"}, names)
+				dropped := make([]string, 0, len(dbs))
+				for _, command := range commands[1:] {
+					dropped = append(dropped, command.Lookup("$db").StringValue())
+					assert.Equal(t, "majority", command.Lookup("writeConcern", "w").StringValue())
+				}
+				assert.ElementsMatch(t, dbs, dropped)
+				for _, db := range dbs {
+					colls, listErr := admin.Database(db).ListCollectionNames(t.Context(), bson.D{})
+					require.NoError(t, listErr)
+					assert.Empty(t, colls)
+				}
+				assert.Len(t, cat.RecordedDatabases(), len(dbs))
+			case CollisionDropCollections:
+				require.NoError(t, err)
+				assert.Empty(t, names)
+				assert.Len(t, cat.RecordedDatabases(), len(dbs))
+			}
+			if resolution != CollisionDropCollections {
+				require.NotEmpty(t, commands)
+				assertCollisionListing(t, commands[0], "")
+			}
+			if resolution != CollisionDropDatabases {
+				count, countErr := admin.Database(dbs[0]).Collection("foreign").CountDocuments(t.Context(), bson.D{})
+				require.NoError(t, countErr)
+				assert.EqualValues(t, 1, count)
+			}
+		})
+	}
+}
+
+func TestUseDatabaseRuntimeListing(t *testing.T) {
+	t.Parallel()
+
+	for _, resolution := range []CollisionResolution{CollisionFail, CollisionDropDatabases, CollisionDropCollections} {
+		t.Run(string(resolution), func(t *testing.T) {
+			t.Parallel()
+
+			client, monitor := collisionClient(t, targetMongoURI)
+			db := collisionDatabase(t, client)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution)
+			require.NoError(t, cat.UseDatabase(t.Context(), db))
+			commands := monitor.take()
+			if resolution == CollisionDropCollections {
+				assert.Empty(t, commands)
+			} else {
+				require.Equal(t, []string{"listDatabases"}, collisionCommandNames(t, commands))
+				assertCollisionListing(t, commands[0], db)
+			}
+			assert.Contains(t, cat.RecordedDatabases(), db)
+			require.NoError(t, cat.UseDatabase(t.Context(), db))
+			assert.Empty(t, monitor.take(), "recorded gate sends nothing")
+		})
+	}
+}
+
+func TestPrepareDatabasesProtectsPCSMDatabase(t *testing.T) {
+	t.Parallel()
+
+	client, monitor := collisionClient(t, targetMongoURI)
+	require.NoError(t, client.Database(config.PCSMDatabase).CreateCollection(t.Context(), "collision_sentinel"))
+	t.Cleanup(func() {
+		require.NoError(t, client.Database(config.PCSMDatabase).Collection("collision_sentinel").Drop(context.Background()))
+	})
+	monitor.take()
+	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropDatabases)
+	err := cat.PrepareDatabases(t.Context(), []string{config.PCSMDatabase})
+	assert.True(t, IsTargetDatabaseError(err))
+	var collision NamespaceCollisionError
+	require.ErrorAs(t, err, &collision)
+	assert.Equal(t, []string{config.PCSMDatabase}, collision.Databases)
+	assert.Equal(t, []string{"listDatabases"}, collisionCommandNames(t, monitor.take()))
+	assert.Empty(t, cat.RecordedDatabases())
+}
+
+func collisionFailCommand(t *testing.T, client *mongo.Client, command string, code int32) {
+	t.Helper()
+	require.NoError(t, client.Database("admin").RunCommand(t.Context(), bson.D{
+		{"configureFailPoint", "failCommand"},
+		{"mode", bson.D{{"times", 1}}},
+		{"data", bson.D{{"failCommands", bson.A{command}}, {"errorCode", code}}},
+	}).Err(), "failpoint setup must succeed")
+	t.Cleanup(func() {
+		require.NoError(t, client.Database("admin").RunCommand(context.Background(), bson.D{
+			{"configureFailPoint", "failCommand"}, {"mode", "off"},
+		}).Err())
+	})
+}
+
+//nolint:paralleltest // failCommand is shared by every client of the target process.
+func TestDatabaseListingFailureRecordsNothing(t *testing.T) {
+	for _, prepare := range []bool{false, true} {
+		t.Run(fmt.Sprint("prepare=", prepare), func(t *testing.T) {
+			client, _ := collisionClient(t, targetMongoURI)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+			collisionFailCommand(t, client, "listDatabases", 13)
+			var err error
+			if prepare {
+				require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{"earlier": "earlier"}}))
+				err = cat.PrepareDatabases(t.Context(), []string{"new"})
+			} else {
+				err = cat.UseDatabase(t.Context(), "new")
+			}
+			assertTargetCommandError(t, err, 13)
+			assert.Empty(t, cat.RecordedDatabases())
+			assert.Nil(t, collisionCheckpoint(t, cat))
+		})
+	}
+}
+
+func assertTargetCommandError(t *testing.T, err error, code int32) {
+	t.Helper()
+	require.Error(t, err)
+	assert.True(t, IsTargetDatabaseError(err))
+	var commandErr mongo.CommandError
+	require.ErrorAs(t, err, &commandErr)
+	assert.Equal(t, code, commandErr.Code)
+}
+
+//nolint:paralleltest // failCommand is shared by every client of the target process.
+func TestDropDatabaseFailurePreservesCatalog(t *testing.T) {
+	for _, code := range []int32{26, 13} {
+		for _, release := range []bool{false, true} {
+			t.Run(fmt.Sprintf("code=%d/release=%t", code, release), func(t *testing.T) {
+				client, monitor := collisionClient(t, targetMongoURI)
+				db := collisionDatabase(t, client)
+				cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropDatabases)
+				if release {
+					require.NoError(t, cat.UseDatabase(t.Context(), db))
+					require.NoError(t, cat.CreateCollection(t.Context(), db, "foreign", &CreateCollectionOptions{}))
+				}
+				_, err := client.Database(db).Collection("foreign").InsertOne(t.Context(), bson.D{{"_id", 1}})
+				require.NoError(t, err)
+				before := collisionCheckpoint(t, cat)
+				collisionFailCommand(t, client, "dropDatabase", code)
+				monitor.take()
+				if release {
+					err = cat.ReleaseDatabase(t.Context(), db)
+				} else {
+					err = cat.UseDatabase(t.Context(), db)
+				}
+				assertTargetCommandError(t, err, code)
+				assert.Equal(t, before, collisionCheckpoint(t, cat))
+				if release {
+					assert.Contains(t, cat.RecordedDatabases(), db)
+					assert.Contains(t, before.Catalog[db].Collections, "foreign")
+				} else {
+					assert.Empty(t, cat.RecordedDatabases())
+				}
+				commands := monitor.take()
+				drops := 0
+				for _, name := range collisionCommandNames(t, commands) {
+					if name == "dropDatabase" {
+						drops++
+					}
+				}
+				assert.Equal(t, 1, drops)
+				count, err := client.Database(db).Collection("foreign").CountDocuments(t.Context(), bson.D{})
+				require.NoError(t, err)
+				assert.EqualValues(t, 1, count)
+			})
+		}
+	}
+}
+
+func TestCatalogRecordSurvivesCollectionAndViewDrops(t *testing.T) {
+	t.Parallel()
+
+	for _, view := range []bool{false, true} {
+		t.Run(fmt.Sprint("view=", view), func(t *testing.T) {
+			t.Parallel()
+
+			client, _ := collisionClient(t, targetMongoURI)
+			db := collisionDatabase(t, client)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropCollections)
+			opts := &CreateCollectionOptions{}
+			if view {
+				opts.ViewOn = "absent"
+				opts.Pipeline = bson.A{}
+			}
+			require.NoError(t, cat.CreateCollection(t.Context(), db, "last", opts))
+			if view {
+				assert.Empty(t, collisionCheckpoint(t, cat).Catalog)
+			}
+			require.NoError(t, cat.DropCollection(t.Context(), db, "last"))
+			cp := collisionCheckpoint(t, cat)
+			assert.Empty(t, cp.Catalog)
+			assert.Equal(t, map[string]string{db: db}, cp.TargetDatabases)
+		})
+	}
+}
+
+func TestRenameGatesEveryDatabase(t *testing.T) {
+	t.Parallel()
+
+	for _, destination := range []bool{false, true} {
+		t.Run(fmt.Sprint("destination=", destination), func(t *testing.T) {
+			t.Parallel()
+
+			client, monitor := collisionClient(t, targetMongoURI)
+			from := collisionDatabase(t, client)
+			to := collisionDatabase(t, client)
+			require.NoError(t, client.Database(from).CreateCollection(t.Context(), "orders"))
+			require.NoError(t, client.Database(to).CreateCollection(t.Context(), "foreign"))
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+			occupied := from
+			if destination {
+				require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{from: from}}))
+				occupied = to
+			}
+			monitor.take()
+			err := cat.Rename(t.Context(), from, "orders", to, "renamed")
+			assert.True(t, IsTargetDatabaseError(err))
+			var collision NamespaceCollisionError
+			require.ErrorAs(t, err, &collision)
+			assert.Equal(t, []string{occupied}, collision.Databases)
+			commands := monitor.take()
+			require.Equal(t, []string{"listDatabases"}, collisionCommandNames(t, commands))
+			assertCollisionListing(t, commands[0], occupied)
+			assert.NotContains(t, cat.RecordedDatabases(), occupied)
+		})
+	}
+}
+
+func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	version := os.Getenv("MONGO_VERSION")
+	if version == "" {
+		version = "8.0.29-13"
+	}
+	request := testcontainers.ContainerRequest{
+		Image:        "percona/percona-server-mongodb:" + version,
+		ExposedPorts: []string{"27017/tcp"},
+		Cmd: []string{
+			"mongod", "--quiet", "--bind_ip_all", "--auth",
+			"--dbpath", "/data/db", "--wiredTigerCacheSizeGB", "0.5",
+		},
+		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(time.Minute),
+	}
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: request,
+		Started:          true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, container.Terminate(context.Background())) })
+	exitCode, output, err := container.Exec(ctx, []string{
+		"mongosh", "--quiet", "--eval",
+		`db.getSiblingDB("admin").createUser({user:"admin",pwd:"secret",roles:["root"]})`,
+	})
+	require.NoError(t, err)
+	text, err := io.ReadAll(output)
+	require.NoError(t, err)
+	require.Equal(t, 0, exitCode, "%s", text)
+	host, err := container.Host(ctx)
+	require.NoError(t, err)
+	port, err := container.MappedPort(ctx, "27017/tcp")
+	require.NoError(t, err)
+	uri := "mongodb://%s:secret@" + net.JoinHostPort(host, port.Port()) + "/?authSource=admin&directConnection=true"
+	admin, _ := collisionClient(t, fmt.Sprintf(uri, "admin"))
+	roles := bson.A{"restore", "clusterMonitor", "clusterManager", "readWriteAnyDatabase"}
+	require.NoError(t, admin.Database("admin").RunCommand(ctx, bson.D{
+		{"createUser", "pcsm"}, {"pwd", "secret"}, {"roles", roles},
+	}).Err())
+	client, _ := collisionClient(t, fmt.Sprintf(uri, "pcsm"))
+
+	acquireDB := collisionDatabase(t, admin)
+	releaseDB := collisionDatabase(t, admin)
+	for _, db := range []string{acquireDB, releaseDB} {
+		_, err = admin.Database(db).Collection("foreign").InsertOne(ctx, bson.D{{"_id", 1}})
+		require.NoError(t, err)
+	}
+	acquire := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropDatabases)
+	release := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+	require.NoError(t, release.Recover(&Checkpoint{
+		TargetDatabases: map[string]string{releaseDB: releaseDB},
+		Catalog: map[string]databaseCatalog{releaseDB: {
+			Collections: map[string]collectionCatalog{"foreign": {}},
+		}},
+	}))
+	before := collisionCheckpoint(t, release)
+	assertTargetCommandError(t, acquire.UseDatabase(ctx, acquireDB), 13)
+	assert.Empty(t, acquire.RecordedDatabases())
+	assertTargetCommandError(t, release.ReleaseDatabase(ctx, releaseDB), 13)
+	assert.Equal(t, before, collisionCheckpoint(t, release))
+	for _, db := range []string{acquireDB, releaseDB} {
+		count, countErr := admin.Database(db).Collection("foreign").CountDocuments(ctx, bson.D{})
+		require.NoError(t, countErr)
+		assert.EqualValues(t, 1, count)
+	}
+
+	require.NoError(t, admin.Database("admin").RunCommand(ctx, bson.D{
+		{"createRole", "dropDatabases"},
+		{"privileges", bson.A{bson.D{
+			{"resource", bson.D{{"db", ""}, {"collection", ""}}},
+			{"actions", bson.A{"dropDatabase"}},
+		}}},
+		{"roles", bson.A{}},
+	}).Err())
+	require.NoError(t, admin.Database("admin").RunCommand(ctx, bson.D{
+		{"grantRolesToUser", "pcsm"}, {"roles", bson.A{"dropDatabases"}},
+	}).Err())
+	require.NoError(t, acquire.UseDatabase(ctx, acquireDB))
+	assert.Equal(t, map[string]struct{}{acquireDB: {}}, acquire.RecordedDatabases())
+	require.NoError(t, release.ReleaseDatabase(ctx, releaseDB))
+	assert.Nil(t, collisionCheckpoint(t, release))
+	for _, db := range []string{acquireDB, releaseDB} {
+		colls, listErr := admin.Database(db).ListCollectionNames(ctx, bson.D{})
+		require.NoError(t, listErr)
+		assert.Empty(t, colls)
+	}
+}

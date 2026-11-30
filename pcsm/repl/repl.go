@@ -29,11 +29,28 @@ import (
 // Catalog defines the catalog operations required by the repl.
 type Catalog interface {
 	catalog.BaseCatalog
+	targetDatabaseRecords
+	collectionModifier
 
 	UUIDMap() catalog.UUIDMap
 	DropDatabase(ctx context.Context, db string) error
 	DropIndex(ctx context.Context, db, coll, index string) error
 	Rename(ctx context.Context, db, coll, targetDB, targetColl string) error
+}
+
+// targetDatabaseRecords is the catalog's record of the target databases the
+// run uses, with the collision check before a first use and the release after
+// a source dropDatabase.
+type targetDatabaseRecords interface {
+	CollisionResolution() catalog.CollisionResolution
+	RecordedDatabases() map[string]struct{}
+	UseDatabase(ctx context.Context, db string) error
+	ReleaseDatabase(ctx context.Context, db string) error
+	ReleaseDatabaseRecord(ctx context.Context, db string) bool
+}
+
+// collectionModifier applies collMod changes to target collections, views and indexes.
+type collectionModifier interface {
 	ModifyIndex(ctx context.Context, db, coll string, mods *catalog.ModifyIndexOption) error
 	ModifyCappedCollection(ctx context.Context, db, coll string, sizeBytes, maxDocs *int64) error
 	ModifyView(ctx context.Context, db, view, viewOn string, pipeline any) error
@@ -131,6 +148,9 @@ type Repl struct {
 
 	lastReplicatedOpTime bson.Timestamp
 	checkpointOpTime     bson.Timestamp // inclusive resume floor: all events before it are applied; never tick-driven
+	// cloneFinishTS ends the clone window: a source event after it is newer
+	// than everything the clone copied.
+	cloneFinishTS bson.Timestamp
 
 	lock sync.Mutex
 	err  error
@@ -383,7 +403,8 @@ func (r *Repl) Done() <-chan struct{} {
 }
 
 // Start begins the replication process from the specified start timestamp.
-func (r *Repl) Start(ctx context.Context, startAt bson.Timestamp) error {
+// cloneFinishTS is the source cluster time at which the initial clone finished.
+func (r *Repl) Start(ctx context.Context, startAt, cloneFinishTS bson.Timestamp) error {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
@@ -416,6 +437,7 @@ func (r *Repl) Start(ctx context.Context, startAt bson.Timestamp) error {
 
 	r.lastReplicatedOpTime = startAt
 	r.checkpointOpTime = startAt
+	r.cloneFinishTS = cloneFinishTS
 	// Scope the movePrimary-invalidate expectation to this run; clear any stale
 	// arming left over from a prior failed or paused run.
 	r.expectMovePrimaryInvalidate = false
@@ -489,7 +511,9 @@ func (r *Repl) setFailed(err error, msg string) {
 	r.doPause()
 }
 
-func (r *Repl) Resume(ctx context.Context) error {
+// Resume continues replication from the resume checkpoint. cloneFinishTS is
+// the source cluster time at which the initial clone finished.
+func (r *Repl) Resume(ctx context.Context, cloneFinishTS bson.Timestamp) error {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
@@ -511,6 +535,7 @@ func (r *Repl) Resume(ctx context.Context) error {
 		return errors.New("missing optime")
 	}
 
+	r.cloneFinishTS = cloneFinishTS
 	r.pauseTime = time.Time{}
 	r.doneCh = make(chan struct{})
 	r.pool = newWorkerPool(
@@ -794,6 +819,7 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 	}()
 
 	uuidMap := r.catalog.UUIDMap()
+	recorded := r.catalog.RecordedDatabases()
 
 	lg := log.New("repl")
 
@@ -853,7 +879,15 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 			continue
 		}
 
-		if !r.nsFilter(change.Namespace.Database, change.Namespace.Collection) {
+		// A source dropDatabase of a database the run uses is handled even when
+		// the filter hides it: the filter is asked with an empty collection
+		// name, which a collection-level include does not select.
+		handled := r.nsFilter(change.Namespace.Database, change.Namespace.Collection)
+		if !handled && change.OperationType == DropDatabase {
+			_, handled = recorded[change.Namespace.Database]
+		}
+
+		if !handled {
 			if r.poolIdle(lastRoutedTS) {
 				r.lock.Lock()
 				r.advanceCheckpoint(change.ClusterTime)
@@ -869,6 +903,15 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 		switch change.OperationType { //nolint:exhaustive
 		case Insert, Update, Delete, Replace:
 			ns := findNamespaceByUUID(uuidMap, change)
+
+			if _, ok := recorded[ns.Database]; !ok {
+				if !r.useDatabase(ctx, ns.Database) {
+					return
+				}
+
+				recorded = r.catalog.RecordedDatabases()
+			}
+
 			r.pool.Route(change, ns)
 			lastRoutedTS = change.ClusterTime
 
@@ -886,6 +929,7 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 			}
 
 			uuidMap = r.catalog.UUIDMap()
+			recorded = r.catalog.RecordedDatabases()
 			lastRoutedTS = bson.Timestamp{} // barrier flushed everything
 		}
 	}
@@ -962,7 +1006,7 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 
 	err = mdb.RetryWithBackoff(ctx, func() error {
 		return r.applyDDLChange(ctx, change)
-	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
+	}, isTerminalDDLError, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
 	if err != nil {
 		if ctx.Err() == nil {
 			r.setFailed(err, "Apply change")
@@ -977,6 +1021,48 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 	r.lock.Unlock()
 
 	metrics.AddEventsApplied(1)
+
+	return true
+}
+
+// isTerminalDDLError reports whether a DDL apply error ends the retries. A
+// target database error is final even when its cause is transient: the
+// catalog already retried that I/O.
+func isTerminalDDLError(err error) bool {
+	return isNonTransient(err) || catalog.IsTargetDatabaseError(err)
+}
+
+// useDatabase runs the target database check before the first DML event into
+// db, a database the run has no record of. Under dropColls it only records the
+// database. Under the other resolutions it can list or drop target databases,
+// so it runs behind a worker barrier like a DDL. It returns false when the run
+// must stop; the event is then neither routed nor passed by the checkpoint.
+func (r *Repl) useDatabase(ctx context.Context, db string) bool {
+	if r.catalog.CollisionResolution() != catalog.CollisionDropCollections {
+		defer r.pool.ReleaseBarrier()
+
+		err := r.pool.Barrier()
+		if err != nil {
+			if ctx.Err() == nil {
+				r.setFailed(err, "Worker error during barrier")
+			}
+
+			return false
+		}
+
+		if ctx.Err() != nil {
+			return false
+		}
+	}
+
+	err := r.catalog.UseDatabase(ctx, db)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.setFailed(err, "Check target database")
+		}
+
+		return false
+	}
 
 	return true
 }
@@ -1281,12 +1367,7 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent) error {
 		lg.Infof("Collection %q has been dropped", change.Namespace)
 
 	case DropDatabase:
-		err = r.catalog.DropDatabase(ctx, change.Namespace.Database)
-		if err != nil {
-			break
-		}
-
-		lg.Infof("Database %q has been dropped", change.Namespace)
+		err = r.applyDropDatabase(ctx, change)
 
 	case CreateIndexes:
 		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert
@@ -1352,6 +1433,10 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent) error {
 		return nil
 	}
 
+	if catalog.IsTargetDatabaseError(err) {
+		return errors.Wrap(err, string(change.OperationType))
+	}
+
 	if err != nil {
 		// During change stream catchup after clone, DDL events may target
 		// collections whose state has since changed on the target (dropped,
@@ -1374,6 +1459,67 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent) error {
 	}
 
 	return nil
+}
+
+// applyDropDatabase replays a source dropDatabase. It reaches here when the
+// namespace filter selects it or the run uses the target database.
+//
+// Under dropColls the target sees the per-collection drops of a selected
+// event, as before collision resolutions existed. Under fail and dropDbs a
+// recorded database is dropped with a real dropDatabase and released, but only
+// after the clone window: an event inside the window can be older than what
+// the clone copied, and nothing in it tells. Inside the window a selected
+// event gets the per-collection drops and a hidden one is skipped. An
+// unrecorded database is left alone. A sharded source delivers the event once
+// per shard; the first one releases the database.
+func (r *Repl) applyDropDatabase(ctx context.Context, change *ChangeEvent) error {
+	lg := log.Ctx(ctx)
+	db := change.Namespace.Database
+	_, recorded := r.catalog.RecordedDatabases()[db]
+	selected := r.nsFilter(db, "")
+	afterClone := change.ClusterTime.After(r.cloneFinishTS)
+
+	if r.catalog.CollisionResolution() == catalog.CollisionDropCollections {
+		if selected {
+			err := r.catalog.DropDatabase(ctx, db)
+			if err != nil {
+				return err //nolint:wrapcheck // wrapped by applyDDLChange
+			}
+
+			lg.Infof("Database %q has been dropped", db)
+		}
+
+		if recorded && afterClone {
+			r.catalog.ReleaseDatabaseRecord(ctx, db)
+		}
+
+		return nil
+	}
+
+	switch {
+	case !recorded:
+		lg.Debugf("Database %q is not in use on the target; skipped", db)
+
+		return nil
+
+	case afterClone:
+		return r.catalog.ReleaseDatabase(ctx, db) //nolint:wrapcheck // wrapped by applyDDLChange
+
+	case selected:
+		err := r.catalog.DropDatabase(ctx, db)
+		if err != nil {
+			return err //nolint:wrapcheck // wrapped by applyDDLChange
+		}
+
+		lg.Infof("Database %q has been dropped", db)
+
+		return nil
+
+	default:
+		lg.Debugf("Database %q dropped inside the clone window and excluded; skipped", db)
+
+		return nil
+	}
 }
 
 // alignCappedSize rounds size up to the nearest 256-byte boundary.

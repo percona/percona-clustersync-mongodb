@@ -1,0 +1,190 @@
+//go:build integration
+
+package clone_test
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
+	"github.com/percona/percona-clustersync-mongodb/sel"
+	"github.com/percona/percona-clustersync-mongodb/util"
+)
+
+// commandLog records the names of the commands a client starts.
+type commandLog struct {
+	mu    sync.Mutex
+	names []string
+}
+
+func (l *commandLog) monitor() *event.CommandMonitor {
+	return &event.CommandMonitor{
+		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
+			l.mu.Lock()
+			l.names = append(l.names, cmd.CommandName)
+			l.mu.Unlock()
+		},
+	}
+}
+
+func (l *commandLog) reset() {
+	l.mu.Lock()
+	l.names = nil
+	l.mu.Unlock()
+}
+
+func (l *commandLog) sent() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return slices.Clone(l.names)
+}
+
+func uniqueDB(prefix string) string {
+	return prefix + "_" + bson.NewObjectID().Hex()
+}
+
+func dropAfter(t *testing.T, clients []*mongo.Client, dbs ...string) {
+	t.Helper()
+
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		for _, client := range clients {
+			for _, db := range dbs {
+				require.NoError(t, util.CtxWithTimeout(ctx, 10*time.Second, client.Database(db).Drop))
+			}
+		}
+	})
+}
+
+// With fail, an occupied target database the inventory copies into stops the
+// clone in Prepare: the target is only listed, the same-named collection keeps
+// its documents, and the clone is not started.
+func TestClonePrepare_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	source := connect(t, sourceURI)
+	var commands commandLog
+	target := connectWithMonitor(t, targetURI, commands.monitor())
+	db := uniqueDB("pcsm232_occupied")
+	dropAfter(t, []*mongo.Client{source, target}, db)
+
+	_, err := source.Database(db).Collection("orders").InsertOne(ctx, bson.D{{"_id", 1}, {"v", "source"}})
+	require.NoError(t, err)
+	targetOrders := target.Database(db).Collection("orders")
+	_, err = targetOrders.InsertMany(ctx, []any{
+		bson.D{{"_id", 1}, {"v", "target"}},
+		bson.D{{"_id", 2}, {"v", "target-only"}},
+	})
+	require.NoError(t, err)
+
+	sourceVer, err := mdb.Version(ctx, source)
+	require.NoError(t, err)
+	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
+	c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{db + ".*"}, nil), &clone.Options{}, false)
+
+	commands.reset()
+	err = c.Prepare(ctx)
+
+	require.True(t, catalog.IsTargetDatabaseError(err), "got %v", err)
+	var collision catalog.NamespaceCollisionError
+	require.ErrorAs(t, err, &collision)
+	assert.Equal(t, []string{db}, collision.Databases)
+
+	sent := commands.sent()
+	assert.Contains(t, sent, "listDatabases")
+	for _, write := range []string{"drop", "dropDatabase", "create", "createIndexes", "insert", "delete", "update"} {
+		assert.NotContains(t, sent, write, "the start check must not write to the target")
+	}
+
+	require.ErrorContains(t, c.Start(ctx), "not prepared")
+	status := c.Status()
+	assert.False(t, status.IsStarted())
+	assert.Nil(t, c.Checkpoint(), "an unstarted clone has no checkpoint")
+	assert.Empty(t, cat.RecordedDatabases())
+
+	var docs []bson.M
+	cur, err := targetOrders.Find(ctx, bson.D{}, nil)
+	require.NoError(t, err)
+	require.NoError(t, cur.All(ctx, &docs))
+	assert.ElementsMatch(t, []bson.M{
+		{"_id": int32(1), "v": "target"},
+		{"_id": int32(2), "v": "target-only"},
+	}, docs)
+}
+
+// A source database the filter selects nothing of is not in the inventory and
+// is not checked, even when the target holds a database of that name.
+func TestClonePrepare_ChecksOnlyInventoryDatabases(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	source := connect(t, sourceURI)
+	target := connect(t, targetURI)
+	selected := uniqueDB("pcsm232_selected")
+	excluded := uniqueDB("pcsm232_excluded")
+	dropAfter(t, []*mongo.Client{source, target}, selected, excluded)
+
+	_, err := source.Database(selected).Collection("c").InsertOne(ctx, bson.D{{"_id", 1}})
+	require.NoError(t, err)
+	_, err = source.Database(excluded).Collection("c").InsertOne(ctx, bson.D{{"_id", 1}})
+	require.NoError(t, err)
+	_, err = target.Database(excluded).Collection("foreign").InsertOne(ctx, bson.D{{"_id", "keep"}})
+	require.NoError(t, err)
+
+	sourceVer, err := mdb.Version(ctx, source)
+	require.NoError(t, err)
+	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
+	c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{selected + ".*"}, nil), &clone.Options{}, false)
+
+	require.NoError(t, c.Prepare(ctx))
+	assert.Equal(t, map[string]struct{}{selected: {}}, cat.RecordedDatabases())
+
+	require.NoError(t, c.Start(ctx))
+	awaitClone(ctx, t, c.Done(), "clone did not finish")
+	require.NoError(t, c.Status().Err)
+
+	count, err := target.Database(excluded).Collection("foreign").CountDocuments(ctx, bson.D{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), count)
+}
+
+// A run restored from a checkpoint that has records and no clone prepares
+// again: a record whose source database was dropped meanwhile is not kept.
+func TestClonePrepare_RestoredRecordsFollowTheNewInventory(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	source := connect(t, sourceURI)
+	target := connect(t, targetURI)
+	kept := uniqueDB("pcsm232_kept")
+	gone := uniqueDB("pcsm232_gone")
+	dropAfter(t, []*mongo.Client{source, target}, kept)
+
+	_, err := source.Database(kept).Collection("c").InsertOne(ctx, bson.D{{"_id", 1}})
+	require.NoError(t, err)
+
+	sourceVer, err := mdb.Version(ctx, source)
+	require.NoError(t, err)
+	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
+	require.NoError(t, cat.Recover(&catalog.Checkpoint{
+		TargetDatabases: map[string]string{kept: kept, gone: gone},
+	}))
+	c := clone.NewClone(source, target, cat,
+		sel.MakeFilter([]string{kept + ".*", gone + ".*"}, nil), &clone.Options{}, false)
+
+	require.NoError(t, c.Prepare(ctx))
+	assert.Equal(t, map[string]struct{}{kept: {}}, cat.RecordedDatabases())
+}

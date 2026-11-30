@@ -13,10 +13,10 @@ import time
 
 import pytest
 import testing
-from pymongo import MongoClient
+from pymongo import MongoClient, timeout
 
 from ha import PCSMCluster
-from pcsm import PCSM
+from pcsm import PCSM, Runner
 
 pytestmark = pytest.mark.slow
 
@@ -138,7 +138,7 @@ def test_failover_data_integrity(ha_cluster: PCSMCluster, source_conn, target_co
     db, coll = "ha_db", "events"
 
     active = ha_cluster.active()
-    active.client.start()
+    active.client.start(ns_collision_resolution="dropColls")
 
     # Wait for initial sync to complete on the current ACTIVE.
     _wait_initial_sync(active)
@@ -163,6 +163,70 @@ def test_failover_data_integrity(ha_cluster: PCSMCluster, source_conn, target_co
 
     t = testing.Testing(source_conn, target_conn, ha_cluster.active().client)
     t.compare_all()
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("resolution", ["fail", "dropDbs", "dropColls"])
+def test_failover_preserves_collision_resolution(
+    ha_cluster: PCSMCluster, source_conn, target_conn, resolution: str
+):
+    source_conn["control"]["marker"].insert_one({"_id": "before"})
+    active = ha_cluster.active()
+    # Subscribe before start, so the crash restores a replication checkpoint,
+    # rather than the pre-clone checkpoint or an unrecorded first target write.
+    pipeline = [
+        {
+            "$match": {
+                "fullDocument.data.state": "running",
+                "fullDocument.data.nsCollisionResolution": resolution,
+                "fullDocument.data.clone.finishTime": {"$exists": True},
+                "fullDocument.data.repl": {"$exists": True},
+            }
+        }
+    ]
+    with target_conn["percona_clustersync_mongodb"]["checkpoints"].watch(
+        pipeline, full_document="updateLookup"
+    ) as checkpoints:
+        active.client.start(
+            ns_collision_resolution=resolution,
+            include_namespaces=["shop.orders", "control.marker"],
+        )
+        _wait_initial_sync(active)
+        with timeout(45):
+            checkpoint = next(checkpoints)["fullDocument"]["data"]
+        assert checkpoint["catalog"]["targetDatabases"]["control"] == "control"
+
+    ha_cluster.kill_active()
+    ha_cluster.wait_for_single_active()
+    _assert_active_running(ha_cluster)
+    promoted = ha_cluster.active()
+    assert promoted.port != active.port
+    assert promoted.client.status()["nsCollisionResolution"] == resolution
+    t = testing.Testing(source_conn, target_conn, promoted.client)
+    r = t.run(Runner.Phase.MANUAL, wait_timeout=60)
+    foreign = {"_id": 1, "value": "foreign"}
+    target_conn["shop"]["orders"].insert_one(foreign)
+    target_conn["shop"]["sentinel"].insert_one({"_id": "foreign"})
+
+    source_conn["shop"]["orders"].insert_one({"_id": 1, "value": "source"})
+    if resolution == "fail":
+        r.wait_for_state(PCSM.State.FAILED)
+        _, status = promoted.client.raw_status()
+        assert status["state"] == PCSM.State.FAILED, status
+        assert "namespace collision" in status["error"] and "shop" in status["error"], status
+        assert list(target_conn["shop"]["orders"].find()) == [foreign]
+        target_conn.drop_database("shop")
+        promoted.client.resume(from_failure=True)
+
+    source_conn["control"]["marker"].insert_one({"_id": "after-collision"})
+    t.wait_target_count("control", "marker", 2)
+    assert target_conn["control"]["marker"].find_one({"_id": "after-collision"}) is not None
+    testing.compare_namespace(source_conn, target_conn, "shop", "orders")
+    if resolution == "dropColls":
+        assert list(target_conn["shop"]["sentinel"].find()) == [{"_id": "foreign"}]
+    else:
+        assert "sentinel" not in target_conn["shop"].list_collection_names()
+    r.finalize()
 
 
 def _assert_active_running(cluster, timeout=15):
@@ -295,7 +359,7 @@ def test_failover_during_clone(ha_cluster: PCSMCluster, source_conn, target_conn
     assert "clone" in error.lower(), f"unexpected failure reason: {error}"
 
     # Recovery: a fresh /start must be accepted and re-clone from scratch.
-    promoted.client.start()
+    promoted.client.start(ns_collision_resolution="dropColls")
     _wait_initial_sync(promoted, timeout=300)
 
     promoted.client.finalize()

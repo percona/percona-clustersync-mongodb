@@ -32,6 +32,7 @@ type Catalog interface {
 	AddIncompleteIndexes(ctx context.Context, db, coll string, indexes []*mdb.IndexSpecification)
 	AddInconsistentIndexes(ctx context.Context, db, coll string, indexes []*mdb.IndexSpecification)
 	SetCollectionTimestamp(ctx context.Context, db, coll string, ts bson.Timestamp)
+	PrepareDatabases(ctx context.Context, dbs []string) error
 }
 
 // Options configures the clone behavior.
@@ -73,6 +74,10 @@ type Clone struct {
 	err  error // Error encountered during the cloning process
 
 	doneCh chan struct{}
+
+	// namespaces is the inventory Prepare collected; Start copies it.
+	namespaces []namespaceInfo
+	prepared   bool
 
 	sizeMap    sizeMap
 	totalSize  uint64        // Estimated total bytes to be cloned
@@ -232,13 +237,72 @@ func (c *Clone) Done() <-chan struct{} {
 	return c.doneCh
 }
 
-// Start starts the cloning process.
+// Prepare captures the oplog anchor and the inventory of namespaces to copy,
+// then checks and records the target databases the inventory copies into. It
+// writes nothing but what the collision resolution drops, and must succeed
+// before [Clone.Start].
+func (c *Clone) Prepare(ctx context.Context) error {
+	c.lock.Lock()
+	err := c.checkStartableLocked()
+	c.lock.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	ctx = log.New("clone").WithContext(ctx)
+
+	namespaces, err := c.prepare(ctx)
+	if err != nil {
+		return err
+	}
+
+	dbs := make([]string, 0, len(namespaces))
+	for _, ns := range namespaces {
+		dbs = append(dbs, ns.Database)
+	}
+
+	slices.Sort(dbs)
+
+	err = c.catalog.PrepareDatabases(ctx, slices.Compact(dbs))
+	if err != nil {
+		return errors.Wrap(err, "check target databases")
+	}
+
+	c.lock.Lock()
+	c.namespaces = namespaces
+	c.prepared = true
+	c.lock.Unlock()
+
+	return nil
+}
+
+// Start starts copying the inventory [Clone.Prepare] collected.
 func (c *Clone) Start(ctx context.Context) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
 	lg := log.New("clone")
 
+	err := c.checkStartableLocked()
+	if err != nil {
+		return err
+	}
+
+	if !c.prepared {
+		return errors.New("not prepared")
+	}
+
+	lg.Info("Starting Data Clone")
+
+	c.startTime = time.Now()
+
+	go c.runToCompletion(ctx)
+
+	return nil
+}
+
+func (c *Clone) checkStartableLocked() error {
 	if c.err != nil {
 		return errors.Wrap(c.err, "cannot start due an existing error")
 	}
@@ -250,12 +314,6 @@ func (c *Clone) Start(ctx context.Context) error {
 	if !c.startTime.IsZero() {
 		return errors.New("already started")
 	}
-
-	lg.Info("Starting Data Clone")
-
-	c.startTime = time.Now()
-
-	go c.runToCompletion(ctx)
 
 	return nil
 }
@@ -303,13 +361,12 @@ func (c *Clone) run(ctx context.Context) error {
 	lg := log.New("clone")
 	ctx = lg.WithContext(ctx)
 
-	namespaces, err := c.prepare(ctx)
-	if err != nil {
-		return err
-	}
+	c.lock.Lock()
+	namespaces := c.namespaces
+	c.lock.Unlock()
 
 	if len(namespaces) != 0 {
-		err = c.doClone(ctx, namespaces)
+		err := c.doClone(ctx, namespaces)
 		if err != nil {
 			return errors.Wrap(err, "copy")
 		}
