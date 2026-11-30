@@ -154,6 +154,8 @@ type Catalog struct {
 	// targetDBs records which source database each target database is used
 	// for. Unlike Databases it keeps a database without collections.
 	targetDBs map[string]string
+	// recordSaver saves a checkpoint of the run; see [Catalog.SetRecordSaver].
+	recordSaver func(ctx context.Context) error
 }
 
 type databaseCatalog struct {

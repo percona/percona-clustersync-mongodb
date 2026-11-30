@@ -15,6 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/sel"
@@ -666,6 +667,66 @@ func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionF
 				f.has(ctx, f.target, f.db, "sibling", "foreign", false)
 				require.Equal(t, 1, f.commands.count(f.db, "dropDatabase"))
 			}
+		})
+	}
+
+	// A crash, restart or failover after the first write into a new database
+	// restores the checkpoint saved before that write: the run knows the
+	// database as its own (compare restore_missing_record).
+	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFail, catalog.CollisionDropDatabases} {
+		t.Run("restore_from_record_save_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			cat := f.cat
+			var (
+				mu        sync.Mutex
+				saved     []byte
+				resumeAt  bson.Timestamp
+				saves     int
+				existedAt bool
+			)
+			// The saver runs on the dispatcher goroutine: no require here.
+			cat.SetRecordSaver(func(ctx context.Context) error {
+				exists, err := mdb.DatabaseExists(ctx, f.target, f.db)
+				if err != nil {
+					return errors.Wrap(err, "check target database")
+				}
+				cat.LockWrite()
+				data, err := bson.Marshal(cat.Checkpoint())
+				cat.UnlockWrite()
+				if err != nil {
+					return errors.Wrap(err, "marshal catalog checkpoint")
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				saves++
+				saved, resumeAt, existedAt = data, f.r.Checkpoint().CheckpointOpTime, exists
+
+				return nil
+			})
+
+			start := f.anchor(ctx)
+			require.NoError(t, f.source.Database(f.db).CreateCollection(ctx, "orders"))
+			f.insert(ctx, f.source, f.db, "orders", "first")
+			f.start(ctx, start, bson.Timestamp{}, f.db+".*")
+			f.marker(ctx, "used")
+			f.pause(ctx)
+
+			mu.Lock()
+			require.Equal(t, 1, saves)
+			require.False(t, existedAt, "the save must precede the first write")
+			var catCP catalog.Checkpoint
+			require.NoError(t, bson.Unmarshal(saved, &catCP))
+			resume := resumeAt
+			mu.Unlock()
+			require.Equal(t, f.db, catCP.TargetDatabases[f.db])
+
+			f.insert(ctx, f.source, f.db, "orders", "second")
+			f.restore(ctx, &catCP, collisionResumeCheckpoint(resume), f.db+".*")
+			f.marker(ctx, "restored")
+			f.pause(ctx)
+			f.equalOrders(ctx)
+			f.recorded(true)
+			require.Zero(t, f.commands.count(f.db, "dropDatabase"))
 		})
 	}
 

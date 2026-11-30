@@ -150,7 +150,8 @@ func (c *Catalog) PrepareDatabases(ctx context.Context, dbs []string) error {
 // [CollisionDropCollections] the database is recorded; under the other
 // resolutions it is recorded when the target does not list it, and an
 // occupied one fails the run ([CollisionFail]) or is dropped first
-// ([CollisionDropDatabases]). The record is committed before it returns.
+// ([CollisionDropDatabases]). The record is committed before it returns, and
+// under the other resolutions saved too (see [Catalog.SetRecordSaver]).
 func (c *Catalog) UseDatabase(ctx context.Context, db string) error {
 	c.lock.RLock()
 	_, recorded := c.targetDBs[db]
@@ -160,14 +161,54 @@ func (c *Catalog) UseDatabase(ctx context.Context, db string) error {
 		return nil
 	}
 
-	if c.resolution != CollisionDropCollections {
-		err := c.resolveOccupied(ctx, db)
-		if err != nil {
-			return err
-		}
+	if c.resolution == CollisionDropCollections {
+		c.recordDatabases(db)
+
+		return nil
+	}
+
+	err := c.resolveOccupied(ctx, db)
+	if err != nil {
+		return err
 	}
 
 	c.recordDatabases(db)
+
+	return c.saveRecord(ctx, db)
+}
+
+// SetRecordSaver installs save, which saves a checkpoint of the run. Under
+// [CollisionFail] and [CollisionDropDatabases], [Catalog.UseDatabase] calls it
+// after recording a target database and before returning, so the run's first
+// write into the database follows a checkpoint that holds the record. A run
+// restored after that write, by a crash, a restart or a failover, then knows
+// the database as its own instead of meeting it as occupied.
+func (c *Catalog) SetRecordSaver(save func(ctx context.Context) error) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	c.recordSaver = save
+}
+
+// saveRecord saves the record of db just made. On error it removes the record
+// again, so a retried check checks and saves anew.
+func (c *Catalog) saveRecord(ctx context.Context, db string) error {
+	c.lock.RLock()
+	save := c.recordSaver
+	c.lock.RUnlock()
+
+	if save == nil {
+		return nil
+	}
+
+	err := save(ctx)
+	if err != nil {
+		c.lock.Lock()
+		delete(c.targetDBs, db)
+		c.lock.Unlock()
+
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "save record of target database %q", db)}
+	}
 
 	return nil
 }

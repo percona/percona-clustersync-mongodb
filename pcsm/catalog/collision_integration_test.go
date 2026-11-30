@@ -22,6 +22,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/percona/percona-clustersync-mongodb/config"
+	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
@@ -342,6 +343,73 @@ func TestCatalogRecordSurvivesCollectionAndViewDrops(t *testing.T) {
 			assert.Equal(t, map[string]string{db: db}, cp.TargetDatabases)
 		})
 	}
+}
+
+// Under fail and dropDbs the record of a database the run had not used is saved
+// before the operation's first target command, and only once.
+func TestUseDatabaseSavesRecordBeforeFirstWrite(t *testing.T) {
+	t.Parallel()
+
+	for _, resolution := range []CollisionResolution{
+		CollisionFail, CollisionDropDatabases, CollisionDropCollections,
+	} {
+		t.Run(string(resolution), func(t *testing.T) {
+			t.Parallel()
+
+			client, _ := collisionClient(t, targetMongoURI)
+			db := collisionDatabase(t, client)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution)
+			saves := 0
+			cat.SetRecordSaver(func(ctx context.Context) error {
+				saves++
+				assert.Equal(t, db, collisionCheckpoint(t, cat).TargetDatabases[db])
+				exists, err := mdb.DatabaseExists(ctx, client, db)
+				require.NoError(t, err)
+				assert.False(t, exists, "the save must precede the first write")
+
+				return nil
+			})
+
+			require.NoError(t, cat.CreateCollection(t.Context(), db, "orders", &CreateCollectionOptions{}))
+			require.NoError(t, cat.CreateCollection(t.Context(), db, "payments", &CreateCollectionOptions{}))
+
+			if resolution == CollisionDropCollections {
+				assert.Zero(t, saves)
+			} else {
+				assert.Equal(t, 1, saves)
+			}
+			assert.Contains(t, cat.RecordedDatabases(), db)
+		})
+	}
+}
+
+// A failed save sends no write and forgets the record, so a retry checks and
+// saves again.
+func TestUseDatabaseFailedSaveForgetsRecord(t *testing.T) {
+	t.Parallel()
+
+	client, commands := collisionClient(t, targetMongoURI)
+	db := collisionDatabase(t, client)
+	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+	errWriterGone := errors.New("checkpoint writer gone")
+	saveErr := errWriterGone
+	saves := 0
+	cat.SetRecordSaver(func(context.Context) error {
+		saves++
+
+		return saveErr
+	})
+
+	err := cat.CreateCollection(t.Context(), db, "orders", &CreateCollectionOptions{})
+	require.ErrorIs(t, err, errWriterGone)
+	assert.True(t, IsTargetDatabaseError(err))
+	assert.NotContains(t, cat.RecordedDatabases(), db)
+	assert.NotContains(t, collisionCommandNames(t, commands.take()), "create")
+
+	saveErr = nil
+	require.NoError(t, cat.CreateCollection(t.Context(), db, "orders", &CreateCollectionOptions{}))
+	assert.Equal(t, 2, saves)
+	assert.Contains(t, cat.RecordedDatabases(), db)
 }
 
 func TestRenameGatesEveryDatabase(t *testing.T) {

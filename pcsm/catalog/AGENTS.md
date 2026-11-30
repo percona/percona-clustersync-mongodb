@@ -45,5 +45,6 @@ Collision behavior: [Namespace collisions](../README.md#namespace-collisions).
 - Gate (`UseDatabase`) runs inside each DDL operation right before its first target command, on every database the command names. A branch that sends no command never meets it. `DropDatabase` and finalize don't gate.
 - Gate and release I/O (`listDatabases`, `dropDatabase`) run outside the catalog lock; the record is committed under the lock before the gate returns. `ReleaseDatabase` removes the `Databases` entry and the record together, only after `dropDatabase` succeeded.
 - `dropDatabase` is sent as a command, not `Database.Drop`, which hides `NamespaceNotFound`.
+- Under `fail`/`dropDbs`, `UseDatabase` calls the record saver (`SetRecordSaver`, installed by pcsm) after recording a new database and before returning, outside the catalog lock, so the first write follows a checkpoint holding the record. A failed save removes the record again. `PrepareDatabases` saves nothing: an interrupted clone restores as failed anyway.
 - Every gate and release error is a `*TargetDatabaseError`.
 - `PrepareDatabases` clears all records first: records restored from an earlier preparation belong to an older source anchor.

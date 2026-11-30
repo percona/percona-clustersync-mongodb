@@ -2,6 +2,7 @@ package pcsm //nolint:testpackage // Verifies checkpoint and reconstructed compo
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -139,6 +140,38 @@ func TestInvalidNSCollisionResolutionPreservesPipeline(t *testing.T) {
 			assert.Equal(t, catalog.CollisionDropCollections, p.nsCollisionResolution)
 		})
 	}
+}
+
+// A restored run's catalog saves a checkpoint holding its records through the
+// tenure's writer before the first write into a new target database. Start
+// builds its catalog the same way.
+func TestRecoverInstallsRecordSaver(t *testing.T) {
+	t.Parallel()
+
+	data, err := bson.Marshal(checkpoint{
+		State: StatePaused, NSCollisionResolution: catalog.CollisionFail,
+		Catalog: &catalog.Checkpoint{TargetDatabases: map[string]string{"shop": "shop"}},
+	})
+	require.NoError(t, err)
+	p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
+	require.NoError(t, p.Recover(t.Context(), data))
+
+	saver := reflect.ValueOf(p.catalog).Elem().FieldByName("recordSaver")
+	require.True(t, saver.IsValid())
+	require.False(t, saver.IsNil(), "the restored catalog has no record saver")
+
+	require.NoError(t, p.saveCheckpoint(t.Context()), "without a writer nothing is saved")
+
+	var saved bson.Raw
+	p.SetTransitionSaver(func(_ context.Context, data []byte, settle func(bool) error) error {
+		saved = data
+
+		return settle(true)
+	})
+	require.NoError(t, p.saveCheckpoint(t.Context()))
+	require.NotNil(t, saved)
+	assert.Equal(t, "shop", saved.Lookup("catalog", "targetDatabases", "shop").StringValue())
+	assert.Equal(t, string(StatePaused), saved.Lookup("state").StringValue())
 }
 
 // A namespace collision found while preparing the clone fails the run with

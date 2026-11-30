@@ -260,6 +260,40 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 
 // checkpointLocked captures the components for state, which can be a
 // candidate transition not yet published to readers.
+// newCatalog builds the run's catalog. Its target database checks save a
+// checkpoint of the run after recording a database the run had not used,
+// before the first write into it.
+func (p *PCSM) newCatalog(resolution catalog.CollisionResolution) *catalog.Catalog {
+	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, resolution)
+	cat.SetRecordSaver(p.saveCheckpoint)
+
+	return cat
+}
+
+// saveCheckpoint saves a checkpoint of the run through the tenure's writer and
+// returns once the writer acknowledges it. The snapshot is built under the
+// lifecycle lock and saved after releasing it. Without a writer it saves
+// nothing.
+func (p *PCSM) saveCheckpoint(ctx context.Context) error {
+	p.lock.Lock()
+
+	save := p.saveTransition
+	if save == nil {
+		p.lock.Unlock()
+
+		return nil
+	}
+
+	data, err := p.checkpointLocked(p.state)
+	p.lock.Unlock()
+
+	if err != nil {
+		return errors.Wrap(err, "build checkpoint")
+	}
+
+	return save(ctx, data, func(bool) error { return nil })
+}
+
 func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
 	if state == StateIdle {
 		return nil, nil
@@ -353,7 +387,7 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 	}
 
 	nsFilter := sel.MakeFilter(cp.NSInclude, cp.NSExclude)
-	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, resolution)
+	cat := p.newCatalog(resolution)
 	// Restore the run's data-write concern and requested tuning. The
 	// components resolve auto values in place, so they get their own copies.
 	cloneOptions := runOpts.cloneOptions()

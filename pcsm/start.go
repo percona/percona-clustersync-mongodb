@@ -156,7 +156,7 @@ func (p *PCSM) launchStartLocked(parent context.Context, options StartOptions, w
 	cloneOptions.WriteConcern = wc
 	replOptions := options.Repl
 	replOptions.WriteConcern = wc
-	p.catalog = catalog.NewCatalog(p.source, p.target, p.sourceVer, p.nsCollisionResolution)
+	p.catalog = p.newCatalog(p.nsCollisionResolution)
 	p.clone = clone.NewClone(p.source, p.target, p.catalog, p.nsFilter, &cloneOptions, p.targetIsSharded)
 	p.repl = repl.NewRepl(
 		p.source, p.target, p.catalog, p.nsFilter, &replOptions,

@@ -177,6 +177,12 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 		}
 	})
 
+	// Installed before Restore too: a restored run checkpoints before its first
+	// write into a new target database, and a save submitted before the writer
+	// starts waits for it, or for the end of the tenure.
+	transitions := newTransitionCheckpoints()
+	t.pipeline.SetTransitionSaver(transitions.submit)
+
 	//nolint:contextcheck // Restore belongs to t.ctx, not the server context used to reconcile ownership.
 	err := Restore(ectx, s.targetCluster, t.pipeline, int64(t.term), s.membership.InstanceID())
 	switch {
@@ -199,8 +205,6 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 
 	// The tenure's checkpoint writer. It ends on the first write it cannot
 	// account for, and the tenure ends with it.
-	transitions := newTransitionCheckpoints()
-	t.pipeline.SetTransitionSaver(transitions.submit)
 	go func() {
 		//nolint:contextcheck // Checkpoint writes must end with this tenure, even while the server stays live.
 		err := RunCheckpointing(t.ctx, s.targetCluster, t.pipeline, int64(t.term),

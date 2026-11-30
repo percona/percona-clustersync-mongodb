@@ -171,10 +171,12 @@ released ones included. A run checks only its own record. It doesn't detect
 another writer or coordinate with other runs on the same target, and no
 checkpoint makes reuse of a released name by someone else safe.
 
-A new target database is recorded by the next periodic checkpoint, and PCSM
-writes no checkpoint when it stops. A crash or a restart before that checkpoint
-makes the run see its own database as occupied. With `fail`, clean it up before
-recovery.
+With `fail` and `dropDbs`, a run saves a checkpoint holding the record of a
+target database before its first write into it during replication, so a run
+restored after a crash, a restart or a failover knows the databases it created
+as its own. An interrupted initial clone isn't resumable: a new `/start` meets
+the databases the earlier attempt copied into as occupied. With `fail`, clean
+them up or start with `dropDbs`.
 
 ## Pausing replication
 
