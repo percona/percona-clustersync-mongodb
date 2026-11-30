@@ -259,8 +259,6 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 	return p.checkpointLocked(p.state)
 }
 
-// checkpointLocked captures the components for state, which can be a
-// candidate transition not yet published to readers.
 // newCatalog builds the run's catalog. Its target database checks save a
 // checkpoint of the run after recording a database the run had not used,
 // before the first write into it.
@@ -287,6 +285,8 @@ func (p *PCSM) saveCheckpoint(ctx context.Context) error {
 	return save(ctx)
 }
 
+// checkpointLocked captures the components for state, which can be a
+// candidate transition not yet published to readers.
 func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
 	if state == StateIdle {
 		return nil, nil
