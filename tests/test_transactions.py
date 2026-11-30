@@ -44,7 +44,8 @@ def test_simple_aborted(t: Testing):
 
 
 def test_mixed_with_non_trx_ops(t: Testing):
-    pcsm = t.run(Runner.Phase.APPLY)
+    # Each iteration starts a new run over the previous run's target data.
+    pcsm = t.run(Runner.Phase.APPLY, options={"ns_collision_resolution": "dropColls"})
     with t.source.start_session() as sess:
         for trx in range(2):
             sess.start_transaction()
@@ -67,7 +68,8 @@ def test_mixed_with_non_trx_ops(t: Testing):
 
 
 def test_mixed_with_non_trx_ops_aborted(t: Testing):
-    pcsm = t.run(None)
+    # Each iteration starts a new run over the previous run's target data.
+    pcsm = t.run(None, options={"ns_collision_resolution": "dropColls"})
 
     with t.source.start_session() as sess:
         for trx in range(2):

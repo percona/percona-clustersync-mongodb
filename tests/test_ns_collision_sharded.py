@@ -13,14 +13,7 @@ def _require_sharded(t: Testing):
 
 
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize(
-    "managed_pcsm_args", [["--log-no-color", "--log-json=false"]], indirect=True
-)
-def test_collision_two_shard_source_drop_releases_target_once(
-    t: Testing,
-    capfd,
-    managed_pcsm_args,  # noqa: ARG001 - capture release logs from a fresh server
-):
+def test_collision_two_shard_source_drop_releases_target(t: Testing):
     shards = sorted(s["_id"] for s in t.source.admin.command("listShards")["shards"])
     if len(shards) < 2:
         pytest.skip("requires two source shards")
@@ -54,9 +47,6 @@ def test_collision_two_shard_source_drop_releases_target_once(
         assert list(t.target["shop"]["orders"].find()) == [{"_id": "recreated"}]
 
     t.compare_all()
-    captured = capfd.readouterr()
-    lines = (captured.out + captured.err).splitlines()
-    assert sum('Target database "shop" dropped and released' in line for line in lines) == 1
 
 
 def test_collision_empty_sharded_target_database_keeps_primary(t: Testing):

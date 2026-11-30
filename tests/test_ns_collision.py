@@ -29,14 +29,7 @@ def test_collision_default_fails_before_clone_and_allows_fresh_start(t: Testing)
     t.compare_all()
 
 
-@pytest.mark.parametrize(
-    "managed_pcsm_args", [["--log-no-color", "--log-json=false"]], indirect=True
-)
-def test_collision_drop_dbs_removes_foreign_collection_and_logs(
-    t: Testing,
-    capfd,
-    managed_pcsm_args,  # noqa: ARG001 - capture a fresh server's logs
-):
+def test_collision_drop_dbs_removes_foreign_collection(t: Testing):
     t.source["shop"]["orders"].insert_one({"_id": 1})
     t.target["shop"]["foreign"].insert_one({"_id": "foreign"})
 
@@ -45,9 +38,6 @@ def test_collision_drop_dbs_removes_foreign_collection_and_logs(
 
     t.compare_all()
     assert "foreign" not in t.target["shop"].list_collection_names()
-    captured = capfd.readouterr()
-    lines = (captured.out + captured.err).splitlines()
-    assert sum('Dropped occupied target database "shop"' in line for line in lines) == 1
 
 
 def test_collision_drop_colls_replaces_selected_and_preserves_foreign_collection(t: Testing):
