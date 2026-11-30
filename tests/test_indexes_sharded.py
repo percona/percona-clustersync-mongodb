@@ -9,29 +9,29 @@ from testing import Testing
 from pcsm import PCSM, Runner
 
 
-@pytest.mark.timeout(20)
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("phase", [Runner.Phase.CLONE])
-def test_inconsistent_index(t: Testing, phase: Runner.Phase):
+def test_inconsistent_index(t: Testing, phase: Runner.Phase) -> None:
     t.source.admin.command({"enableSharding": "init_test_db"})
     t.source.admin.command("shardCollection", "init_test_db.text_collection", key={"_id": "hashed"})
-    t.source["init_test_db"].text_collection.insert_many(
-        [{"a": {"b": i}, "words": f"text_{i}"} for i in range(50)]
-    )
-    t.source["init_test_db"].text_collection.insert_one({"a": {"b": []}, "words": "omnibus"})
+    source = t.source["init_test_db"].text_collection
+    source.insert_many([{"a": {"b": i}, "words": f"text_{i}"} for i in range(50)])
+    source.insert_one({"a": {"b": []}, "words": "omnibus"})
 
-    # Create inconsistent index
-    try:
-        t.source["init_test_db"].text_collection.create_index([("a.b", 1), ("words", "text")])
-        raise AssertionError("Index build should fail due array in doc for text index")
-    except Exception:
-        pass
+    index_name = "a.b_1_words_text"
+    with pytest.raises(OperationFailure):
+        source.create_index([("a.b", 1), ("words", "text")], name=index_name)
 
-    time.sleep(15)
-
-    # Check that the index is inconsistent on source (exists on fewer shards than _id_)
+    # Wait for at least one shard to expose the text index, but not all of them.
     pipeline = [{"$indexStats": {}}, {"$group": {"_id": "$name", "count": {"$sum": 1}}}]
-    index_stats = list(t.source["init_test_db"].text_collection.aggregate(pipeline))
-    print(f"Source index stats: {index_stats}")
+    deadline = time.monotonic() + 5
+    while True:
+        counts = {row["_id"]: row["count"] for row in source.aggregate(pipeline, maxTimeMS=2000)}
+        if 0 < counts.get(index_name, 0) < counts.get("_id_", 0):
+            break
+        if time.monotonic() >= deadline:
+            pytest.fail(f"precondition: expected {index_name} on only some source shards: {counts}")
+        time.sleep(0.25)
 
     with t.run(phase):
         pass
@@ -39,7 +39,7 @@ def test_inconsistent_index(t: Testing, phase: Runner.Phase):
     target_indexes = t.target["init_test_db"].text_collection.index_information()
 
     # Target should NOT have the inconsistent index
-    assert "a.b_1_words_text" not in target_indexes, "Target should NOT have the inconsistent index"
+    assert index_name not in target_indexes, target_indexes
 
     # Target should have the other indexes (_id_ and _id_hashed)
     assert "_id_" in target_indexes, "Target should have _id_ index"
