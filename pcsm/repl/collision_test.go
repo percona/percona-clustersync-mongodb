@@ -17,17 +17,24 @@ import (
 func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 	t.Parallel()
 
-	// The benign DDL error filter matches the first two by name.
-	// NotWritablePrimary is transient on its own; the catalog already retried it.
+	// The benign DDL error filter matches the first two by name; none of the
+	// three is transient. NotWritablePrimary is: it is retried, not failed.
 	names := map[int32]string{
 		26: "NamespaceNotFound", 215: "DatabaseDropPending", 13: "Unauthorized", 10107: "NotWritablePrimary",
 	}
 
 	for code, name := range names {
+		transient := code == 10107
 		for _, path := range []string{"dml_gate", "ddl_gate", "release"} {
 			t.Run(fmt.Sprintf("%s_%s", path, name), func(t *testing.T) {
 				t.Parallel()
-				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				// A transient cause waits out the first retry delay; the run
+				// context ends inside it, so nothing is applied or failed.
+				timeout := 3 * time.Second
+				if transient {
+					timeout = time.Second
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
 				defer cancel()
 				cause := mongo.CommandError{Code: code, Name: name, Message: "target command rejected"}
 				dbErr := &catalog.TargetDatabaseError{Err: cause}
@@ -65,14 +72,17 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 					require.False(t, r.applyDDL(ctx, change))
 				}
 				status := r.Status()
-				require.ErrorIs(t, status.Err, dbErr)
-				var got mongo.CommandError
-				require.ErrorAs(t, status.Err, &got)
-				require.Equal(t, code, got.Code)
+				if transient {
+					require.NoError(t, status.Err)
+				} else {
+					require.ErrorIs(t, status.Err, dbErr)
+					var got mongo.CommandError
+					require.ErrorAs(t, status.Err, &got)
+					require.Equal(t, code, got.Code)
+				}
 				require.Equal(t, before, status.CheckpointOpTime)
 				require.False(t, status.CheckpointOpTime.After(eventTS))
 				require.Zero(t, status.EventsApplied)
-				require.True(t, isTerminalDDLError(status.Err))
 				require.False(t, cat.createCollectionCalled)
 				if path == "ddl_gate" {
 					require.Equal(t, 1, cat.dropCollectionCalls)

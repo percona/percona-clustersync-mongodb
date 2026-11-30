@@ -64,8 +64,9 @@ func (e NamespaceCollisionError) Error() string {
 // TargetDatabaseError is returned when the run may not go on writing into a
 // target database: the database is occupied, or listing the target databases,
 // dropping an occupied database or dropping a released one failed. The run
-// fails on it; replication neither retries it nor treats it as a skippable
-// DDL error, so the event stays at or after the resume position.
+// fails on it unless its cause is transient, which replication retries; it is
+// never treated as a skippable DDL error, so the event stays at or after the
+// resume position.
 type TargetDatabaseError struct {
 	Err error
 }

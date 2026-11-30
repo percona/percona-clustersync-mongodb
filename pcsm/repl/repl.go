@@ -1013,7 +1013,7 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 
 	err = mdb.RetryWithBackoff(ctx, func() error {
 		return r.applyDDLChange(ctx, change)
-	}, isTerminalDDLError, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
+	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
 	if err != nil {
 		if ctx.Err() == nil {
 			r.setFailed(err, "Apply change")
@@ -1030,13 +1030,6 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 	metrics.AddEventsApplied(1)
 
 	return true
-}
-
-// isTerminalDDLError reports whether a DDL apply error ends the retries. A
-// target database error is final even when its cause is transient: the
-// catalog already retried that I/O.
-func isTerminalDDLError(err error) bool {
-	return isNonTransient(err) || catalog.IsTargetDatabaseError(err)
 }
 
 // useDatabase runs the target database check before the first DML event into
@@ -1062,7 +1055,11 @@ func (r *Repl) useDatabase(ctx context.Context, db string) bool {
 		}
 	}
 
-	err := r.catalog.UseDatabase(ctx, db)
+	// A check that failed on a transient target error, such as a primary
+	// stepping down, is retried like a DDL; a collision is final.
+	err := mdb.RetryWithBackoff(ctx, func() error {
+		return r.catalog.UseDatabase(ctx, db)
+	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
 	if err != nil {
 		if ctx.Err() == nil {
 			r.setFailed(err, "Check target database")
