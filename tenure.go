@@ -182,6 +182,7 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 	// starts waits for it, or for the end of the tenure.
 	transitions := newTransitionCheckpoints()
 	t.pipeline.SetTransitionSaver(transitions.submit)
+	t.pipeline.SetCheckpointSaver(transitions.current(t.pipeline))
 
 	//nolint:contextcheck // Restore belongs to t.ctx, not the server context used to reconcile ownership.
 	err := Restore(ectx, s.targetCluster, t.pipeline, int64(t.term), s.membership.InstanceID())

@@ -670,6 +670,28 @@ func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionF
 		})
 	}
 
+	t.Run("cross_database_rename_fails_at_temporary_create", func(t *testing.T) {
+		f := newCase(t, catalog.CollisionFail)
+		fromDB := f.db + "_from"
+		f.insert(ctx, f.source, fromDB, "orders", "source")
+		f.insert(ctx, f.target, f.db, "orders", "foreign")
+		start := f.anchor(ctx)
+		f.rename(ctx, fromDB, "orders", f.db, "orders")
+		f.start(ctx, start, bson.Timestamp{})
+		// This scenario uses no namespace filter.
+		f.failed(ctx)
+		require.ErrorContains(t, f.r.Status().Err, "drop before create")
+		f.has(ctx, f.target, f.db, "orders", "foreign", true)
+		require.Zero(t, f.commands.count(f.db, "drop"))
+		require.Zero(t, f.commands.count(f.db, "dropDatabase"))
+	})
+}
+
+// testCollisionRecordSaves covers the checkpoint saved before the first write
+// into a new target database, through restores from that checkpoint.
+func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisionFactory) {
+	t.Helper()
+
 	// A crash, restart or failover after the first write into a new database
 	// restores the checkpoint saved before that write: the run knows the
 	// database as its own (compare restore_missing_record).
@@ -730,21 +752,67 @@ func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionF
 		})
 	}
 
-	t.Run("cross_database_rename_fails_at_temporary_create", func(t *testing.T) {
-		f := newCase(t, catalog.CollisionFail)
-		fromDB := f.db + "_from"
-		f.insert(ctx, f.source, fromDB, "orders", "source")
-		f.insert(ctx, f.target, f.db, "orders", "foreign")
-		start := f.anchor(ctx)
-		f.rename(ctx, fromDB, "orders", f.db, "orders")
-		f.start(ctx, start, bson.Timestamp{})
-		// This scenario uses no namespace filter.
-		f.failed(ctx)
-		require.ErrorContains(t, f.r.Status().Err, "drop before create")
-		f.has(ctx, f.target, f.db, "orders", "foreign", true)
-		require.Zero(t, f.commands.count(f.db, "drop"))
-		require.Zero(t, f.commands.count(f.db, "dropDatabase"))
-	})
+	// A recorded database dropped and recreated: a restore from the checkpoint
+	// saved before the first write into the new generation may resume at or
+	// before the drop. A replayed drop releases the new generation and the
+	// events after it rebuild it, so the run neither fails nor diverges.
+	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFail, catalog.CollisionDropDatabases} {
+		t.Run("restore_after_drop_recreate_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			require.NoError(t, f.source.Database(f.db).CreateCollection(ctx, "orders"))
+			f.insert(ctx, f.source, f.db, "orders", "old")
+			f.record(ctx)
+			f.copyOrders(ctx)
+			f.insert(ctx, f.target, f.db, "orders", "old")
+
+			cat := f.cat
+			var (
+				mu       sync.Mutex
+				saved    []byte
+				resumeAt bson.Timestamp
+				saves    int
+			)
+			// The saver runs on the dispatcher goroutine: no require here.
+			cat.SetRecordSaver(func(context.Context) error {
+				cat.LockWrite()
+				data, err := bson.Marshal(cat.Checkpoint())
+				cat.UnlockWrite()
+				if err != nil {
+					return errors.Wrap(err, "marshal catalog checkpoint")
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				saves++
+				saved, resumeAt = data, f.r.Checkpoint().CheckpointOpTime
+
+				return nil
+			})
+
+			start := f.anchor(ctx)
+			f.drop(ctx)
+			require.NoError(t, f.source.Database(f.db).CreateCollection(ctx, "orders"))
+			f.insert(ctx, f.source, f.db, "orders", "new")
+			f.start(ctx, start, bson.Timestamp{}, f.db+".*")
+			f.marker(ctx, "recreated")
+			f.pause(ctx)
+			f.equalOrders(ctx)
+
+			mu.Lock()
+			require.Equal(t, 1, saves)
+			var catCP catalog.Checkpoint
+			require.NoError(t, bson.Unmarshal(saved, &catCP))
+			resume := resumeAt
+			mu.Unlock()
+			require.Equal(t, f.db, catCP.TargetDatabases[f.db])
+
+			f.insert(ctx, f.source, f.db, "orders", "newer")
+			f.restore(ctx, &catCP, collisionResumeCheckpoint(resume), f.db+".*")
+			f.marker(ctx, "restored")
+			f.pause(ctx)
+			f.equalOrders(ctx)
+			f.recorded(true)
+		})
+	}
 }
 
 //nolint:paralleltest // One source/target container pair shared by serial subtests.
@@ -777,5 +845,6 @@ func TestRepl_CollisionIntegration(t *testing.T) {
 		testCollisionHiddenDrops(ctx, t, newCase)
 		testCollisionCloneWindow(ctx, t, newCase)
 		testCollisionRecovery(ctx, t, newCase)
+		testCollisionRecordSaves(ctx, t, newCase)
 	})
 }

@@ -142,9 +142,9 @@ func TestInvalidNSCollisionResolutionPreservesPipeline(t *testing.T) {
 	}
 }
 
-// A restored run's catalog saves a checkpoint holding its records through the
-// tenure's writer before the first write into a new target database. Start
-// builds its catalog the same way.
+// A restored run's catalog has the tenure's writer save the run before the
+// first write into a new target database. Start builds its catalog the same
+// way.
 func TestRecoverInstallsRecordSaver(t *testing.T) {
 	t.Parallel()
 
@@ -162,16 +162,15 @@ func TestRecoverInstallsRecordSaver(t *testing.T) {
 
 	require.NoError(t, p.saveCheckpoint(t.Context()), "without a writer nothing is saved")
 
-	var saved bson.Raw
-	p.SetTransitionSaver(func(_ context.Context, data []byte, settle func(bool) error) error {
-		saved = data
+	errWriter := errors.New("writer verdict")
+	saves := 0
+	p.SetCheckpointSaver(func(context.Context) error {
+		saves++
 
-		return settle(true)
+		return errWriter
 	})
-	require.NoError(t, p.saveCheckpoint(t.Context()))
-	require.NotNil(t, saved)
-	assert.Equal(t, "shop", saved.Lookup("catalog", "targetDatabases", "shop").StringValue())
-	assert.Equal(t, string(StatePaused), saved.Lookup("state").StringValue())
+	require.ErrorIs(t, p.saveCheckpoint(t.Context()), errWriter, "the writer's verdict is returned")
+	assert.Equal(t, 1, saves)
 }
 
 // A namespace collision found while preparing the clone fails the run with

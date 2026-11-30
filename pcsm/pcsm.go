@@ -173,6 +173,7 @@ type PCSM struct {
 
 	onStateChanged OnStateChangedFunc // onStateChanged is invoked on each state change
 	saveTransition TransitionSaver
+	saveCurrent    CheckpointSaver
 	startPending   bool
 
 	pauseOnInitialSync bool
@@ -270,28 +271,20 @@ func (p *PCSM) newCatalog(resolution catalog.CollisionResolution) *catalog.Catal
 	return cat
 }
 
-// saveCheckpoint saves a checkpoint of the run through the tenure's writer and
-// returns once the writer acknowledges it. The snapshot is built under the
-// lifecycle lock and saved after releasing it. Without a writer it saves
-// nothing.
+// saveCheckpoint has the tenure's writer save the run's snapshot as of the
+// write and returns once the writer acknowledges it. The writer captures the
+// snapshot, so one built here cannot overwrite a newer state, such as a pause
+// accepted meanwhile. Without a writer it saves nothing.
 func (p *PCSM) saveCheckpoint(ctx context.Context) error {
 	p.lock.Lock()
+	save := p.saveCurrent
+	p.lock.Unlock()
 
-	save := p.saveTransition
 	if save == nil {
-		p.lock.Unlock()
-
 		return nil
 	}
 
-	data, err := p.checkpointLocked(p.state)
-	p.lock.Unlock()
-
-	if err != nil {
-		return errors.Wrap(err, "build checkpoint")
-	}
-
-	return save(ctx, data, func(bool) error { return nil })
+	return save(ctx)
 }
 
 func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
