@@ -1,11 +1,12 @@
 import os
-import selectors
 import signal
 import subprocess
 import sys
 import textwrap
 import time
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Thread
 
 import pytest
 
@@ -17,8 +18,8 @@ def drop_all_database():
     yield
 
 
-@pytest.fixture
-def writer_env(tmp_path: Path) -> dict[str, str]:
+@pytest.fixture(params=["native"] if sys.platform == "win32" else ["native", "windows"])
+def writer_env(tmp_path: Path, request: pytest.FixtureRequest) -> dict[str, str]:
     (tmp_path / "sitecustomize.py").write_text(
         textwrap.dedent("""
         import faulthandler
@@ -51,32 +52,60 @@ def writer_env(tmp_path: Path) -> dict[str, str]:
         pymongo.MongoClient = FakeClient
         """)
     )
+    if request.param == "windows":
+        # Exercise Windows' sockets-only select contract locally as well as in
+        # the native Windows CI job. Import dependencies before changing platform.
+        with (tmp_path / "sitecustomize.py").open("a") as hook:
+            hook.write(f"\nimport sys\nsys.path.insert(0, {str(PROJECT_ROOT / 'hack')!r})\n")
+            hook.write(
+                textwrap.dedent("""
+                import command_input
+                import select
+                original_platform_select = select.select
+                def sockets_only(readers, writers, exceptional, timeout=None):
+                    if sys.stdin in readers:
+                        raise OSError(10038, "select cannot wait on Windows stdin")
+                    return original_platform_select(readers, writers, exceptional, timeout)
+                select.select = sockets_only
+                sys.platform = "win32"
+                """)
+            )
     return os.environ | {
         "PATH": os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"])),
         "PYTHONPATH": str(tmp_path),
         "PYTHONUNBUFFERED": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "TEST_WINDOWS_INPUT": str(sys.platform == "win32" or request.param == "windows"),
         "SOURCE_URI": "mongodb://source.invalid",
         "TARGET_URI": "mongodb://target.invalid",
     }
 
 
-def wait_for_output(process: subprocess.Popen, marker: bytes) -> bytes:
+def collect_output(process: subprocess.Popen[bytes], chunks: Queue[bytes]) -> None:
     assert process.stdout is not None
+    while chunk := process.stdout.read(1):
+        chunks.put(chunk)
+    chunks.put(b"")
+
+
+def wait_for_output(chunks: Queue[bytes], marker: bytes) -> bytes:
     output = b""
     deadline = time.monotonic() + 5
-    with selectors.DefaultSelector() as selector:
-        selector.register(process.stdout, selectors.EVENT_READ)
-        while marker not in output:
-            if not selector.select(max(0, deadline - time.monotonic())):
-                pytest.fail(f"missing {marker!r}: {output.decode()}")
-            chunk = os.read(process.stdout.fileno(), 4096)
-            if not chunk:
-                pytest.fail(f"exited before {marker!r}: {output.decode()}")
-            output += chunk
+    while marker not in output:
+        try:
+            chunk = chunks.get(timeout=max(0, deadline - time.monotonic()))
+        except Empty:
+            pytest.fail(f"missing {marker!r}: {output.decode()}")
+        if not chunk:
+            pytest.fail(f"exited before {marker!r}: {output.decode()}")
+        output += chunk
     return output
 
 
-@pytest.mark.parametrize("delivery", ["process", "thread"])
+# Windows subprocess.send_signal does not support process-directed SIGINT.
+@pytest.mark.parametrize(
+    "delivery", ["thread"] if sys.platform == "win32" else ["process", "thread"]
+)
 @pytest.mark.parametrize("buffered", [True, False], ids=["buffered", "unbuffered"])
 def test_demo_writer_sigint_exits_interactive_process(
     writer_env: dict[str, str], delivery: str, buffered: bool
@@ -91,17 +120,20 @@ def test_demo_writer_sigint_exits_interactive_process(
             hook.write(
                 textwrap.dedent("""
                 import select
+                import queue
                 import signal
                 import sys
                 import threading
 
                 ready = threading.Event()
-                # Hold the GIL from ready.set() until read/select releases it,
+                # Hold the GIL from ready.set() until the blocking call releases it,
                 # so the signal thread cannot run before the C wait is entered.
                 sys.setswitchinterval(60)
                 calls = 0
                 def entering_read():
                     global calls
+                    if threading.current_thread() is not threading.main_thread():
+                        return
                     calls += 1
                     if calls == 2:
                         ready.set()
@@ -122,6 +154,26 @@ def test_demo_writer_sigint_exits_interactive_process(
                     entering_read()
                     return original_select(*args)
                 select.select = selecting
+                original_get = queue.Queue.get
+                idle_timeouts = 0
+                input_consumed = False
+                def getting(self, *args, **kwargs):
+                    global idle_timeouts, input_consumed
+                    is_main = threading.current_thread() is threading.main_thread()
+                    if is_main and input_consumed:
+                        ready.set()
+                    try:
+                        item = original_get(self, *args, **kwargs)
+                    except queue.Empty:
+                        if is_main:
+                            idle_timeouts += 1
+                            if idle_timeouts == 2:
+                                print("IDLE_INPUT_READY", flush=True)
+                        raise
+                    if is_main:
+                        input_consumed = True
+                    return item
+                queue.Queue.get = getting
 
                 def interrupt():
                     if ready.wait(5):
@@ -131,7 +183,7 @@ def test_demo_writer_sigint_exits_interactive_process(
             )
 
     with subprocess.Popen(
-        [PROJECT_ROOT / "hack" / "demo_writer.py"],
+        [sys.executable, PROJECT_ROOT / "hack" / "demo_writer.py"],
         cwd=PROJECT_ROOT,
         env=writer_env,
         stdin=subprocess.PIPE,
@@ -140,14 +192,17 @@ def test_demo_writer_sigint_exits_interactive_process(
     ) as process:
         assert process.stdin is not None
         assert process.stdout is not None
+        chunks: Queue[bytes] = Queue()
+        reader = Thread(target=collect_output, args=(process, chunks), daemon=True)
+        reader.start()
         output = b""
         try:
-            output += wait_for_output(
-                process, b"Commands: pause | repoint | resume | status | quit"
-            )
+            output += wait_for_output(chunks, b"Commands: pause | repoint | resume | status | quit")
+            if delivery == "thread" and writer_env["TEST_WINDOWS_INPUT"] == "True":
+                output += wait_for_output(chunks, b"IDLE_INPUT_READY")
             process.stdin.write(b"status\n")
             process.stdin.flush()
-            output += wait_for_output(process, b"WRITING  side=SOURCE")
+            output += wait_for_output(chunks, b"WRITING  side=SOURCE")
             if delivery == "process":
                 process.send_signal(signal.SIGINT)
             try:
@@ -158,7 +213,10 @@ def test_demo_writer_sigint_exits_interactive_process(
             if process.poll() is None:
                 process.kill()
                 process.wait()
-            output += process.stdout.read()
+            reader.join(timeout=5)
+            assert not reader.is_alive()
+            while not chunks.empty():
+                output += chunks.get_nowait()
 
     assert returncode == 0, output.decode()
     assert b"Writer stopped." in output
@@ -174,10 +232,11 @@ def test_demo_writer_sigint_exits_interactive_process(
         b"status\r\nquit\r\n",
         b" " * 4095 + "\N{LATIN SMALL LETTER E WITH ACUTE}\nstatus\nquit\n".encode(),
     ],
+    ids=["batch", "unterminated", "empty", "crlf", "utf8-boundary"],
 )
 def test_demo_writer_reads_piped_commands_and_eof(writer_env: dict[str, str], commands: bytes):
     result = subprocess.run(
-        [PROJECT_ROOT / "hack" / "demo_writer.py"],
+        [sys.executable, PROJECT_ROOT / "hack" / "demo_writer.py"],
         cwd=PROJECT_ROOT,
         env=writer_env,
         input=commands,
