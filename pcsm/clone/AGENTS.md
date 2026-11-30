@@ -44,3 +44,8 @@ Score 8; distinct initial-copy domain. Owns sizing, segmentation, parallel reads
 - Do not assume recovered size estimates were recalculated; current recovery restores checkpoint values.
 
 <!-- End of init-deep baseline. -->
+
+## PROJECT NOTES
+
+- `Prepare` (anchor, inventory, `catalog.PrepareDatabases` over the inventory's sorted distinct databases) runs synchronously and must succeed before `Start`; `Start` refuses an unprepared clone. A `Prepare` failure leaves the clone unstarted with no finish time.
+- After `Prepare`, every inventory database is recorded, so clone writes never meet the collision gate.

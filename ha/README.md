@@ -25,7 +25,7 @@ The lease term is a monotonic fencing token stored on the checkpoint document, a
 - **Ending a tenure.** Any ownership loss (lease lost, lease deadline passed, ownership reported at another term) or the checkpoint writer ending cancels the epoch, joins its executions and discards the pipeline. It's never resumed. The next tenure restores from the checkpoint, the same path a restarted process takes, so an interrupted clone restores as failed and needs a new `/start`.
 - **What a restore keeps.** The checkpoint carries the run's write concern, namespace filters, `pauseOnInitialSync` and clone and replication tuning as requested. Tuning left on auto resolves on the instance that restores the run, such as replication workers from its CPU count, so run every instance on same-spec hosts.
 - **`minTerm`.** No two tenures of one process write under the same term. A tenure opens only at or above `minTerm`, which sits above every term this process already ran. Ownership reported below it is raised through the owner-only `AdvanceTerm`, and the tenure opens on the next report.
-- **Containment only.** Cancellation isn't server-side fencing. A command already on the wire when the tenure ends may still apply.
+- **Containment only.** Cancellation isn't server-side fencing. A command already on the wire when the tenure ends may still apply. That includes a target `dropDatabase` sent by a [release](../pcsm/README.md#source-dropdatabase-and-release): it can land after the successor replayed the drop and rebuilt the database. This is accepted.
 
 ## Resets and upgrades
 

@@ -44,3 +44,11 @@ Score 11; distinct ordered-replay domain. Owns change streams, routing, bulk app
 - Never count operations after the first ordered-bulk failure as executed.
 
 <!-- End of init-deep baseline. -->
+
+## PROJECT NOTES
+
+Collision behavior: [Namespace collisions](../README.md#namespace-collisions).
+
+- DML into an unrecorded database calls the catalog gate in the dispatcher before `Route`, behind a worker barrier under `fail`/`dropDbs`. A gate error fails the run before routing, so the resume position never passes the event. The dispatcher's recorded-database snapshot is refreshed after each gate call and applied DDL.
+- A `dropDatabase` event reaches the handler when the filter selects it or its database is recorded. The clone window ends at `cloneFinishTS` (passed to `Start`/`Resume`); only events strictly after it release. Under `fail`/`dropDbs` a recorded database is released with a real `dropDatabase`; inside the window it gets today's per-collection drops when selected, nothing when hidden.
+- `catalog.TargetDatabaseError` is terminal: never retried by the DDL retry loop, never mapped to success by the benign-error filter.

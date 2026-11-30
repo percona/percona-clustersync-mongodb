@@ -52,4 +52,6 @@ request completion. For tenure cancellation and recovery, read [HA](../ha/README
 - `Finalize` joins the captured run outside the lifecycle lock and rechecks the execution before scheduling catalog work.
 - Non-majority target data write concern is stored in the checkpoint and restored into clone/repl options; checkpoints, HA, and DDL stay majority.
 - `pauseOnInitialSync` and clone/repl tuning are stored as requested (zero stays auto, never the resolved values) and restored by `Recover`.
+- `Start` normalizes the collision resolution through `catalog.ParseCollisionResolution` before the start checkpoint, so every checkpoint stores it (`fail` included); `Recover` parses it the same way. Behavior: [Namespace collisions](README.md#namespace-collisions).
+- `runClone` calls `Clone.Prepare` (the start check) before `Start`; a `Prepare` error fails the run with the clone unstarted, so a new `/start` is admitted. `startRepl` passes the clone's finish timestamp to repl.
 - The initial-sync pause happens once: `monitorInitialSync` clears `pauseOnInitialSync` with the pause, under one lock. A restored run can find the initial sync incomplete again (ticks don't move the resume checkpoint), so don't infer "already paused" from the frontier.

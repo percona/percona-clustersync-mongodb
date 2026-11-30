@@ -36,3 +36,14 @@ Score 11; distinct target-schema domain. Owns collection/index metadata, DDL, ch
 - Never create timeseries support by passing bucket namespaces through existing collection logic.
 
 <!-- End of init-deep baseline. -->
+
+## PROJECT NOTES
+
+Collision behavior: [Namespace collisions](../README.md#namespace-collisions).
+
+- The target-database record (`targetDBs`, target -> source database) is separate from `Databases` on purpose: `Databases` loses a database with its last collection and never holds views, the record must survive both. It's checkpointed as `targetDatabases`.
+- Gate (`UseDatabase`) runs inside each DDL operation right before its first target command, on every database the command names. A branch that sends no command never meets it. `DropDatabase` and finalize don't gate.
+- Gate and release I/O (`listDatabases`, `dropDatabase`) run outside the catalog lock; the record is committed under the lock before the gate returns. `ReleaseDatabase` removes the `Databases` entry and the record together, only after `dropDatabase` succeeded.
+- `dropDatabase` is sent as a command, not `Database.Drop`, which hides `NamespaceNotFound`.
+- Every gate and release error is a `*TargetDatabaseError`.
+- `PrepareDatabases` clears all records first: records restored from an earlier preparation belong to an older source anchor.
