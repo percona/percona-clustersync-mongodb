@@ -18,6 +18,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/sel"
+	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
 type collisionCommand struct {
@@ -137,15 +138,17 @@ func (f *collisionFixture) start(ctx context.Context, start, finish bson.Timesta
 // marker's database is selected and its source event follows the event at issue.
 func (f *collisionFixture) marker(parent context.Context, id string) {
 	f.t.Helper()
-	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-	defer cancel()
-	stream, err := f.target.Database(f.control).Collection("marker").Watch(ctx,
-		mongo.Pipeline{{{Key: "$match", Value: bson.D{{Key: "fullDocument._id", Value: id}}}}})
-	require.NoError(f.t, err)
-	defer func() { require.NoError(f.t, stream.Close(parent)) }()
-	f.insert(ctx, f.source, f.control, "marker", id)
-	require.True(f.t, stream.Next(ctx), "marker not replicated: stream=%v repl=%v", stream.Err(), f.r.Status().Err)
-	f.has(ctx, f.target, f.control, "marker", id, true)
+	require.NoError(f.t, util.CtxWithTimeout(parent, 15*time.Second, func(ctx context.Context) error {
+		stream, err := f.target.Database(f.control).Collection("marker").Watch(ctx,
+			mongo.Pipeline{{{Key: "$match", Value: bson.D{{Key: "fullDocument._id", Value: id}}}}})
+		require.NoError(f.t, err)
+		defer func() { require.NoError(f.t, stream.Close(parent)) }()
+		f.insert(ctx, f.source, f.control, "marker", id)
+		require.True(f.t, stream.Next(ctx), "marker not replicated: stream=%v repl=%v", stream.Err(), f.r.Status().Err)
+		f.has(ctx, f.target, f.control, "marker", id, true)
+
+		return nil
+	}))
 }
 
 func (f *collisionFixture) pause(ctx context.Context) {
@@ -168,9 +171,11 @@ func (f *collisionFixture) resume(ctx context.Context) {
 
 func (f *collisionFixture) failed(parent context.Context) {
 	f.t.Helper()
-	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-	defer cancel()
-	awaitSignal(ctx, f.t, f.r.Done(), "replication did not fail")
+	require.NoError(f.t, util.CtxWithTimeout(parent, 15*time.Second, func(ctx context.Context) error {
+		awaitSignal(ctx, f.t, f.r.Done(), "replication did not fail")
+
+		return nil
+	}))
 	require.ErrorContains(f.t, f.r.Status().Err, "namespace collision")
 	require.ErrorContains(f.t, f.r.Status().Err, f.db)
 	require.NotContains(f.t, f.cat.RecordedDatabases(), f.db)
@@ -215,27 +220,31 @@ func (f *collisionFixture) drop(ctx context.Context) {
 
 func (f *collisionFixture) dropTimes(parent context.Context, start bson.Timestamp) (bson.Timestamp, bson.Timestamp) {
 	f.t.Helper()
-	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-	defer cancel()
-	stream, err := f.source.Watch(ctx, mongo.Pipeline{{{Key: "$match", Value: bson.D{
-		{Key: "ns.db", Value: f.db},
-	}}}}, options.ChangeStream().SetStartAtOperationTime(&start).SetShowExpandedEvents(true))
-	require.NoError(f.t, err)
-	defer func() { require.NoError(f.t, stream.Close(parent)) }()
-	var lastDrop bson.Timestamp
-	for stream.Next(ctx) {
-		var change ChangeEvent
-		require.NoError(f.t, parseChangeEvent(stream.Current, &change))
-		if change.OperationType == Drop {
-			lastDrop = change.ClusterTime
-		}
-		if change.OperationType == DropDatabase {
-			return lastDrop, change.ClusterTime
-		}
-	}
-	require.FailNow(f.t, "source database drop event missing", "%v", stream.Err())
+	var lastDrop, dropDB bson.Timestamp
+	require.NoError(f.t, util.CtxWithTimeout(parent, 15*time.Second, func(ctx context.Context) error {
+		stream, err := f.source.Watch(ctx, mongo.Pipeline{{{Key: "$match", Value: bson.D{
+			{Key: "ns.db", Value: f.db},
+		}}}}, options.ChangeStream().SetStartAtOperationTime(&start).SetShowExpandedEvents(true))
+		require.NoError(f.t, err)
+		defer func() { require.NoError(f.t, stream.Close(parent)) }()
+		for stream.Next(ctx) {
+			var change ChangeEvent
+			require.NoError(f.t, parseChangeEvent(stream.Current, &change))
+			if change.OperationType == Drop {
+				lastDrop = change.ClusterTime
+			}
+			if change.OperationType == DropDatabase {
+				dropDB = change.ClusterTime
 
-	return bson.Timestamp{}, bson.Timestamp{}
+				return nil
+			}
+		}
+		require.FailNow(f.t, "source database drop event missing", "%v", stream.Err())
+
+		return nil
+	}))
+
+	return lastDrop, dropDB
 }
 
 func (f *collisionFixture) restore(
