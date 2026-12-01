@@ -132,6 +132,9 @@ filter.
 
 ### Source `dropDatabase` and release
 
+A redelivered source `dropDatabase` older than the database's current use is
+skipped under every collision resolution.
+
 With `fail` and `dropDbs`, a source `dropDatabase` after the clone window is
 sent to the target as a real `dropDatabase` for a target database the run uses,
 also when the namespace filter selects only some of its collections. That
@@ -174,9 +177,11 @@ checkpoint makes reuse of a released name by someone else safe.
 With `fail` and `dropDbs`, a run saves a checkpoint holding the record of a
 target database before its first write into it during replication, so a run
 restored after a crash, a restart or a failover knows the databases it created
-as its own. An interrupted initial clone isn't resumable: a new `/start` meets
-the databases the earlier attempt copied into as occupied. With `fail`, clean
-them up or start with `dropDbs`.
+as its own. Each new database's first use waits for a full run checkpoint;
+the cost grows with the catalog size and matters when many databases are
+created during replication. An interrupted initial clone isn't resumable: a
+new `/start` meets the databases the earlier attempt copied into as occupied.
+With `fail`, clean them up or start with `dropDbs`.
 
 ## Pausing replication
 
