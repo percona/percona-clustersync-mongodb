@@ -48,9 +48,11 @@ import sys
 import threading
 import time
 from collections import deque
+from contextlib import closing
 from datetime import UTC, datetime
 
 import pymongo
+from command_input import read_commands
 from generator import BASE_DOC_SIZE, DEFAULT_DOC_SIZE, DEFAULT_SEED, generate_document
 from pymongo.errors import PyMongoError
 
@@ -401,13 +403,14 @@ def main():
     thread.start()
 
     try:
-        while True:
-            command = input().strip().lower()
-            if not command:
-                continue
-            if not handle_command(command, writer, ticker):
-                break
-    except (EOFError, KeyboardInterrupt):
+        with closing(read_commands()) as commands:
+            for command in commands:
+                command = command.strip().lower()
+                if not command:
+                    continue
+                if not handle_command(command, writer, ticker):
+                    break
+    except KeyboardInterrupt:
         pass
     finally:
         ticker.stop()
