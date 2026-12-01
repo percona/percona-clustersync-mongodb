@@ -52,7 +52,7 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 				switch path {
 				case "dml_gate":
 					cat.useDatabaseErr = dbErr
-					require.False(t, r.useDatabase(ctx, "shop"))
+					require.False(t, r.useDatabase(ctx, "shop", eventTS))
 				case "ddl_gate", "release":
 					if path == "release" {
 						op = DropDatabase

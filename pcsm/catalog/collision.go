@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"context"
-	"slices"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -121,8 +120,13 @@ func (c *Catalog) PrepareDatabases(ctx context.Context, dbs []string) error {
 
 	var occupied []string
 
+	listedNames := make(map[string]struct{}, len(listed))
+	for _, db := range listed {
+		listedNames[db] = struct{}{}
+	}
+
 	for _, db := range dbs {
-		if slices.Contains(listed, db) {
+		if _, ok := listedNames[db]; ok {
 			occupied = append(occupied, db)
 		}
 	}

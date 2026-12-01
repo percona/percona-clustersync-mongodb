@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"runtime"
 	"strings"
 	"sync"
@@ -825,7 +824,9 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 
 	uuidMap := r.catalog.UUIDMap()
 	r.recordedAt = make(map[string]bson.Timestamp)
-	r.syncRecorded(bson.Timestamp{})
+	for db := range r.catalog.RecordedDatabases() {
+		r.recordedAt[db] = bson.Timestamp{}
+	}
 
 	lg := log.New("repl")
 
@@ -911,11 +912,9 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 			ns := findNamespaceByUUID(uuidMap, change)
 
 			if _, ok := r.recordedAt[ns.Database]; !ok {
-				if !r.useDatabase(ctx, ns.Database) {
+				if !r.useDatabase(ctx, ns.Database, change.ClusterTime) {
 					return
 				}
-
-				r.syncRecorded(change.ClusterTime)
 			}
 
 			r.pool.Route(change, ns)
@@ -935,7 +934,6 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 			}
 
 			uuidMap = r.catalog.UUIDMap()
-			r.syncRecorded(change.ClusterTime)
 			lastRoutedTS = bson.Timestamp{} // barrier flushed everything
 		}
 	}
@@ -1021,6 +1019,12 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		return false
 	}
 
+	r.syncRecordedDatabase(change.Namespace.Database, change.ClusterTime)
+	if change.OperationType == Rename {
+		event := change.Event.(RenameEvent) //nolint:forcetypeassert // DDL parsing supplied the rename body.
+		r.syncRecordedDatabase(event.OperationDescription.To.Database, change.ClusterTime)
+	}
+
 	r.lock.Lock()
 	r.advanceCheckpoint(change.ClusterTime)
 	r.eventsApplied++
@@ -1036,7 +1040,7 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 // database. Under the other resolutions it can list or drop target databases,
 // so it runs behind a worker barrier like a DDL. It returns false when the run
 // must stop; the event is then neither routed nor passed by the checkpoint.
-func (r *Repl) useDatabase(ctx context.Context, db string) bool {
+func (r *Repl) useDatabase(ctx context.Context, db string, ts bson.Timestamp) bool {
 	if r.catalog.CollisionResolution() != catalog.CollisionDropCollections {
 		defer r.pool.ReleaseBarrier()
 
@@ -1067,26 +1071,9 @@ func (r *Repl) useDatabase(ctx context.Context, db string) bool {
 		return false
 	}
 
+	r.syncRecordedDatabase(db, ts)
+
 	return true
-}
-
-// syncRecorded refreshes the dispatcher's view of the recorded target
-// databases after a check or an applied DDL: a database recorded since the
-// last refresh was first used by the event at ts.
-func (r *Repl) syncRecorded(ts bson.Timestamp) {
-	current := r.catalog.RecordedDatabases()
-
-	maps.DeleteFunc(r.recordedAt, func(db string, _ bson.Timestamp) bool {
-		_, ok := current[db]
-
-		return !ok
-	})
-
-	for db := range current {
-		if _, ok := r.recordedAt[db]; !ok {
-			r.recordedAt[db] = ts
-		}
-	}
 }
 
 // applyTick reports the scanned frontier only while the worker pool has
