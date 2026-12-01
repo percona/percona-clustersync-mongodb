@@ -310,12 +310,13 @@ func (c *Catalog) recordDatabases(dbs ...string) {
 // dropTargetDatabase sends dropDatabase as a command, so the server's error is
 // kept: [mongo.Database.Drop] reports NamespaceNotFound as success.
 func (c *Catalog) dropTargetDatabase(ctx context.Context, db string) error {
-	return runWithRetry(ctx, func(ctx context.Context) error {
+	//nolint:forbidigo,wrapcheck // Gate and release drops must not acquire the database they drop.
+	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, bson.D{
 			{"dropDatabase", 1},
 			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 		}).Err()
 
 		return errors.Wrapf(err, "drop database %s", db)
-	})
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }

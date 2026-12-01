@@ -20,6 +20,12 @@ linters:
     - wsl_v5
     - funcorder
   settings:
+    forbidigo:
+      forbid:
+        # Preserve forbidigo's default print restrictions.
+        - pattern: '^(fmt\.Print(|f|ln)|print|println)$'
+        - pattern: '^mdb\.RunWithRetry(Val)?$'
+          msg: Catalog sends must use runWithDatabase.
     govet:
       disable:
         - composites
@@ -31,6 +37,14 @@ linters:
           disabled: true
   exclusions:
     rules:
+      - path-except: ^pcsm/catalog/
+        linters:
+          - forbidigo
+        text: Catalog sends must use runWithDatabase
+      - path: _test\.go
+        linters:
+          - forbidigo
+        text: Catalog sends must use runWithDatabase
       - path: _test\.go
         linters:
           - goconst

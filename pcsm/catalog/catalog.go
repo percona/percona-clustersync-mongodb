@@ -261,11 +261,6 @@ func (c *Catalog) CreateCollection(
 		return errors.New("timeseries is not supported: " + db + "." + coll)
 	}
 
-	err := c.UseDatabase(ctx, db)
-	if err != nil {
-		return err
-	}
-
 	if opts.ViewOn != "" {
 		return c.doCreateView(ctx, db, coll, opts)
 	}
@@ -324,12 +319,12 @@ func (c *Catalog) doCreateCollection(
 		cmd = append(cmd, bson.E{"indexOptionDefaults", opts.IndexOptionDefaults})
 	}
 
-	err := runWithRetry(ctx, func(ctx context.Context) error {
+	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "create collection %s.%s", db, coll)
 	})
-	if err != nil && !mdb.IsNamespaceExists(err) {
+	if err != nil && (IsTargetDatabaseError(err) || !mdb.IsNamespaceExists(err)) {
 		return err
 	}
 
@@ -360,12 +355,12 @@ func (c *Catalog) doCreateView(
 		cmd = append(cmd, bson.E{"collation", opts.Collation})
 	}
 
-	err := runWithRetry(ctx, func(ctx context.Context) error {
+	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "create view %s.%s", db, view)
 	})
-	if err != nil && !mdb.IsNamespaceExists(err) {
+	if err != nil && (IsTargetDatabaseError(err) || !mdb.IsNamespaceExists(err)) {
 		return err
 	}
 
@@ -376,12 +371,7 @@ func (c *Catalog) doCreateView(
 
 // DropCollection drops a collection in the target MongoDB.
 func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
-	err := c.UseDatabase(ctx, db)
-	if err != nil {
-		return err
-	}
-
-	err = runWithRetry(ctx, func(ctx context.Context) error {
+	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
 		err := c.target.Database(db).Collection(coll).Drop(ctx)
 
 		return errors.Wrapf(err, "drop collection %s.%s", db, coll)
@@ -412,13 +402,14 @@ func (c *Catalog) DropDatabase(ctx context.Context, db string) error {
 
 	for _, coll := range colls {
 		eg.Go(func() error {
-			err := runWithRetry(grpCtx, func(ctx context.Context) error {
+			//nolint:forbidigo // Legacy source database drops do not acquire a database record.
+			err := mdb.RunWithRetry(grpCtx, func(ctx context.Context) error {
 				err := c.target.Database(db).Collection(coll).Drop(ctx)
 
 				return errors.Wrapf(err, "drop namespace %s.%s", db, coll)
-			})
+			}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 			if err != nil {
-				return err
+				return err //nolint:wrapcheck // The send closure wraps the command error.
 			}
 
 			lg.Debugf("Dropped collection %s.%s", db, coll)
@@ -508,17 +499,12 @@ func (c *Catalog) CreateIndexes(
 		return nil
 	}
 
-	err := c.UseDatabase(ctx, db)
-	if err != nil {
-		return err
-	}
-
 	processedIdxs := make(map[string]error, len(idxs))
 
 	// NOTE: [mongo.IndexView.CreateMany] uses [mongo.IndexModel]
 	// which does not support `prepareUnique`.
 	for _, index := range idxs {
-		err := runWithRetry(ctx, func(ctx context.Context) error {
+		err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
 			err := c.target.Database(db).RunCommand(ctx, bson.D{
 				{"createIndexes", coll},
 				{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
@@ -528,6 +514,10 @@ func (c *Catalog) CreateIndexes(
 			return errors.Wrapf(err, "create index %s.%s.%s", db, coll, index.Name)
 		})
 		if err != nil {
+			if IsTargetDatabaseError(err) {
+				return err
+			}
+
 			processedIdxs[index.Name] = err
 
 			continue
@@ -682,12 +672,7 @@ func (c *Catalog) ModifyCappedCollection(
 		cmd = append(cmd, bson.E{"cappedMax", maxDocs})
 	}
 
-	err := c.UseDatabase(ctx, db)
-	if err != nil {
-		return err
-	}
-
-	return runWithRetry(ctx, func(ctx context.Context) error {
+	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify capped collection %s.%s", db, coll)
@@ -703,12 +688,7 @@ func (c *Catalog) ModifyView(ctx context.Context, db, view, viewOn string, pipel
 		{"pipeline", pipeline},
 	}
 
-	err := c.UseDatabase(ctx, db)
-	if err != nil {
-		return err
-	}
-
-	return runWithRetry(ctx, func(ctx context.Context) error {
+	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify view %s.%s", db, view)
@@ -728,12 +708,7 @@ func (c *Catalog) ModifyChangeStreamPreAndPostImages(
 		{"changeStreamPreAndPostImages", bson.D{{"enabled", enabled}}},
 	}
 
-	err := c.UseDatabase(ctx, db)
-	if err != nil {
-		return err
-	}
-
-	return runWithRetry(ctx, func(ctx context.Context) error {
+	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify changeStreamPreAndPostImages %s.%s", db, coll)
@@ -762,12 +737,7 @@ func (c *Catalog) ModifyValidation(
 		cmd = append(cmd, bson.E{"validationAction", validationAction})
 	}
 
-	err := c.UseDatabase(ctx, db)
-	if err != nil {
-		return err
-	}
-
-	return runWithRetry(ctx, func(ctx context.Context) error {
+	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify validation %s.%s", db, coll)
@@ -786,12 +756,7 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 			}},
 		}
 
-		err := c.UseDatabase(ctx, db)
-		if err != nil {
-			return err
-		}
-
-		err = runWithRetry(ctx, func(ctx context.Context) error {
+		err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
 			err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 			return errors.Wrapf(err, "modify index %s.%s.%s", db, coll, mods.Name)
@@ -840,19 +805,16 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl str
 		{"dropTarget", true},
 	}
 
-	for _, name := range []string{db, targetDB} {
-		err := c.UseDatabase(ctx, name)
-		if err != nil {
-			return err
-		}
-	}
-
-	err := runWithRetry(ctx, func(ctx context.Context) error {
+	err := c.runWithDatabase(ctx, []string{db, targetDB}, func(ctx context.Context) error {
 		err := c.target.Database("admin").RunCommand(ctx, opts).Err()
 
 		return errors.Wrapf(err, "rename collection %s.%s to %s.%s", db, coll, targetDB, targetColl)
 	})
 	if err != nil {
+		if IsTargetDatabaseError(err) {
+			return err
+		}
+
 		if mdb.IsNamespaceNotFound(err) {
 			lg.Errorf(err, "")
 
@@ -873,18 +835,13 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl str
 func (c *Catalog) DropIndex(ctx context.Context, db, coll, index string) error {
 	lg := log.Ctx(ctx)
 
-	err := c.UseDatabase(ctx, db)
-	if err != nil {
-		return err
-	}
-
-	err = runWithRetry(ctx, func(ctx context.Context) error {
+	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
 		err := c.target.Database(db).Collection(coll).Indexes().DropOne(ctx, index)
 
 		return errors.Wrapf(err, "drop index %s.%s.%s", db, coll, index)
 	})
 	if err != nil {
-		if !mdb.IsNamespaceNotFound(err) && !mdb.IsIndexNotFound(err) {
+		if IsTargetDatabaseError(err) || (!mdb.IsNamespaceNotFound(err) && !mdb.IsIndexNotFound(err)) {
 			return err
 		}
 
@@ -1169,7 +1126,8 @@ func (c *Catalog) doModifyIndexOption(
 	propName string,
 	value any,
 ) error {
-	err := runWithRetry(ctx, func(ctx context.Context) error {
+	//nolint:forbidigo // Finalize operates on existing catalog entries without acquiring records.
+	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, bson.D{
 			{"collMod", coll},
 			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
@@ -1180,7 +1138,7 @@ func (c *Catalog) doModifyIndexOption(
 		}).Err()
 
 		return errors.Wrapf(err, "modify index %s.%s.%s: %s", db, coll, indexName, propName)
-	})
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if mdb.IsNamespaceNotFound(err) {
 		log.Ctx(ctx).Warn(err.Error())
 
@@ -1191,7 +1149,7 @@ func (c *Catalog) doModifyIndexOption(
 		return c.dropAndRecreateIndex(ctx, db, coll, indexName)
 	}
 
-	return err
+	return err //nolint:wrapcheck // The send closure wraps the command error.
 }
 
 // dropAndRecreateIndex drops an index and recreates it from the catalog spec.
@@ -1217,7 +1175,8 @@ func (c *Catalog) dropAndRecreateIndex(
 		return errors.Errorf("cannot recreate index: spec is nil for %s.%s.%s", db, coll, indexName)
 	}
 
-	err := runWithRetry(ctx, func(ctx context.Context) error {
+	//nolint:forbidigo // Finalize's conflict fallback operates on an existing catalog index.
+	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		return errors.Wrapf(
 			c.target.Database(db).RunCommand(ctx, bson.D{
 				{"dropIndexes", coll},
@@ -1226,12 +1185,13 @@ func (c *Catalog) dropAndRecreateIndex(
 			}).Err(),
 			"drop index %s.%s.%s before recreate", db, coll, indexName,
 		)
-	})
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
-		return err
+		return err //nolint:wrapcheck // The send closure wraps the command error.
 	}
 
-	err = runWithRetry(ctx, func(ctx context.Context) error {
+	//nolint:forbidigo // Finalize recreates the existing index without acquiring a record.
+	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		return errors.Wrapf(
 			c.target.Database(db).RunCommand(ctx, bson.D{
 				{"createIndexes", coll},
@@ -1240,9 +1200,9 @@ func (c *Catalog) dropAndRecreateIndex(
 			}).Err(),
 			"recreate index %s.%s.%s after conflict", db, coll, indexName,
 		)
-	})
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
-		return err
+		return err //nolint:wrapcheck // The send closure wraps the command error.
 	}
 
 	lg.Infof("Recreated index %s on %s.%s after IndexOptionsConflict", indexName, db, coll)
@@ -1482,12 +1442,7 @@ func (c *Catalog) ShardCollection(
 		)
 	}
 
-	err := c.UseDatabase(ctx, db)
-	if err != nil {
-		return err
-	}
-
-	err = runWithRetry(ctx, func(ctx context.Context) error {
+	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
 		err := c.target.Database("admin").RunCommand(ctx, cmd).Err()
 
 		return errors.Wrap(err, "shard collection")
@@ -1515,9 +1470,18 @@ func (c *Catalog) ShardCollection(
 	return nil
 }
 
-func runWithRetry(
+func (c *Catalog) runWithDatabase(
 	ctx context.Context,
+	dbs []string,
 	fn func(context.Context) error,
 ) error {
-	return mdb.RunWithRetry(ctx, fn, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries) //nolint:wrapcheck
+	for _, db := range dbs {
+		err := c.UseDatabase(ctx, db)
+		if err != nil {
+			return err
+		}
+	}
+
+	//nolint:forbidigo,wrapcheck // This is the gated catalog send path; preserve the closure's error.
+	return mdb.RunWithRetry(ctx, fn, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }
