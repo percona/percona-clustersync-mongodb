@@ -290,7 +290,7 @@ func TestDropDatabaseFailurePreservesCatalog(t *testing.T) {
 				collisionFailCommand(t, client, "dropDatabase", code)
 				monitor.take()
 				if release {
-					err = cat.ReleaseDatabase(t.Context(), db)
+					err = cat.releaseDatabase(t.Context(), db)
 				} else {
 					err = cat.UseDatabase(t.Context(), db)
 				}
@@ -341,6 +341,31 @@ func TestCatalogRecordSurvivesCollectionAndViewDrops(t *testing.T) {
 			cp := collisionCheckpoint(t, cat)
 			assert.Empty(t, cp.Catalog)
 			assert.Equal(t, map[string]string{db: db}, cp.TargetDatabases)
+		})
+	}
+}
+
+func TestApplySourceDropDatabaseStaleKeepsNewerData(t *testing.T) {
+	t.Parallel()
+
+	for _, resolution := range []CollisionResolution{CollisionFail, CollisionDropDatabases, CollisionDropCollections} {
+		t.Run(string(resolution), func(t *testing.T) {
+			t.Parallel()
+
+			client, _ := collisionClient(t, targetMongoURI)
+			db := collisionDatabase(t, client)
+			_, err := client.Database(db).Collection("orders").InsertOne(t.Context(), bson.D{{"_id", "newer"}})
+			require.NoError(t, err)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution)
+			cat.recordDatabases(db)
+
+			require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), db, true, true, true))
+
+			assert.True(t, cat.IsDatabaseRecorded(db))
+			var doc bson.M
+			require.NoError(t, client.Database(db).Collection("orders").
+				FindOne(t.Context(), bson.D{{"_id", "newer"}}).Decode(&doc))
+			assert.Equal(t, "newer", doc["_id"])
 		})
 	}
 }
@@ -504,7 +529,7 @@ func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
 	before := collisionCheckpoint(t, release)
 	assertTargetCommandError(t, acquire.UseDatabase(ctx, acquireDB), 13)
 	assert.Empty(t, acquire.RecordedDatabases())
-	assertTargetCommandError(t, release.ReleaseDatabase(ctx, releaseDB), 13)
+	assertTargetCommandError(t, release.releaseDatabase(ctx, releaseDB), 13)
 	assert.Equal(t, before, collisionCheckpoint(t, release))
 	for _, db := range []string{acquireDB, releaseDB} {
 		count, countErr := admin.Database(db).Collection("foreign").CountDocuments(ctx, bson.D{})
@@ -525,7 +550,7 @@ func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
 	}).Err())
 	require.NoError(t, acquire.UseDatabase(ctx, acquireDB))
 	assert.Equal(t, map[string]struct{}{acquireDB: {}}, acquire.RecordedDatabases())
-	require.NoError(t, release.ReleaseDatabase(ctx, releaseDB))
+	require.NoError(t, release.releaseDatabase(ctx, releaseDB))
 	assert.Nil(t, collisionCheckpoint(t, release))
 	for _, db := range []string{acquireDB, releaseDB} {
 		colls, listErr := admin.Database(db).ListCollectionNames(ctx, bson.D{})

@@ -57,7 +57,7 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 					if path == "release" {
 						op = DropDatabase
 						cat.recorded = map[string]struct{}{"shop": {}}
-						cat.releaseErr = dbErr
+						cat.sourceDropErr = dbErr
 					} else {
 						cat.dropCollectionErr = dbErr
 					}
@@ -87,10 +87,6 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 				if path == "ddl_gate" {
 					require.Equal(t, 1, cat.dropCollectionCalls)
 				}
-				if path == "release" {
-					require.Equal(t, 1, cat.releaseCalls)
-					require.Zero(t, cat.dropDatabaseCalls)
-				}
 			})
 		}
 	}
@@ -99,56 +95,58 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 func TestCollision_RedeliveredDropDatabaseKeepsNewerGeneration(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFail, catalog.CollisionDropDatabases} {
-		t.Run(string(resolution), func(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		filter      sel.NSFilter
+		usedAt      bson.Timestamp
+		cloneFinish bson.Timestamp
+		want        sourceDropFacts
+	}{
+		{
+			"newer use", sel.AllowAllFilter,
+			bson.Timestamp{T: 30},
+			bson.Timestamp{T: 10},
+			sourceDropFacts{"shop", true, true, true},
+		},
+		{
+			"hidden newer use", sel.MakeFilter([]string{"shop.orders"}, nil),
+			bson.Timestamp{T: 30},
+			bson.Timestamp{T: 10},
+			sourceDropFacts{"shop", false, true, true},
+		},
+		{
+			"equal use and clone finish", sel.AllowAllFilter,
+			bson.Timestamp{T: 20},
+			bson.Timestamp{T: 20},
+			sourceDropFacts{"shop", true, false, false},
+		},
+		{
+			"prepared record inside clone window", sel.AllowAllFilter,
+			bson.Timestamp{},
+			bson.Timestamp{T: 30},
+			sourceDropFacts{"shop", true, false, false},
+		},
+		{
+			"older use", sel.AllowAllFilter,
+			bson.Timestamp{T: 19},
+			bson.Timestamp{T: 10},
+			sourceDropFacts{"shop", true, true, false},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			cat := &mockCatalog{resolution: resolution, recorded: map[string]struct{}{"shop": {}}}
-			r := &Repl{catalog: cat, nsFilter: sel.AllowAllFilter, recordedAt: map[string]bson.Timestamp{}}
-			r.syncRecorded(bson.Timestamp{})
+
+			cat := &mockCatalog{}
+			r := &Repl{
+				catalog: cat, nsFilter: tt.filter, cloneFinishTS: tt.cloneFinish,
+				recordedAt: map[string]bson.Timestamp{"shop": tt.usedAt},
+			}
 			drop := &ChangeEvent{
 				OperationType: DropDatabase, Namespace: catalog.Namespace{Database: "shop"},
 				ClusterTime: bson.Timestamp{T: 20},
 			}
-
-			// Given: the drop released shop, and an insert at T 30 used it again.
 			require.NoError(t, r.applyDDLChange(t.Context(), drop))
-			r.syncRecorded(drop.ClusterTime)
-			require.NoError(t, cat.UseDatabase(t.Context(), "shop"))
-			r.syncRecorded(bson.Timestamp{T: 30})
-
-			// When: a reconnect redelivers the drop.
-			require.NoError(t, r.applyDDLChange(t.Context(), drop))
-
-			// Then: the newer generation is neither dropped nor released.
-			require.Equal(t, 1, cat.releaseCalls)
-			require.Zero(t, cat.dropDatabaseCalls)
-			require.Contains(t, cat.RecordedDatabases(), "shop")
-		})
-	}
-}
-
-func TestCollision_SecondDropDatabaseAfterReleaseSendsNothing(t *testing.T) {
-	t.Parallel()
-
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFail, catalog.CollisionDropDatabases} {
-		t.Run(string(resolution), func(t *testing.T) {
-			t.Parallel()
-			cat := &mockCatalog{resolution: resolution, recorded: map[string]struct{}{"shop": {}}}
-			r := &Repl{catalog: cat, nsFilter: sel.AllowAllFilter}
-			first := &ChangeEvent{
-				OperationType: DropDatabase, Namespace: catalog.Namespace{Database: "shop"},
-				ClusterTime: bson.Timestamp{T: 20},
-			}
-			require.NoError(t, r.applyDDLChange(t.Context(), first))
-			require.Equal(t, 1, cat.releaseCalls)
-			require.NotContains(t, cat.RecordedDatabases(), "shop")
-			second := *first
-			second.ClusterTime.I++
-			require.NoError(t, r.applyDDLChange(t.Context(), &second))
-			require.Equal(t, 1, cat.releaseCalls)
-			require.Zero(t, cat.dropDatabaseCalls)
-			require.Zero(t, cat.releaseRecordCalls)
-			require.False(t, cat.dropCollectionCalled)
+			require.Equal(t, []sourceDropFacts{tt.want}, cat.sourceDrops)
 		})
 	}
 }

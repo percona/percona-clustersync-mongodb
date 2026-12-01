@@ -94,13 +94,16 @@ type mockCatalog struct {
 	dropIndexErrs  map[string]error
 
 	// resolution defaults to dropColls, which checks no target database.
-	resolution         catalog.CollisionResolution
-	recorded           map[string]struct{}
-	useDatabaseErr     error
-	releaseErr         error
-	releaseCalls       int
-	dropDatabaseCalls  int
-	releaseRecordCalls int
+	resolution     catalog.CollisionResolution
+	recorded       map[string]struct{}
+	useDatabaseErr error
+	sourceDropErr  error
+	sourceDrops    []sourceDropFacts
+}
+
+type sourceDropFacts struct {
+	db                          string
+	selected, afterClone, stale bool
 }
 
 type mockPool struct {
@@ -202,29 +205,16 @@ func (m *mockCatalog) UseDatabase(_ context.Context, db string) error {
 	return nil
 }
 
-func (m *mockCatalog) ReleaseDatabase(_ context.Context, db string) error {
-	m.releaseCalls++
-	if m.releaseErr != nil {
-		return m.releaseErr
-	}
-
-	delete(m.recorded, db)
-
-	return nil
-}
-
-func (m *mockCatalog) ReleaseDatabaseRecord(_ context.Context, db string) bool {
-	m.releaseRecordCalls++
+func (m *mockCatalog) IsDatabaseRecorded(db string) bool {
 	_, ok := m.recorded[db]
-	delete(m.recorded, db)
 
 	return ok
 }
 
-func (m *mockCatalog) DropDatabase(_ context.Context, _ string) error {
-	m.dropDatabaseCalls++
+func (m *mockCatalog) ApplySourceDropDatabase(_ context.Context, db string, selected, afterClone, stale bool) error {
+	m.sourceDrops = append(m.sourceDrops, sourceDropFacts{db, selected, afterClone, stale})
 
-	return nil
+	return m.sourceDropErr
 }
 
 func (m *mockCatalog) DropIndex(_ context.Context, _, _, index string) error {

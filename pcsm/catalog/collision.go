@@ -248,10 +248,10 @@ func (c *Catalog) dropOccupiedDatabase(ctx context.Context, db string) error {
 	return nil
 }
 
-// ReleaseDatabase ends the run's use of target database db after its source
+// releaseDatabase ends the run's use of target database db after its source
 // database was dropped: it drops the target database, then removes its
 // collection entries and its record together. On error both stay.
-func (c *Catalog) ReleaseDatabase(ctx context.Context, db string) error {
+func (c *Catalog) releaseDatabase(ctx context.Context, db string) error {
 	err := c.dropTargetDatabase(ctx, db)
 	if err != nil {
 		return &TargetDatabaseError{Err: errors.Wrapf(err, "release target database %q", db)}
@@ -267,10 +267,10 @@ func (c *Catalog) ReleaseDatabase(ctx context.Context, db string) error {
 	return nil
 }
 
-// ReleaseDatabaseRecord removes the record of target database db when the
+// releaseDatabaseRecord removes the record of target database db when the
 // catalog holds no collection of it, and reports whether it did. It sends
 // nothing to the target.
-func (c *Catalog) ReleaseDatabaseRecord(ctx context.Context, db string) bool {
+func (c *Catalog) releaseDatabaseRecord(ctx context.Context, db string) bool {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -283,6 +283,16 @@ func (c *Catalog) ReleaseDatabaseRecord(ctx context.Context, db string) bool {
 	log.Ctx(ctx).Infof("Target database %q released", db)
 
 	return true
+}
+
+// IsDatabaseRecorded reports whether the run uses target database db.
+func (c *Catalog) IsDatabaseRecorded(db string) bool {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+
+	_, recorded := c.targetDBs[db]
+
+	return recorded
 }
 
 // RecordedDatabases returns a snapshot of the target databases the run uses.

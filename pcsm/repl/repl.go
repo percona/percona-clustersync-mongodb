@@ -34,7 +34,6 @@ type Catalog interface {
 	collectionModifier
 
 	UUIDMap() catalog.UUIDMap
-	DropDatabase(ctx context.Context, db string) error
 	DropIndex(ctx context.Context, db, coll, index string) error
 	Rename(ctx context.Context, db, coll, targetDB, targetColl string) error
 }
@@ -45,9 +44,9 @@ type Catalog interface {
 type targetDatabaseRecords interface {
 	CollisionResolution() catalog.CollisionResolution
 	RecordedDatabases() map[string]struct{}
+	IsDatabaseRecorded(db string) bool
 	UseDatabase(ctx context.Context, db string) error
-	ReleaseDatabase(ctx context.Context, db string) error
-	ReleaseDatabaseRecord(ctx context.Context, db string) bool
+	ApplySourceDropDatabase(ctx context.Context, db string, selected, afterClone, stale bool) error
 }
 
 // collectionModifier applies collMod changes to target collections, views and indexes.
@@ -1487,69 +1486,20 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent) error {
 // applyDropDatabase replays a source dropDatabase. It reaches here when the
 // namespace filter selects it or the run uses the target database.
 //
-// Under dropColls the target sees the per-collection drops of a selected
-// event, as before collision resolutions existed. Under fail and dropDbs a
-// recorded database is dropped with a real dropDatabase and released, but only
-// after the clone window: an event inside the window can be older than what
-// the clone copied, and nothing in it tells. Inside the window a selected
-// event gets the per-collection drops and a hidden one is skipped. An
-// unrecorded database is left alone. A sharded source delivers the event once
-// per shard; the first one releases the database.
+// The catalog decides its effect from the event facts and its database record.
 func (r *Repl) applyDropDatabase(ctx context.Context, change *ChangeEvent) error {
-	lg := log.Ctx(ctx)
 	db := change.Namespace.Database
-	_, recorded := r.catalog.RecordedDatabases()[db]
 	// A reconnect redelivers events from the resume floor on, after events
 	// already dispatched past it. A dropDatabase older than the run's current
 	// use of the database is such a redelivery: acting on it would drop the
 	// newer writes, and the ones below the advanced floor are not replayed.
-	if usedAt, ok := r.recordedAt[db]; ok && usedAt.After(change.ClusterTime) {
-		recorded = false
-	}
+	usedAt := r.recordedAt[db]
+	stale := usedAt.After(change.ClusterTime)
 	selected := r.nsFilter(db, "")
 	afterClone := change.ClusterTime.After(r.cloneFinishTS)
 
-	if r.catalog.CollisionResolution() == catalog.CollisionDropCollections {
-		if selected {
-			err := r.catalog.DropDatabase(ctx, db)
-			if err != nil {
-				return err //nolint:wrapcheck // wrapped by applyDDLChange
-			}
-
-			lg.Infof("Database %q has been dropped", db)
-		}
-
-		if recorded && afterClone {
-			r.catalog.ReleaseDatabaseRecord(ctx, db)
-		}
-
-		return nil
-	}
-
-	switch {
-	case !recorded:
-		lg.Debugf("Database %q is not in use on the target; skipped", db)
-
-		return nil
-
-	case afterClone:
-		return r.catalog.ReleaseDatabase(ctx, db) //nolint:wrapcheck // wrapped by applyDDLChange
-
-	case selected:
-		err := r.catalog.DropDatabase(ctx, db)
-		if err != nil {
-			return err //nolint:wrapcheck // wrapped by applyDDLChange
-		}
-
-		lg.Infof("Database %q has been dropped", db)
-
-		return nil
-
-	default:
-		lg.Debugf("Database %q dropped inside the clone window and excluded; skipped", db)
-
-		return nil
-	}
+	//nolint:wrapcheck // wrapped by applyDDLChange
+	return r.catalog.ApplySourceDropDatabase(ctx, db, selected, afterClone, stale)
 }
 
 // alignCappedSize rounds size up to the nearest 256-byte boundary.
