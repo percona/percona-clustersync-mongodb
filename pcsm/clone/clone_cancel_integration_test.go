@@ -4,11 +4,13 @@ package clone_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/event"
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
@@ -22,7 +24,19 @@ import (
 func TestClone_CancellationPreservesInterruptedCheckpoint(t *testing.T) {
 	t.Parallel()
 
-	source := connect(t, sourceURI)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var armed atomic.Bool
+	source := connectWithMonitor(t, sourceURI, &event.CommandMonitor{
+		Started: func(_ context.Context, e *event.CommandStartedEvent) {
+			// The first ping after Start's inventory is the clone's finish
+			// timestamp request. Cancel there, after the copy has started.
+			if armed.Load() && e.CommandName == "ping" {
+				cancel()
+			}
+		},
+	})
 
 	sourceVer, err := mdb.Version(t.Context(), source)
 	require.NoError(t, err)
@@ -34,11 +48,7 @@ func TestClone_CancellationPreservesInterruptedCheckpoint(t *testing.T) {
 		sel.MakeFilter([]string{"pcsm352_selects_nothing.c"}, nil), &clone.Options{}, false)
 	done := c.Done()
 
-	require.NoError(t, c.Prepare(t.Context()))
-
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-
+	armed.Store(true)
 	require.NoError(t, c.Start(ctx))
 	require.NoError(t, util.CtxWithTimeout(t.Context(), 10*time.Second, func(waitCtx context.Context) error {
 		awaitClone(waitCtx, t, done, "canceled clone did not close Done")

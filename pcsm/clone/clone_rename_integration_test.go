@@ -146,7 +146,6 @@ func TestClone_RenameBeforeCopyFollowsNewName(t *testing.T) {
 			sel.MakeFilter([]string{dbName + ".*"}, nil), &clone.Options{Parallelism: 1}, false)
 
 		// When: src is renamed between its creation on the target and its copy.
-		require.NoError(t, c.Prepare(ctx))
 		require.NoError(t, c.Start(ctx))
 		awaitClone(ctx, t, c.Done(), "clone did not finish")
 

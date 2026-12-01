@@ -262,7 +262,6 @@ func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 	nsFilter := sel.MakeFilter([]string{dbName + ".*"}, nil)
 	c := clone.NewClone(source, target, cat, nsFilter, &clone.Options{}, false)
 
-	require.NoError(t, c.Prepare(ctx), "clone prepare")
 	require.NoError(t, c.Start(ctx), "clone start")
 
 	select {

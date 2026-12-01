@@ -58,7 +58,6 @@ type OnStateChangedFunc func(newState State)
 
 // Cloner defines the interface for the clone component.
 type Cloner interface {
-	Prepare(ctx context.Context) error
 	Start(ctx context.Context) error
 	Done() <-chan struct{}
 	Status() clone.Status
@@ -804,26 +803,19 @@ func (p *PCSM) run(ctx context.Context) {
 // whether replication may start. A clone ended by the cancellation of the
 // tenure is not a failure: the pipeline is discarded with the tenure.
 //
-// The clone is prepared before it starts, so a namespace collision found by
-// the preparation leaves the clone unstarted and a new /start admitted.
+// Start checks target databases before copying, so a namespace collision
+// leaves the clone unstarted and a new /start admitted.
 func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 	cloneStatus := p.clone.Status()
 	if cloneStatus.IsFinished() {
 		return cloneStatus, true
 	}
 
-	err := p.clone.Prepare(ctx)
+	err := p.clone.Start(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
-			p.setFailed(errors.Wrap(err, "prepare clone"))
+			p.setFailed(errors.Wrap(err, "start clone"))
 		}
-
-		return cloneStatus, false
-	}
-
-	err = p.clone.Start(ctx)
-	if err != nil {
-		p.setFailed(errors.Wrap(err, "start clone"))
 
 		return cloneStatus, false
 	}

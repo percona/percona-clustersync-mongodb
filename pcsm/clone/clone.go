@@ -75,9 +75,8 @@ type Clone struct {
 
 	doneCh chan struct{}
 
-	// namespaces is the inventory Prepare collected; Start copies it.
+	// namespaces is the inventory Start collected.
 	namespaces []namespaceInfo
-	prepared   bool
 
 	sizeMap    sizeMap
 	totalSize  uint64        // Estimated total bytes to be cloned
@@ -237,11 +236,9 @@ func (c *Clone) Done() <-chan struct{} {
 	return c.doneCh
 }
 
-// Prepare captures the oplog anchor and the inventory of namespaces to copy,
-// then checks and records the target databases the inventory copies into. It
-// writes nothing but what the collision resolution drops, and must succeed
-// before [Clone.Start].
-func (c *Clone) Prepare(ctx context.Context) error {
+// Start captures the oplog anchor and inventory, checks the target databases,
+// then starts copying. A failed start leaves the clone unstarted.
+func (c *Clone) Start(ctx context.Context) error {
 	c.lock.Lock()
 	err := c.checkStartableLocked()
 	c.lock.Unlock()
@@ -270,31 +267,18 @@ func (c *Clone) Prepare(ctx context.Context) error {
 	}
 
 	c.lock.Lock()
-	c.namespaces = namespaces
-	c.prepared = true
-	c.lock.Unlock()
-
-	return nil
-}
-
-// Start starts copying the inventory [Clone.Prepare] collected.
-func (c *Clone) Start(ctx context.Context) error {
-	c.lock.Lock()
 	defer c.lock.Unlock()
 
 	lg := log.New("clone")
 
-	err := c.checkStartableLocked()
+	err = c.checkStartableLocked()
 	if err != nil {
 		return err
 	}
 
-	if !c.prepared {
-		return errors.New("not prepared")
-	}
-
 	lg.Info("Starting Data Clone")
 
+	c.namespaces = namespaces
 	c.startTime = time.Now()
 
 	go c.runToCompletion(ctx)

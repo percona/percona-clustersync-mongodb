@@ -175,13 +175,13 @@ func TestRecoverInstallsRecordSaver(t *testing.T) {
 
 // A namespace collision found while preparing the clone fails the run with
 // the clone never started, so a fresh start is admitted.
-func TestRunFailsBeforeCloneStartWhenPrepareFails(t *testing.T) {
+func TestRunFailsBeforeCloneCopyWhenStartFails(t *testing.T) {
 	t.Parallel()
 
 	collision := &catalog.TargetDatabaseError{
 		Err: catalog.NamespaceCollisionError{Databases: []string{"shop"}},
 	}
-	cln := &mockCloner{prepareErr: collision}
+	cln := &mockCloner{startErr: collision}
 	p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
 	p.state = StateRunning
 	p.clone = cln
@@ -202,13 +202,13 @@ func TestRunFailsBeforeCloneStartWhenPrepareFails(t *testing.T) {
 
 // A preparation ended by the cancellation of the tenure is not a failure: the
 // pipeline is discarded with its tenure.
-func TestRunCanceledPrepareIsNotFailure(t *testing.T) {
+func TestRunCanceledCloneStartIsNotFailure(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	cln := &mockCloner{prepareErr: context.Canceled}
+	cln := &mockCloner{startErr: context.Canceled}
 	p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
 	p.state = StateRunning
 	p.clone = cln

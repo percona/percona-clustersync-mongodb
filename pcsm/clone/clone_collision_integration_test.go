@@ -69,9 +69,9 @@ func dropAfter(t *testing.T, clients []*mongo.Client, dbs ...string) {
 }
 
 // With fail, an occupied target database the inventory copies into stops the
-// clone in Prepare: the target is only listed, the same-named collection keeps
+// clone in Start: the target is only listed, the same-named collection keeps
 // its documents, and the clone is not started.
-func TestClonePrepare_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
+func TestCloneStart_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
@@ -96,7 +96,7 @@ func TestClonePrepare_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 	c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{db + ".*"}, nil), &clone.Options{}, false)
 
 	commands.reset()
-	err = c.Prepare(ctx)
+	err = c.Start(ctx)
 
 	require.True(t, catalog.IsTargetDatabaseError(err), "got %v", err)
 	var collision catalog.NamespaceCollisionError
@@ -109,9 +109,9 @@ func TestClonePrepare_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 		assert.NotContains(t, sent, write, "the start check must not write to the target")
 	}
 
-	require.ErrorContains(t, c.Start(ctx), "not prepared")
 	status := c.Status()
 	assert.False(t, status.IsStarted())
+	assert.True(t, status.FinishTime.IsZero())
 	assert.Nil(t, c.Checkpoint(), "an unstarted clone has no checkpoint")
 	assert.Empty(t, cat.RecordedDatabases())
 
@@ -127,7 +127,7 @@ func TestClonePrepare_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 
 // A source database the filter selects nothing of is not in the inventory and
 // is not checked, even when the target holds a database of that name.
-func TestClonePrepare_ChecksOnlyInventoryDatabases(t *testing.T) {
+func TestCloneStart_ChecksOnlyInventoryDatabases(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
@@ -149,10 +149,8 @@ func TestClonePrepare_ChecksOnlyInventoryDatabases(t *testing.T) {
 	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
 	c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{selected + ".*"}, nil), &clone.Options{}, false)
 
-	require.NoError(t, c.Prepare(ctx))
-	assert.Equal(t, map[string]struct{}{selected: {}}, cat.RecordedDatabases())
-
 	require.NoError(t, c.Start(ctx))
+	assert.Equal(t, map[string]struct{}{selected: {}}, cat.RecordedDatabases())
 	awaitClone(ctx, t, c.Done(), "clone did not finish")
 	require.NoError(t, c.Status().Err)
 
@@ -163,7 +161,7 @@ func TestClonePrepare_ChecksOnlyInventoryDatabases(t *testing.T) {
 
 // A run restored from a checkpoint that has records and no clone prepares
 // again: a record whose source database was dropped meanwhile is not kept.
-func TestClonePrepare_RestoredRecordsFollowTheNewInventory(t *testing.T) {
+func TestCloneStart_RestoredRecordsFollowTheNewInventory(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
@@ -185,6 +183,8 @@ func TestClonePrepare_RestoredRecordsFollowTheNewInventory(t *testing.T) {
 	c := clone.NewClone(source, target, cat,
 		sel.MakeFilter([]string{kept + ".*", gone + ".*"}, nil), &clone.Options{}, false)
 
-	require.NoError(t, c.Prepare(ctx))
+	require.NoError(t, c.Start(ctx))
+	awaitClone(ctx, t, c.Done(), "clone did not finish")
+	require.NoError(t, c.Status().Err)
 	assert.Equal(t, map[string]struct{}{kept: {}}, cat.RecordedDatabases())
 }

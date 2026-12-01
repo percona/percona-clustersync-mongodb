@@ -17,7 +17,7 @@ type mockCloner struct {
 	doneCh           chan struct{}
 	status           clone.Status
 	checkpoint       *clone.Checkpoint
-	prepareErr       error
+	startErr         error
 	recoverErr       error
 	resetErrorCalled bool
 
@@ -38,9 +38,11 @@ func signalCalled(ch chan struct{}) {
 	}
 }
 
-func (m *mockCloner) Prepare(context.Context) error { return m.prepareErr }
-
 func (m *mockCloner) Start(ctx context.Context) error {
+	if m.startErr != nil {
+		return m.startErr
+	}
+
 	m.mu.Lock()
 	m.startCtx = ctx
 	m.mu.Unlock()

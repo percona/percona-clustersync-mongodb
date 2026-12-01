@@ -59,7 +59,6 @@ func TestCloneTargetWriteConcernCommands(t *testing.T) {
 				cat := catalog.NewCatalog(source, target, version, catalog.CollisionDropCollections)
 				cln := clone.NewClone(source, target, cat, sel.MakeFilter([]string{db + ".*"}, nil),
 					&clone.Options{WriteConcern: tt.wc, ReadWorkers: 1, InsertWorkers: 1}, false)
-				require.NoError(t, cln.Prepare(ctx))
 				require.NoError(t, cln.Start(ctx))
 				select {
 				case <-cln.Done():
