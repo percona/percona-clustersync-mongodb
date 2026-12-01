@@ -83,7 +83,7 @@ func TestRecoverNSCollisionResolution(t *testing.T) {
 			p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
 			require.NoError(t, p.Recover(t.Context(), data))
 
-			assert.Equal(t, tt.want, p.nsCollisionResolution)
+			assert.Equal(t, tt.want, p.settings.nsCollisionResolution)
 			assert.Equal(t, tt.want, p.catalog.CollisionResolution(), "the restored catalog applies it")
 
 			data, err = p.Checkpoint(t.Context())
@@ -120,7 +120,7 @@ func TestInvalidNSCollisionResolutionPreservesPipeline(t *testing.T) {
 			oldErr := errors.New("previous run error")
 			p := &PCSM{
 				state: StateFailed, clone: cln, repl: rpl, err: oldErr,
-				nsCollisionResolution: catalog.CollisionDropCollections,
+				settings: runSettings{nsCollisionResolution: catalog.CollisionDropCollections},
 			}
 
 			var err error
@@ -137,7 +137,7 @@ func TestInvalidNSCollisionResolutionPreservesPipeline(t *testing.T) {
 			assert.Same(t, cln, p.clone)
 			assert.Same(t, rpl, p.repl)
 			assert.Same(t, oldErr, p.err)
-			assert.Equal(t, catalog.CollisionDropCollections, p.nsCollisionResolution)
+			assert.Equal(t, catalog.CollisionDropCollections, p.settings.nsCollisionResolution)
 		})
 	}
 }

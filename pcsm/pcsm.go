@@ -15,7 +15,6 @@ package pcsm
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"sync"
 	"time"
@@ -164,11 +163,7 @@ type PCSM struct {
 	sourceIsSharded bool
 	targetIsSharded bool
 
-	nsInclude []string
-	nsExclude []string
-	nsFilter  sel.NSFilter // Namespace filter
-
-	nsCollisionResolution catalog.CollisionResolution
+	settings runSettings
 
 	onStateChanged OnStateChangedFunc // onStateChanged is invoked on each state change
 	saveTransition TransitionSaver
@@ -176,11 +171,6 @@ type PCSM struct {
 	startPending   bool
 
 	pauseOnInitialSync bool
-	targetWriteConcern string
-	// cloneOptions and replOptions are the run's tuning as requested, with
-	// zero values still auto, so a checkpoint never pins the resolved values.
-	cloneOptions clone.Options
-	replOptions  repl.Options
 
 	state State // Current state of the PCSM
 
@@ -258,14 +248,28 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 	return p.checkpointLocked(p.state)
 }
 
-// newCatalog builds the run's catalog. Its target database checks save a
-// checkpoint of the run after recording a database the run had not used,
-// before the first write into it.
-func (p *PCSM) newCatalog(resolution catalog.CollisionResolution) *catalog.Catalog {
-	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, resolution)
+// newComponents builds the run's catalog, clone and repl from s. The
+// catalog's target database checks save a checkpoint of the run after
+// recording a database the run had not used, before the first write into it.
+// The clone and repl resolve auto tuning in place, so each gets its own copy.
+func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *repl.Repl) {
+	nsFilter := sel.MakeFilter(s.nsInclude, s.nsExclude)
+
+	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, s.nsCollisionResolution)
 	cat.SetRecordSaver(p.saveCheckpoint)
 
-	return cat
+	cloneOptions := s.clone
+	cloneOptions.WriteConcern = s.writeConcern
+	replOptions := s.repl
+	replOptions.WriteConcern = s.writeConcern
+
+	cln := clone.NewClone(p.source, p.target, cat, nsFilter, &cloneOptions, p.targetIsSharded)
+	rpl := repl.NewRepl(
+		p.source, p.target, cat, nsFilter, &replOptions,
+		p.sourceVer, p.sourceIsSharded, p.targetIsSharded,
+	)
+
+	return cat, cln, rpl
 }
 
 // saveCheckpoint has the tenure's writer save the run's snapshot as of the
@@ -295,22 +299,10 @@ func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
 	p.catalog.LockWrite()
 	defer p.catalog.UnlockWrite()
 
-	cp := &checkpoint{
-		NSInclude:             p.nsInclude,
-		NSExclude:             p.nsExclude,
-		NSCollisionResolution: p.nsCollisionResolution,
-		Options:               newRunOptions(p.pauseOnInitialSync, &p.cloneOptions, &p.replOptions),
-
-		Catalog: p.catalog.Checkpoint(),
-		Clone:   p.clone.Checkpoint(),
-		Repl:    p.repl.Checkpoint(),
-
-		State: state,
-	}
-
-	if p.targetWriteConcern != "majority" {
-		cp.TargetWriteConcern = p.targetWriteConcern
-	}
+	cp := p.settings.checkpoint(state, p.pauseOnInitialSync)
+	cp.Catalog = p.catalog.Checkpoint()
+	cp.Clone = p.clone.Checkpoint()
+	cp.Repl = p.repl.Checkpoint()
 
 	switch {
 	case p.err != nil:
@@ -363,34 +355,12 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 		return nil
 	}
 
-	wc, err := config.ParseTargetWriteConcern(cp.TargetWriteConcern)
+	settings, err := cp.settings()
 	if err != nil {
-		return errors.Wrap(err, "recover target write concern")
+		return err
 	}
 
-	resolution, err := catalog.ParseCollisionResolution(string(cp.NSCollisionResolution))
-	if err != nil {
-		return errors.Wrap(err, "recover namespace collision resolution")
-	}
-
-	runOpts := cp.Options
-	if runOpts == nil {
-		runOpts = &runOptions{}
-	}
-
-	nsFilter := sel.MakeFilter(cp.NSInclude, cp.NSExclude)
-	cat := p.newCatalog(resolution)
-	// Restore the run's data-write concern and requested tuning. The
-	// components resolve auto values in place, so they get their own copies.
-	cloneOptions := runOpts.cloneOptions()
-	cloneOptions.WriteConcern = wc
-	replOptions := runOpts.replOptions()
-	replOptions.WriteConcern = wc
-	cln := clone.NewClone(p.source, p.target, cat, nsFilter, &cloneOptions, p.targetIsSharded)
-	rpl := repl.NewRepl(
-		p.source, p.target, cat, nsFilter, &replOptions,
-		p.sourceVer, p.sourceIsSharded, p.targetIsSharded,
-	)
+	cat, cln, rpl := p.newComponents(&settings)
 
 	if cp.Catalog != nil {
 		err = cat.Recover(cp.Catalog)
@@ -435,14 +405,8 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 		}
 	}
 
-	p.nsInclude = cp.NSInclude
-	p.targetWriteConcern = fmt.Sprint(wc.W)
-	p.nsExclude = cp.NSExclude
-	p.nsFilter = nsFilter
-	p.nsCollisionResolution = resolution
-	p.pauseOnInitialSync = runOpts.PauseOnInitialSync
-	p.cloneOptions = runOpts.cloneOptions()
-	p.replOptions = runOpts.replOptions()
+	p.settings = settings
+	p.pauseOnInitialSync = cp.Options != nil && cp.Options.PauseOnInitialSync
 	p.catalog = cat
 	p.clone = cln
 	p.repl = rpl
@@ -509,7 +473,7 @@ func (p *PCSM) Status(ctx context.Context) *Status {
 		Repl:                  p.repl.Status(),
 		FinalizeStatus:        copyFinalizeStatus(p.finalizeStatus),
 		PauseOnInitialSync:    p.pauseOnInitialSync,
-		NSCollisionResolution: p.nsCollisionResolution,
+		NSCollisionResolution: p.settings.nsCollisionResolution,
 	}
 
 	switch {

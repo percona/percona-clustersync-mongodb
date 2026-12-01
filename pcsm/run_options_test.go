@@ -1,6 +1,7 @@
 package pcsm //nolint:testpackage // Verifies checkpoint and reconstructed component state.
 
 import (
+	"bytes"
 	"reflect"
 	"runtime"
 	"testing"
@@ -167,6 +168,105 @@ func TestRunOptionsKeepEveryOption(t *testing.T) {
 	assert.True(t, out.PauseOnInitialSync)
 	assert.Equal(t, cloneIn, out.cloneOptions())
 	assert.Equal(t, replIn, out.replOptions())
+}
+
+// A run's settings keep the checkpoint layout earlier binaries write and
+// read. layout is what Start wrote before the settings were one value, for a
+// request that sets every one of them.
+func TestCheckpointLayoutOfRunSettings(t *testing.T) {
+	t.Parallel()
+
+	opts := &StartOptions{
+		TargetWriteConcern:    "0002",
+		PauseOnInitialSync:    true,
+		IncludeNamespaces:     []string{"db1.*", "db2.coll"},
+		ExcludeNamespaces:     []string{"db1.excluded"},
+		NSCollisionResolution: catalog.CollisionDropCollections,
+		Clone: clone.Options{
+			Parallelism: 2, ReadWorkers: 3, InsertWorkers: 4, SegmentSizeBytes: 1 << 20,
+			ReadBatchSizeBytes: 1 << 16, SkipPresplit: true,
+		},
+		Repl: repl.Options{
+			UseCollectionBulkWrite: true, NumWorkers: 2, ChangeStreamBatchSize: 5, EventQueueSize: 6,
+			WorkerQueueSize: 7, BulkOpsSize: 100, WorkerFlushInterval: 250 * time.Millisecond,
+			WorkerBulkQueueSize: 9,
+		},
+	}
+	layout := func(t *testing.T, state State) []byte {
+		t.Helper()
+
+		data, err := bson.Marshal(bson.D{
+			{"targetWriteConcern", "2"},
+			{"nsInclude", bson.A{"db1.*", "db2.coll"}},
+			{"nsExclude", bson.A{"db1.excluded"}},
+			{"nsCollisionResolution", "dropColls"},
+			{"options", bson.D{
+				{"pauseOnInitialSync", true},
+				{"clone", bson.D{
+					{"parallelism", int32(2)},
+					{"readWorkers", int32(3)},
+					{"insertWorkers", int32(4)},
+					{"segmentSizeBytes", int64(1 << 20)},
+					{"readBatchSizeBytes", int32(1 << 16)},
+					{"skipPresplit", true},
+				}},
+				{"repl", bson.D{
+					{"useCollectionBulkWrite", true},
+					{"numWorkers", int32(2)},
+					{"changeStreamBatchSize", int32(5)},
+					{"eventQueueSize", int32(6)},
+					{"workerQueueSize", int32(7)},
+					{"bulkOpsSize", int32(100)},
+					{"workerFlushInterval", int64(250 * time.Millisecond)},
+					{"workerBulkQueueSize", int32(9)},
+				}},
+			}},
+			{"state", state},
+		})
+		require.NoError(t, err)
+
+		return data
+	}
+
+	t.Run("start", func(t *testing.T) {
+		t.Parallel()
+
+		requireSameBSON(t, layout(t, StateRunning), startCheckpoint(t, opts))
+	})
+
+	t.Run("restore", func(t *testing.T) {
+		t.Parallel()
+
+		data := layout(t, StatePaused)
+		p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
+		require.NoError(t, p.Recover(t.Context(), data))
+
+		// A setting added to runSettings needs a value in layout.
+		settings := reflect.ValueOf(p.settings)
+		for i := range settings.NumField() {
+			assert.False(t, settings.Field(i).IsZero(), "layout sets no %s", settings.Type().Field(i).Name)
+		}
+
+		got, err := p.Checkpoint(t.Context())
+		require.NoError(t, err)
+		requireSameBSON(t, data, got)
+	})
+}
+
+func requireSameBSON(t *testing.T, want, got []byte) {
+	t.Helper()
+
+	if bytes.Equal(want, got) {
+		return
+	}
+
+	canonical := func(data []byte) string {
+		j, err := bson.MarshalExtJSON(bson.Raw(data), true, false)
+		require.NoError(t, err)
+
+		return string(j)
+	}
+	require.Failf(t, "different BSON", "want %s\ngot  %s", canonical(want), canonical(got))
 }
 
 // fillNonZero sets every field but WriteConcern, which the checkpoint stores

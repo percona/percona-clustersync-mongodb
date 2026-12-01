@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
@@ -34,7 +35,7 @@ func TestRecoverTargetWriteConcern(t *testing.T) {
 			require.NoError(t, err)
 			p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
 			require.NoError(t, p.Recover(t.Context(), data))
-			assert.Equal(t, tt.normalized, p.targetWriteConcern)
+			assert.Equal(t, tt.w, p.settings.writeConcern.W)
 
 			// Inspect the options held by the real reconstructed components,
 			// without adding production getters solely for tests.
@@ -70,10 +71,8 @@ func TestInvalidTargetWriteConcernPreservesPipeline(t *testing.T) {
 			cln := &mockCloner{}
 			rpl := &mockReplicator{}
 			oldErr := errors.New("previous run error")
-			p := &PCSM{
-				state: StateFailed, clone: cln, repl: rpl, err: oldErr,
-				targetWriteConcern: "2", nsInclude: []string{"old.*"},
-			}
+			oldSettings := runSettings{writeConcern: &writeconcern.WriteConcern{W: 2}, nsInclude: []string{"old.*"}}
+			p := &PCSM{state: StateFailed, clone: cln, repl: rpl, err: oldErr, settings: oldSettings}
 
 			var err error
 			if recoverCheckpoint {
@@ -88,8 +87,7 @@ func TestInvalidTargetWriteConcernPreservesPipeline(t *testing.T) {
 			assert.Same(t, cln, p.clone)
 			assert.Same(t, rpl, p.repl)
 			assert.Same(t, oldErr, p.err)
-			assert.Equal(t, "2", p.targetWriteConcern)
-			assert.Equal(t, []string{"old.*"}, p.nsInclude)
+			assert.Equal(t, oldSettings, p.settings)
 		})
 	}
 }

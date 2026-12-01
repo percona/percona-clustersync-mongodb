@@ -113,11 +113,13 @@ func TestCheckpoint(t *testing.T) {
 		p := &PCSM{
 			state:          StatePaused,
 			onStateChanged: func(State) {},
-			nsInclude:      []string{"db1.*", "db2.coll"},
-			nsExclude:      []string{"db1.excluded"},
-			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
-			clone:          &mockCloner{doneCh: make(chan struct{})},
-			repl:           &mockReplicator{doneCh: make(chan struct{})},
+			settings: runSettings{
+				nsInclude: []string{"db1.*", "db2.coll"},
+				nsExclude: []string{"db1.excluded"},
+			},
+			catalog: catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
+			clone:   &mockCloner{doneCh: make(chan struct{})},
+			repl:    &mockReplicator{doneCh: make(chan struct{})},
 		}
 
 		data, err := p.Checkpoint(context.Background())
@@ -278,8 +280,7 @@ func TestRecover_QuiescentPipeline(t *testing.T) {
 				repl:           &mockReplicator{doneCh: doneCh, pauseTime: time.Unix(1, 0)},
 				finalizeStatus: &FinalizeStatus{Completed: true},
 				err:            errors.New("stale pipeline error"),
-				nsInclude:      []string{"old.*"},
-				nsExclude:      []string{"old.excluded"},
+				settings:       runSettings{nsInclude: []string{"old.*"}, nsExclude: []string{"old.excluded"}},
 			}
 
 			cp := checkpoint{
@@ -297,8 +298,8 @@ func TestRecover_QuiescentPipeline(t *testing.T) {
 			assert.NotSame(t, oldCatalog, p.catalog)
 			assert.IsType(t, &clone.Clone{}, p.clone)
 			assert.IsType(t, &repl.Repl{}, p.repl)
-			assert.Equal(t, cp.NSInclude, p.nsInclude)
-			assert.Equal(t, cp.NSExclude, p.nsExclude)
+			assert.Equal(t, cp.NSInclude, p.settings.nsInclude)
+			assert.Equal(t, cp.NSExclude, p.settings.nsExclude)
 			assert.Nil(t, p.finalizeStatus)
 			require.NoError(t, p.err)
 		})
@@ -377,8 +378,8 @@ func TestRecover(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, State(StatePaused), p.state)
-		assert.Equal(t, []string{"db1.*"}, p.nsInclude)
-		assert.Equal(t, []string{"db1.excluded"}, p.nsExclude)
+		assert.Equal(t, []string{"db1.*"}, p.settings.nsInclude)
+		assert.Equal(t, []string{"db1.excluded"}, p.settings.nsExclude)
 		assert.NotNil(t, p.catalog)
 		assert.NotNil(t, p.clone)
 		assert.NotNil(t, p.repl)
