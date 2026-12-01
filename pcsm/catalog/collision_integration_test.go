@@ -469,6 +469,29 @@ func TestRenameGatesEveryDatabase(t *testing.T) {
 	}
 }
 
+// A gate rejection reaches the caller of CreateIndexes: no index is sent and
+// none is recorded as failed for finalize to retry.
+func TestCreateIndexesReturnsGateRejection(t *testing.T) {
+	t.Parallel()
+
+	client, monitor := collisionClient(t, targetMongoURI)
+	db := collisionDatabase(t, client)
+	require.NoError(t, client.Database(db).CreateCollection(t.Context(), "foreign"))
+	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+	keys, err := bson.Marshal(bson.D{{"value", 1}})
+	require.NoError(t, err)
+	monitor.take()
+
+	err = cat.CreateIndexes(t.Context(), db, "orders",
+		[]*mdb.IndexSpecification{{Name: "value_1", KeysDocument: keys, Version: 2}})
+	assert.True(t, IsTargetDatabaseError(err))
+	var collision NamespaceCollisionError
+	require.ErrorAs(t, err, &collision)
+	assert.Equal(t, []string{db}, collision.Databases)
+	assert.Equal(t, []string{"listDatabases"}, collisionCommandNames(t, monitor.take()))
+	assert.Empty(t, cat.Databases[db].Collections["orders"].Indexes)
+}
+
 func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
 	t.Parallel()
 
