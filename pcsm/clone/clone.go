@@ -70,8 +70,9 @@ type Clone struct {
 
 	targetIsSharded bool
 
-	lock sync.Mutex
-	err  error // Error encountered during the cloning process
+	lock     sync.Mutex
+	err      error // Error encountered during the cloning process
+	starting bool  // Start is preparing; a concurrent Start is rejected
 
 	doneCh chan struct{}
 
@@ -238,14 +239,26 @@ func (c *Clone) Done() <-chan struct{} {
 
 // Start captures the oplog anchor and inventory, checks the target databases,
 // then starts copying. A failed start leaves the clone unstarted.
+//
+// Start reserves the clone before preparing, so a concurrent Start is rejected
+// before it can replace the anchor, the inventory or the database records.
 func (c *Clone) Start(ctx context.Context) error {
 	c.lock.Lock()
 	err := c.checkStartableLocked()
+	if err == nil {
+		c.starting = true
+	}
 	c.lock.Unlock()
 
 	if err != nil {
 		return err
 	}
+
+	defer func() {
+		c.lock.Lock()
+		c.starting = false
+		c.lock.Unlock()
+	}()
 
 	ctx = log.New("clone").WithContext(ctx)
 
@@ -269,14 +282,7 @@ func (c *Clone) Start(ctx context.Context) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	lg := log.New("clone")
-
-	err = c.checkStartableLocked()
-	if err != nil {
-		return err
-	}
-
-	lg.Info("Starting Data Clone")
+	log.New("clone").Info("Starting Data Clone")
 
 	c.namespaces = namespaces
 	c.startTime = time.Now()
@@ -297,6 +303,10 @@ func (c *Clone) checkStartableLocked() error {
 
 	if !c.startTime.IsZero() {
 		return errors.New("already started")
+	}
+
+	if c.starting {
+		return errors.New("already starting")
 	}
 
 	return nil
