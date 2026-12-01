@@ -401,6 +401,7 @@ If Poetry reports `bad interpreter` after a Python change, use
 | Workflow | Scope |
 | --- | --- |
 | [`go.yml`](.github/workflows/go.yml) | Race unit tests, formatter suggestions, lint, and integration on MongoDB 6.0/7.0/8.0 |
+| [`python.yml`](.github/workflows/python.yml) | Python lint/format checks and demo-writer subprocess tests on Linux and Windows without MongoDB fixtures |
 | [`e2etests.yml`](.github/workflows/e2etests.yml) | Same-major and lower-to-higher RS/sharded E2E, plus the 8.0 unequal-shard and FCV startup cases |
 | [`ci.yml`](.github/workflows/ci.yml) | External `Percona-QA/psmdb-testing` suite on PSMDB 6.0/7.0/8.0/8.3, split into five pytest partitions |
 

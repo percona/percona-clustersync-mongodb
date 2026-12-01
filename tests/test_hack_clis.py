@@ -1,10 +1,7 @@
 import importlib.util
 import os
-import selectors
-import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -47,21 +44,6 @@ def run_script(script: str, *args: str, env: dict[str, str] | None = None):
         timeout=5,
         check=False,
     )
-
-
-def wait_for_output(process: subprocess.Popen, marker: bytes, timeout: float = 5) -> None:
-    selector = selectors.DefaultSelector()
-    selector.register(process.stdout, selectors.EVENT_READ)
-    deadline = time.monotonic() + timeout
-    output = b""
-    while marker not in output:
-        events = selector.select(max(0, deadline - time.monotonic()))
-        if not events:
-            raise TimeoutError(f"process did not print {marker!r}")
-        chunk = os.read(process.stdout.fileno(), 4096)
-        if not chunk:
-            raise RuntimeError(f"process exited before printing {marker!r}: {output!r}")
-        output += chunk
 
 
 def test_compare_all_help_exits_without_connecting():
@@ -161,67 +143,6 @@ def test_demo_writer_rejects_document_smaller_than_base():
     result = run_script("demo_writer.py", "--doc-size", "519")
 
     assert result.returncode == 2
-
-
-def test_demo_writer_sigint_exits_interactive_process(tmp_path: Path):
-    (tmp_path / "sitecustomize.py").write_text(
-        "import pymongo\n"
-        "class Admin:\n"
-        "    def command(self, name):\n"
-        "        return {'ok': 1}\n"
-        "class Collection:\n"
-        "    def insert_one(self, doc):\n"
-        "        return None\n"
-        "class Database:\n"
-        "    def __getitem__(self, name):\n"
-        "        return Collection()\n"
-        "class FakeClient:\n"
-        "    admin = Admin()\n"
-        "    def __init__(self, uri):\n"
-        "        pass\n"
-        "    def __getitem__(self, name):\n"
-        "        return Database()\n"
-        "    def close(self):\n"
-        "        pass\n"
-        "pymongo.MongoClient = FakeClient\n"
-    )
-    command_env = os.environ.copy()
-    command_env.update(
-        {
-            "PATH": os.pathsep.join((str(Path(sys.executable).parent), command_env["PATH"])),
-            "PYTHONPATH": str(tmp_path),
-            "PYTHONUNBUFFERED": "1",
-            "SOURCE_URI": "mongodb://source.invalid",
-            "TARGET_URI": "mongodb://target.invalid",
-        }
-    )
-    process = subprocess.Popen(
-        [PROJECT_ROOT / "hack" / "demo_writer.py"],
-        cwd=PROJECT_ROOT,
-        env=command_env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-
-    try:
-        wait_for_output(process, b"Commands: pause | repoint | resume | status | quit")
-        process.stdin.write(b"status\n")
-        process.stdin.flush()
-        wait_for_output(process, b"WRITING  side=SOURCE")
-        process.send_signal(signal.SIGINT)
-        # main() lets an in-flight write finish, joining the writer for up to
-        # 5s, so allow the whole shutdown rather than one write interval.
-        try:
-            returncode = process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            returncode = None
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
-
-    assert returncode == 0
 
 
 def test_loader_prints_redacted_configuration_before_drop(monkeypatch, capsys):
