@@ -151,7 +151,7 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	t.Parallel()
 
-	_, source := checkpointFaultMongo(t)
+	sourceURI, source := checkpointFaultMongo(t)
 	targetURI, target := checkpointFaultMongo(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -163,13 +163,54 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
 	cfg := &config.Config{RecoveryCheckpointInterval: time.Hour}
+
+	// The start transition and the state change that follows it are the
+	// first two snapshots. The clone prepares only after both are saved, so
+	// neither can hold a started clone.
+	launchSaved := make(chan struct{})
+	notifyLaunchSaved := sync.OnceFunc(func() { close(launchSaved) })
+	gatedSource := connectLifecycleTestClient(t, sourceURI, &event.CommandMonitor{
+		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
+			if cmd.CommandName == "appendOplogNote" {
+				select {
+				case <-launchSaved:
+				case <-ctx.Done():
+				}
+			}
+		},
+	})
+
+	var (
+		writes       sync.Map // request ID -> whether the snapshot holds a started clone
+		launchWrites atomic.Int32
+		startedSaved atomic.Bool
+		copyAfter    atomic.Bool
+	)
+	recordFirstCopy := sync.OnceFunc(func() { copyAfter.Store(startedSaved.Load()) })
 	created := make(chan struct{})
 	notifyCreated := sync.OnceFunc(func() { close(created) })
 	released := make(chan struct{})
 	release := sync.OnceFunc(func() { close(released) })
-	defer release()
 	gated := connectLifecycleTestClient(t, targetURI, &event.CommandMonitor{
+		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
+			switch {
+			case cmd.CommandName == "findAndModify" && !cmd.Command.Lookup("update", "$set", "data").IsZero():
+				clone := cmd.Command.Lookup("update", "$set", "data", "clone", "startTime")
+				writes.Store(cmd.RequestID, !clone.IsZero())
+			case cmd.CommandName == "create" && cmd.DatabaseName == db:
+				recordFirstCopy()
+			}
+		},
 		Succeeded: func(_ context.Context, cmd *event.CommandSucceededEvent) {
+			if started, ok := writes.LoadAndDelete(cmd.RequestID); ok {
+				switch {
+				case started.(bool): //nolint:forcetypeassert // Started stores bools only.
+					startedSaved.Store(true)
+				case launchWrites.Add(1) == 2:
+					notifyLaunchSaved()
+				}
+			}
+
 			if cmd.CommandName == "create" && cmd.DatabaseName == db {
 				notifyCreated()
 				select {
@@ -180,9 +221,11 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 		},
 	})
 	old := &server{
-		cfg: cfg, sourceCluster: source, targetCluster: gated, sourceVersion: sourceVer, membership: &ha.Membership{},
+		cfg: cfg, sourceCluster: gatedSource, targetCluster: gated, sourceVersion: sourceVer, membership: &ha.Membership{},
 	}
 	defer closeTenure(ctx, old)
+	// Runs first: closing the tenure joins the clone blocked on the gate.
+	defer release()
 	old.observeOwnership(ctx, ha.Ownership{Held: true, Term: 1})
 	before := awaitTenure(t, ctx, old)
 
@@ -196,6 +239,7 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	// The clone's first target write has landed. End the tenure before the
 	// clone goes on, then let the blocked clone see the cancellation.
 	awaitCheckpointSignal(t, ctx, created)
+	require.True(t, copyAfter.Load(), "the first copy write must follow a saved checkpoint of the started clone")
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)

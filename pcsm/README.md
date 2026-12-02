@@ -158,7 +158,7 @@ The target user's built-in roles are listed in
 - `listDatabases`: `fail` and `dropDbs` list the target's databases with
   `authorizedDatabases: false`, so a missing privilege fails the run instead of
   hiding a database. The built-in roles grant it.
-- `dropDatabase` on all databases: none of the built-in roles grant it. `fail`
+- `dropDatabase` on application databases: none of the built-in roles grant it. `fail`
   and `dropDbs` need it from the first `dropDatabase` the run sends to the
   target. Without it the run fails with `Unauthorized`. Grant it to the target
   user through a custom role:
