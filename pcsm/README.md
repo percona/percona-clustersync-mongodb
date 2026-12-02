@@ -151,14 +151,27 @@ delivers can be a release.
 
 ### Privileges
 
+The target user's built-in roles are listed in
+[Configure authentication](https://docs.percona.com/percona-clustersync-for-mongodb/install/authentication.html):
+`restore`, `clusterMonitor`, `clusterManager` and `readWriteAnyDatabase`.
+
 - `listDatabases`: `fail` and `dropDbs` list the target's databases with
   `authorizedDatabases: false`, so a missing privilege fails the run instead of
-  hiding a database. The documented target roles include it.
-- `dropDatabase` on all databases: the documented target roles don't include
-  it. `fail` and `dropDbs` need it from the first `dropDatabase` the run sends to
-  the target. Without it the run fails with `Unauthorized`. Grant the action,
-  for example through a custom role with `dropDatabase` on
-  `{db: "", collection: ""}`.
+  hiding a database. The built-in roles grant it.
+- `dropDatabase` on all databases: none of the built-in roles grant it. `fail`
+  and `dropDbs` need it from the first `dropDatabase` the run sends to the
+  target. Without it the run fails with `Unauthorized`. Grant it to the target
+  user through a custom role:
+
+  ```javascript
+  db.getSiblingDB("admin").createRole({
+    role: "pcsmDropDatabase",
+    privileges: [{ resource: { db: "", collection: "" }, actions: ["dropDatabase"] }],
+    roles: [],
+  });
+  db.getSiblingDB("admin").grantRolesToUser("target", ["pcsmDropDatabase"]);
+  ```
+
 - `dropColls` needs no new privilege.
 
 ### Recovery
