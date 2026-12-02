@@ -95,9 +95,11 @@ or the start was saved but could not launch on that instance, check `/status`
 on ACTIVE before retrying. The old state can remain visible while a save is
 pending; a retry cannot overtake it.
 
-If recovery finds only the first checkpoint, it starts the clone again with
-the saved options. If a later checkpoint records an interrupted clone, the
-run restores as `failed` and requires a new `/start`.
+The run saves another checkpoint once the clone has started, before the clone
+copies anything to the target. If recovery finds only the first checkpoint,
+nothing was copied, and it starts the clone again with the saved options. If a
+later checkpoint records an interrupted clone, the run restores as `failed`
+and requires a new `/start`.
 
 A run into target databases that already hold data fails by default. See
 [Namespace collisions](#namespace-collisions).

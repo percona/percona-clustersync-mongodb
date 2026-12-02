@@ -251,6 +251,7 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 // newComponents builds the run's catalog, clone and repl from s. The
 // catalog's target database checks save a checkpoint of the run after
 // recording a database the run had not used, before the first write into it.
+// The clone saves one after it starts, before its first copy write.
 // The clone and repl resolve auto tuning in place, so each gets its own copy.
 func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *repl.Repl) {
 	nsFilter := sel.MakeFilter(s.nsInclude, s.nsExclude)
@@ -264,6 +265,7 @@ func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *r
 	replOptions.WriteConcern = s.writeConcern
 
 	cln := clone.NewClone(p.source, p.target, cat, nsFilter, &cloneOptions, p.targetIsSharded)
+	cln.SetStartSaver(p.saveCheckpoint)
 	rpl := repl.NewRepl(
 		p.source, p.target, cat, nsFilter, &replOptions,
 		p.sourceVer, p.sourceIsSharded, p.targetIsSharded,

@@ -48,4 +48,5 @@ Score 8; distinct initial-copy domain. Owns sizing, segmentation, parallel reads
 ## PROJECT NOTES
 
 - `Start` synchronously captures the anchor and inventory and calls `catalog.PrepareDatabases` over the inventory's sorted distinct databases, without holding the clone lock across I/O. It reserves the start under the lock first, so a concurrent `Start` is rejected before it prepares, and releases the reservation when it returns. A start failure leaves the clone unstarted with no finish time.
+- After preparing, `Start` marks the clone started and calls the start saver (`SetStartSaver`, installed by pcsm) outside the clone lock, before the first copy write. A run restored after a copy write then finds the clone interrupted and never re-clones over its own partial copy, which `fail` would meet as occupied. A failed save undoes the start.
 - Before copying, every inventory database is recorded, so clone writes never meet the collision gate.

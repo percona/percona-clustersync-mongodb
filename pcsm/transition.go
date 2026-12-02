@@ -33,9 +33,9 @@ func (p *PCSM) SetTransitionSaver(save TransitionSaver) {
 // It fails like a [TransitionSaver] does.
 type CheckpointSaver func(ctx context.Context) error
 
-// SetCheckpointSaver connects the run's target database records to the
-// tenure's checkpoint writer: a record is saved before the first write into
-// its database.
+// SetCheckpointSaver connects the run to the tenure's checkpoint writer: a
+// started clone is saved before its first copy write, and a target database
+// record before the first write into its database.
 func (p *PCSM) SetCheckpointSaver(save CheckpointSaver) {
 	p.lock.Lock()
 	defer p.lock.Unlock()

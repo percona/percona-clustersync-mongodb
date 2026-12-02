@@ -144,6 +144,80 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 	requireStatusNSCollisionResolution(t, ctx, promoted, catalog.CollisionDropCollections)
 }
 
+// A tenure that ends after the clone's first target write leaves a checkpoint
+// of the started clone, so the next tenure restores the run as an interrupted
+// clone. Restored from the start checkpoint, it would clone again and, with
+// fail, meet its own partial copy as an occupied database.
+func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
+	t.Parallel()
+
+	_, source := checkpointFaultMongo(t)
+	targetURI, target := checkpointFaultMongo(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+
+	const db = "pcsm232"
+	_, err := source.Database(db).Collection("orders").InsertOne(ctx, bson.D{{"_id", 1}})
+	require.NoError(t, err)
+
+	sourceVer, err := mdb.Version(ctx, source)
+	require.NoError(t, err)
+	cfg := &config.Config{RecoveryCheckpointInterval: time.Hour}
+	created := make(chan struct{})
+	notifyCreated := sync.OnceFunc(func() { close(created) })
+	released := make(chan struct{})
+	release := sync.OnceFunc(func() { close(released) })
+	defer release()
+	gated := connectLifecycleTestClient(t, targetURI, &event.CommandMonitor{
+		Succeeded: func(_ context.Context, cmd *event.CommandSucceededEvent) {
+			if cmd.CommandName == "create" && cmd.DatabaseName == db {
+				notifyCreated()
+				select {
+				case <-released:
+				case <-ctx.Done():
+				}
+			}
+		},
+	})
+	old := &server{
+		cfg: cfg, sourceCluster: source, targetCluster: gated, sourceVersion: sourceVer, membership: &ha.Membership{},
+	}
+	defer closeTenure(ctx, old)
+	old.observeOwnership(ctx, ha.Ownership{Held: true, Term: 1})
+	before := awaitTenure(t, ctx, old)
+
+	rec := httptest.NewRecorder()
+	old.HandleStart(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/start",
+		strings.NewReader(`{"includeNamespaces":["pcsm232.*"]}`)))
+	var started startResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &started))
+	require.True(t, started.Ok, started.Err)
+
+	// The clone's first target write has landed. End the tenure before the
+	// clone goes on, then let the blocked clone see the cancellation.
+	awaitCheckpointSignal(t, ctx, created)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		old.observeOwnership(ctx, ha.Ownership{})
+	}()
+	awaitCheckpointSignal(t, ctx, before.ctx.Done())
+	release()
+	awaitCheckpointSignal(t, ctx, ended)
+
+	active := &server{
+		cfg: cfg, sourceCluster: source, targetCluster: target, sourceVersion: sourceVer, membership: &ha.Membership{},
+	}
+	defer closeTenure(ctx, active)
+	active.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
+	current := awaitTenure(t, ctx, active)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		status := current.pipeline.Status(ctx)
+		require.Equal(c, pcsm.State(pcsm.StateFailed), status.State)
+		require.ErrorContains(c, status.Error, "initial clone interrupted")
+	}, 10*time.Second, 50*time.Millisecond)
+}
+
 func requireStatusNSCollisionResolution(
 	t *testing.T, ctx context.Context, s *server, want catalog.CollisionResolution,
 ) {

@@ -78,6 +78,8 @@ type Clone struct {
 
 	// namespaces is the inventory Start collected.
 	namespaces []namespaceInfo
+	// startSaver saves a checkpoint of the run; see [Clone.SetStartSaver].
+	startSaver func(ctx context.Context) error
 
 	sizeMap    sizeMap
 	totalSize  uint64        // Estimated total bytes to be cloned
@@ -237,8 +239,21 @@ func (c *Clone) Done() <-chan struct{} {
 	return c.doneCh
 }
 
+// SetStartSaver installs save, which saves a checkpoint of the run and returns
+// once it is acknowledged. [Clone.Start] calls it after marking the clone
+// started and before the first copy write, so a run restored after that write
+// finds the clone interrupted instead of cloning again into its own partial
+// copy.
+func (c *Clone) SetStartSaver(save func(ctx context.Context) error) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	c.startSaver = save
+}
+
 // Start captures the oplog anchor and inventory, checks the target databases,
-// then starts copying. A failed start leaves the clone unstarted.
+// saves the started clone (see [Clone.SetStartSaver]), then starts copying. A
+// failed start leaves the clone unstarted.
 //
 // Start reserves the clone before preparing, so a concurrent Start is rejected
 // before it can replace the anchor, the inventory or the database records.
@@ -280,12 +295,25 @@ func (c *Clone) Start(ctx context.Context) error {
 	}
 
 	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	log.New("clone").Info("Starting Data Clone")
-
 	c.namespaces = namespaces
 	c.startTime = time.Now()
+	save := c.startSaver
+	c.lock.Unlock()
+
+	// The save captures the clone's checkpoint, which takes c.lock.
+	if save != nil {
+		err = save(ctx)
+		if err != nil {
+			c.lock.Lock()
+			c.namespaces = nil
+			c.startTime = time.Time{}
+			c.lock.Unlock()
+
+			return errors.Wrap(err, "save started clone")
+		}
+	}
+
+	log.New("clone").Info("Starting Data Clone")
 
 	go c.runToCompletion(ctx)
 

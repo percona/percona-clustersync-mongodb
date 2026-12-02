@@ -15,6 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
+	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
@@ -123,6 +124,81 @@ func TestCloneStart_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 		{"_id": int32(1), "v": "target"},
 		{"_id": int32(2), "v": "target-only"},
 	}, docs)
+}
+
+var errStartNotSaved = errors.New("start not saved")
+
+// Start saves the started clone before its first target write. A failed save
+// leaves the clone unstarted and the target unwritten.
+func TestCloneStart_SavesStartedCloneBeforeFirstWrite(t *testing.T) {
+	t.Parallel()
+
+	targetWrites := []string{"drop", "dropDatabase", "create", "createIndexes", "insert", "delete", "update"}
+
+	for _, tt := range []struct {
+		name    string
+		saveErr error
+	}{
+		{"saved", nil},
+		{"not saved", errStartNotSaved},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			source := connect(t, sourceURI)
+			var commands commandLog
+			target := connectWithMonitor(t, targetURI, commands.monitor())
+			db := uniqueDB("pcsm232_started")
+			dropAfter(t, []*mongo.Client{source, target}, db)
+
+			_, err := source.Database(db).Collection("orders").InsertOne(ctx, bson.D{{"_id", 1}})
+			require.NoError(t, err)
+
+			sourceVer, err := mdb.Version(ctx, source)
+			require.NoError(t, err)
+			cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
+			c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{db + ".*"}, nil), &clone.Options{}, false)
+
+			var saved *clone.Checkpoint
+			var sentBeforeSave []string
+			c.SetStartSaver(func(context.Context) error {
+				saved = c.Checkpoint()
+				sentBeforeSave = commands.sent()
+
+				return tt.saveErr
+			})
+
+			commands.reset()
+			err = c.Start(ctx)
+
+			require.NotNil(t, saved, "the save captures a started clone")
+			assert.False(t, saved.StartTime.IsZero())
+			assert.True(t, saved.FinishTime.IsZero())
+			for _, write := range targetWrites {
+				assert.NotContains(t, sentBeforeSave, write, "the save precedes every target write")
+			}
+
+			if tt.saveErr != nil {
+				require.ErrorIs(t, err, tt.saveErr)
+				status := c.Status()
+				assert.False(t, status.IsStarted())
+				assert.Nil(t, c.Checkpoint(), "an unstarted clone has no checkpoint")
+				for _, write := range targetWrites {
+					assert.NotContains(t, commands.sent(), write, "a clone whose start was not saved copies nothing")
+				}
+
+				return
+			}
+
+			require.NoError(t, err)
+			awaitClone(ctx, t, c.Done(), "clone did not finish")
+			require.NoError(t, c.Status().Err)
+			count, err := target.Database(db).Collection("orders").CountDocuments(ctx, bson.D{})
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), count)
+		})
+	}
 }
 
 // A source database the filter selects nothing of is not in the inventory and

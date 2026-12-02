@@ -177,9 +177,10 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 		}
 	})
 
-	// Installed before Restore too: a restored run checkpoints before its first
-	// write into a new target database, and a save submitted before the writer
-	// starts waits for it, or for the end of the tenure.
+	// Installed before Restore too: a restored run checkpoints before its
+	// clone's first copy write and before its first write into a new target
+	// database, and a save submitted before the writer starts waits for it, or
+	// for the end of the tenure.
 	transitions := newTransitionCheckpoints()
 	t.pipeline.SetTransitionSaver(transitions.submit)
 	t.pipeline.SetCheckpointSaver(transitions.current(t.pipeline))
