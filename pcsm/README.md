@@ -151,14 +151,14 @@ delivers can be a release.
 
 ### Privileges
 
-The target user's built-in roles are listed in
+The target user's roles are listed in
 [Configure authentication](https://docs.percona.com/percona-clustersync-for-mongodb/install/authentication.html):
 `restore`, `clusterMonitor`, `clusterManager` and `readWriteAnyDatabase`.
 
 - `listDatabases`: `fail` and `dropDbs` list the target's databases with
   `authorizedDatabases: false`, so a missing privilege fails the run instead of
-  hiding a database. The built-in roles grant it.
-- `dropDatabase` on application databases: none of the built-in roles grant it. `fail`
+  hiding a database. Those roles grant it.
+- `dropDatabase` on application databases: none of those roles grant it. `fail`
   and `dropDbs` need it from the first `dropDatabase` the run sends to the
   target. Without it the run fails with `Unauthorized`. Grant it to the target
   user through a custom role:

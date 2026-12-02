@@ -170,11 +170,12 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	launchSaved := make(chan struct{})
 	notifyLaunchSaved := sync.OnceFunc(func() { close(launchSaved) })
 	gatedSource := connectLifecycleTestClient(t, sourceURI, &event.CommandMonitor{
-		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
+		// The operation's context ends with the tenure, so teardown never waits on the gate.
+		Started: func(opCtx context.Context, cmd *event.CommandStartedEvent) {
 			if cmd.CommandName == "appendOplogNote" {
 				select {
 				case <-launchSaved:
-				case <-ctx.Done():
+				case <-opCtx.Done():
 				}
 			}
 		},
@@ -202,7 +203,7 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 			}
 		},
 		Succeeded: func(_ context.Context, cmd *event.CommandSucceededEvent) {
-			if started, ok := writes.LoadAndDelete(cmd.RequestID); ok {
+			if started, ok := writes.LoadAndDelete(cmd.RequestID); ok && checkpointAcked(cmd.Reply) {
 				switch {
 				case started.(bool): //nolint:forcetypeassert // Started stores bools only.
 					startedSaved.Store(true)
@@ -260,6 +261,14 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 		require.Equal(c, pcsm.State(pcsm.StateFailed), status.State)
 		require.ErrorContains(c, status.Error, "initial clone interrupted")
 	}, 10*time.Second, 50*time.Millisecond)
+}
+
+// checkpointAcked reports whether a checkpoint write's reply matched the
+// document without a write concern error. A fenced write matches nothing.
+func checkpointAcked(reply bson.Raw) bool {
+	n, ok := reply.Lookup("lastErrorObject", "n").AsInt64OK()
+
+	return ok && n == 1 && reply.Lookup("writeConcernError").IsZero()
 }
 
 func requireStatusNSCollisionResolution(
