@@ -4,7 +4,6 @@ package clone_test
 
 import (
 	"context"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -23,17 +22,23 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-// commandLog records the names of the commands a client starts.
+// sentCommand is one command a client started and the database it addressed.
+type sentCommand struct {
+	db, name string
+}
+
+// commandLog records the commands a client starts. Only the client under test
+// is monitored: a test seeds and inspects the target through another client.
 type commandLog struct {
-	mu    sync.Mutex
-	names []string
+	mu       sync.Mutex
+	commands []sentCommand
 }
 
 func (l *commandLog) monitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
 		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
 			l.mu.Lock()
-			l.names = append(l.names, cmd.CommandName)
+			l.commands = append(l.commands, sentCommand{db: cmd.DatabaseName, name: cmd.CommandName})
 			l.mu.Unlock()
 		},
 	}
@@ -41,15 +46,37 @@ func (l *commandLog) monitor() *event.CommandMonitor {
 
 func (l *commandLog) reset() {
 	l.mu.Lock()
-	l.names = nil
+	l.commands = nil
 	l.mu.Unlock()
 }
 
+// sent returns the names of the commands started so far.
 func (l *commandLog) sent() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	return slices.Clone(l.names)
+	names := make([]string, len(l.commands))
+	for i, cmd := range l.commands {
+		names[i] = cmd.name
+	}
+
+	return names
+}
+
+// sentTo returns the names of the commands started so far that addressed
+// database db, nil when there is none.
+func (l *commandLog) sentTo(db string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	var names []string
+	for _, cmd := range l.commands {
+		if cmd.db == db {
+			names = append(names, cmd.name)
+		}
+	}
+
+	return names
 }
 
 func uniqueDB(prefix string) string {

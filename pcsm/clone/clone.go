@@ -468,7 +468,7 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 	attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
 	defer cancelAttempt(nil)
 
-	copyManager := NewCopyManager(attemptCtx, c.source, c.target, CopyManagerOptions{
+	copyManager := NewCopyManager(attemptCtx, c.source, c.target, c.resolver, CopyManagerOptions{
 		WriteConcern:       c.options.WriteConcern,
 		NumReadWorkers:     c.options.ReadWorkers,
 		NumInsertWorkers:   c.options.InsertWorkers,
@@ -482,7 +482,7 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 
 	for _, task := range namespaces {
 		eg.Go(func() error {
-			lg := cloneLogger.With(log.NS(task.Database, task.Collection))
+			lg := cloneLogger.With(nsAttrs(c.resolver, task.Namespace)...)
 
 			return c.cloneTask(lg.WithContext(grpCtx), copyManager, cancelAttempt, task)
 		})
@@ -601,7 +601,7 @@ func (c *Clone) commitTask(ctx context.Context, final namespaceInfo, copied uint
 // it shards the target collection with the same key and, for ranged keys,
 // pre-splits the empty collection unless pre-splitting is disabled.
 func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace) error {
-	lg := log.Ctx(ctx).With(log.NS(ns.Database, ns.Collection))
+	lg := log.Ctx(ctx).With(nsAttrs(c.resolver, ns)...)
 
 	shInfo, err := mdb.GetCollectionShardingInfo(ctx, c.source, ns.Database, ns.Collection)
 	if err != nil && !errors.Is(err, mdb.ErrNotFound) {
@@ -625,7 +625,7 @@ func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace) error
 		return nil
 	}
 
-	err = presplit(ctx, c.source, c.target, ns, shInfo, c.targetShardSizes)
+	err = presplit(ctx, c.source, c.target, c.resolver, ns, shInfo, c.targetShardSizes)
 	if err != nil {
 		if ctx.Err() != nil {
 			return errors.Wrap(err, "presplit chunks")
@@ -653,7 +653,7 @@ func (c *Clone) doCollectionClone(
 	copyLogger := log.Ctx(ctx)
 	ns := task.Namespace
 
-	lg := copyLogger.With(log.NS(ns.Database, ns.Collection))
+	lg := copyLogger.With(nsAttrs(c.resolver, ns)...)
 
 	var startedAt time.Time
 	var totalCopiedCount int64
@@ -842,7 +842,7 @@ func (c *Clone) doCollectionClone(
 // a collection dropped on the source while it was being copied.
 func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespace) {
 	copyLogger := log.Ctx(ctx)
-	lg := copyLogger.With(log.NS(ns.Database, ns.Collection))
+	lg := copyLogger.With(nsAttrs(c.resolver, ns)...)
 
 	err := c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
 	if err != nil {
@@ -864,6 +864,20 @@ func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespac
 		Infof("Estimated Total Size %s [updated]", humanize.Bytes(totalSize))
 }
 
+// nsAttrs returns the log attributes of an operation that copies source
+// namespace ns to the target: ns, and targetNs when the source database has
+// another name on the target.
+func nsAttrs(resolver sel.Resolver, ns catalog.Namespace) []log.AttrFn {
+	attrs := []log.AttrFn{log.NS(ns.Database, ns.Collection)}
+
+	if target := resolver.Target(ns.Database); target != ns.Database {
+		attrs = append(attrs, log.TargetNS(target, ns.Collection))
+	}
+
+	return attrs
+}
+
+// sizeMap is keyed by source namespace.
 type sizeMap map[string]sizeMapElem
 
 type sizeMapElem struct {

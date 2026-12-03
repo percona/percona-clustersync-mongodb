@@ -10,6 +10,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 func TestHasHashedField(t *testing.T) {
@@ -76,7 +77,7 @@ func TestPresplitDispatchNoop(t *testing.T) {
 			ns := catalog.Namespace{Database: "db", Collection: "coll"}
 
 			// These branches never touch the source/target clients, so nil is safe.
-			require.NoError(t, presplit(t.Context(), nil, nil, ns, tt.shInfo, newShardSizes()))
+			require.NoError(t, presplit(t.Context(), nil, nil, sel.Resolver{}, ns, tt.shInfo, newShardSizes()))
 		})
 	}
 }
@@ -97,7 +98,7 @@ func TestPresplitRangedEvenMissingSourceShard(t *testing.T) {
 	}
 
 	err := presplitRangedEven(
-		t.Context(), nil, ns, shInfo,
+		t.Context(), nil, sel.Resolver{}, ns, shInfo,
 		[]string{"srcA", "srcB"}, []string{"tgtA", "tgtB"},
 	)
 
