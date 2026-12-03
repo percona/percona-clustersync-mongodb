@@ -16,6 +16,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/dustin/go-humanize"
 	"github.com/prometheus/client_golang/prometheus"
@@ -1611,7 +1614,8 @@ type startRequest struct {
 	// fail (also when omitted), dropDbs or dropColls.
 	NSCollisionResolution string `json:"nsCollisionResolution,omitempty"`
 	// NamespaceMapping maps a source database to the target database the run
-	// writes it into. Omitted or {} means no mapping; null is refused.
+	// writes it into. Omitted or {} means no mapping; null is refused, and so
+	// is a body that holds the field more than once.
 	NamespaceMapping namespaceMapping `json:"namespaceMapping,omitempty"`
 
 	// Clone tuning options (pointer types to distinguish "not set" from zero value)
@@ -1648,6 +1652,60 @@ type startRequest struct {
 	UseCollectionBulkWrite *bool `json:"useCollectionBulkWrite,omitempty"`
 }
 
+// namespaceMappingField is the key of [startRequest.NamespaceMapping].
+const namespaceMappingField = "namespaceMapping"
+
+// UnmarshalJSON decodes the /start body as the struct alone decodes, after
+// refusing one that holds the namespace mapping more than once: the decoder
+// keeps the last value of a repeated field, so the run would start with
+// whichever mapping came last, or with none. The field is repeated under
+// every key the decoder reads into it: its own and any that differs from it
+// by case alone ([strings.EqualFold]), such as "NamespaceMapping".
+func (r *startRequest) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.Wrap(err, "start request")
+	}
+
+	// A body that is not an object is left to the struct's decoding.
+	isObject := tok == json.Delim('{')
+	found := false
+
+	for isObject && dec.More() {
+		tok, err = dec.Token()
+		if err != nil {
+			return errors.Wrap(err, "start request")
+		}
+
+		key, _ := tok.(string) // An object key is always a string.
+
+		var value json.RawMessage
+
+		err = dec.Decode(&value)
+		if err != nil {
+			return errors.Wrap(err, "start request")
+		}
+
+		if !strings.EqualFold(key, namespaceMappingField) {
+			continue
+		}
+
+		if found {
+			return errors.Errorf("start request: field %q is repeated", namespaceMappingField)
+		}
+
+		found = true
+	}
+
+	// The fields without this method, so that decoding them does not call it
+	// again.
+	type startRequestFields startRequest
+
+	return json.Unmarshal(data, (*startRequestFields)(r)) //nolint:wrapcheck
+}
+
 // namespaceMapping is the namespaceMapping field of the /start body: source
 // database to target database.
 type namespaceMapping map[string]string
@@ -1655,9 +1713,16 @@ type namespaceMapping map[string]string
 // UnmarshalJSON accepts only an object whose every value is a string. A null,
 // a value of another type, or an entry whose value is null or not a string is
 // an error: decoding those into a plain map would drop the mapping the caller
-// supplied and start a run without it. A repeated source keeps its last
-// target. An empty object decodes to nil, the same as an absent field.
+// supplied and start a run without it. A name the decoder cannot represent is
+// an error too: it reads bytes that are not UTF-8 and an escape of a
+// surrogate without its pair as U+FFFD, which names another database. A
+// U+FFFD the caller wrote is kept. A repeated source keeps its last target.
+// An empty object decodes to nil, the same as an absent field.
 func (m *namespaceMapping) UnmarshalJSON(data []byte) error {
+	if !utf8.Valid(data) || hasUnpairedSurrogate(data) {
+		return errors.New("namespaceMapping: a name is not valid Unicode")
+	}
+
 	dec := json.NewDecoder(bytes.NewReader(data))
 
 	tok, err := dec.Token()
@@ -1701,17 +1766,64 @@ func (m *namespaceMapping) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// hasUnpairedSurrogate reports whether a string of the JSON value data holds
+// the \u escape of a UTF-16 surrogate that is not followed by the escape of
+// the other half of its pair. data is valid JSON, where a backslash occurs
+// only inside a string.
+func hasUnpairedSurrogate(data []byte) bool {
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+
+		unit, ok := escapedUTF16(data[i:])
+		if !ok {
+			i++ // Another escape: its second byte starts none.
+
+			continue
+		}
+
+		i += 5
+
+		if !utf16.IsSurrogate(unit) {
+			continue
+		}
+
+		low, ok := escapedUTF16(data[i+1:])
+		if !ok || utf16.DecodeRune(unit, low) == unicode.ReplacementChar {
+			return true
+		}
+
+		i += 6
+	}
+
+	return false
+}
+
+// escapedUTF16 returns the UTF-16 code unit of the \uXXXX escape that data
+// begins with.
+func escapedUTF16(data []byte) (rune, bool) {
+	if len(data) < 6 || data[0] != '\\' || data[1] != 'u' {
+		return 0, false
+	}
+
+	unit, err := strconv.ParseUint(string(data[2:6]), 16, 16)
+
+	return rune(unit), err == nil
+}
+
 // parseNamespaceMappingArgs builds the mapping from the --namespace-mapping
 // occurrences. Each occurrence is a comma-separated list of src=dst entries;
 // a repeated source keeps its last target. An empty occurrence or entry is an
-// error, never "no mapping".
+// error, never "no mapping". So is an entry that is not valid UTF-8: the
+// request body would carry U+FFFD in place of its bytes, another name.
 func parseNamespaceMappingArgs(args []string) (namespaceMapping, error) {
 	var mapping namespaceMapping
 
 	for _, arg := range args {
 		for entry := range strings.SplitSeq(arg, ",") {
 			src, dst, _ := strings.Cut(entry, "=")
-			if src == "" || dst == "" || strings.Contains(dst, "=") {
+			if src == "" || dst == "" || strings.Contains(dst, "=") || !utf8.ValidString(entry) {
 				return nil, errors.Errorf("invalid --namespace-mapping entry %q: expected src=dst", entry)
 			}
 

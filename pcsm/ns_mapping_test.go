@@ -560,6 +560,290 @@ func TestRecoverRefusesRepeatedRoutingState(t *testing.T) {
 	}
 }
 
+// requireSpellings requires the keys of doc that spell field in any case to
+// be spellings, in that order: a field repeated under another spelling must
+// reach the decoder as it was stored.
+func requireSpellings(t *testing.T, doc bson.Raw, field string, spellings ...string) {
+	t.Helper()
+
+	elems, err := doc.Elements()
+	require.NoError(t, err)
+
+	var found []string
+	for _, elem := range elems {
+		if strings.EqualFold(elem.Key(), field) {
+			found = append(found, elem.Key())
+		}
+	}
+
+	require.Equal(t, spellings, found, "field %q", field)
+}
+
+// The driver reads a field whose key is lowercase from every key that
+// lowercases to it, so "Catalog" after "catalog" is the catalog stored twice
+// and would replace it. Such a checkpoint is refused like one that repeats
+// the key itself, at the top level and for the entries inside the catalog
+// checkpoint.
+func TestRecoverRefusesRoutingStateUnderAnotherSpelling(t *testing.T) {
+	t.Parallel()
+
+	const (
+		repeated        = `recover: field "catalog" is repeated`
+		repeatedEntries = `catalog checkpoint: field "catalog" is repeated`
+	)
+
+	mapped := bson.E{Key: "nsMapping", Value: bson.D{{"a", "b"}}}
+	recorded := storedCatalog(bson.D{{"b", "a"}}, "a")
+	// entries returns a catalog checkpoint document that holds the records
+	// of recorded between its entries, stored under first, and second,
+	// stored under the key of the same name.
+	entries := func(first, second string, value any) bson.D {
+		return bson.D{{first, recorded[0].Value}, recorded[1], {second, value}}
+	}
+
+	for _, tt := range []struct {
+		name   string
+		fields []bson.E
+		// spellings are the keys the catalog is stored under, in the
+		// checkpoint or, with inCatalog, in its catalog document.
+		spellings []string
+		inCatalog bool
+		// wantErr is the whole error, or with inCatalog the part the catalog
+		// checkpoint's decoder returned.
+		wantErr string
+	}{
+		{
+			name:      "catalog, then Catalog without records",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: recorded}, {Key: "Catalog", Value: storedCatalog(nil)}},
+			spellings: []string{"catalog", "Catalog"},
+			wantErr:   repeated,
+		},
+		{
+			name:      "Catalog without records, then catalog",
+			fields:    []bson.E{{Key: "Catalog", Value: storedCatalog(nil)}, mapped, {Key: "catalog", Value: recorded}},
+			spellings: []string{"Catalog", "catalog"},
+			wantErr:   repeated,
+		},
+		{
+			name:      "catalog, then the same as CATALOG",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: recorded}, {Key: "CATALOG", Value: recorded}},
+			spellings: []string{"catalog", "CATALOG"},
+			wantErr:   repeated,
+		},
+		{
+			name:      "catalog, then an unreadable cataloG",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: recorded}, {Key: "cataloG", Value: "x"}},
+			spellings: []string{"catalog", "cataloG"},
+			wantErr:   repeated,
+		},
+		{
+			name:      "neither spelling the field's own",
+			fields:    []bson.E{mapped, {Key: "Catalog", Value: recorded}, {Key: "CATALOG", Value: storedCatalog(nil)}},
+			spellings: []string{"Catalog", "CATALOG"},
+			wantErr:   repeated,
+		},
+		{
+			name: "no mapping",
+			fields: []bson.E{
+				{Key: "catalog", Value: storedCatalog(bson.D{{"a", "a"}}, "a")},
+				{Key: "Catalog", Value: storedCatalog(nil, "b")},
+			},
+			spellings: []string{"catalog", "Catalog"},
+			wantErr:   repeated,
+		},
+		{
+			name:      "entries twice, the second empty",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: entries("catalog", "catalog", bson.D{})}},
+			spellings: []string{"catalog", "catalog"},
+			inCatalog: true,
+			wantErr:   repeatedEntries,
+		},
+		{
+			name:      "entries twice, the same",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: entries("catalog", "catalog", recorded[0].Value)}},
+			spellings: []string{"catalog", "catalog"},
+			inCatalog: true,
+			wantErr:   repeatedEntries,
+		},
+		{
+			name:      "entries twice, the second unreadable",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: entries("catalog", "catalog", "x")}},
+			spellings: []string{"catalog", "catalog"},
+			inCatalog: true,
+			wantErr:   repeatedEntries,
+		},
+		{
+			name:      "entries, then empty ones as Catalog",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: entries("catalog", "Catalog", bson.D{})}},
+			spellings: []string{"catalog", "Catalog"},
+			inCatalog: true,
+			wantErr:   repeatedEntries,
+		},
+		{
+			name:      "entries under two other spellings",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: entries("CATALOG", "Catalog", bson.D{})}},
+			spellings: []string{"CATALOG", "Catalog"},
+			inCatalog: true,
+			wantErr:   repeatedEntries,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			doc := bson.Raw(checkpointDocument(t, StateRunning, tt.fields...))
+			if tt.inCatalog {
+				doc = doc.Lookup("catalog").Document()
+			}
+
+			requireSpellings(t, doc, "catalog", tt.spellings...)
+
+			err := requireRecoverRefused(t, tt.wantErr, tt.fields...)
+			if !tt.inCatalog {
+				assert.EqualError(t, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// The driver reads a field whose key holds an uppercase letter from that
+// exact key only. Another spelling of nsMapping or targetDatabases is a key
+// it skips, not a second value of the field: the run restores by the field's
+// own key, whatever the other spelling holds and wherever it is stored.
+func TestRecoverSkipsOtherSpellingsOfMixedCaseRoutingFields(t *testing.T) {
+	t.Parallel()
+
+	mapped := bson.E{Key: "nsMapping", Value: bson.D{{"a", "b"}}}
+	recorded := storedCatalog(bson.D{{"b", "a"}}, "a")
+
+	for _, spelling := range []string{"nsmapping", "NSMAPPING", "NsMapping", "NSMapping"} {
+		t.Run(spelling, func(t *testing.T) {
+			t.Parallel()
+
+			p := requireRecovered(t,
+				bson.E{Key: spelling, Value: bson.D{{"a", "c"}}},
+				mapped,
+				bson.E{Key: "catalog", Value: recorded},
+				bson.E{Key: spelling, Value: bson.D{}},
+			)
+
+			assert.Equal(t, map[string]string{"a": "b"}, p.settings.resolver.Mapping())
+			assert.True(t, p.catalog.IsDatabaseRecorded("a"))
+		})
+	}
+
+	for _, spelling := range []string{"targetdatabases", "TARGETDATABASES", "TargetDatabases"} {
+		t.Run(spelling, func(t *testing.T) {
+			t.Parallel()
+
+			doc := append(bson.D{{spelling, bson.D{{"c", "a"}}}}, recorded...)
+			doc = append(doc, bson.E{Key: spelling, Value: bson.D{}})
+
+			p := requireRecovered(t, mapped, bson.E{Key: "catalog", Value: doc})
+
+			assert.Equal(t, map[string]string{"a": "b"}, p.settings.resolver.Mapping())
+			assert.True(t, p.catalog.IsDatabaseRecorded("a"))
+			assert.Equal(t, map[string]struct{}{"a": {}}, p.catalog.RecordedDatabases())
+		})
+	}
+}
+
+// The repeated-field check reads a key into a routing field exactly when the
+// driver decodes it into that field of the checkpoint: each spelling is
+// decoded on its own and checked beside the field's own key.
+func TestCheckpointRoutingFieldSpellings(t *testing.T) {
+	t.Parallel()
+
+	values := map[string]any{
+		nsMappingField: bson.D{{"a", "b"}},
+		catalogField:   storedCatalog(bson.D{{"b", "a"}}, "a"),
+	}
+	decodedInto := func(cp *checkpoint) string {
+		switch {
+		case !cp.NSMapping.IsZero():
+			return nsMappingField
+		case cp.Catalog != nil:
+			return catalogField
+		default:
+			return ""
+		}
+	}
+
+	for _, tt := range []struct {
+		spelling string
+		// field is the routing field the driver decodes spelling into, empty
+		// when it decodes it into none.
+		field string
+	}{
+		{"nsMapping", nsMappingField},
+		{"nsmapping", ""},
+		{"NSMAPPING", ""},
+		{"NsMapping", ""},
+		{"NSMapping", ""},
+		{"nsMappings", ""},
+		{"catalog", catalogField},
+		{"Catalog", catalogField},
+		{"CATALOG", catalogField},
+		{"cataloG", catalogField},
+		{"catalogs", ""},
+		{"_catalog", ""},
+	} {
+		t.Run(tt.spelling, func(t *testing.T) {
+			t.Parallel()
+
+			for field, value := range values {
+				alone, err := bson.Marshal(bson.D{{"state", StatePaused}, {tt.spelling, value}})
+				require.NoError(t, err)
+
+				var cp checkpoint
+				require.NoError(t, bson.Unmarshal(alone, &cp))
+				if tt.field == field {
+					require.Equal(t, field, decodedInto(&cp), "the driver's decoding")
+				} else {
+					require.NotEqual(t, field, decodedInto(&cp), "the driver's decoding")
+				}
+
+				beside, err := bson.Marshal(bson.D{{"state", StatePaused}, {field, value}, {tt.spelling, value}})
+				require.NoError(t, err)
+
+				err = unmarshalCheckpoint(beside, &checkpoint{})
+				if tt.field == field {
+					require.EqualError(t, err, `recover: field "`+field+`" is repeated`)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+		})
+	}
+}
+
+// A checkpoint in the layout written before the mapping existed holds
+// neither a mapping, a collision resolution nor target database records. It
+// restores as a run without a mapping.
+func TestRecoverCheckpointWithoutRoutingFields(t *testing.T) {
+	t.Parallel()
+
+	data, err := bson.Marshal(bson.D{
+		{"nsInclude", bson.A{"a.*"}},
+		{"catalog", storedCatalog(nil, "a")},
+		{"state", StatePaused},
+	})
+	require.NoError(t, err)
+
+	p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
+	require.NoError(t, p.Recover(t.Context(), data))
+
+	assert.Equal(t, State(StatePaused), p.state)
+	assert.Nil(t, p.settings.resolver.Mapping())
+	assert.Equal(t, catalog.CollisionFail, p.settings.nsCollisionResolution)
+	assert.Empty(t, p.catalog.RecordedDatabases())
+
+	got, err := p.Checkpoint(t.Context())
+	require.NoError(t, err)
+	requireFieldCount(t, got, "nsMapping", 0)
+	requireFieldCount(t, got, "catalog", 1)
+	requireSameMappingAndRecords(t, data, got)
+}
+
 // The fields refused when repeated are the ones the checkpoint is written
 // and read under.
 func TestCheckpointRoutingFieldKeys(t *testing.T) {

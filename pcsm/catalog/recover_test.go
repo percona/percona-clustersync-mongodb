@@ -153,6 +153,143 @@ func TestCheckpointRefusesRepeatedTargetDatabases(t *testing.T) {
 	}
 }
 
+// A checkpoint that holds its entries twice is refused like one that holds
+// its records twice. The driver reads the entries, whose key is lowercase,
+// from every key that lowercases to it, so "Catalog" beside "catalog" is the
+// entries stored twice.
+func TestCheckpointRefusesRepeatedEntries(t *testing.T) {
+	t.Parallel()
+
+	const wantErr = `catalog checkpoint: field "catalog" is repeated`
+
+	entries := bson.D{{"a", bson.D{{"collections", bson.D{{"orders", bson.D{}}}}}}}
+	records := bson.E{Key: "targetDatabases", Value: bson.D{{"b", "a"}}}
+
+	for _, tt := range []struct {
+		name string
+		// first and second are the keys the entries are stored under.
+		first, second           string
+		firstValue, secondValue any
+	}{
+		{"the second empty", "catalog", "catalog", entries, bson.D{}},
+		{"the first empty", "catalog", "catalog", bson.D{}, entries},
+		{"the same", "catalog", "catalog", entries, entries},
+		{"neither a document", "catalog", "catalog", nil, "a"},
+		{"the second as Catalog", "catalog", "Catalog", entries, bson.D{}},
+		{"the first as CATALOG", "CATALOG", "catalog", bson.D{}, entries},
+		{"neither spelling the field's own", "Catalog", "cataloG", entries, bson.D{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			for name, doc := range map[string]bson.D{
+				"around the records": {{tt.first, tt.firstValue}, records, {tt.second, tt.secondValue}},
+				"before the records": {{tt.first, tt.firstValue}, {tt.second, tt.secondValue}, records},
+				"without records":    {{tt.first, tt.firstValue}, {tt.second, tt.secondValue}},
+			} {
+				alone, err := bson.Marshal(doc)
+				require.NoError(t, err, name)
+				nested, err := bson.Marshal(bson.D{{"catalog", doc}})
+				require.NoError(t, err, name)
+
+				// The repeated field reaches the decoder as it was stored.
+				elems, err := bson.Raw(alone).Elements()
+				require.NoError(t, err, name)
+				require.Len(t, elems, len(doc), name)
+
+				var direct Checkpoint
+				require.ErrorContains(t, bson.Unmarshal(alone, &direct), wantErr, name)
+				assert.Equal(t, Checkpoint{}, direct, name)
+
+				var parent struct {
+					Catalog *Checkpoint `bson:"catalog,omitempty"`
+				}
+				require.ErrorContains(t, bson.Unmarshal(nested, &parent), wantErr, name)
+				if parent.Catalog != nil {
+					assert.Equal(t, Checkpoint{}, *parent.Catalog, name)
+				}
+			}
+		})
+	}
+}
+
+// The repeated-field check reads a key into the entries or the records
+// exactly when the driver decodes it into that field of the stored
+// checkpoint: each spelling is decoded on its own and checked beside the
+// field's own key. The records' key holds an uppercase letter, so the driver
+// reads no other spelling of it: such a key is skipped, and the checkpoint
+// keeps the records stored under the key itself.
+func TestCheckpointFieldSpellings(t *testing.T) {
+	t.Parallel()
+
+	entries := bson.D{{"a", bson.D{{"collections", bson.D{{"orders", bson.D{}}}}}}}
+	records := bson.D{{"b", "a"}}
+
+	for _, tt := range []struct {
+		spelling string
+		// field is the field the driver decodes spelling into, empty when it
+		// decodes it into none.
+		field string
+	}{
+		{"catalog", catalogField},
+		{"Catalog", catalogField},
+		{"CATALOG", catalogField},
+		{"cataloG", catalogField},
+		{"catalogs", ""},
+		{"targetDatabases", targetDatabasesField},
+		{"targetdatabases", ""},
+		{"TargetDatabases", ""},
+		{"TARGETDATABASES", ""},
+		{"targetDatabase", ""},
+	} {
+		t.Run(tt.spelling, func(t *testing.T) {
+			t.Parallel()
+
+			// A document of strings decodes into either field.
+			alone, err := bson.Marshal(bson.D{{tt.spelling, bson.D{}}})
+			require.NoError(t, err)
+
+			var stored storedCheckpoint
+			require.NoError(t, bson.Unmarshal(alone, &stored))
+			assert.Equal(t, tt.field == catalogField, stored.Catalog != nil, "the driver's decoding of the entries")
+			assert.Equal(t, tt.field == targetDatabasesField, !stored.TargetDatabases.IsZero(),
+				"the driver's decoding of the records")
+
+			for name, doc := range map[string]bson.D{
+				"after":  {{"catalog", entries}, {"targetDatabases", records}, {tt.spelling, bson.D{}}},
+				"before": {{tt.spelling, bson.D{}}, {"catalog", entries}, {"targetDatabases", records}},
+			} {
+				beside, err := bson.Marshal(doc)
+				require.NoError(t, err, name)
+
+				var cp Checkpoint
+				err = bson.Unmarshal(beside, &cp)
+				if tt.field != "" {
+					require.EqualError(t, err, `catalog checkpoint: field "`+tt.field+`" is repeated`, name)
+					assert.Equal(t, Checkpoint{}, cp, name)
+
+					continue
+				}
+
+				require.NoError(t, err, name)
+				assert.Equal(t, Checkpoint{Catalog: populated("a"), TargetDatabases: map[string]string{"b": "a"}}, cp, name)
+			}
+		})
+	}
+
+	// The fields refused when repeated are the ones the checkpoint is
+	// written and read under.
+	for name, key := range map[string]string{"Catalog": catalogField, "TargetDatabases": targetDatabasesField} {
+		for _, typ := range []reflect.Type{reflect.TypeFor[Checkpoint](), reflect.TypeFor[storedCheckpoint]()} {
+			field, ok := typ.FieldByName(name)
+			require.True(t, ok)
+
+			stored, _, _ := strings.Cut(field.Tag.Get("bson"), ",")
+			assert.Equal(t, key, stored, typ.Name())
+		}
+	}
+}
+
 // A catalog checkpoint that is not a document is refused as before, and a
 // null one is no checkpoint.
 func TestCheckpointDecodesOnlyDocuments(t *testing.T) {

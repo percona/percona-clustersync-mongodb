@@ -11,6 +11,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/config"
 	"github.com/percona/percona-clustersync-mongodb/errors"
+	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
@@ -171,26 +172,17 @@ const (
 // mapping or the catalog more than once is refused before anything is decoded
 // from it: the driver keeps the last value of a repeated field, so the run
 // would restore with whichever mapping or target database records came last.
-// No writer stores such a checkpoint.
+// A field is repeated under every key the driver reads into it, which for the
+// catalog includes "Catalog" (see [mdb.RepeatedStructField]). No writer
+// stores such a checkpoint.
 func unmarshalCheckpoint(data []byte, cp *checkpoint) error {
-	elems, err := bson.Raw(data).Elements()
+	repeated, err := mdb.RepeatedStructField(data, nsMappingField, catalogField)
 	if err != nil {
 		return errors.Wrap(err, "unmarshal")
 	}
 
-	seen := make(map[string]struct{})
-
-	for _, elem := range elems {
-		key := elem.Key()
-		if key != nsMappingField && key != catalogField {
-			continue
-		}
-
-		if _, ok := seen[key]; ok {
-			return errors.Errorf("recover: field %q is repeated", key)
-		}
-
-		seen[key] = struct{}{}
+	if repeated != "" {
+		return errors.Errorf("recover: field %q is repeated", repeated)
 	}
 
 	return errors.Wrap(bson.Unmarshal(data, cp), "unmarshal")

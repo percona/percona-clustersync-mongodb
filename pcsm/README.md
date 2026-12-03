@@ -197,13 +197,15 @@ start, before the clone copies anything, or during replication, before the
 second source database's first write to the target database. The error names
 both source databases and the target database. At the start, `/start` still
 answers ok; read the collision from `/status`. Dropping the target database
-doesn't fix a mapping collision: that database holds the first source
-database's data.
+doesn't fix a mapping collision: during replication that database holds the
+first source database's data.
 
-A source `dropDatabase` acts on a target database, and releases it, only for
-the source database the run uses it for. For another source database that
-resolves to it, the drop does nothing and replication continues. After a
-release, another source database of the run can use the target database.
+A source `dropDatabase` never touches a target database the run uses for
+another source database: the drop does nothing and replication continues. A
+target database the run has no record of is handled as
+[without a mapping](#source-dropdatabase-and-release), so under `dropColls` a
+selected drop still drops its collections. After a release, another source
+database of the run can use the target database.
 
 ### Privileges
 

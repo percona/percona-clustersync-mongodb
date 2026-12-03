@@ -222,14 +222,20 @@ type storedCheckpoint struct {
 	TargetDatabases bson.RawValue              `bson:"targetDatabases"`
 }
 
-// targetDatabasesField is the key of [Checkpoint.TargetDatabases].
-const targetDatabasesField = "targetDatabases"
+// Keys of [Checkpoint.Catalog] and [Checkpoint.TargetDatabases]. A stored
+// checkpoint must hold each at most once (see [Checkpoint.UnmarshalBSONValue]).
+const (
+	catalogField         = "catalog"
+	targetDatabasesField = "targetDatabases"
+)
 
 // UnmarshalBSONValue reads a checkpoint, refusing target database records
 // that cannot be read as they were written (see [decodeTargetDatabases]). A
-// checkpoint that holds the records more than once is refused before anything
-// is decoded from it: the driver keeps the last value of a repeated field, so
-// the run would restore with whichever records came last.
+// checkpoint that holds the entries or the records more than once is refused
+// before anything is decoded from it: the driver keeps the last value of a
+// repeated field, so the run would restore with whichever entries or records
+// came last. A field is repeated under every key the driver reads into it,
+// which for the entries includes "Catalog" (see [mdb.RepeatedStructField]).
 func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
 	// The driver reports type zero for a document that is not a value of
 	// another one, as when a checkpoint is unmarshaled on its own.
@@ -237,23 +243,13 @@ func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
 		return errors.Errorf("catalog checkpoint: not a document but %s", t)
 	}
 
-	elems, err := bson.Raw(data).Elements()
+	repeated, err := mdb.RepeatedStructField(data, targetDatabasesField, catalogField)
 	if err != nil {
 		return errors.Wrap(err, "catalog checkpoint")
 	}
 
-	found := false
-
-	for _, elem := range elems {
-		if elem.Key() != targetDatabasesField {
-			continue
-		}
-
-		if found {
-			return errors.Errorf("catalog checkpoint: field %q is repeated", targetDatabasesField)
-		}
-
-		found = true
+	if repeated != "" {
+		return errors.Errorf("catalog checkpoint: field %q is repeated", repeated)
 	}
 
 	var stored storedCheckpoint

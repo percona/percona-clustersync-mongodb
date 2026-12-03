@@ -3,6 +3,7 @@ package main //nolint:testpackage // Exercise the start command, the /start hand
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -97,6 +99,11 @@ func TestStartCommandSendsNamespaceMapping(t *testing.T) {
 			args: []string{},
 			want: `{}`,
 		},
+		{
+			name: "replacement character the caller wrote",
+			args: []string{"--namespace-mapping", "a\uFFFD=x\uFFFD"},
+			want: `{"namespaceMapping":{"a\ufffd":"x\ufffd"}}`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -108,6 +115,48 @@ func TestStartCommandSendsNamespaceMapping(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, bodies, 1)
 			assert.JSONEq(t, tt.want, string(bodies[0]))
+		})
+	}
+}
+
+// An entry that is not valid UTF-8 cannot be sent as it was given: the body
+// would carry U+FFFD in place of its bytes, and the server would map another
+// database. The command refuses it before any HTTP request.
+func TestStartCommandRejectsNamespaceMappingThatIsNotUTF8BeforeHTTP(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		args  []string
+		entry string
+	}{
+		{name: "source", args: []string{"--namespace-mapping", "a\xff=x"}, entry: "a\xff=x"},
+		{name: "target", args: []string{"--namespace-mapping", "a=x\xff"}, entry: "a=x\xff"},
+		{name: "equals form", args: []string{"--namespace-mapping=a=\xff"}, entry: "a=\xff"},
+		{name: "truncated sequence", args: []string{"--namespace-mapping", "a=x\xe2\x82"}, entry: "a=x\xe2\x82"},
+		{name: "encoded surrogate", args: []string{"--namespace-mapping", "a\xed\xa0\x80=x"}, entry: "a\xed\xa0\x80=x"},
+		{name: "after a valid entry", args: []string{"--namespace-mapping", "a=x,b\xff=y"}, entry: "b\xff=y"},
+		{name: "before a valid entry", args: []string{"--namespace-mapping", "b=y\xff,a=x"}, entry: "b=y\xff"},
+		{
+			name: "occurrence after a valid one",
+			args: []string{"--namespace-mapping", "a=x", "--namespace-mapping", "\xffb=y"}, entry: "\xffb=y",
+		},
+		{
+			name: "beside the replacement character",
+			args: []string{"--namespace-mapping", "a\uFFFD=x\xff"}, entry: "a\uFFFD=x\xff",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			require.False(t, utf8.ValidString(tt.entry))
+
+			bodies, err := runStartCommand(t, tt.args...)
+
+			require.EqualError(t, err, fmt.Sprintf("invalid --namespace-mapping entry %q: expected src=dst", tt.entry))
+			require.Empty(t, bodies, "the command must fail before any HTTP request")
 		})
 	}
 }
@@ -231,6 +280,186 @@ func TestStartRequestDecodesOtherFieldsBesideNamespaceMapping(t *testing.T) {
 	assert.Equal(t, 3, opts.Clone.ReadWorkers)
 }
 
+// The decoder reads the mapping from its own key and from every key that
+// differs from it by case alone. Each spelling is decoded on its own, which
+// shows whether the decoder reads it, and beside the field's own key, where
+// one the decoder reads is the mapping stored twice.
+func TestStartRequestNamespaceMappingSpellings(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		// spelling is a key as the body holds it, escapes included.
+		spelling string
+		// read reports whether the decoder reads the mapping from it.
+		read bool
+	}{
+		{"namespaceMapping", true},
+		{"NamespaceMapping", true},
+		{"NAMESPACEMAPPING", true},
+		{"namespacemapping", true},
+		{`\u006eamespaceMapping`, true},
+		{`namespace\u004dapping`, true},
+		{"name\u017fpaceMapping", true}, // U+017F folds to s.
+		{"namespace_mapping", false},
+		{"namespace-mapping", false},
+		{"namespaceMappings", false},
+		{"namespaceMapping ", false},
+		{"nsMapping", false},
+	} {
+		t.Run(tt.spelling, func(t *testing.T) {
+			t.Parallel()
+
+			var alone startRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"`+tt.spelling+`":{"a":"x"}}`), &alone))
+			if tt.read {
+				require.Equal(t, namespaceMapping{"a": "x"}, alone.NamespaceMapping, "the decoder's reading")
+			} else {
+				require.Nil(t, alone.NamespaceMapping, "the decoder's reading")
+			}
+
+			for _, body := range []string{
+				`{"namespaceMapping":{"a":"x"},"` + tt.spelling + `":{}}`,
+				`{"` + tt.spelling + `":{},"includeNamespaces":["a.*"],"namespaceMapping":{"a":"x"}}`,
+			} {
+				var beside startRequest
+				err := json.Unmarshal([]byte(body), &beside)
+				if tt.read {
+					require.EqualError(t, err, `start request: field "namespaceMapping" is repeated`, body)
+
+					continue
+				}
+
+				require.NoError(t, err, body)
+				assert.Equal(t, namespaceMapping{"a": "x"}, beside.NamespaceMapping, body)
+			}
+		})
+	}
+}
+
+// The repeated-mapping check leaves every other body as the struct alone
+// decodes it: the same fields, and an error for the same bodies. A repeated
+// field other than the mapping still keeps its last value.
+func TestStartRequestDecodesAsItsFields(t *testing.T) {
+	t.Parallel()
+
+	type fields startRequest
+
+	for _, body := range []string{
+		`{}`,
+		` { } `,
+		`null`,
+		`[]`,
+		`"x"`,
+		`1`,
+		`true`,
+		`{"unknown":1}`,
+		`{"namespaceMapping":{"a":"x"}}`,
+		`{"NamespaceMapping":{"a":"x"},"pauseOnInitialSync":true}`,
+		`{"namespaceMapping":{"a":"x","a":"y"}}`,
+		`{"namespaceMapping":null}`,
+		`{"includeNamespaces":["a.*"],"includeNamespaces":["b.*"]}`,
+		`{"includeNamespaces":["a.*"],"IncludeNamespaces":null}`,
+		`{"cloneNumReadWorkers":3,"cloneNumReadWorkers":4,"CLONENUMREADWORKERS":5}`,
+		`{"cloneNumReadWorkers":"x"}`,
+		`{"cloneNumReadWorkers":"x","namespaceMapping":{"a":"x"}}`,
+		`{"targetWriteConcern":"1","nsCollisionResolution":"dropDbs","nsCollisionResolution":"fail"}`,
+		`{"nested":{"namespaceMapping":{},"namespaceMapping":{}},"namespaceMapping":{"a":"x"}}`,
+		`{"includeNamespaces":[{"namespaceMapping":1,"namespaceMapping":2}]}`,
+	} {
+		var want fields
+		wantErr := json.Unmarshal([]byte(body), &want)
+
+		var got startRequest
+		err := json.Unmarshal([]byte(body), &got)
+
+		if wantErr != nil {
+			require.Error(t, err, body)
+		} else {
+			require.NoError(t, err, body)
+		}
+		assert.Equal(t, startRequest(want), got, body)
+	}
+}
+
+// The decoder reads bytes that are not UTF-8 and the escape of a surrogate
+// without its pair as U+FFFD. A mapping with such a name is refused: it
+// would map another database. A U+FFFD the caller wrote, as the character or
+// as its escape, is a name like any other.
+func TestStartRequestRefusesNamespaceMappingNameItCannotRepresent(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		// mapping is the namespaceMapping value of the body.
+		mapping string
+		// want is the decoded mapping, nil when the body is refused.
+		want map[string]string
+	}{
+		{name: "invalid byte in a source", mapping: "{\"a\xff\":\"x\"}"},
+		{name: "invalid byte in a target", mapping: "{\"a\":\"x\xff\"}"},
+		{name: "truncated sequence", mapping: "{\"a\":\"x\xe2\x82\"}"},
+		{name: "encoded surrogate", mapping: "{\"a\xed\xa0\x80\":\"x\"}"},
+		{name: "invalid byte after a sound entry", mapping: "{\"a\":\"x\",\"b\":\"y\xff\"}"},
+		{name: "invalid byte in a source stored twice", mapping: "{\"a\xff\":\"x\",\"a\xff\":\"y\"}"},
+		{name: "high surrogate in a source", mapping: `{"a\ud800":"x"}`},
+		{name: "high surrogate in a target", mapping: `{"a":"x\ud800"}`},
+		{name: "high surrogate before a character", mapping: `{"a":"\ud800x"}`},
+		{name: "high surrogate before another escape", mapping: `{"a":"\ud800\u0041"}`},
+		{name: "high surrogate before an escaped backslash", mapping: `{"a":"\ud800\\udc00"}`},
+		{name: "two high surrogates", mapping: `{"a":"\ud800\ud800"}`},
+		{name: "low surrogate", mapping: `{"a":"x\udc00"}`},
+		{name: "low surrogate before a high one", mapping: `{"a":"\udc00\ud800"}`},
+		{name: "uppercase surrogate escape", mapping: `{"a":"\uD83D"}`},
+		{name: "surrogate after an escaped backslash", mapping: `{"a":"\\\ud800"}`},
+		{name: "surrogate beside the replacement character", mapping: `{"a\ufffd":"x\ud800"}`},
+		{
+			name:    "replacement character as written",
+			mapping: "{\"a\uFFFD\":\"x\uFFFD\"}",
+			want:    map[string]string{"a\uFFFD": "x\uFFFD"},
+		},
+		{
+			name:    "replacement character escaped",
+			mapping: `{"a\ufffd":"x\uFFFD"}`,
+			want:    map[string]string{"a\uFFFD": "x\uFFFD"},
+		},
+		{
+			name:    "surrogate pair",
+			mapping: `{"a\ud83d\ude00":"x\uD83D\uDE00"}`,
+			want:    map[string]string{"a\U0001F600": "x\U0001F600"},
+		},
+		{
+			name:    "character outside the basic plane as written",
+			mapping: "{\"a\U0001F600\":\"x\"}",
+			want:    map[string]string{"a\U0001F600": "x"},
+		},
+		{
+			name:    "escaped backslash before the letters of a surrogate escape",
+			mapping: `{"a":"\\ud800"}`,
+			want:    map[string]string{"a": `\ud800`},
+		},
+		{
+			name:    "other escapes",
+			mapping: `{"a\u0041\n":"\"\\\/\u00e9"}`,
+			want:    map[string]string{"aA\n": `"\/` + "\u00e9"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var req startRequest
+			err := json.Unmarshal([]byte(`{"namespaceMapping":`+tt.mapping+`}`), &req)
+			if tt.want == nil {
+				require.EqualError(t, err, "namespaceMapping: a name is not valid Unicode")
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, namespaceMapping(tt.want), req.NamespaceMapping)
+		})
+	}
+}
+
 // startOutcome is what one POST /start left behind on a fresh ACTIVE tenure.
 type startOutcome struct {
 	// code and response are the /start answer.
@@ -345,6 +574,76 @@ func TestHandleStartRefusesMalformedNamespaceMapping(t *testing.T) {
 	}
 }
 
+// A body that holds the mapping more than once would start the run with
+// whichever came last, or with none. It is refused as malformed, under every
+// spelling the decoder reads the field from.
+func TestHandleStartRefusesRepeatedNamespaceMapping(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "the second empty", body: `{"namespaceMapping":{"a":"x"},"namespaceMapping":{}}`},
+		{name: "the first empty", body: `{"namespaceMapping":{},"namespaceMapping":{"a":"x"}}`},
+		{name: "the second another", body: `{"namespaceMapping":{"a":"x"},"namespaceMapping":{"a":"y"}}`},
+		{name: "the same", body: `{"namespaceMapping":{"a":"x"},"namespaceMapping":{"a":"x"}}`},
+		{
+			name: "around another field",
+			body: `{"namespaceMapping":{"a":"x"},"nsCollisionResolution":"dropDbs","namespaceMapping":{}}`,
+		},
+		{name: "the second capitalized", body: `{"namespaceMapping":{"a":"x"},"NamespaceMapping":{}}`},
+		{name: "the first in uppercase", body: `{"NAMESPACEMAPPING":{"a":"x"},"namespaceMapping":{}}`},
+		{name: "neither spelling the field's own", body: `{"NamespaceMapping":{"a":"x"},"namespacemapping":{"a":"y"}}`},
+		{name: "the second escaped", body: `{"namespaceMapping":{"a":"x"},"\u006eamespaceMapping":{}}`},
+		{name: "the second with a folded letter", body: "{\"namespaceMapping\":{\"a\":\"x\"},\"name\u017fpaceMapping\":{}}"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			out := postStart(t, tt.body)
+
+			assert.Equal(t, http.StatusBadRequest, out.code)
+			assert.Empty(t, out.checkpoints, "a body with two mappings must not save a start checkpoint")
+			assert.False(t, out.launched, "a body with two mappings must not launch the clone")
+			assert.Equal(t, pcsm.State(pcsm.StateIdle), out.state)
+			assert.Nil(t, out.mapping)
+		})
+	}
+}
+
+// A mapping name the decoder would read as another one is refused as
+// malformed (see TestStartRequestRefusesNamespaceMappingNameItCannotRepresent).
+func TestHandleStartRefusesNamespaceMappingNameItCannotRepresent(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "invalid byte in a source", body: "{\"namespaceMapping\":{\"a\xff\":\"x\"}}"},
+		{name: "invalid byte in a target", body: "{\"namespaceMapping\":{\"a\":\"x\xff\"}}"},
+		{name: "unpaired surrogate in a source", body: `{"namespaceMapping":{"a\ud800":"x"}}`},
+		{name: "unpaired surrogate in a target", body: `{"namespaceMapping":{"a":"x\udc00"}}`},
+		{
+			name: "unpaired surrogate with a destructive resolution",
+			body: `{"nsCollisionResolution":"dropDbs","namespaceMapping":{"a":"x","b":"\ud800y"}}`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			out := postStart(t, tt.body)
+
+			assert.Equal(t, http.StatusBadRequest, out.code)
+			assert.Empty(t, out.checkpoints, "a malformed body must not save a start checkpoint")
+			assert.False(t, out.launched, "a malformed body must not launch the clone")
+			assert.Equal(t, pcsm.State(pcsm.StateIdle), out.state)
+			assert.Nil(t, out.mapping)
+		})
+	}
+}
+
 func TestHandleStartRefusedNamespaceMappingAnswersNotOk(t *testing.T) {
 	t.Parallel()
 
@@ -374,6 +673,20 @@ func TestHandleStartAndStatusNamespaceMapping(t *testing.T) {
 		{
 			name: "repeated source keeps the last target",
 			body: `{"namespaceMapping": {"a": "x", "a": "y"}}`, want: map[string]string{"a": "y"},
+		},
+		{
+			name: "field once under another spelling",
+			body: `{"NamespaceMapping": {"a": "x"}}`, want: map[string]string{"a": "x"},
+		},
+		{
+			name: "another field twice",
+			body: `{"includeNamespaces": ["b.*"], "namespaceMapping": {"a": "x"}, "includeNamespaces": ["a.*"]}`,
+			want: map[string]string{"a": "x"},
+		},
+		{
+			name: "replacement character the caller wrote",
+			body: "{\"namespaceMapping\": {\"a\uFFFD\": \"x\\ufffd\"}}",
+			want: map[string]string{"a\uFFFD": "x\uFFFD"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
