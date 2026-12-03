@@ -19,6 +19,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 //nolint:gochecknoglobals
@@ -85,6 +86,10 @@ type updateOps struct {
 	followUp []bson.D
 }
 
+// bulkWriter collects the DML operations of one bulk and applies them to the
+// target. Every operation is added under its source namespace: the writer
+// resolves the target database itself and keeps the source namespace for the
+// source re-read of a repair.
 type bulkWriter interface {
 	Full() bool
 	Empty() bool
@@ -106,19 +111,42 @@ type clientBulkWrite struct {
 	useSimpleCollation bool
 	maxOpsSize         int
 	bytes              int
-	writes             []mongo.ClientBulkWrite
+	// writes holds the models to submit. Each addresses the resolved target
+	// database of its operation.
+	writes []mongo.ClientBulkWrite
+	// sources holds the source namespace of every model in writes, at the same
+	// index. A model names only its target, so this is the only place a repair
+	// can take the namespace to re-read on the source from. Both slices are
+	// appended in add, cut together in doWithRetry and cleared together in Do.
+	sources []catalog.Namespace
 
-	source *mongo.Client
+	source   *mongo.Client
+	resolver sel.Resolver
 }
 
-func newClientBulkWriter(size int, useSimpleCollation bool, source *mongo.Client) *clientBulkWrite {
+func newClientBulkWriter(
+	size int, useSimpleCollation bool, source *mongo.Client, resolver sel.Resolver,
+) *clientBulkWrite {
 	return &clientBulkWrite{
 		writeConcern:       writeconcern.Majority(),
 		useSimpleCollation: useSimpleCollation,
 		maxOpsSize:         size,
 		writes:             make([]mongo.ClientBulkWrite, 0, size),
+		sources:            make([]catalog.Namespace, 0, size),
 		source:             source,
+		resolver:           resolver,
 	}
+}
+
+// add appends one model for source namespace ns: the model addresses the
+// resolved target database, and ns is kept at the model's index.
+func (cbw *clientBulkWrite) add(ns catalog.Namespace, model mongo.ClientWriteModel) {
+	cbw.writes = append(cbw.writes, mongo.ClientBulkWrite{
+		Database:   cbw.resolver.Target(ns.Database),
+		Collection: ns.Collection,
+		Model:      model,
+	})
+	cbw.sources = append(cbw.sources, ns)
 }
 
 func (cbw *clientBulkWrite) Full() bool {
@@ -136,13 +164,15 @@ func (cbw *clientBulkWrite) WouldOverflow(estimate int) bool {
 func (cbw *clientBulkWrite) Do(ctx context.Context, m *mongo.Client) (int, error) {
 	totalSize := len(cbw.writes)
 
-	err := cbw.doWithRetry(ctx, m, cbw.writes)
+	err := cbw.doWithRetry(ctx, m, cbw.writes, cbw.sources)
 	if err != nil {
 		return 0, err
 	}
 
 	clear(cbw.writes)
 	cbw.writes = cbw.writes[:0]
+	clear(cbw.sources)
+	cbw.sources = cbw.sources[:0]
 	cbw.bytes = 0
 
 	return totalSize, nil
@@ -152,10 +182,14 @@ func (cbw *clientBulkWrite) Do(ctx context.Context, m *mongo.Client) (int, error
 // In ordered mode, when an error occurs at index N, operations 0..N-1 are applied,
 // operation N fails, and N+1..end are never executed. This function handles operation N
 // and retries the remaining operations recursively.
+//
+// sources holds the source namespace of every operation in bulkWrites, at the
+// same index. The two slices are always cut at the same index.
 func (cbw *clientBulkWrite) doWithRetry(
 	ctx context.Context,
 	m *mongo.Client,
 	bulkWrites []mongo.ClientBulkWrite,
+	sources []catalog.Namespace,
 ) error {
 	if len(bulkWrites) == 0 {
 		return nil
@@ -177,36 +211,39 @@ func (cbw *clientBulkWrite) doWithRetry(
 	// Try to handle duplicate key error with fallback
 	idx, replacement := cbw.extractDuplicateKeyReplacement(bulkErr, bulkWrites)
 	if replacement != nil {
+		// The model names the target collection.
 		write := bulkWrites[idx]
 		coll := m.Database(write.Database).Collection(write.Collection,
 			options.Collection().SetWriteConcern(cbw.writeConcern))
 
-		err = replaceWithDeleteInsert(ctx, coll, replacement, cbw.useSimpleCollation)
+		err = replaceWithDeleteInsert(ctx, coll, sources[idx], replacement, cbw.useSimpleCollation)
 		if err != nil {
 			return err
 		}
 
 		// Retry remaining operations (from index+1 onwards)
 		// These operations were never executed due to ordered semantics
-		return cbw.doWithRetry(ctx, m, bulkWrites[idx+1:])
+		return cbw.doWithRetry(ctx, m, bulkWrites[idx+1:], sources[idx+1:])
 	}
 
-	idx, ns, filter := cbw.extractRecoverableUpdateTarget(bulkErr, bulkWrites)
+	idx, targetNS, filter := cbw.extractRecoverableUpdateTarget(bulkErr, bulkWrites)
 	// Try to recover from a shape-mismatch update error by refetching the
 	// document from source and applying it as an upserting replaceOne on
 	// target (PCSM-314).
 	if filter != nil {
-		targetColl := m.Database(ns.Database).Collection(ns.Collection,
+		// The model names the target collection only. The namespace to
+		// re-read on the source is the one kept for the failed operation.
+		targetColl := m.Database(targetNS.Database).Collection(targetNS.Collection,
 			options.Collection().SetWriteConcern(cbw.writeConcern))
 
-		err = handleRecoverableUpdateError(ctx, cbw.source, targetColl, ns, filter, cbw.useSimpleCollation)
+		err = handleRecoverableUpdateError(ctx, cbw.source, targetColl, sources[idx], filter, cbw.useSimpleCollation)
 		if err != nil {
 			return err
 		}
 
 		// Retry remaining operations (from index+1 onwards)
 		// These operations were never executed due to ordered semantics
-		return cbw.doWithRetry(ctx, m, bulkWrites[idx+1:])
+		return cbw.doWithRetry(ctx, m, bulkWrites[idx+1:], sources[idx+1:])
 	}
 
 	return err //nolint:wrapcheck
@@ -249,10 +286,12 @@ func (cbw *clientBulkWrite) extractDuplicateKeyReplacement(
 
 // extractRecoverableUpdateTarget checks whether the bulk error is a
 // recoverable delta-update failure (see isRecoverableUpdateError) on an
-// Update op and returns the index of the failing op together with its
-// namespace and documentKey filter. Returns -1, _, nil when the error is
-// not recoverable or the failing op is not an Update. The caller uses
-// (ns, filter) to refetch the document from source.
+// Update op and returns the index of the failing op together with the
+// namespace its model addresses on the target and its documentKey filter.
+// Returns -1, _, nil when the error is not recoverable or the failing op is
+// not an Update. The returned namespace is a target namespace: the caller
+// opens the target collection with it and takes the source namespace to
+// refetch from at the returned index of its own source namespaces.
 //
 // The failing op is the one at the WriteErrors map key, which is its position
 // in writes. WriteError.Index is its position in the server batch the driver
@@ -288,9 +327,9 @@ func (cbw *clientBulkWrite) extractRecoverableUpdateTarget(
 		return -1, catalog.Namespace{}, nil
 	}
 
-	ns := catalog.Namespace{Database: op.Database, Collection: op.Collection}
+	targetNS := catalog.Namespace{Database: op.Database, Collection: op.Collection}
 
-	return minIdx, ns, filter
+	return minIdx, targetNS, filter
 }
 
 func (cbw *clientBulkWrite) Insert(ns catalog.Namespace, event *InsertEvent) {
@@ -304,13 +343,7 @@ func (cbw *clientBulkWrite) Insert(ns catalog.Namespace, event *InsertEvent) {
 		m.Collation = simpleCollation
 	}
 
-	bw := mongo.ClientBulkWrite{
-		Database:   ns.Database,
-		Collection: ns.Collection,
-		Model:      m,
-	}
-
-	cbw.writes = append(cbw.writes, bw)
+	cbw.add(ns, m)
 	cbw.bytes += estimateBytes(event.DocumentKey, event.FullDocument)
 }
 
@@ -329,9 +362,7 @@ func (cbw *clientBulkWrite) Update(ns catalog.Namespace, event *UpdateEvent) {
 		m.Collation = simpleCollation
 	}
 
-	cbw.writes = append(cbw.writes, mongo.ClientBulkWrite{
-		Database: ns.Database, Collection: ns.Collection, Model: m,
-	})
+	cbw.add(ns, m)
 	cbw.bytes += filterLen + marshalLen(ops.primary)
 
 	// Follow-up $set/$unset operations for fields split out due to truncation path
@@ -347,9 +378,7 @@ func (cbw *clientBulkWrite) Update(ns catalog.Namespace, event *UpdateEvent) {
 			fm.Collation = simpleCollation
 		}
 
-		cbw.writes = append(cbw.writes, mongo.ClientBulkWrite{
-			Database: ns.Database, Collection: ns.Collection, Model: fm,
-		})
+		cbw.add(ns, fm)
 		cbw.bytes += filterLen + marshalLen(followUp)
 	}
 }
@@ -364,13 +393,7 @@ func (cbw *clientBulkWrite) Replace(ns catalog.Namespace, event *ReplaceEvent) {
 		m.Collation = simpleCollation
 	}
 
-	bw := mongo.ClientBulkWrite{
-		Database:   ns.Database,
-		Collection: ns.Collection,
-		Model:      m,
-	}
-
-	cbw.writes = append(cbw.writes, bw)
+	cbw.add(ns, m)
 	cbw.bytes += estimateBytes(event.DocumentKey, event.FullDocument)
 }
 
@@ -383,13 +406,7 @@ func (cbw *clientBulkWrite) Delete(ns catalog.Namespace, event *DeleteEvent) {
 		m.Collation = simpleCollation
 	}
 
-	bw := mongo.ClientBulkWrite{
-		Database:   ns.Database,
-		Collection: ns.Collection,
-		Model:      m,
-	}
-
-	cbw.writes = append(cbw.writes, bw)
+	cbw.add(ns, m)
 	cbw.bytes += estimateBytes(event.DocumentKey, nil)
 }
 
@@ -399,13 +416,16 @@ type collectionBulkWrite struct {
 	maxOpsSize         int
 	count              int
 	bytes              int
-	writes             map[string][]mongo.WriteModel
+	// writes groups the models by source namespace. The target database is
+	// resolved only where Do opens the target collection.
+	writes map[string][]mongo.WriteModel
 
-	source *mongo.Client
+	source   *mongo.Client
+	resolver sel.Resolver
 }
 
 func newCollectionBulkWriter(
-	size int, nonDefaultCollationSupport bool, source *mongo.Client,
+	size int, nonDefaultCollationSupport bool, source *mongo.Client, resolver sel.Resolver,
 ) *collectionBulkWrite {
 	return &collectionBulkWrite{
 		writeConcern:       writeconcern.Majority(),
@@ -413,6 +433,7 @@ func newCollectionBulkWriter(
 		maxOpsSize:         size,
 		writes:             make(map[string][]mongo.WriteModel),
 		source:             source,
+		resolver:           resolver,
 	}
 }
 
@@ -441,7 +462,8 @@ func (cbw *collectionBulkWrite) Do(ctx context.Context, m *mongo.Client) (int, e
 		}
 
 		grp.Go(func() error {
-			mcoll := m.Database(namespace.Database).Collection(namespace.Collection,
+			// namespace stays the source namespace; only the handle is resolved.
+			mcoll := m.Database(cbw.resolver.Target(namespace.Database)).Collection(namespace.Collection,
 				options.Collection().SetWriteConcern(cbw.writeConcern))
 
 			err := cbw.doWithRetry(grpCtx, mcoll, namespace, ops)
@@ -471,6 +493,9 @@ func (cbw *collectionBulkWrite) Do(ctx context.Context, m *mongo.Client) (int, e
 // In ordered mode, when an error occurs at index N, operations 0..N-1 are applied,
 // operation N fails, and N+1..end are never executed. This function handles operation N
 // and retries the remaining operations recursively.
+//
+// coll is the target collection and ns the source namespace its operations
+// come from.
 func (cbw *collectionBulkWrite) doWithRetry(
 	ctx context.Context,
 	coll *mongo.Collection,
@@ -496,7 +521,7 @@ func (cbw *collectionBulkWrite) doWithRetry(
 	idx, replacement := cbw.extractReplacementFallback(bulkErr, bulkWrites)
 	// Retry a duplicate key or an insert recorded before target sharding.
 	if replacement != nil {
-		err = replaceWithDeleteInsert(ctx, coll, replacement, cbw.useSimpleCollation)
+		err = replaceWithDeleteInsert(ctx, coll, ns, replacement, cbw.useSimpleCollation)
 		if err != nil {
 			return err
 		}
@@ -694,9 +719,12 @@ func (cbw *collectionBulkWrite) Delete(ns catalog.Namespace, event *DeleteEvent)
 
 // replaceWithDeleteInsert reapplies a replacement by deleting its current _id
 // match before inserting the historical document, regardless of its shard key.
+// coll is the target collection; ns is the source namespace of the operation
+// and is only logged.
 func replaceWithDeleteInsert(
 	ctx context.Context,
 	coll *mongo.Collection,
+	ns catalog.Namespace,
 	replacement any,
 	useSimpleCollation bool,
 ) error {
@@ -727,7 +755,7 @@ func replaceWithDeleteInsert(
 		return errors.New("no _id found in replacement document")
 	}
 
-	log.Ctx(ctx).With(log.NS(coll.Database().Name(), coll.Name())).
+	log.Ctx(ctx).With(targetWriteAttrs(ns, coll)...).
 		Infof("Retrying with delete+insert fallback for _id: %v", docID)
 
 	deleteOpts := options.DeleteOne()
@@ -762,6 +790,10 @@ func replaceWithDeleteInsert(
 // the document is missing on source (deleted between the change-stream
 // event and the refetch), the target document is removed instead. The
 // filter is the change event's documentKey (typically {_id: X}).
+//
+// ns is the source namespace: the document is read from it and it is the
+// namespace logged. targetColl is the collection written, which is in another
+// database when the source database is mapped.
 //
 // This is the recovery path for PCSM-314: change-stream delta updates
 // emitted against an array index or path that has shifted on the target's
@@ -799,7 +831,7 @@ func handleRecoverableUpdateError(
 		return errors.Wrap(err, "refetch from source")
 	}
 
-	log.Ctx(ctx).With(log.NS(ns.Database, ns.Collection)).
+	log.Ctx(ctx).With(targetWriteAttrs(ns, targetColl)...).
 		Infof("Recoverable-update recovery: replacing target from source for %v", filter)
 
 	replaceOpts := options.Replace().SetUpsert(true)
@@ -822,6 +854,7 @@ func handleRecoverableUpdateError(
 // deleteTargetAfterSourceMissing performs an idempotent DeleteOne on the
 // target when the source document is missing during recoverable-update
 // recovery. See handleRecoverableUpdateError for collation gating rationale.
+// ns is the source namespace and is only logged.
 func deleteTargetAfterSourceMissing(
 	ctx context.Context,
 	targetColl *mongo.Collection,
@@ -829,7 +862,7 @@ func deleteTargetAfterSourceMissing(
 	filter bson.D,
 	useSimpleCollation bool,
 ) error {
-	log.Ctx(ctx).With(log.NS(ns.Database, ns.Collection)).
+	log.Ctx(ctx).With(targetWriteAttrs(ns, targetColl)...).
 		Infof("Recoverable-update recovery: source doc missing for %v, deleting target", filter)
 
 	deleteOpts := options.DeleteOne()
@@ -847,6 +880,20 @@ func deleteTargetAfterSourceMissing(
 	}
 
 	return nil
+}
+
+// targetWriteAttrs returns the log attributes of a write that applies an
+// operation of source namespace ns to targetColl: ns, and targetNs when the
+// collection written has another name than the source namespace.
+func targetWriteAttrs(ns catalog.Namespace, targetColl *mongo.Collection) []log.AttrFn {
+	attrs := []log.AttrFn{log.NS(ns.Database, ns.Collection)}
+
+	targetDB := targetColl.Database().Name()
+	if targetDB != ns.Database || targetColl.Name() != ns.Collection {
+		attrs = append(attrs, log.TargetNS(targetDB, targetColl.Name()))
+	}
+
+	return attrs
 }
 
 // estimateBytes approximates the wire size contribution of a bulk write operation by

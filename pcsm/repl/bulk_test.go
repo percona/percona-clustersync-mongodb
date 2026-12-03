@@ -12,6 +12,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/config"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 const (
@@ -324,7 +325,7 @@ func TestCollectUpdateOpsWithConflicts_NestedArrayTruncation(t *testing.T) {
 func TestClientBulkWrite_FullByBytes(t *testing.T) {
 	t.Parallel()
 
-	cbw := newClientBulkWriter(10_000, false, nil)
+	cbw := newClientBulkWriter(10_000, false, nil, sel.Resolver{})
 	ns := catalog.Namespace{Database: "db", Collection: "c"}
 
 	largeValue := strings.Repeat("X", 1024*1024)
@@ -408,7 +409,7 @@ func TestCollectionBulkWrite_ReplacementFallback(t *testing.T) {
 				{Code: tt.code, Index: tt.index},
 			}}
 
-			cbw := newCollectionBulkWriter(100, false, nil)
+			cbw := newCollectionBulkWriter(100, false, nil, sel.Resolver{})
 			index, replacement := cbw.extractReplacementFallback(err, ops)
 			if tt.want {
 				assert.Equal(t, 1, index)
@@ -426,7 +427,7 @@ func TestCollectionBulkWrite_ReplacementFallback(t *testing.T) {
 func TestCollectionBulkWrite_FullByBytes(t *testing.T) {
 	t.Parallel()
 
-	cbw := newCollectionBulkWriter(10_000, false, nil)
+	cbw := newCollectionBulkWriter(10_000, false, nil, sel.Resolver{})
 	ns := catalog.Namespace{Database: "db", Collection: "c"}
 
 	largeValue := strings.Repeat("X", 1024*1024)
@@ -458,7 +459,7 @@ func TestCollectionBulkWrite_FullByBytes(t *testing.T) {
 func TestClientBulkWrite_FullByCount(t *testing.T) {
 	t.Parallel()
 
-	cbw := newClientBulkWriter(3, false, nil)
+	cbw := newClientBulkWriter(3, false, nil, sel.Resolver{})
 	ns := catalog.Namespace{Database: "db", Collection: "c"}
 
 	for i := range 3 {
@@ -482,7 +483,7 @@ func TestClientBulkWrite_FullByCount(t *testing.T) {
 func TestCollectionBulkWrite_FullByCount(t *testing.T) {
 	t.Parallel()
 
-	cbw := newCollectionBulkWriter(3, false, nil)
+	cbw := newCollectionBulkWriter(3, false, nil, sel.Resolver{})
 	ns := catalog.Namespace{Database: "db", Collection: "c"}
 
 	for i := range 3 {
@@ -584,7 +585,7 @@ func TestCollectUpdateOps_TruncationWithRemovedFieldOnSamePathSpills(t *testing.
 func TestClientBulkWrite_FullAfterUpdateWithFollowUps(t *testing.T) {
 	t.Parallel()
 
-	cbw := newClientBulkWriter(3, false, nil)
+	cbw := newClientBulkWriter(3, false, nil, sel.Resolver{})
 	ns := catalog.Namespace{Database: "db", Collection: "c"}
 
 	// Two single-op inserts: count = 2.
@@ -629,7 +630,7 @@ func TestClientBulkWrite_FullAfterUpdateWithFollowUps(t *testing.T) {
 func TestCollectionBulkWrite_FullAfterUpdateWithFollowUps(t *testing.T) {
 	t.Parallel()
 
-	cbw := newCollectionBulkWriter(3, false, nil)
+	cbw := newCollectionBulkWriter(3, false, nil, sel.Resolver{})
 	ns := catalog.Namespace{Database: "db", Collection: "c"}
 
 	for i := range 2 {
@@ -676,7 +677,7 @@ func TestBulkWriter_WouldOverflowPreflight(t *testing.T) {
 	t.Run("client bulk", func(t *testing.T) {
 		t.Parallel()
 
-		cbw := newClientBulkWriter(10_000, false, nil)
+		cbw := newClientBulkWriter(10_000, false, nil, sel.Resolver{})
 
 		// Empty bulk: WouldOverflow must always be false even for huge estimates so a
 		// single oversized event can still be sent on its own bulk.
@@ -709,7 +710,7 @@ func TestBulkWriter_WouldOverflowPreflight(t *testing.T) {
 	t.Run("collection bulk", func(t *testing.T) {
 		t.Parallel()
 
-		cbw := newCollectionBulkWriter(10_000, false, nil)
+		cbw := newCollectionBulkWriter(10_000, false, nil, sel.Resolver{})
 
 		assert.False(t, cbw.WouldOverflow(2*config.MaxWriteBatchSizeBytes),
 			"empty bulk must accept any estimate")
@@ -920,7 +921,7 @@ func collectFollowUpKeys(t *testing.T, followUp []bson.D) []string {
 func TestExtractRecoverableUpdateTarget_ClientBulk(t *testing.T) {
 	t.Parallel()
 
-	cbw := newClientBulkWriter(10, false, nil)
+	cbw := newClientBulkWriter(10, false, nil, sel.Resolver{})
 	ns := catalog.Namespace{Database: "db1", Collection: "coll1"}
 	filter := bson.D{{Key: "_id", Value: 42}}
 
@@ -1107,7 +1108,7 @@ func TestExtractRecoverableUpdateTarget_ClientBulk(t *testing.T) {
 func TestExtractDuplicateKeyReplacement_ClientBulk(t *testing.T) {
 	t.Parallel()
 
-	cbw := newClientBulkWriter(10, false, nil)
+	cbw := newClientBulkWriter(10, false, nil, sel.Resolver{})
 
 	replaceOne := func(db, coll string, id int) mongo.ClientBulkWrite {
 		return mongo.ClientBulkWrite{
@@ -1152,7 +1153,7 @@ func TestExtractDuplicateKeyReplacement_ClientBulk(t *testing.T) {
 func TestExtractRecoverableUpdateTarget_CollectionBulk(t *testing.T) {
 	t.Parallel()
 
-	cbw := newCollectionBulkWriter(10, false, nil)
+	cbw := newCollectionBulkWriter(10, false, nil, sel.Resolver{})
 	filter := bson.D{{Key: "_id", Value: 7}}
 
 	ops := []mongo.WriteModel{

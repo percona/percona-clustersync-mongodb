@@ -439,7 +439,7 @@ func (r *Repl) Start(ctx context.Context, startAt, cloneFinishTS bson.Timestamp)
 	// and in-flight bulks instead of draining them. An operator pause cancels
 	// only the change-stream watch (see run), so it still drains.
 	r.pool = newWorkerPool(
-		ctx, r.options, r.source, r.target, r.useCollectionBulk, r.useSimpleCollation,
+		ctx, r.options, r.source, r.target, r.resolver, r.useCollectionBulk, r.useSimpleCollation,
 	)
 
 	r.lastReplicatedOpTime = startAt
@@ -546,7 +546,7 @@ func (r *Repl) Resume(ctx context.Context, cloneFinishTS bson.Timestamp) error {
 	r.pauseTime = time.Time{}
 	r.doneCh = make(chan struct{})
 	r.pool = newWorkerPool(
-		ctx, r.options, r.source, r.target, r.useCollectionBulk, r.useSimpleCollation,
+		ctx, r.options, r.source, r.target, r.resolver, r.useCollectionBulk, r.useSimpleCollation,
 	)
 
 	go r.run(ctx, options.ChangeStream().SetStartAtOperationTime(&r.checkpointOpTime))
