@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
@@ -1047,6 +1048,101 @@ func TestExtractRecoverableUpdateTarget_ClientBulk(t *testing.T) {
 		idx, gotNS, _ := cbw.extractRecoverableUpdateTarget(bulkErr, writes)
 		assert.Equal(t, 1, idx, "minimum index must be selected")
 		assert.Equal(t, ns, gotNS)
+	})
+
+	// The driver keys WriteErrors by the op's position in the submitted slice and
+	// leaves WriteError.Index relative to the server batch the op was sent in.
+	// Here the failing op is the second of a batch that starts at position 4.
+	splitWrites := []mongo.ClientBulkWrite{
+		writes[0],
+		writes[1],
+		writes[0],
+		writes[0],
+		writes[0],
+		{
+			Database:   "db2",
+			Collection: "coll2",
+			Model: &mongo.ClientUpdateOneModel{
+				Filter: bson.D{{Key: "_id", Value: 99}},
+				Update: bson.D{{Key: "$set", Value: bson.D{{Key: "arr.0.x", Value: 2}}}},
+			},
+		},
+	}
+
+	t.Run("error key differs from embedded index across namespaces", func(t *testing.T) {
+		t.Parallel()
+
+		bulkErr := mongo.ClientBulkWriteException{
+			WriteErrors: map[int]mongo.WriteError{
+				5: {Index: 1, Code: errCodePathNotViable, Message: "Cannot create field 'x' in element {arr.0: null}"},
+			},
+		}
+
+		idx, gotNS, gotFilter := cbw.extractRecoverableUpdateTarget(bulkErr, splitWrites)
+		assert.Equal(t, 5, idx, "index must be the error key, not the embedded index")
+		assert.Equal(t, catalog.Namespace{Database: "db2", Collection: "coll2"}, gotNS)
+		assert.Equal(t, bson.D{{Key: "_id", Value: 99}}, gotFilter)
+	})
+
+	t.Run("error key out of range returns -1", func(t *testing.T) {
+		t.Parallel()
+
+		// The embedded index points at a valid update; only the key is out of range.
+		bulkErr := mongo.ClientBulkWriteException{
+			WriteErrors: map[int]mongo.WriteError{
+				len(splitWrites): {Index: 1, Code: errCodePathNotViable},
+			},
+		}
+
+		idx, _, gotFilter := cbw.extractRecoverableUpdateTarget(bulkErr, splitWrites)
+		assert.Equal(t, -1, idx)
+		assert.Nil(t, gotFilter)
+	})
+}
+
+// TestExtractDuplicateKeyReplacement_ClientBulk verifies that the extractor
+// takes the failing ReplaceOne by the WriteErrors map key, which is the op's
+// position in the submitted slice, and not by the embedded WriteError.Index,
+// which is relative to the server batch the op was sent in.
+func TestExtractDuplicateKeyReplacement_ClientBulk(t *testing.T) {
+	t.Parallel()
+
+	cbw := newClientBulkWriter(10, false, nil)
+
+	replaceOne := func(db, coll string, id int) mongo.ClientBulkWrite {
+		return mongo.ClientBulkWrite{
+			Database:   db,
+			Collection: coll,
+			Model: &mongo.ClientReplaceOneModel{
+				Filter:      bson.D{{Key: "_id", Value: id}},
+				Replacement: bson.D{{Key: "_id", Value: id}, {Key: "db", Value: db}},
+			},
+		}
+	}
+
+	writes := []mongo.ClientBulkWrite{
+		replaceOne("db1", "coll1", 0),
+		replaceOne("db1", "coll1", 1),
+		replaceOne("db1", "coll1", 2),
+		replaceOne("db1", "coll1", 3),
+		replaceOne("db1", "coll1", 4),
+		replaceOne("db2", "coll2", 5),
+	}
+
+	t.Run("error key differs from embedded index across namespaces", func(t *testing.T) {
+		t.Parallel()
+
+		bulkErr := mongo.ClientBulkWriteException{
+			WriteErrors: map[int]mongo.WriteError{
+				5: {Index: 1, Code: 11000, Message: "E11000 duplicate key error"},
+			},
+		}
+
+		idx, replacement := cbw.extractDuplicateKeyReplacement(bulkErr, writes)
+		require.Equal(t, 5, idx, "index must be the error key, not the embedded index")
+		assert.Equal(t, bson.D{{Key: "_id", Value: 5}, {Key: "db", Value: "db2"}}, replacement)
+		assert.Equal(t, "db2", writes[idx].Database)
+		assert.Equal(t, "coll2", writes[idx].Collection)
 	})
 }
 

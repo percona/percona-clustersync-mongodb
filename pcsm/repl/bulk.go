@@ -2,7 +2,9 @@ package repl
 
 import (
 	"context"
+	"maps"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -251,6 +253,10 @@ func (cbw *clientBulkWrite) extractDuplicateKeyReplacement(
 // namespace and documentKey filter. Returns -1, _, nil when the error is
 // not recoverable or the failing op is not an Update. The caller uses
 // (ns, filter) to refetch the document from source.
+//
+// The failing op is the one at the WriteErrors map key, which is its position
+// in writes. WriteError.Index is its position in the server batch the driver
+// split the bulk into, so the two differ in every batch after the first.
 func (cbw *clientBulkWrite) extractRecoverableUpdateTarget(
 	bulkErr error,
 	writes []mongo.ClientBulkWrite,
@@ -261,24 +267,16 @@ func (cbw *clientBulkWrite) extractRecoverableUpdateTarget(
 		return -1, catalog.Namespace{}, nil
 	}
 
-	// Find the minimum-index WriteError in the map
+	// Find the minimum key in the WriteErrors map
 	// (in ordered mode, there should only be one error)
-	var firstErr mongo.WriteError
+	minIdx := slices.Min(slices.Collect(maps.Keys(bwe.WriteErrors)))
 
-	minIdx := -1
-
-	for idx, we := range bwe.WriteErrors {
-		if minIdx == -1 || idx < minIdx {
-			minIdx = idx
-			firstErr = we
-		}
-	}
-
-	if !isRecoverableUpdateError(firstErr.Code) || firstErr.Index < 0 || firstErr.Index >= len(writes) {
+	firstErr := bwe.WriteErrors[minIdx]
+	if !isRecoverableUpdateError(firstErr.Code) || minIdx < 0 || minIdx >= len(writes) {
 		return -1, catalog.Namespace{}, nil
 	}
 
-	op := writes[firstErr.Index]
+	op := writes[minIdx]
 
 	updateModel, ok := op.Model.(*mongo.ClientUpdateOneModel)
 	if !ok {
@@ -292,7 +290,7 @@ func (cbw *clientBulkWrite) extractRecoverableUpdateTarget(
 
 	ns := catalog.Namespace{Database: op.Database, Collection: op.Collection}
 
-	return firstErr.Index, ns, filter
+	return minIdx, ns, filter
 }
 
 func (cbw *clientBulkWrite) Insert(ns catalog.Namespace, event *InsertEvent) {
