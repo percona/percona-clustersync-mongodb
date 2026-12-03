@@ -3,13 +3,18 @@ package repl //nolint:testpackage // Exercises dispatcher failure and resume-fro
 import (
 	"context"
 	"fmt"
+	"net"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
+	"github.com/percona/percona-clustersync-mongodb/errors"
+	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
@@ -87,6 +92,122 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 				if path == "ddl_gate" {
 					require.Equal(t, 1, cat.dropCollectionCalls)
 				}
+			})
+		}
+	}
+}
+
+// keyNotFoundCollisions are the two collisions of a run that has a database
+// named KeyNotFound. Their text holds the name, which mdb.IsTransient takes
+// for the transient authentication error it matches by text.
+func keyNotFoundCollisions() map[string]error {
+	return map[string]error{
+		"mapping": &catalog.TargetDatabaseError{Err: catalog.MappingCollisionError{
+			Owner: "orders", Claimant: "KeyNotFound", Target: "KeyNotFound",
+		}},
+		"namespace": &catalog.TargetDatabaseError{Err: catalog.NamespaceCollisionError{
+			Databases: []string{"KeyNotFound"},
+		}},
+	}
+}
+
+// A collision is final by its type, whatever its text says. A target failure
+// that is transient stays retried inside a TargetDatabaseError.
+func TestIsNonTransient_TargetDatabaseError(t *testing.T) {
+	t.Parallel()
+
+	for name, collision := range keyNotFoundCollisions() {
+		for _, wrapped := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s collision/wrapped=%t", name, wrapped), func(t *testing.T) {
+				t.Parallel()
+
+				err := collision
+				if wrapped {
+					err = errors.Wrap(err, "apply change")
+				}
+
+				require.True(t, mdb.IsTransient(err), "the text alone reads as transient")
+				assert.True(t, isNonTransient(err), "a collision must not be retried")
+			})
+		}
+	}
+
+	for _, tt := range []struct {
+		name  string
+		cause error
+	}{
+		{"labeled retryable error", mongo.CommandError{Code: 1, Labels: []string{"RetryableWriteError"}}},
+		{"stepdown", mongo.CommandError{Code: 10107, Name: "NotWritablePrimary"}},
+		{"dial failure", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}},
+		{"authentication key not found", mongo.CommandError{Code: 211, Name: "KeyNotFound", Message: "KeyNotFound"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := &catalog.TargetDatabaseError{Err: errors.Wrap(tt.cause, `check target database "KeyNotFound"`)}
+
+			assert.False(t, isNonTransient(err), "a transient target failure must be retried")
+			assert.False(t, isNonTransient(errors.Wrap(err, "apply change")))
+		})
+	}
+
+	final := &catalog.TargetDatabaseError{Err: mongo.CommandError{Code: 13, Name: "Unauthorized"}}
+	assert.True(t, isNonTransient(final))
+}
+
+// A gate that returns a collision naming database KeyNotFound fails the run
+// at its first call: the dispatcher's retry loops must not take the name in
+// the text for a transient error and call the gate again.
+func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
+	t.Parallel()
+
+	for name, collision := range keyNotFoundCollisions() {
+		for _, path := range []string{"dml_gate", "ddl_gate"} {
+			t.Run(name+"/"+path, func(t *testing.T) {
+				t.Parallel()
+
+				// A retried gate waits out this context and fails nothing.
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+
+				cat := &mockCatalog{resolution: catalog.CollisionFail}
+				pool := makeTestPoolLiveWithParent(t, ctx, []bulkWriter{&mockBulkWriter{}},
+					func() bulkWriter { return &mockBulkWriter{} })
+				before := bson.Timestamp{T: 10}
+				eventTS := bson.Timestamp{T: 20}
+				r := &Repl{
+					catalog: cat, pool: pool, resolver: sel.Resolver{},
+					checkpointOpTime: before, lastReplicatedOpTime: before,
+					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
+				}
+
+				gateCalls := &cat.useDatabaseCalls
+				if path == "dml_gate" {
+					cat.useDatabaseErr = collision
+					require.False(t, r.useDatabase(ctx, "KeyNotFound", eventTS))
+				} else {
+					gateCalls = &cat.dropCollectionCalls
+					cat.dropCollectionErr = collision
+					raw, err := bson.Marshal(bson.D{
+						{Key: "operationType", Value: Create},
+						{Key: "clusterTime", Value: eventTS},
+						{Key: "ns", Value: bson.D{{Key: "db", Value: "KeyNotFound"}, {Key: "coll", Value: "orders"}}},
+					})
+					require.NoError(t, err)
+					change := &ChangeEvent{RawData: raw}
+					require.NoError(t, parseEventHeader(raw, &change.EventHeader))
+					require.False(t, r.applyDDL(ctx, change))
+				}
+
+				require.NoError(t, ctx.Err(), "the gate was retried until the run context ended")
+				require.Equal(t, 1, *gateCalls, "the gate must be called once")
+				status := r.Status()
+				require.ErrorIs(t, status.Err, collision)
+				require.True(t, catalog.IsCollisionError(status.Err))
+				require.Equal(t, before, status.CheckpointOpTime)
+				require.Zero(t, status.EventsApplied)
+				require.False(t, cat.createCollectionCalled)
+				require.Empty(t, cat.recorded)
 			})
 		}
 	}

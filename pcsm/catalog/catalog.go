@@ -395,16 +395,10 @@ func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
 	return nil
 }
 
-// DropDatabase drops every collection of the target database that source
-// database db resolves to and removes the catalog entry of db. It does not
-// ask whose the target database is: [Catalog.ApplySourceDropDatabase] decides
-// that before it drops.
-func (c *Catalog) DropDatabase(ctx context.Context, db string) error {
-	return c.dropDatabaseCollections(ctx, c.pair(db))
-}
-
 // dropDatabaseCollections drops every collection of the target database of p
-// and removes the catalog entry of its source database.
+// and removes the catalog entry of its source database. It does not ask
+// whose the target database is: its caller, [Catalog.ApplySourceDropDatabase],
+// has decided that by the record.
 func (c *Catalog) dropDatabaseCollections(ctx context.Context, p databasePair) error {
 	lg := log.Ctx(ctx)
 

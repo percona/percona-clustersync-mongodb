@@ -76,6 +76,36 @@ func TestIsTargetDatabaseError(t *testing.T) {
 	assert.False(t, IsTargetDatabaseError(nil))
 }
 
+// A collision is told by its type through any wrapping. Its text names
+// databases, so the text is no ground to classify it on: with a database
+// named KeyNotFound, mdb.IsTransient takes it for a transient error.
+func TestIsCollisionError(t *testing.T) {
+	t.Parallel()
+
+	mapping := MappingCollisionError{Owner: "orders", Claimant: "KeyNotFound", Target: "KeyNotFound"}
+	namespace := NamespaceCollisionError{Databases: []string{"KeyNotFound"}}
+
+	for _, collision := range []error{mapping, namespace} {
+		gateErr := &TargetDatabaseError{Err: collision}
+
+		assert.True(t, IsCollisionError(collision))
+		assert.True(t, IsCollisionError(gateErr))
+		assert.True(t, IsCollisionError(errors.Wrap(gateErr, "apply change")))
+		assert.True(t, mdb.IsTransient(gateErr), "the text alone reads as transient: %v", gateErr)
+	}
+
+	for _, other := range []error{
+		nil,
+		errors.New(`mapping collision: source databases "a" and "b" both resolve to target database "b"`),
+		&TargetDatabaseError{Err: mongo.CommandError{Code: 10107, Name: "NotWritablePrimary"}},
+		&TargetDatabaseError{Err: errors.Wrap(
+			mongo.CommandError{Code: 13, Name: "Unauthorized"}, `check target database "KeyNotFound"`,
+		)},
+	} {
+		assert.False(t, IsCollisionError(other), "%v", other)
+	}
+}
+
 func collisionCheckpoint(t *testing.T, cat *Catalog) *Checkpoint {
 	t.Helper()
 	cat.LockWrite()
@@ -185,6 +215,33 @@ func TestUseDatabaseRecordsTargetForSource(t *testing.T) {
 	assert.Equal(t, map[string]struct{}{"a": {}, "b": {}, "unmapped": {}}, cat.RecordedDatabases())
 }
 
+// The catalog's pairs are the resolver's, one per position: a same-database
+// rename gets the same pair twice, never one pair.
+func TestCatalogPairsKeepPositions(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name     string
+		resolver sel.Resolver
+		want     []databasePair
+	}{
+		{"identity", sel.Resolver{}, []databasePair{{"a", "a"}, {"a", "a"}, {"b", "b"}}},
+		{
+			"mapped",
+			mappedResolver(t, map[string]string{"a": "b"}),
+			[]databasePair{{"a", "b"}, {"a", "b"}, {"b", "b"}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, tt.resolver)
+
+			assert.Equal(t, tt.want, cat.pairs([]string{"a", "a", "b"}))
+		})
+	}
+}
+
 // A recovered record for the source database is the run's own: the check
 // before its next write lists nothing, drops nothing and saves nothing.
 func TestUseDatabaseRecoveredRecordNeedsNothing(t *testing.T) {
@@ -250,6 +307,23 @@ func TestMappingCollisionOnAcquisition(t *testing.T) {
 
 			return cat.Rename(t.Context(), "a", "orders", "b", "orders")
 		}},
+		// The first endpoint is a database the run has not used yet: it is
+		// not acquired before the collision of the second one is found.
+		{"rename from a fresh database onto the record", true, func(t *testing.T, cat *Catalog) error {
+			t.Helper()
+
+			return cat.Rename(t.Context(), "fresh", "orders", "b", "orders")
+		}},
+		{"fresh first source of one send against the record", true, func(t *testing.T, cat *Catalog) error {
+			t.Helper()
+
+			return cat.runWithDatabase(t.Context(), []string{"fresh", "b"},
+				func(context.Context, []*mongo.Database) error {
+					t.Error("the send must not run")
+
+					return nil
+				})
+		}},
 		{"two unrecorded sources of one send", false, func(t *testing.T, cat *Catalog) error {
 			t.Helper()
 
@@ -300,6 +374,7 @@ func TestMappingCollisionOnAcquisition(t *testing.T) {
 				assert.Zero(t, saves)
 				assert.Equal(t, before, collisionCheckpoint(t, cat))
 				assert.False(t, cat.IsDatabaseRecorded("b"))
+				assert.False(t, cat.IsDatabaseRecorded("fresh"), "no other database of the send may be acquired")
 				assert.Empty(t, cat.Databases["b"].Collections, "no index may be recorded as failed")
 			})
 		}

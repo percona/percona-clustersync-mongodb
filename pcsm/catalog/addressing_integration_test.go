@@ -416,16 +416,17 @@ func runAddressingSequence(t *testing.T, a *addressing, resolver sel.Resolver, s
 	assert.Equal(t, "scratch", commands[0].Lookup("drop").StringValue())
 	assert.Equal(t, []string{"capped", "items_view"}, a.collections(t, dst))
 
-	// The legacy database drop lists dst and drops each of its collections.
-	require.NoError(t, cat.DropDatabase(ctx, src))
-	commands = a.expect(t, "legacy database drop",
+	// A selected source dropDatabase inside the clone window lists dst and
+	// drops each of its collections.
+	require.NoError(t, cat.ApplySourceDropDatabase(ctx, src, true, false, false))
+	commands = a.expect(t, "database drop inside the clone window",
 		addressed{"listCollections", dst}, addressed{"drop", dst}, addressed{"drop", dst})
 	dropped := []string{commands[1].Lookup("drop").StringValue(), commands[2].Lookup("drop").StringValue()}
 	slices.Sort(dropped)
 	assert.Equal(t, []string{"capped", "items_view"}, dropped)
 	assert.Empty(t, a.collections(t, dst))
 	assert.False(t, cat.CollectionExists(src, "capped"))
-	assert.True(t, cat.IsDatabaseRecorded(src), "the legacy drop keeps the record")
+	assert.True(t, cat.IsDatabaseRecorded(src), "a drop inside the clone window keeps the record")
 
 	// A source dropDatabase after the clone window releases dst.
 	require.NoError(t, cat.ApplySourceDropDatabase(ctx, src, true, true, false))
@@ -661,9 +662,12 @@ func TestCatalogSendsAddressEachPairOfMappingChain(t *testing.T) {
 	a.expect(t, "drop collection of b", addressed{"drop", dbC})
 	assert.Empty(t, a.collections(t, dbC))
 
-	require.NoError(t, cat.DropDatabase(ctx, dbA))
-	a.expect(t, "legacy database drop of a", addressed{"listCollections", dbB}, addressed{"drop", dbB})
+	// Inside the clone window the drop of a drops the collections of b only.
+	require.NoError(t, cat.ApplySourceDropDatabase(ctx, dbA, true, false, false))
+	a.expect(t, "database drop of a inside the clone window",
+		addressed{"listCollections", dbB}, addressed{"drop", dbB})
 	assert.Empty(t, a.collections(t, dbB))
+	assert.True(t, cat.IsDatabaseRecorded(dbA), "a drop inside the clone window keeps the record")
 
 	for _, p := range chain {
 		require.NoError(t, cat.ApplySourceDropDatabase(ctx, p.src, true, true, false))

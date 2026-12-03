@@ -15,6 +15,74 @@ func TestMappingCollisionError(t *testing.T) {
 		`mapping collision: source databases "a" and "b" both resolve to target database "b"`)
 }
 
+// One pair per position, and a source database named again reuses the pair
+// built for it. Pairs are never merged by target database: the mapping
+// collision of two source databases must stay visible.
+func TestPairsOf(t *testing.T) {
+	t.Parallel()
+
+	mapping := map[string]string{"a": "b", "c": "b"}
+
+	for _, tt := range []struct {
+		name      string
+		sourceDBs []string
+		want      []databasePair
+		resolved  []string
+	}{
+		{"none", nil, []databasePair{}, nil},
+		{"one", []string{"a"}, []databasePair{{"a", "b"}}, []string{"a"}},
+		{
+			"rename inside one database",
+			[]string{"a", "a"},
+			[]databasePair{{"a", "b"}, {"a", "b"}},
+			[]string{"a"},
+		},
+		{
+			"rename inside an unmapped database",
+			[]string{"x", "x"},
+			[]databasePair{{"x", "x"}, {"x", "x"}},
+			[]string{"x"},
+		},
+		{
+			"two sources of one target stay two pairs",
+			[]string{"a", "c"},
+			[]databasePair{{"a", "b"}, {"c", "b"}},
+			[]string{"a", "c"},
+		},
+		{
+			"a source and the database its target is named after",
+			[]string{"a", "b"},
+			[]databasePair{{"a", "b"}, {"b", "b"}},
+			[]string{"a", "b"},
+		},
+		{
+			"repeats apart keep their positions",
+			[]string{"a", "x", "a", "c", "x"},
+			[]databasePair{{"a", "b"}, {"x", "x"}, {"a", "b"}, {"c", "b"}, {"x", "x"}},
+			[]string{"a", "x", "c"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var resolved []string
+
+			got := pairsOf(tt.sourceDBs, func(sourceDB string) databasePair {
+				resolved = append(resolved, sourceDB)
+				target, mapped := mapping[sourceDB]
+				if !mapped {
+					target = sourceDB
+				}
+
+				return databasePair{source: sourceDB, target: target}
+			})
+
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.resolved, resolved, "each source database is resolved once, in order")
+		})
+	}
+}
+
 func TestTargetOwnersClass(t *testing.T) {
 	t.Parallel()
 

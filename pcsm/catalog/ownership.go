@@ -1,11 +1,35 @@
 package catalog
 
+import "slices"
+
 // databasePair is a source database and the target database it resolves to.
 // An operation builds its pairs once ([Catalog.pairs]) and uses them from then
 // on: the target of a pair is never resolved again.
 type databasePair struct {
 	source string
 	target string
+}
+
+// pairsOf returns one pair per position of sourceDBs, in their order. A
+// source database named more than once, as by a rename inside one database,
+// is resolved once and its pair reused. Pairs are never merged by target
+// database: two source databases with one target database stay two pairs,
+// which is the mapping collision the pairs are checked for.
+func pairsOf(sourceDBs []string, resolve func(sourceDB string) databasePair) []databasePair {
+	pairs := make([]databasePair, len(sourceDBs))
+
+	for i, db := range sourceDBs {
+		earlier := slices.Index(sourceDBs[:i], db)
+		if earlier >= 0 {
+			pairs[i] = pairs[earlier]
+
+			continue
+		}
+
+		pairs[i] = resolve(db)
+	}
+
+	return pairs
 }
 
 // ownerClass says, by the record, whose the target database of a pair is.

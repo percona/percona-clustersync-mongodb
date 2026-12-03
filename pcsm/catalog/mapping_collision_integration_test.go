@@ -206,6 +206,150 @@ func TestOccupiedTargetUnderMapping(t *testing.T) {
 	}
 }
 
+// Only one of the two databases is on the target, so the name the check
+// compares decides the outcome. Occupied is the resolved target database b:
+// with only b on the target the run meets it as occupied, and with only the
+// database named like source a nothing is in the way. Target a is never
+// asked for by name, dropped or recorded.
+func TestOneOccupiedDatabaseUnderMapping(t *testing.T) {
+	t.Parallel()
+
+	const onlyTarget, onlySourceNamed = "target_b", "source_named_a"
+
+	for _, occupied := range []string{onlyTarget, onlySourceNamed} {
+		for _, prepare := range []bool{true, false} {
+			for _, resolution := range allResolutions {
+				t.Run(fmt.Sprintf("occupied=%s/prepare=%t/%s", occupied, prepare, resolution), func(t *testing.T) {
+					t.Parallel()
+
+					target := newMappingTarget(t)
+					a, b := target.database(t), target.database(t)
+					seeded, absent := b, a
+					if occupied == onlySourceNamed {
+						seeded, absent = a, b
+					}
+					target.seedSentinel(t, seeded)
+					cat := NewCatalog(nil, target.client, mdb.ServerVersion{}, resolution,
+						mappedResolver(t, map[string]string{a: b}))
+
+					var err error
+					if prepare {
+						err = cat.PrepareDatabases(t.Context(), []string{a})
+					} else {
+						err = cat.UseDatabase(t.Context(), a)
+					}
+
+					commands := target.monitor.take()
+					names := collisionCommandNames(t, commands)
+					// A preparation lists every target database; a first use
+					// asks for the resolved one by name.
+					listed := b
+					if prepare {
+						listed = ""
+					}
+					recorded, survives := true, true
+
+					switch {
+					case resolution == CollisionDropCollections:
+						require.NoError(t, err)
+						assert.Empty(t, names)
+					case occupied == onlySourceNamed:
+						require.NoError(t, err, "a target database named like the source is not in the way")
+						require.Equal(t, []string{"listDatabases"}, names)
+					case resolution == CollisionFail:
+						assert.True(t, IsTargetDatabaseError(err))
+						var collision NamespaceCollisionError
+						require.ErrorAs(t, err, &collision)
+						assert.Equal(t, []string{b}, collision.Databases)
+						var mapping MappingCollisionError
+						require.NotErrorAs(t, err, &mapping)
+						require.Equal(t, []string{"listDatabases"}, names)
+						recorded = false
+					default:
+						require.NoError(t, err)
+						require.Equal(t, []string{"listDatabases", "dropDatabase"}, names)
+						assert.Equal(t, b, commands[1].Lookup("$db").StringValue())
+						survives = false
+					}
+
+					if len(commands) != 0 {
+						assert.Equal(t, "admin", commands[0].Lookup("$db").StringValue())
+						assertCollisionListing(t, commands[0], listed)
+					}
+
+					if recorded {
+						assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases)
+						assert.Equal(t, map[string]struct{}{a: {}}, cat.RecordedDatabases())
+					} else {
+						assert.Nil(t, collisionCheckpoint(t, cat))
+						assert.Empty(t, cat.RecordedDatabases())
+					}
+
+					if survives {
+						target.assertSentinel(t, seeded)
+					} else {
+						target.assertNoCollections(t, seeded)
+					}
+
+					target.assertNoCollections(t, absent)
+				})
+			}
+		}
+	}
+}
+
+// A send names a database the run has not used yet, then a distinct one whose
+// target database is recorded for another source database. The collision of
+// the second is found before the first is acquired: acquiring them one after
+// the other would list the first, and fail on it or drop it, before the
+// second is seen.
+func TestTwoEndpointsMappingCollisionOnSecondAcquiresNothing(t *testing.T) {
+	t.Parallel()
+
+	for _, rename := range []bool{true, false} {
+		for _, resolution := range allResolutions {
+			t.Run(fmt.Sprintf("rename=%t/%s", rename, resolution), func(t *testing.T) {
+				t.Parallel()
+
+				target := newMappingTarget(t)
+				a, b, fresh := target.database(t), target.database(t), target.database(t)
+				target.seedSentinel(t, b)
+				target.seedSentinel(t, fresh)
+				cat := NewCatalog(nil, target.client, mdb.ServerVersion{}, resolution,
+					mappedResolver(t, map[string]string{a: b}))
+				require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{b: a}}))
+				saves := 0
+				cat.SetRecordSaver(func(context.Context) error {
+					saves++
+
+					return nil
+				})
+
+				var err error
+				if rename {
+					err = cat.Rename(t.Context(), fresh, "orders", b, "orders")
+				} else {
+					err = cat.runWithDatabase(t.Context(), []string{fresh, b},
+						func(context.Context, []*mongo.Database) error {
+							t.Error("the send must not run")
+
+							return nil
+						})
+				}
+
+				assertMappingCollision(t, err, a, b, b)
+				assert.Empty(t, collisionCommandNames(t, target.monitor.take()))
+				assert.Zero(t, saves)
+				assert.False(t, cat.IsDatabaseRecorded(fresh), "the first endpoint must not be acquired")
+				assert.Equal(t, map[string]struct{}{a: {}}, cat.RecordedDatabases())
+				assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases)
+				target.assertSentinel(t, fresh)
+				target.assertSentinel(t, b)
+			})
+		}
+	}
+}
+
 // One send names two source databases that resolve to one occupied target
 // database. Acquiring them one after the other would drop it under dropDbs
 // before the second one is seen.

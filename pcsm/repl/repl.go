@@ -620,8 +620,12 @@ const (
 	poolProgressInterval = 500 * time.Millisecond
 )
 
+// isNonTransient reports whether a retry loop must give up on err. A
+// collision is final by its type, before [mdb.IsTransient] reads the error
+// text: a collision names databases, and a database can be named like an
+// error the text check takes for transient.
 func isNonTransient(err error) bool {
-	return !mdb.IsTransient(err)
+	return catalog.IsCollisionError(err) || !mdb.IsTransient(err)
 }
 
 type changeCursor interface {

@@ -80,6 +80,21 @@ func IsTargetDatabaseError(err error) bool {
 	return errors.As(err, &dbErr)
 }
 
+// IsCollisionError reports whether err is or wraps a [MappingCollisionError]
+// or a [NamespaceCollisionError]. A collision is decided by its type and is
+// final: it is never retried, whatever its text says. The text names
+// databases, and [mdb.IsTransient] matches some transient errors by text.
+func IsCollisionError(err error) bool {
+	var mapping MappingCollisionError
+	if errors.As(err, &mapping) {
+		return true
+	}
+
+	var namespace NamespaceCollisionError
+
+	return errors.As(err, &namespace)
+}
+
 func isProtectedDatabase(db string) bool {
 	switch db {
 	case "admin", "config", "local", config.PCSMDatabase:
@@ -384,14 +399,10 @@ func (c *Catalog) pair(sourceDB string) databasePair {
 	return databasePair{source: sourceDB, target: c.targetDatabase(sourceDB)}
 }
 
-// pairs resolves each of sourceDBs once, keeping their order.
+// pairs returns one pair per position of sourceDBs, in their order, each
+// source database resolved once (see [pairsOf]).
 func (c *Catalog) pairs(sourceDBs []string) []databasePair {
-	pairs := make([]databasePair, len(sourceDBs))
-	for i, db := range sourceDBs {
-		pairs[i] = c.pair(db)
-	}
-
-	return pairs
+	return pairsOf(sourceDBs, c.pair)
 }
 
 // recordPairs records the target database of each pair for its source

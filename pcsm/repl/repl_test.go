@@ -99,6 +99,9 @@ type mockCatalog struct {
 	useDatabaseErr error
 	sourceDropErr  error
 	sourceDrops    []sourceDropFacts
+
+	// useDatabaseCalls counts the gate calls, failed ones included.
+	useDatabaseCalls int
 }
 
 type sourceDropFacts struct {
@@ -192,6 +195,8 @@ func (m *mockCatalog) RecordedDatabases() map[string]struct{} {
 }
 
 func (m *mockCatalog) UseDatabase(_ context.Context, db string) error {
+	m.useDatabaseCalls++
+
 	if m.useDatabaseErr != nil {
 		return m.useDatabaseErr
 	}
