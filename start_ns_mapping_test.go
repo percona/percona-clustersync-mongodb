@@ -551,15 +551,23 @@ func postStart(t *testing.T, body string) startOutcome {
 func TestHandleStartRefusesMalformedNamespaceMapping(t *testing.T) {
 	t.Parallel()
 
+	const notObject = "namespaceMapping: not an object"
+	const notString = `namespaceMapping: entry "a" is not a string`
+
 	for _, tt := range []struct {
-		name string
-		body string
+		name   string
+		body   string
+		reason string
 	}{
-		{name: "null", body: `{"namespaceMapping": null}`},
-		{name: "string", body: `{"namespaceMapping": "a=b"}`},
-		{name: "null entry", body: `{"namespaceMapping": {"a": null}}`},
-		{name: "number entry", body: `{"namespaceMapping": {"a": 1}}`},
-		{name: "null with a destructive resolution", body: `{"nsCollisionResolution":"dropDbs","namespaceMapping":null}`},
+		{name: "null", body: `{"namespaceMapping": null}`, reason: notObject},
+		{name: "string", body: `{"namespaceMapping": "a=b"}`, reason: notObject},
+		{name: "null entry", body: `{"namespaceMapping": {"a": null}}`, reason: notString},
+		{name: "number entry", body: `{"namespaceMapping": {"a": 1}}`, reason: notString},
+		{
+			name:   "null with a destructive resolution",
+			body:   `{"nsCollisionResolution":"dropDbs","namespaceMapping":null}`,
+			reason: notObject,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -567,6 +575,7 @@ func TestHandleStartRefusesMalformedNamespaceMapping(t *testing.T) {
 			out := postStart(t, tt.body)
 
 			assert.Equal(t, http.StatusBadRequest, out.code)
+			assert.Contains(t, string(out.response), tt.reason, "the answer names what the body got wrong")
 			assert.Empty(t, out.checkpoints, "a malformed body must not save a start checkpoint")
 			assert.False(t, out.launched, "a malformed body must not launch the clone")
 			assert.Equal(t, pcsm.State(pcsm.StateIdle), out.state)
@@ -604,6 +613,8 @@ func TestHandleStartRefusesRepeatedNamespaceMapping(t *testing.T) {
 			out := postStart(t, tt.body)
 
 			assert.Equal(t, http.StatusBadRequest, out.code)
+			assert.Contains(t, string(out.response), `field "namespaceMapping" is repeated`,
+				"the answer names what the body got wrong")
 			assert.Empty(t, out.checkpoints, "a body with two mappings must not save a start checkpoint")
 			assert.False(t, out.launched, "a body with two mappings must not launch the clone")
 			assert.Equal(t, pcsm.State(pcsm.StateIdle), out.state)
@@ -636,6 +647,8 @@ func TestHandleStartRefusesNamespaceMappingNameItCannotRepresent(t *testing.T) {
 			out := postStart(t, tt.body)
 
 			assert.Equal(t, http.StatusBadRequest, out.code)
+			assert.Contains(t, string(out.response), "namespaceMapping: a name is not valid Unicode",
+				"the answer names what the body got wrong")
 			assert.Empty(t, out.checkpoints, "a malformed body must not save a start checkpoint")
 			assert.False(t, out.launched, "a malformed body must not launch the clone")
 			assert.Equal(t, pcsm.State(pcsm.StateIdle), out.state)

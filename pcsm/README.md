@@ -162,8 +162,8 @@ The namespace filter matches source names, and an unmapped database keeps its
 name. An entry that maps a database to itself changes nothing. A repeated
 source keeps its last target. In the body, an omitted field or `{}` means no
 mapping; `null`, a value that isn't an object, and an entry whose value isn't a
-string are refused. `pcsm start` refuses an empty value and an entry that isn't
-`src=dst`.
+string are refused with HTTP 400 and the reason in the body. `pcsm start`
+refuses an empty value and an entry that isn't `src=dst`.
 
 The start is refused at the first check an entry fails, in this order:
 

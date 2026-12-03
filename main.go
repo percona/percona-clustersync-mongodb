@@ -1236,8 +1236,10 @@ func (s *server) HandleStart(w http.ResponseWriter, r *http.Request) {
 
 		err = json.Unmarshal(data, &params)
 		if err != nil {
+			// The reason names what the body got wrong, such as a
+			// namespaceMapping that isn't an object of strings.
 			http.Error(w,
-				http.StatusText(http.StatusBadRequest),
+				http.StatusText(http.StatusBadRequest)+": "+err.Error(),
 				http.StatusBadRequest)
 
 			return
