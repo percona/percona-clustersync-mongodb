@@ -45,6 +45,12 @@ Treat every reset as a stopped-system procedure.
 
 Reset commands bypass HTTP and connect straight to the target.
 
+### PCSM version changes
+
+Non-disruptive upgrades aren't supported. A migration runs on one PCSM version on every instance, from `/start` until it's finalized: rolling upgrades, instances on different versions, and upgrades or downgrades during a migration aren't supported. Change the version between migrations, with every instance stopped.
+
+An older version restores a run's checkpoint without the settings it doesn't know, such as a [namespace mapping](../pcsm/README.md#namespace-mapping), and replicates as if they were never set.
+
 ### 0.9 to 0.10
 
 Stop every old server and run the full reset before upgrading. Startup rejects a legacy heartbeat younger than `StaleHeartbeatDuration` (35s) as evidence of a live pre-0.10 instance and accepts a stale marker. The full reset removes the legacy heartbeat collection. A checkpoint without a term decodes as term zero; startup does not universally reject that format.

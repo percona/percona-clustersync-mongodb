@@ -137,6 +137,13 @@ or failover tooling, including files outside `ha/`.
 | Local setup, configuration, diagnostics | [Contributing](CONTRIBUTING.md#running-pcsm-locally) |
 | Tests, CI matrix and QA branch selection | [Contributing](CONTRIBUTING.md#running-tests-locally) |
 
+### Version changes
+
+A migration runs on one PCSM version on every instance; non-disruptive upgrades
+aren't supported ([PCSM version changes](ha/README.md#pcsm-version-changes)).
+Scope compatibility designs and reviews to one version per migration: version
+skew between instances and version changes mid-migration need no handling.
+
 ### Maintainer context
 
 These practices require maintainer access and explicit authorization; verify current
