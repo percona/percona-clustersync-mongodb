@@ -26,8 +26,9 @@ import (
 
 // wireCommand is one command a client sent: its name, the database it
 // addressed, and the namespaces it named. For a client-level bulkWrite the
-// namespaces are the ones of its nsInfo payload, in order; for every other
-// command it is the one collection the command names.
+// namespaces are the ones of its nsInfo payload, in order; for a
+// renameCollection they are its two endpoints, the source first; for every
+// other command it is the one collection the command names.
 type wireCommand struct {
 	Name       string
 	Database   string
@@ -45,10 +46,18 @@ type wireCommands struct {
 func (w *wireCommands) started(_ context.Context, e *event.CommandStartedEvent) {
 	cmd := wireCommand{Name: e.CommandName, Database: e.DatabaseName}
 
-	if e.CommandName == "bulkWrite" {
+	switch e.CommandName {
+	case "bulkWrite":
 		cmd.Namespaces, cmd.Ops = bulkWritePayload(e.Command)
-	} else if coll, ok := e.Command.Lookup(e.CommandName).StringValueOK(); ok {
-		cmd.Namespaces = []string{e.DatabaseName + "." + coll}
+	case "renameCollection":
+		// Sent to admin: the payload holds both full namespaces.
+		from, _ := e.Command.Lookup("renameCollection").StringValueOK()
+		to, _ := e.Command.Lookup("to").StringValueOK()
+		cmd.Namespaces = []string{from, to}
+	default:
+		if coll, ok := e.Command.Lookup(e.CommandName).StringValueOK(); ok {
+			cmd.Namespaces = []string{e.DatabaseName + "." + coll}
+		}
 	}
 
 	w.lock.Lock()

@@ -873,10 +873,7 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 		}
 
 		if r.shouldSkipReplay(change) {
-			lg.With(
-				log.NS(change.Namespace.Database, change.Namespace.Collection),
-				log.OpTime(change.ClusterTime.T, change.ClusterTime.I),
-			).Trace("replayed event skipped")
+			r.traceReplaySkipped(lg, change)
 
 			continue
 		}
@@ -1139,19 +1136,14 @@ func (r *Repl) handleInvalidate(ctx context.Context, change *ChangeEvent, bc bar
 	}
 
 	if r.sourceIsSharded && r.takeExpectedMovePrimaryInvalidate() {
-		log.New("repl:invalidate").With(
-			log.OpTime(change.ClusterTime.T, change.ClusterTime.I),
-			log.NS(change.Namespace.Database, change.Namespace.Collection),
-		).Warn("expected movePrimary invalidate; will reconnect with startAfter the invalidate token")
+		r.invalidateLogger(change).
+			Warn("expected movePrimary invalidate; will reconnect with startAfter the invalidate token")
 
 		return nil
 	}
 
 	invalidateErr := errors.New("change stream invalidated unexpectedly")
-	log.New("repl:invalidate").With(
-		log.OpTime(change.ClusterTime.T, change.ClusterTime.I),
-		log.NS(change.Namespace.Database, change.Namespace.Collection),
-	).Error(invalidateErr, "unexpected change stream invalidate; failing closed")
+	r.invalidateLogger(change).Error(invalidateErr, "unexpected change stream invalidate; failing closed")
 	r.setFailed(invalidateErr, "Invalidate event")
 
 	return invalidateErr
@@ -1298,7 +1290,7 @@ func uuidEqual(a, b *bson.Binary) bool {
 //
 //nolint:gocyclo // flat DDL dispatch switch
 func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent) error {
-	lg := loggerForEvent(change)
+	lg := r.loggerForEvent(change)
 	ctx = lg.WithContext(ctx)
 
 	var err error
@@ -1579,10 +1571,38 @@ func (r *Repl) doModify(ctx context.Context, ns catalog.Namespace, event *Modify
 	return nil
 }
 
-func loggerForEvent(change *ChangeEvent) log.Logger {
+// loggerForEvent returns the logger of a change event's replay.
+func (r *Repl) loggerForEvent(change *ChangeEvent) log.Logger {
 	return log.New("repl").With(
 		log.OpTime(change.ClusterTime.T, change.ClusterTime.I),
 		log.Op(string(change.OperationType)),
-		log.NS(change.Namespace.Database, change.Namespace.Collection),
-	)
+	).With(eventNSAttrs(r.resolver, change.Namespace)...)
+}
+
+// traceReplaySkipped logs a redelivered event the dispatcher skips.
+func (r *Repl) traceReplaySkipped(lg log.Logger, change *ChangeEvent) {
+	attrs := append(eventNSAttrs(r.resolver, change.Namespace),
+		log.OpTime(change.ClusterTime.T, change.ClusterTime.I))
+
+	lg.With(attrs...).Trace("replayed event skipped")
+}
+
+// invalidateLogger returns the logger of a change-stream invalidate.
+func (r *Repl) invalidateLogger(change *ChangeEvent) log.Logger {
+	return log.New("repl:invalidate").
+		With(log.OpTime(change.ClusterTime.T, change.ClusterTime.I)).
+		With(eventNSAttrs(r.resolver, change.Namespace)...)
+}
+
+// eventNSAttrs returns the namespace log attributes of a change event: ns,
+// the event's source namespace, and targetNs when the event's database has
+// another name on the target.
+func eventNSAttrs(resolver sel.Resolver, ns catalog.Namespace) []log.AttrFn {
+	attrs := []log.AttrFn{log.NS(ns.Database, ns.Collection)}
+
+	if target := resolver.Target(ns.Database); target != ns.Database {
+		attrs = append(attrs, log.TargetNS(target, ns.Collection))
+	}
+
+	return attrs
 }
