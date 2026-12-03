@@ -354,9 +354,9 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 
 	var cp checkpoint
 
-	err = bson.Unmarshal(data, &cp)
+	err = unmarshalCheckpoint(data, &cp)
 	if err != nil {
-		return errors.Wrap(err, "unmarshal")
+		return err
 	}
 
 	if cp.State == StateIdle {

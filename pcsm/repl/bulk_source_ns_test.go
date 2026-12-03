@@ -35,7 +35,15 @@ type wireCommand struct {
 	Namespaces []string
 	// Ops is the number of operations of a client-level bulkWrite.
 	Ops int
+	// Probe is set for a listDatabases only, which is sent to admin: the
+	// database its filter names, or [everyDatabase] when the filter names no
+	// single one, so the command reports on every database.
+	Probe string
 }
+
+// everyDatabase is the [wireCommand.Probe] of a listDatabases that names no
+// single database. No database has this name.
+const everyDatabase = "*"
 
 // wireCommands records every command a client sends.
 type wireCommands struct {
@@ -54,6 +62,11 @@ func (w *wireCommands) started(_ context.Context, e *event.CommandStartedEvent) 
 		from, _ := e.Command.Lookup("renameCollection").StringValueOK()
 		to, _ := e.Command.Lookup("to").StringValueOK()
 		cmd.Namespaces = []string{from, to}
+	case "listDatabases":
+		cmd.Probe = everyDatabase
+		if name, ok := e.Command.Lookup("filter", "name").StringValueOK(); ok {
+			cmd.Probe = name
+		}
 	default:
 		if coll, ok := e.Command.Lookup(e.CommandName).StringValueOK(); ok {
 			cmd.Namespaces = []string{e.DatabaseName + "." + coll}

@@ -222,8 +222,14 @@ type storedCheckpoint struct {
 	TargetDatabases bson.RawValue              `bson:"targetDatabases"`
 }
 
+// targetDatabasesField is the key of [Checkpoint.TargetDatabases].
+const targetDatabasesField = "targetDatabases"
+
 // UnmarshalBSONValue reads a checkpoint, refusing target database records
-// that cannot be read as they were written (see [decodeTargetDatabases]).
+// that cannot be read as they were written (see [decodeTargetDatabases]). A
+// checkpoint that holds the records more than once is refused before anything
+// is decoded from it: the driver keeps the last value of a repeated field, so
+// the run would restore with whichever records came last.
 func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
 	// The driver reports type zero for a document that is not a value of
 	// another one, as when a checkpoint is unmarshaled on its own.
@@ -231,9 +237,28 @@ func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
 		return errors.Errorf("catalog checkpoint: not a document but %s", t)
 	}
 
+	elems, err := bson.Raw(data).Elements()
+	if err != nil {
+		return errors.Wrap(err, "catalog checkpoint")
+	}
+
+	found := false
+
+	for _, elem := range elems {
+		if elem.Key() != targetDatabasesField {
+			continue
+		}
+
+		if found {
+			return errors.Errorf("catalog checkpoint: field %q is repeated", targetDatabasesField)
+		}
+
+		found = true
+	}
+
 	var stored storedCheckpoint
 
-	err := bson.Unmarshal(data, &stored)
+	err = bson.Unmarshal(data, &stored)
 	if err != nil {
 		return err //nolint:wrapcheck
 	}
@@ -254,7 +279,9 @@ func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
 // value is a BSON string: it is read element by element, because decoding
 // into a map reads null as no records and turns binary and symbol values
 // into strings. A record that is lost lets the run meet its own target
-// database as an occupied one, and drop it under [CollisionDropDatabases].
+// database as an occupied one, and drop it under [CollisionDropDatabases]. A
+// target database stored twice is refused too: a map would keep the source
+// database stored last.
 func decodeTargetDatabases(stored bson.RawValue) (map[string]string, error) {
 	var records map[string]string
 	if stored.IsZero() {
@@ -277,6 +304,10 @@ func decodeTargetDatabases(stored bson.RawValue) (map[string]string, error) {
 		source, ok := elem.Value().StringValueOK()
 		if !ok {
 			return nil, errors.Errorf("entry %q is not a string", elem.Key())
+		}
+
+		if _, ok := records[elem.Key()]; ok {
+			return nil, errors.Errorf("entry %q is repeated", elem.Key())
 		}
 
 		records[elem.Key()] = source

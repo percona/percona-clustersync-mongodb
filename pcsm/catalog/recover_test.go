@@ -2,6 +2,7 @@ package catalog //nolint:testpackage // Verifies checkpoint decoding and what a 
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -32,6 +33,7 @@ func TestCheckpointDecodesTargetDatabases(t *testing.T) {
 	const (
 		notDocument = "target databases: not a document"
 		notString   = `target databases: entry "b" is not a string`
+		repeated    = `target databases: entry "b" is repeated`
 	)
 
 	for _, tt := range []struct {
@@ -53,6 +55,9 @@ func TestCheckpointDecodesTargetDatabases(t *testing.T) {
 		{name: "null value", records: bson.D{{"b", nil}}, wantErr: notString},
 		{name: "number value", records: bson.D{{"b", int32(1)}}, wantErr: notString},
 		{name: "after a sound entry", records: bson.D{{"c", "c"}, {"b", bson.Symbol("a")}}, wantErr: notString},
+		{name: "target stored twice", records: bson.D{{"b", "a"}, {"b", "b"}}, wantErr: repeated},
+		{name: "target stored twice for one source", records: bson.D{{"b", "a"}, {"b", "a"}}, wantErr: repeated},
+		{name: "target stored twice after another", records: bson.D{{"b", "a"}, {"c", "c"}, {"b", "b"}}, wantErr: repeated},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -90,6 +95,59 @@ func TestCheckpointDecodesTargetDatabases(t *testing.T) {
 			for _, cp := range []Checkpoint{direct, *parent.Catalog} {
 				assert.Equal(t, tt.want, cp.TargetDatabases)
 				assert.Equal(t, populated("a"), cp.Catalog)
+			}
+		})
+	}
+}
+
+// A checkpoint that holds its target database records twice is refused, on
+// its own and as a field of the run's: a decoder keeps the records stored
+// last, whatever the first ones were. Nothing of it is decoded.
+func TestCheckpointRefusesRepeatedTargetDatabases(t *testing.T) {
+	t.Parallel()
+
+	const wantErr = `catalog checkpoint: field "targetDatabases" is repeated`
+
+	entries := bson.D{{"a", bson.D{{"collections", bson.D{{"orders", bson.D{}}}}}}}
+
+	for _, tt := range []struct {
+		name          string
+		first, second any
+	}{
+		{"the second empty", bson.D{{"b", "a"}}, bson.D{}},
+		{"the first empty", bson.D{}, bson.D{{"b", "a"}}},
+		{"the same", bson.D{{"b", "a"}}, bson.D{{"b", "a"}}},
+		{"another owner", bson.D{{"b", "a"}}, bson.D{{"b", "b"}}},
+		{"neither a document", nil, "b=a"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			for name, doc := range map[string]bson.D{
+				"around the entries": {{"targetDatabases", tt.first}, {"catalog", entries}, {"targetDatabases", tt.second}},
+				"after the entries":  {{"catalog", entries}, {"targetDatabases", tt.first}, {"targetDatabases", tt.second}},
+			} {
+				alone, err := bson.Marshal(doc)
+				require.NoError(t, err, name)
+				nested, err := bson.Marshal(bson.D{{"catalog", doc}})
+				require.NoError(t, err, name)
+
+				// The repeated field reaches the decoder as it was stored.
+				elems, err := bson.Raw(alone).Elements()
+				require.NoError(t, err, name)
+				require.Len(t, elems, 3, name)
+
+				var direct Checkpoint
+				require.ErrorContains(t, bson.Unmarshal(alone, &direct), wantErr, name)
+				assert.Equal(t, Checkpoint{}, direct, name)
+
+				var parent struct {
+					Catalog *Checkpoint `bson:"catalog,omitempty"`
+				}
+				require.ErrorContains(t, bson.Unmarshal(nested, &parent), wantErr, name)
+				if parent.Catalog != nil {
+					assert.Equal(t, Checkpoint{}, *parent.Catalog, name)
+				}
 			}
 		})
 	}
@@ -133,6 +191,16 @@ func TestCheckpointRoundTrip(t *testing.T) {
 	require.Equal(t, fields.NumField(), stored.NumField())
 	for i := range fields.NumField() {
 		assert.Equal(t, fields.Type().Field(i).Name, stored.Field(i).Name)
+	}
+
+	// The field refused when repeated is the one the records are written and
+	// read under.
+	for _, typ := range []reflect.Type{fields.Type(), stored} {
+		field, ok := typ.FieldByName("TargetDatabases")
+		require.True(t, ok)
+
+		key, _, _ := strings.Cut(field.Tag.Get("bson"), ",")
+		assert.Equal(t, targetDatabasesField, key, typ.Name())
 	}
 
 	data, err := bson.Marshal(in)

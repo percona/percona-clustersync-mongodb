@@ -3,7 +3,9 @@ package pcsm //nolint:testpackage // Verifies checkpoint decoding and the pipeli
 import (
 	"context"
 	"maps"
+	"reflect"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -343,6 +345,7 @@ func TestRecoverRefusesNamespaceMapping(t *testing.T) {
 	const (
 		notDocument = "recover namespace mapping: not a document"
 		notString   = `recover namespace mapping: entry "a" is not a string`
+		repeated    = `recover namespace mapping: entry "a" is repeated`
 	)
 
 	for _, tt := range []struct {
@@ -360,6 +363,9 @@ func TestRecoverRefusesNamespaceMapping(t *testing.T) {
 		{"number value", bson.D{{"a", int32(1)}}, notString},
 		{"document value", bson.D{{"a", bson.D{{"b", "c"}}}}, notString},
 		{"string after a sound entry", bson.D{{"x", "y"}, {"a", bson.Binary{Data: []byte("b")}}}, notString},
+		{"source stored twice", bson.D{{"a", "b"}, {"a", "c"}}, repeated},
+		{"source stored twice with one target", bson.D{{"a", "b"}, {"a", "b"}}, repeated},
+		{"source stored twice around a sound entry", bson.D{{"a", "b"}, {"x", "y"}, {"a", "c"}}, repeated},
 		{
 			"target with a dot",
 			bson.D{{"a", "x.y"}},
@@ -391,6 +397,222 @@ func TestRecoverRefusesNamespaceMapping(t *testing.T) {
 			assert.EqualError(t, err, tt.wantErr)
 		})
 	}
+}
+
+// requireFieldCount requires doc to hold key count times at its top level: a
+// repeated field must reach the decoder as it was stored.
+func requireFieldCount(t *testing.T, doc bson.Raw, key string, count int) {
+	t.Helper()
+
+	elems, err := doc.Elements()
+	require.NoError(t, err)
+
+	found := 0
+	for _, elem := range elems {
+		if elem.Key() == key {
+			found++
+		}
+	}
+
+	require.Equal(t, count, found, "field %q", key)
+}
+
+// A document can hold a key twice, and a decoder keeps one of the two values.
+// A checkpoint that stores the mapping, the catalog, the target database
+// records or one of their entries twice is refused: the restored run would be
+// routed by whichever value came last. No writer stores such a checkpoint.
+func TestRecoverRefusesRepeatedRoutingState(t *testing.T) {
+	t.Parallel()
+
+	mapped := bson.E{Key: "nsMapping", Value: bson.D{{"a", "b"}}}
+	recorded := bson.E{Key: "catalog", Value: storedCatalog(bson.D{{"b", "a"}}, "a")}
+	// twice returns a catalog checkpoint document that holds its records
+	// twice.
+	twice := func(first, second bson.D) bson.D {
+		return append(storedCatalog(first, "a"), bson.E{Key: "targetDatabases", Value: second})
+	}
+
+	for _, tt := range []struct {
+		name   string
+		fields []bson.E
+		// repeated is the field stored twice, in the checkpoint or, with
+		// inCatalog, in its catalog document. It is empty when an entry is.
+		repeated  string
+		inCatalog bool
+		// wantErr is the whole error, or with inCatalog the part the catalog
+		// checkpoint's decoder returned.
+		wantErr string
+	}{
+		{
+			name:     "mapping twice, the second empty",
+			fields:   []bson.E{mapped, {Key: "nsMapping", Value: bson.D{}}, recorded},
+			repeated: "nsMapping",
+			wantErr:  `recover: field "nsMapping" is repeated`,
+		},
+		{
+			name:     "mapping twice, the first empty",
+			fields:   []bson.E{{Key: "nsMapping", Value: bson.D{}}, mapped, recorded},
+			repeated: "nsMapping",
+			wantErr:  `recover: field "nsMapping" is repeated`,
+		},
+		{
+			name:     "mapping twice, the same",
+			fields:   []bson.E{mapped, recorded, mapped},
+			repeated: "nsMapping",
+			wantErr:  `recover: field "nsMapping" is repeated`,
+		},
+		{
+			name:     "mapping twice, the second another",
+			fields:   []bson.E{mapped, {Key: "nsMapping", Value: bson.D{{"a", "c"}}}},
+			repeated: "nsMapping",
+			wantErr:  `recover: field "nsMapping" is repeated`,
+		},
+		{
+			name:     "mapping twice, neither a document",
+			fields:   []bson.E{{Key: "nsMapping", Value: nil}, {Key: "nsMapping", Value: "x"}},
+			repeated: "nsMapping",
+			wantErr:  `recover: field "nsMapping" is repeated`,
+		},
+		{
+			name:     "catalog twice, the second without records",
+			fields:   []bson.E{mapped, recorded, {Key: "catalog", Value: storedCatalog(nil)}},
+			repeated: "catalog",
+			wantErr:  `recover: field "catalog" is repeated`,
+		},
+		{
+			name:     "catalog twice, the same",
+			fields:   []bson.E{mapped, recorded, recorded},
+			repeated: "catalog",
+			wantErr:  `recover: field "catalog" is repeated`,
+		},
+		{
+			name: "catalog twice, no mapping",
+			fields: []bson.E{
+				{Key: "catalog", Value: storedCatalog(bson.D{{"a", "a"}}, "a")},
+				{Key: "catalog", Value: storedCatalog(nil, "b")},
+			},
+			repeated: "catalog",
+			wantErr:  `recover: field "catalog" is repeated`,
+		},
+		{
+			name:     "catalog twice, the second unreadable",
+			fields:   []bson.E{mapped, recorded, {Key: "catalog", Value: "x"}},
+			repeated: "catalog",
+			wantErr:  `recover: field "catalog" is repeated`,
+		},
+		{
+			name:     "mapping and catalog twice",
+			fields:   []bson.E{mapped, recorded, recorded, mapped},
+			repeated: "catalog",
+			wantErr:  `recover: field "catalog" is repeated`,
+		},
+		{
+			name:      "records twice, the second empty",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: twice(bson.D{{"b", "a"}}, bson.D{})}},
+			repeated:  "targetDatabases",
+			inCatalog: true,
+			wantErr:   `catalog checkpoint: field "targetDatabases" is repeated`,
+		},
+		{
+			name:      "records twice, the same",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: twice(bson.D{{"b", "a"}}, bson.D{{"b", "a"}})}},
+			repeated:  "targetDatabases",
+			inCatalog: true,
+			wantErr:   `catalog checkpoint: field "targetDatabases" is repeated`,
+		},
+		{
+			name:      "records twice, no mapping",
+			fields:    []bson.E{{Key: "catalog", Value: twice(bson.D{{"b", "a"}}, bson.D{{"a", "a"}})}},
+			repeated:  "targetDatabases",
+			inCatalog: true,
+			wantErr:   `catalog checkpoint: field "targetDatabases" is repeated`,
+		},
+		{
+			name:      "target database recorded twice",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: storedCatalog(bson.D{{"b", "a"}, {"b", "b"}}, "a")}},
+			inCatalog: true,
+			wantErr:   `target databases: entry "b" is repeated`,
+		},
+		{
+			name:      "target database recorded twice for one source",
+			fields:    []bson.E{mapped, {Key: "catalog", Value: storedCatalog(bson.D{{"b", "a"}, {"b", "a"}}, "a")}},
+			inCatalog: true,
+			wantErr:   `target databases: entry "b" is repeated`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			if tt.repeated != "" {
+				doc := bson.Raw(checkpointDocument(t, StateRunning, tt.fields...))
+				if tt.inCatalog {
+					doc = doc.Lookup("catalog").Document()
+				}
+
+				requireFieldCount(t, doc, tt.repeated, 2)
+			}
+
+			err := requireRecoverRefused(t, tt.wantErr, tt.fields...)
+			if !tt.inCatalog {
+				assert.EqualError(t, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// The fields refused when repeated are the ones the checkpoint is written
+// and read under.
+func TestCheckpointRoutingFieldKeys(t *testing.T) {
+	t.Parallel()
+
+	fields := reflect.TypeFor[checkpoint]()
+	for name, key := range map[string]string{"NSMapping": nsMappingField, "Catalog": catalogField} {
+		field, ok := fields.FieldByName(name)
+		require.True(t, ok, name)
+
+		stored, _, _ := strings.Cut(field.Tag.Get("bson"), ",")
+		assert.Equal(t, key, stored, name)
+	}
+}
+
+// The checkpoint a start saves for a mapped run holds the mapping once and no
+// target database record yet. A takeover that finds only this checkpoint
+// restores the run with the mapping.
+func TestRecoverStartSnapshotWithNamespaceMapping(t *testing.T) {
+	t.Parallel()
+
+	mapping := map[string]string{"a": "b", "same": "same"}
+	snapshot := startCheckpoint(t, &StartOptions{NamespaceMapping: mapping})
+
+	requireFieldCount(t, snapshot, "nsMapping", 1)
+	requireFieldCount(t, snapshot, "catalog", 0)
+	require.Equal(t, StateRunning, snapshot.Lookup("state").StringValue())
+
+	// The restored run is launched: on clusters that answer no command it
+	// fails instead of dereferencing a nil client.
+	source, _ := silentClient(t)
+	target, _ := silentClient(t)
+	p := New(t.Context(), source, target, mdb.ServerVersion{}, false, false)
+	stop := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), mappingStopTimeout)
+		defer cancel()
+
+		return p.Stop(ctx)
+	}
+	t.Cleanup(func() { assert.NoError(t, stop()) })
+
+	require.NoError(t, p.Recover(t.Context(), snapshot))
+
+	// The run is joined before the pipeline is read.
+	require.NoError(t, stop())
+	assert.Equal(t, mapping, p.settings.resolver.Mapping())
+	assert.Equal(t, "b", p.settings.resolver.Target("a"))
+	assert.Empty(t, p.catalog.RecordedDatabases())
+
+	got, err := p.Checkpoint(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, snapshot.Lookup("nsMapping"), bson.Raw(got).Lookup("nsMapping"),
+		"the next checkpoint carries the mapping on")
 }
 
 // The rules only a new run must pass are not checked again: a run that was

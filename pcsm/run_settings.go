@@ -160,12 +160,49 @@ func encodeNSMapping(mapping map[string]string) bson.RawValue {
 	return bson.RawValue{Type: bson.TypeEmbeddedDocument, Value: doc.Build()}
 }
 
+// Keys of the checkpoint fields the run is routed by. A stored checkpoint
+// must hold each at most once (see [unmarshalCheckpoint]).
+const (
+	nsMappingField = "nsMapping"
+	catalogField   = "catalog"
+)
+
+// unmarshalCheckpoint reads a stored checkpoint. One that holds the namespace
+// mapping or the catalog more than once is refused before anything is decoded
+// from it: the driver keeps the last value of a repeated field, so the run
+// would restore with whichever mapping or target database records came last.
+// No writer stores such a checkpoint.
+func unmarshalCheckpoint(data []byte, cp *checkpoint) error {
+	elems, err := bson.Raw(data).Elements()
+	if err != nil {
+		return errors.Wrap(err, "unmarshal")
+	}
+
+	seen := make(map[string]struct{})
+
+	for _, elem := range elems {
+		key := elem.Key()
+		if key != nsMappingField && key != catalogField {
+			continue
+		}
+
+		if _, ok := seen[key]; ok {
+			return errors.Errorf("recover: field %q is repeated", key)
+		}
+
+		seen[key] = struct{}{}
+	}
+
+	return errors.Wrap(bson.Unmarshal(data, cp), "unmarshal")
+}
+
 // decodeNSMapping reads the checkpoint value of a namespace mapping. An
 // absent field is no mapping. A present one must be a document whose every
 // value is a BSON string: it is read element by element, because decoding
 // into a map reads null as no mapping and turns binary and symbol values
 // into strings, and a mapping that is lost or altered sends the run's writes
-// and drops to another database.
+// and drops to another database. A source database stored twice is refused
+// for the same reason: a map would keep the target stored last.
 func decodeNSMapping(stored bson.RawValue) (map[string]string, error) {
 	mapping := make(map[string]string)
 	if stored.IsZero() {
@@ -186,6 +223,10 @@ func decodeNSMapping(stored bson.RawValue) (map[string]string, error) {
 		target, ok := elem.Value().StringValueOK()
 		if !ok {
 			return nil, errors.Errorf("entry %q is not a string", elem.Key())
+		}
+
+		if _, ok := mapping[elem.Key()]; ok {
+			return nil, errors.Errorf("entry %q is repeated", elem.Key())
 		}
 
 		mapping[elem.Key()] = target

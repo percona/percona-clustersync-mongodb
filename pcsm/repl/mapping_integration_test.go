@@ -29,8 +29,9 @@ import (
 //
 // The run's target client is monitored: sent holds every command it sends.
 // Fixture setup and inspection use admin, another target client, so sent
-// holds only what the run and its catalog sent. The run has one worker, so a
-// marker seen on the target follows every command of the events before it.
+// holds only what the run and its catalog sent. The run has one worker, and
+// a marker the run has passed follows every command of the events before it
+// (see mark).
 type mappedFixture struct {
 	t *testing.T
 	// source is the source client of the run and of the fixture.
@@ -53,6 +54,8 @@ type mappedFixture struct {
 	// to. A source database b is unmapped, so it resolves to target database
 	// b too. control holds the markers.
 	a, b, control string
+	// marked is the source cluster time of the last marker.
+	marked bson.Timestamp
 }
 
 // filter sets the namespace filter of the run and builds its catalog. A
@@ -260,23 +263,75 @@ func (f *mappedFixture) window(from, to int) []wireCommand {
 	return f.sent.all()[from:to]
 }
 
-// mark inserts a marker on the source and waits until a target stream of the
-// fixture's client shows it applied. It returns the number of commands the
-// run had sent by then: the marker follows every event made before it, and
-// the run's one worker applies in order.
+// mark inserts a marker on the source and returns the number of commands the
+// run had sent once it had applied the marker and every event before it.
+//
+// Seeing the marker on the target does not prove the events before it are
+// applied. On a target without client bulk write the collection writer sends
+// the namespaces of one bulk concurrently (collectionBulkWrite.Do), so the
+// marker can land while an earlier write of another namespace of its bulk is
+// not sent yet. The barrier is the run's resume floor. With the one worker
+// of the run, the floor reaches the cluster time of a routed event in three
+// ways, and each means every bulk up to that event has returned: the writer
+// stores the time of a bulk's last event after the bulk's Do returned, for
+// all its namespaces; a DDL and a first-use check advance the floor behind a
+// worker barrier; the dispatcher passes a skipped event only while the pool
+// is idle. A client bulk write is one ordered command, and Do joins the
+// commands of a collection bulk, so this holds for both writers.
+//
+// The floor is inclusive: before the worker's first commit it is the time
+// of the first routed event, applied or not. So mark waits for both: the
+// marker on a target stream of the fixture's client, which is the marker
+// applied, then the floor at the marker's source cluster time, which is
+// every event before it applied.
 func (f *mappedFixture) mark(parent context.Context, id string) int {
 	f.t.Helper()
 
 	require.NoError(f.t, util.CtxWithTimeout(parent, 15*time.Second, func(ctx context.Context) error {
-		stream, err := f.admin.Database(f.control).Collection("marker").Watch(ctx,
-			mongo.Pipeline{{{Key: "$match", Value: bson.D{{Key: "fullDocument._id", Value: id}}}}})
+		match := mongo.Pipeline{{{Key: "$match", Value: bson.D{{Key: "fullDocument._id", Value: id}}}}}
+
+		applied, err := f.admin.Database(f.control).Collection("marker").Watch(ctx, match)
 		require.NoError(f.t, err)
 
-		defer func() { require.NoError(f.t, stream.Close(parent)) }()
+		defer func() { require.NoError(f.t, applied.Close(parent)) }()
+
+		// The source stream is open before the insert, so it holds the
+		// marker's event and its cluster time.
+		made, err := f.source.Database(f.control).Collection("marker").Watch(ctx, match)
+		require.NoError(f.t, err)
+
+		defer func() { require.NoError(f.t, made.Close(parent)) }()
 
 		f.insert(ctx, f.source, f.control, "marker", id)
-		require.True(f.t, stream.Next(ctx), "marker %q not replicated: stream=%v repl=%v",
-			id, stream.Err(), f.r.Status().Err)
+		require.True(f.t, made.Next(ctx), "marker %q not on the source stream: %v", id, made.Err())
+
+		t, i, ok := made.Current.Lookup("clusterTime").TimestampOK()
+		require.True(f.t, ok, "marker %q has no cluster time: %v", id, made.Current)
+
+		f.marked = bson.Timestamp{T: t, I: i}
+
+		require.True(f.t, applied.Next(ctx), "marker %q not replicated: stream=%v repl=%v",
+			id, applied.Err(), f.r.Status().Err)
+
+		// The run's progress tracker moves the floor on its own ticker.
+		poll := time.NewTicker(10 * time.Millisecond)
+		defer poll.Stop()
+
+		for f.r.Status().CheckpointOpTime.Before(f.marked) {
+			select {
+			case <-poll.C:
+			case <-f.r.Done():
+				// A stopped run has moved the floor for the last time.
+				status := f.r.Status()
+				require.False(f.t, status.CheckpointOpTime.Before(f.marked),
+					"the run stopped before it passed marker %q at %v: floor=%v repl=%v",
+					id, f.marked, status.CheckpointOpTime, status.Err)
+			case <-ctx.Done():
+				status := f.r.Status()
+				require.FailNow(f.t, "marker not passed", "marker %q at %v: floor=%v repl=%v",
+					id, f.marked, status.CheckpointOpTime, status.Err)
+			}
+		}
 
 		return nil
 	}))
@@ -443,9 +498,10 @@ func (f *mappedFixture) requireWrite(sent []wireCommand, ns string) {
 	require.True(f.t, found, "no write into %s (client bulk write: %t) among %v", ns, clientBulk, sent)
 }
 
-// addressing returns the commands that address database db: sent to it, or
+// addressing returns the commands that address database db: sent to it,
 // naming one of its collections in their payload, as a client-level bulkWrite
-// and a renameCollection do.
+// and a renameCollection do, or asking the target about it, as the
+// listDatabases of an occupancy check does (see probing).
 func addressing(sent []wireCommand, db string) []wireCommand {
 	var found []wireCommand
 
@@ -453,12 +509,38 @@ func addressing(sent []wireCommand, db string) []wireCommand {
 		named := slices.ContainsFunc(cmd.Namespaces, func(ns string) bool {
 			return strings.HasPrefix(ns, db+".")
 		})
-		if cmd.Database == db || named {
+		if cmd.Database == db || named || probes(cmd, db) {
 			found = append(found, cmd)
 		}
 	}
 
 	return found
+}
+
+// probes reports whether cmd is a listDatabases that asks the target about
+// database db. It is sent to admin and names the database in its filter only:
+// the check of a target database the run has no record of sends one that
+// names it. One that names no single database asks about every database.
+func probes(cmd wireCommand, db string) bool {
+	return cmd.Name == "listDatabases" && (cmd.Probe == db || cmd.Probe == everyDatabase)
+}
+
+// probing returns the listDatabases commands that ask the target about
+// database db, in the order sent.
+func probing(sent []wireCommand, db string) []wireCommand {
+	var found []wireCommand
+
+	for _, cmd := range sent {
+		if probes(cmd, db) {
+			found = append(found, cmd)
+		}
+	}
+
+	return found
+}
+
+func probeOf(db string) wireCommand {
+	return wireCommand{Name: "listDatabases", Database: "admin", Probe: db}
 }
 
 // schemaCommands returns the commands that create, change, rename or drop a
@@ -589,6 +671,18 @@ func testMappedDDLReplay(ctx context.Context, t *testing.T, newCase mappedFactor
 			require.Equal(t, map[string][]bson.M{"c": {{"_id": "one"}}, "keep": {}}, f.data(ctx, f.b))
 			f.owner(f.a)
 
+			// This probe is expected. The create of a.c is the run's first
+			// use of source database a, and the run has no record of target
+			// database b: under fail and dropDbs the check asks the target
+			// once whether it holds b, before the first command into it.
+			// Under dropColls the check asks nothing.
+			if resolution == catalog.CollisionDropCollections {
+				require.Empty(t, probing(sent, f.b))
+			} else {
+				require.Equal(t, []wireCommand{probeOf(f.b)}, probing(sent, f.b))
+				require.Equal(t, probeOf(f.b), addressing(sent, f.b)[0])
+			}
+
 			// The run never copied this collection: only a drop of the whole
 			// target database removes it.
 			f.insert(ctx, f.admin, f.b, "sentinel", "foreign")
@@ -601,6 +695,8 @@ func testMappedDDLReplay(ctx context.Context, t *testing.T, newCase mappedFactor
 			require.Equal(t, []wireCommand{
 				{Name: "createIndexes", Database: f.b, Namespaces: []string{f.b + ".c"}},
 			}, schemaCommands(sent))
+			// Target database b is recorded by now: it is not asked about again.
+			require.Empty(t, probing(sent, f.b))
 			require.False(t, f.indexHidden(ctx, f.b, "c"))
 
 			sent = step("modified", func() {
@@ -829,9 +925,29 @@ func testMappedCompetingDML(ctx context.Context, t *testing.T, newCase mappedFac
 				owned := f.data(ctx, f.b)
 				require.Equal(t, map[string][]bson.M{"c": {{"_id": "running"}, ownerDoc}}, owned)
 
+				// passed is the last source time the run is known to have
+				// passed while running.
+				passed := f.marked
+
 				if shape == "rename_into_filter" {
 					// The filter hides the rename: its namespace is b.audit.
 					f.rename(ctx, f.b, "audit", f.b, "c")
+					renamed := f.eventTime(ctx, start, Rename, f.b, "audit")
+
+					// The run passes the rename and goes on: a marker made
+					// after it is applied, and nothing was sent for the
+					// rename. A run that failed on the rename would report
+					// the same collision as one that fails on the insert.
+					to := f.mark(ctx, "renamed")
+					passed = f.marked
+
+					require.True(t, renamed.Before(passed))
+					f.running()
+
+					sent := f.window(from, to)
+					require.Empty(t, addressing(sent, f.b), "the rename of source %s.audit addressed target %s", f.b, f.b)
+					require.Empty(t, schemaCommands(sent))
+					require.Equal(t, owned, f.data(ctx, f.b))
 				}
 
 				_, err := f.source.Database(f.b).Collection("c").InsertOne(ctx,
@@ -839,12 +955,15 @@ func testMappedCompetingDML(ctx context.Context, t *testing.T, newCase mappedFac
 				require.NoError(t, err)
 
 				inserted := f.eventTime(ctx, start, Insert, f.b, "c")
+				require.True(t, passed.Before(inserted))
 
 				f.requireMappingCollision(f.failed(ctx), f.a, f.b)
 
 				// No claimant write reached the target: nothing at all
-				// addressed target database b, by its database or by a
-				// namespace of a bulk write's payload.
+				// addressed target database b, by its database, by a
+				// namespace of a bulk write's payload or by a listDatabases
+				// that asks about it. The collision is found in the run's
+				// records, before the occupancy check.
 				sent := f.window(from, f.commands())
 				require.Empty(t, addressing(sent, f.b), "the insert into source %s.c addressed target %s", f.b, f.b)
 
@@ -865,6 +984,12 @@ func testMappedCompetingDML(ctx context.Context, t *testing.T, newCase mappedFac
 				// event, so a resume delivers it again.
 				require.False(t, f.r.Status().CheckpointOpTime.After(inserted))
 				require.False(t, f.r.Checkpoint().CheckpointOpTime.After(inserted))
+
+				// The failure is at the insert: the run was running after
+				// everything up to passed, the hidden rename included, and
+				// its resume position is not behind that.
+				require.False(t, f.r.Status().CheckpointOpTime.Before(passed))
+				require.False(t, f.r.Checkpoint().CheckpointOpTime.Before(passed))
 				f.owner(f.a)
 			})
 		}
@@ -936,6 +1061,15 @@ func testMappedReleaseAndReuse(ctx context.Context, t *testing.T, newCase mapped
 			require.Equal(t, map[string][]bson.M{"c": {{"_id": "new"}}}, f.data(ctx, f.b))
 			f.owner(f.b)
 
+			// This probe is expected. The release removed the record of
+			// target database b, so the new owner's first use asks the
+			// target once whether it holds b, after the dropDatabase and
+			// before the create.
+			reused := addressing(f.window(from, to), f.b)
+			require.Equal(t, []wireCommand{probeOf(f.b)}, probing(reused, f.b))
+			require.Equal(t, []wireCommand{{Name: "dropDatabase", Database: f.b}, probeOf(f.b), dropOf(f.b, "c")},
+				reused[1:4])
+
 			// The checkpoint of the new owner's acquisition holds its record
 			// and resumes at the old drop, inclusive.
 			mu.Lock()
@@ -958,11 +1092,13 @@ func testMappedReleaseAndReuse(ctx context.Context, t *testing.T, newCase mapped
 
 			// The stream delivers the drop of a again, before the create of
 			// b.c. The first command the restored run addressed to target b
-			// is that create's own drop: the drop of a sent nothing, and no
-			// dropDatabase followed.
+			// is that create's own drop: the drop of a sent nothing, no
+			// dropDatabase followed, and the restored record of b needs no
+			// probe.
 			sent := f.window(from, to)
 			require.Equal(t, []wireCommand{dropOf(f.b, "c"), createOf(f.b, "c")}, schemaCommands(sent))
 			require.Equal(t, dropOf(f.b, "c"), addressing(sent, f.b)[0])
+			require.Empty(t, probing(sent, f.b))
 			require.Equal(t, []any{"new", "newer"}, f.ids(ctx, f.b, "c"))
 			f.owner(f.b)
 			f.running()
@@ -1119,6 +1255,8 @@ func testMappedSyntheticRename(ctx context.Context, t *testing.T, newCase mapped
 
 			// The endpoint named first is the owner.
 			f.requireMappingCollision(err, from, to)
+			// No command at all: neither a listDatabases that asks whether
+			// the target holds b nor a command into it.
 			require.Empty(t, f.window(sentBefore, f.commands()), "the rename sent a command")
 			require.Equal(t, owned, f.data(ctx, f.b))
 			require.Equal(t, decoy, f.data(ctx, f.a))

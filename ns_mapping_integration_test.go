@@ -70,6 +70,24 @@ func TestMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T) {
 		require.NoError(t, cursor.All(ctx, &docs))
 		require.Equal(t, []bson.D{{{"_id", "decoy"}}}, docs)
 	}
+	// requireArrived requires every one of the source documents ids to
+	// arrive in the resolved target database, and only there. Each is polled
+	// for: the arrival of one proves nothing about another, whose key can
+	// belong to another worker.
+	requireArrived := func(pipeline *pcsm.PCSM, ids ...string) {
+		t.Helper()
+
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			require.NoError(c, pipeline.Status(ctx).Error)
+
+			for _, id := range ids {
+				count, err := mapped.CountDocuments(ctx, bson.D{{"_id", id}})
+				require.NoError(c, err)
+				require.Equal(c, int64(1), count, "%q is not in %s", id, dstDB)
+			}
+		}, arrival, tick, "%q did not arrive in %s", ids, dstDB)
+		requireSourceNamedUntouched()
+	}
 	// requireReplicated inserts a document into the source and requires it
 	// to arrive in the resolved target database, and only there.
 	requireReplicated := func(pipeline *pcsm.PCSM, id string) {
@@ -77,13 +95,7 @@ func TestMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T) {
 
 		_, err := sourceColl.InsertOne(ctx, bson.D{{"_id", id}})
 		require.NoError(t, err)
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			require.NoError(c, pipeline.Status(ctx).Error)
-			count, err := mapped.CountDocuments(ctx, bson.D{{"_id", id}})
-			require.NoError(c, err)
-			require.Equal(c, int64(1), count)
-		}, arrival, tick, "%q did not arrive in %s", id, dstDB)
-		requireSourceNamedUntouched()
+		requireArrived(pipeline, id)
 	}
 	requireState := func(pipeline *pcsm.PCSM, want pcsm.State) {
 		t.Helper()
@@ -151,9 +163,8 @@ func TestMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, started.pipeline.Resume(pcsm.WithEpoch(ctx, started.ctx), pcsm.ResumeOptions{}))
 	requireReplicated(started.pipeline, "after-resume")
-	count, err = mapped.CountDocuments(ctx, bson.D{{"_id", "while-paused"}})
-	require.NoError(t, err)
-	require.Equal(t, int64(1), count)
+	// The document made during the pause is waited for on its own.
+	requireArrived(started.pipeline, "while-paused", "after-resume")
 
 	// When the next tenure restores it as running from the saved checkpoint.
 	requireSaved(pcsm.StateRunning)
@@ -180,8 +191,12 @@ func TestMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T) {
 	require.NoError(t, resumed.pipeline.Resume(pcsm.WithEpoch(ctx, resumed.ctx), pcsm.ResumeOptions{}))
 	requireReplicated(resumed.pipeline, "after-restored-resume")
 
-	// Then every later checkpoint still holds the mapping.
+	// Then every later checkpoint still holds the mapping, and the target
+	// database holds every document: each was waited for above, and a
+	// restored run that applies one again replaces it in place.
 	requireSaved(pcsm.StateRunning)
+	requireArrived(resumed.pipeline,
+		"cloned", "after-clone", "while-paused", "after-resume", "after-restore", "after-restored-resume")
 	count, err = mapped.CountDocuments(ctx, bson.D{})
 	require.NoError(t, err)
 	require.Equal(t, int64(6), count)
