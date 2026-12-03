@@ -1,7 +1,5 @@
 package catalog
 
-import "slices"
-
 // databasePair is a source database and the target database it resolves to.
 // An operation builds its pairs once ([Catalog.pairs]) and uses them from then
 // on: the target of a pair is never resolved again.
@@ -17,15 +15,18 @@ type databasePair struct {
 // which is the mapping collision the pairs are checked for.
 func pairsOf(sourceDBs []string, resolve func(sourceDB string) databasePair) []databasePair {
 	pairs := make([]databasePair, len(sourceDBs))
+	// first is the first position of each source database.
+	first := make(map[string]int, len(sourceDBs))
 
 	for i, db := range sourceDBs {
-		earlier := slices.Index(sourceDBs[:i], db)
-		if earlier >= 0 {
+		earlier, seen := first[db]
+		if seen {
 			pairs[i] = pairs[earlier]
 
 			continue
 		}
 
+		first[db] = i
 		pairs[i] = resolve(db)
 	}
 

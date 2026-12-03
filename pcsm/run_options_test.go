@@ -182,6 +182,7 @@ func TestCheckpointLayoutOfRunSettings(t *testing.T) {
 		PauseOnInitialSync:    true,
 		IncludeNamespaces:     []string{"db1.*", "db2.coll"},
 		ExcludeNamespaces:     []string{"db1.excluded"},
+		NamespaceMapping:      map[string]string{"db2": "dst2", "db1": "dst1"},
 		NSCollisionResolution: catalog.CollisionDropCollections,
 		Clone: clone.Options{
 			Parallelism: 2, ReadWorkers: 3, InsertWorkers: 4, SegmentSizeBytes: 1 << 20,
@@ -200,6 +201,7 @@ func TestCheckpointLayoutOfRunSettings(t *testing.T) {
 			{"targetWriteConcern", "2"},
 			{"nsInclude", bson.A{"db1.*", "db2.coll"}},
 			{"nsExclude", bson.A{"db1.excluded"}},
+			{"nsMapping", bson.D{{"db1", "dst1"}, {"db2", "dst2"}}},
 			{"nsCollisionResolution", "dropColls"},
 			{"options", bson.D{
 				{"pauseOnInitialSync", true},
@@ -247,6 +249,8 @@ func TestCheckpointLayoutOfRunSettings(t *testing.T) {
 		for i := range settings.NumField() {
 			assert.False(t, settings.Field(i).IsZero(), "layout sets no %s", settings.Type().Field(i).Name)
 		}
+		// The resolver alone holds the mapping.
+		assert.Equal(t, map[string]string{"db1": "dst1", "db2": "dst2"}, p.settings.resolver.Mapping())
 
 		got, err := p.Checkpoint(t.Context())
 		require.NoError(t, err)

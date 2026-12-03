@@ -94,6 +94,9 @@ type Status struct {
 	PauseOnInitialSync bool
 	// NSCollisionResolution is the run's namespace collision resolution.
 	NSCollisionResolution catalog.CollisionResolution
+	// NamespaceMapping is the run's namespace mapping, source database to
+	// target database. It is a copy, nil when the run has no mapping.
+	NamespaceMapping map[string]string
 
 	// Repl is the status of the replication process.
 	Repl repl.Status
@@ -223,6 +226,12 @@ type checkpoint struct {
 	TargetWriteConcern string   `bson:"targetWriteConcern,omitempty"`
 	NSInclude          []string `bson:"nsInclude,omitempty"`
 	NSExclude          []string `bson:"nsExclude,omitempty"`
+	// NSMapping is the run's namespace mapping, a document of source database
+	// to target database, absent when the run has none. Only
+	// runSettings.checkpoint writes it. It is kept raw so that
+	// checkpoint.settings can tell an absent field from one that is not a
+	// document of strings.
+	NSMapping bson.RawValue `bson:"nsMapping,omitempty"`
 	// NSCollisionResolution is stored by every run, the default included.
 	NSCollisionResolution catalog.CollisionResolution `bson:"nsCollisionResolution"`
 	// Options is absent in a checkpoint written before it was persisted.
@@ -473,6 +482,7 @@ func (p *PCSM) Status(ctx context.Context) *Status {
 		FinalizeStatus:        copyFinalizeStatus(p.finalizeStatus),
 		PauseOnInitialSync:    p.pauseOnInitialSync,
 		NSCollisionResolution: p.settings.nsCollisionResolution,
+		NamespaceMapping:      p.settings.resolver.Mapping(),
 	}
 
 	switch {
@@ -557,6 +567,10 @@ type StartOptions struct {
 	// NSCollisionResolution is what the run does on a namespace collision;
 	// empty means [catalog.CollisionFail].
 	NSCollisionResolution catalog.CollisionResolution
+	// NamespaceMapping maps a source database to the target database it is
+	// replicated into; a database without an entry keeps its name. It is
+	// checked when the run starts and cannot change during the run.
+	NamespaceMapping map[string]string
 
 	// Clone contains clone tuning options.
 	Clone clone.Options

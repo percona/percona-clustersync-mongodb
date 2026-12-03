@@ -5,7 +5,9 @@ package catalog
 import (
 	"context"
 	"encoding/hex"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -212,6 +214,77 @@ type Checkpoint struct {
 	TargetDatabases map[string]string `bson:"targetDatabases,omitempty"`
 }
 
+// storedCheckpoint is [Checkpoint] as it is read. It has every field of
+// Checkpoint under the same key; TargetDatabases is kept raw for
+// [decodeTargetDatabases].
+type storedCheckpoint struct {
+	Catalog         map[string]databaseCatalog `bson:"catalog"`
+	TargetDatabases bson.RawValue              `bson:"targetDatabases"`
+}
+
+// UnmarshalBSONValue reads a checkpoint, refusing target database records
+// that cannot be read as they were written (see [decodeTargetDatabases]).
+func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
+	// The driver reports type zero for a document that is not a value of
+	// another one, as when a checkpoint is unmarshaled on its own.
+	if t := bson.Type(typ); t != bson.TypeEmbeddedDocument && t != 0 {
+		return errors.Errorf("catalog checkpoint: not a document but %s", t)
+	}
+
+	var stored storedCheckpoint
+
+	err := bson.Unmarshal(data, &stored)
+	if err != nil {
+		return err //nolint:wrapcheck
+	}
+
+	records, err := decodeTargetDatabases(stored.TargetDatabases)
+	if err != nil {
+		return errors.Wrap(err, "target databases")
+	}
+
+	cp.Catalog = stored.Catalog
+	cp.TargetDatabases = records
+
+	return nil
+}
+
+// decodeTargetDatabases reads the target database records of a checkpoint. An
+// absent field is no records. A present one must be a document whose every
+// value is a BSON string: it is read element by element, because decoding
+// into a map reads null as no records and turns binary and symbol values
+// into strings. A record that is lost lets the run meet its own target
+// database as an occupied one, and drop it under [CollisionDropDatabases].
+func decodeTargetDatabases(stored bson.RawValue) (map[string]string, error) {
+	var records map[string]string
+	if stored.IsZero() {
+		return records, nil
+	}
+
+	doc, ok := stored.DocumentOK()
+	if !ok {
+		return nil, errors.New("not a document")
+	}
+
+	elems, err := doc.Elements()
+	if err != nil {
+		return nil, errors.Wrap(err, "read entries")
+	}
+
+	records = make(map[string]string, len(elems))
+
+	for _, elem := range elems {
+		source, ok := elem.Value().StringValueOK()
+		if !ok {
+			return nil, errors.Errorf("entry %q is not a string", elem.Key())
+		}
+
+		records[elem.Key()] = source
+	}
+
+	return records, nil
+}
+
 // LockWrite locks the catalog for writing.
 func (c *Catalog) LockWrite() {
 	c.lock.RLock()
@@ -236,7 +309,8 @@ func (c *Catalog) Checkpoint() *Checkpoint {
 	return &Checkpoint{Catalog: c.Databases, TargetDatabases: c.targetDBs}
 }
 
-// Recover restores the catalog from a checkpoint.
+// Recover restores the catalog from a checkpoint. It installs nothing from a
+// checkpoint that contradicts the run's resolver (see [Catalog.checkOwners]).
 func (c *Catalog) Recover(cp *Checkpoint) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -245,12 +319,70 @@ func (c *Catalog) Recover(cp *Checkpoint) error {
 		return errors.New("cannot restore")
 	}
 
+	err := c.checkOwners(cp)
+	if err != nil {
+		return err
+	}
+
 	if cp.Catalog != nil {
 		c.Databases = cp.Catalog
 	}
 
 	if cp.TargetDatabases != nil {
 		c.targetDBs = cp.TargetDatabases
+	}
+
+	return nil
+}
+
+// checkOwners checks the target database records of a checkpoint against the
+// run's resolver, records and entries in sorted order, and returns the first
+// contradiction:
+//
+//   - a record of a target database for a source database that does not
+//     resolve to it: the checkpoint belongs to another namespace mapping;
+//   - when the run has a namespace mapping, an entry of a source database
+//     that holds a collection while its target database is not recorded for
+//     it. A mapped run records a target database before its first write into
+//     it, so the record is lost, and without it the run would meet its own
+//     target database as one it never used.
+//
+// A record without collections is sound: the record outlives the entry. So
+// is, in a run without a mapping, an entry without a record: a checkpoint
+// written before the records existed holds such entries.
+func (c *Catalog) checkOwners(cp *Checkpoint) error {
+	records := targetOwners(cp.TargetDatabases)
+
+	for _, target := range slices.Sorted(maps.Keys(records)) {
+		source := records[target]
+
+		resolved := c.targetDatabase(source)
+		if resolved != target {
+			return errors.Errorf("target database %q is recorded for source database %q, which resolves to %q",
+				target, source, resolved)
+		}
+	}
+
+	if len(c.resolver.Mapping()) == 0 {
+		return nil
+	}
+
+	for _, source := range slices.Sorted(maps.Keys(cp.Catalog)) {
+		if len(cp.Catalog[source].Collections) == 0 {
+			continue
+		}
+
+		p := c.pair(source)
+
+		switch records.class(p) {
+		case ownerSame:
+		case ownerNone:
+			return errors.Errorf("source database %q has collections, but its target database %q is not recorded",
+				p.source, p.target)
+		case ownerOther:
+			return errors.Errorf("source database %q has collections, but its target database %q is recorded "+
+				"for source database %q", p.source, p.target, records[p.target])
+		}
 	}
 
 	return nil

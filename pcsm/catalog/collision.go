@@ -387,9 +387,9 @@ func (c *Catalog) RecordedDatabases() map[string]struct{} {
 }
 
 // targetDatabase returns the target database that source database sourceDB
-// is replicated into. It is the catalog's only call of the resolver, and its
-// argument is always a source database: a name it returned is never passed
-// to it again.
+// is replicated into. It is the catalog's only resolution of a database name,
+// and its argument is always a source database: a name it returned is never
+// passed to it again.
 func (c *Catalog) targetDatabase(sourceDB string) string {
 	return c.resolver.Target(sourceDB)
 }
