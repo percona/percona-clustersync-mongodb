@@ -282,6 +282,11 @@ func (c *Clone) Start(ctx context.Context) error {
 		return err
 	}
 
+	err = c.checkTargetNamespaces(ctx, namespaces, c.isShardedOnSource)
+	if err != nil {
+		return errors.Wrap(err, "check target namespaces")
+	}
+
 	dbs := make([]string, 0, len(namespaces))
 	for _, ns := range namespaces {
 		dbs = append(dbs, ns.Database)
@@ -638,6 +643,57 @@ func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace) error
 	}
 
 	return nil
+}
+
+// checkTargetNamespaces refuses an inventory the target can't hold, before
+// PrepareDatabases lists, drops or records a target database: a mapped source
+// database can give a namespace a longer name on the target than on the source
+// (see [sel.Resolver.CheckTargetNamespace]). Every namespace is held to
+// [sel.MaxNamespaceBytes]. On a sharded target, one that only exceeds
+// [sel.MaxShardedNamespaceBytes] is refused when isSharded reports its source
+// collection sharded, because the clone shards it on the target too.
+func (c *Clone) checkTargetNamespaces(
+	ctx context.Context,
+	namespaces []namespaceInfo,
+	isSharded func(context.Context, catalog.Namespace) (bool, error),
+) error {
+	for _, ns := range namespaces {
+		err := c.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
+		if err != nil {
+			return err //nolint:wrapcheck // The resolver's error names both namespaces.
+		}
+
+		if !c.targetIsSharded {
+			continue
+		}
+
+		tooLong := c.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxShardedNamespaceBytes)
+		if tooLong == nil {
+			continue
+		}
+
+		sharded, err := isSharded(ctx, ns.Namespace)
+		if err != nil {
+			return errors.Wrap(err, ns.String())
+		}
+
+		if sharded {
+			return tooLong //nolint:wrapcheck // The resolver's error names both namespaces.
+		}
+	}
+
+	return nil
+}
+
+// isShardedOnSource reports whether source collection ns is sharded, the
+// condition under which shardCollection shards it on the target.
+func (c *Clone) isShardedOnSource(ctx context.Context, ns catalog.Namespace) (bool, error) {
+	shInfo, err := mdb.GetCollectionShardingInfo(ctx, c.source, ns.Database, ns.Collection)
+	if err != nil && !errors.Is(err, mdb.ErrNotFound) {
+		return false, errors.Wrap(err, "get sharding info")
+	}
+
+	return shInfo != nil && shInfo.IsSharded(), nil
 }
 
 // doCollectionClone copies one collection and returns the bytes it added to

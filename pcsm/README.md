@@ -181,6 +181,13 @@ exactly: names that differ only by case are left to the target server. A source
 rename that crosses the namespace filter is replayed as without a mapping, each
 end in the target database of its own source database.
 
+A longer target name makes a namespace longer on the target than on the source.
+Before it prepares any target database, the clone fails on an inventory
+namespace past MongoDB's limit on the target: 255 bytes, or 235 for a
+collection sharded on a sharded target. As with a mapping collision at the
+start, `/start` answers ok; read the failure from `/status`. A collection
+created during replication meets the limit at the target server.
+
 `ns` in logs and `namespace` in `finalization.unsuccessfulIndexes[]` are source
 namespaces. `targetNs` and `targetNamespace` are added beside them when the
 target namespace differs.

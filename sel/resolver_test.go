@@ -830,3 +830,61 @@ func TestResolverCopiesInputs(t *testing.T) {
 		})
 	}
 }
+
+// A target namespace is measured as database, dot and collection name. An
+// unmapped database is never refused: the source already holds the namespace.
+func TestResolverCheckTargetNamespace(t *testing.T) {
+	t.Parallel()
+
+	resolver, err := sel.NewResolver(nil, nil, map[string]string{
+		"a":    strings.Repeat("t", 30),
+		"long": "s",
+	})
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name    string
+		db      string
+		coll    string
+		limit   int
+		wantErr string
+	}{
+		{
+			name: "mapped, at the limit", db: "a", coll: strings.Repeat("c", 224),
+			limit: sel.MaxNamespaceBytes,
+		},
+		{
+			name: "mapped, a byte over the limit", db: "a", coll: strings.Repeat("c", 225),
+			limit: sel.MaxNamespaceBytes,
+			wantErr: fmt.Sprintf("target namespace %q of source namespace %q is 256 bytes long, the limit is 255",
+				strings.Repeat("t", 30)+"."+strings.Repeat("c", 225), "a."+strings.Repeat("c", 225)),
+		},
+		{
+			name: "mapped, over the sharded limit only", db: "a", coll: strings.Repeat("c", 210),
+			limit: sel.MaxShardedNamespaceBytes,
+			wantErr: fmt.Sprintf("target namespace %q of source namespace %q is 241 bytes long, the limit is 235",
+				strings.Repeat("t", 30)+"."+strings.Repeat("c", 210), "a."+strings.Repeat("c", 210)),
+		},
+		{
+			name: "mapped to a shorter name", db: "long", coll: strings.Repeat("c", 250),
+			limit: sel.MaxNamespaceBytes,
+		},
+		{
+			name: "unmapped, over the limit", db: "u", coll: strings.Repeat("c", 300),
+			limit: sel.MaxNamespaceBytes,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := resolver.CheckTargetNamespace(tt.db, tt.coll, tt.limit)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+
+				return
+			}
+
+			assert.EqualError(t, err, tt.wantErr)
+		})
+	}
+}

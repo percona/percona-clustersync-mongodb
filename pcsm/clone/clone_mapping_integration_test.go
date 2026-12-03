@@ -4,6 +4,7 @@ package clone_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -199,6 +200,63 @@ func TestCloneStart_MappingCollisionFailsBeforeAnyTargetWrite(t *testing.T) {
 			names, err := inspect.ListDatabaseNames(ctx, bson.D{{"name", a}})
 			require.NoError(t, err)
 			assert.Empty(t, names, "the mapped source database must not appear on the target")
+		})
+	}
+}
+
+// A mapping to a longer database name can make a namespace the source holds
+// too long for the target. Start fails on it under every collision resolution
+// before preparing the target databases, so dropDbs does not drop an occupied
+// target database for a clone that could not create its collection.
+func TestCloneStart_MappedNamespaceTooLongFailsBeforePreparing(t *testing.T) {
+	t.Parallel()
+
+	for _, resolution := range collisionResolutions {
+		t.Run(string(resolution), func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			source := connect(t, sourceURI)
+			inspect := connect(t, targetURI)
+			var commands commandLog
+			target := connectWithMonitor(t, targetURI, commands.monitor())
+			src := uniqueDB("pcsm403_src")                       // 36 bytes
+			dst := uniqueDB("pcsm403_long_target_database_name") // 58 bytes
+			dropAfter(t, []*mongo.Client{source, inspect}, src, dst)
+
+			// 247 bytes on the source, 269 on the target.
+			coll := strings.Repeat("c", 210)
+			_, err := source.Database(src).Collection(coll).InsertOne(ctx, bson.D{{"_id", 1}})
+			require.NoError(t, err)
+
+			sentinel := inspect.Database(dst).Collection("c")
+			_, err = sentinel.InsertOne(ctx, bson.D{{"_id", 1}, {"v", "sentinel"}})
+			require.NoError(t, err)
+
+			resolver, err := sel.NewResolver([]string{src + ".*"}, nil, map[string]string{src: dst})
+			require.NoError(t, err)
+			sourceVer, err := mdb.Version(ctx, source)
+			require.NoError(t, err)
+			cat := catalog.NewCatalog(source, target, sourceVer, resolution, resolver)
+			c := clone.NewClone(source, target, cat, resolver, &clone.Options{}, false)
+
+			commands.reset()
+			err = c.Start(ctx)
+
+			require.ErrorContains(t, err, "check target namespaces")
+			require.ErrorContains(t, err, "bytes long, the limit is 255")
+
+			sent := commands.sent()
+			assert.NotContains(t, sent, "listDatabases", "the target databases must not be prepared")
+			for _, write := range targetWriteCommands {
+				assert.NotContains(t, sent, write, "a namespace the target can't hold must not write to the target")
+			}
+
+			status := c.Status()
+			assert.False(t, status.IsStarted())
+			assert.Empty(t, cat.RecordedDatabases())
+			assert.Equal(t, []bson.M{{"_id": int32(1), "v": "sentinel"}}, allDocuments(ctx, t, sentinel),
+				"the occupied target database must keep its documents")
 		})
 	}
 }

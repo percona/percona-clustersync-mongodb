@@ -12,6 +12,15 @@ import (
 // maxDatabaseNameBytes is the longest database name MongoDB accepts.
 const maxDatabaseNameBytes = 63
 
+// The longest namespaces MongoDB accepts, database, dot and collection name
+// together.
+const (
+	// MaxNamespaceBytes limits an unsharded collection or a view.
+	MaxNamespaceBytes = 255
+	// MaxShardedNamespaceBytes limits a sharded collection.
+	MaxShardedNamespaceBytes = 235
+)
+
 const (
 	// portableForbidden holds the characters no database name can contain on
 	// any platform.
@@ -119,6 +128,24 @@ func (r Resolver) Target(sourceDB string) string {
 	}
 
 	return target
+}
+
+// CheckTargetNamespace reports the target namespace of source namespace
+// db.coll when it is longer than limit bytes. Only a mapped database can make
+// a target namespace longer than its source namespace, which the source
+// already holds, so an unmapped database always passes.
+func (r Resolver) CheckTargetNamespace(db, coll string, limit int) error {
+	target := r.Target(db)
+	if target == db {
+		return nil
+	}
+
+	if n := len(target) + 1 + len(coll); n > limit {
+		return errors.Errorf("target namespace %q of source namespace %q is %d bytes long, the limit is %d",
+			target+"."+coll, db+"."+coll, n, limit)
+	}
+
+	return nil
 }
 
 // Mapping returns a copy of the namespace mapping, keyed by source database.
