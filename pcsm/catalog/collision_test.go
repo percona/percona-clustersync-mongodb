@@ -77,8 +77,8 @@ func TestIsTargetDatabaseError(t *testing.T) {
 }
 
 // A collision is told by its type through any wrapping. Its text names
-// databases, so the text is no ground to classify it on: with a database
-// named KeyNotFound, mdb.IsTransient takes it for a transient error.
+// databases, so the text is no ground to classify it on, not even with a
+// database named like a transient error.
 func TestIsCollisionError(t *testing.T) {
 	t.Parallel()
 
@@ -91,7 +91,7 @@ func TestIsCollisionError(t *testing.T) {
 		assert.True(t, IsCollisionError(collision))
 		assert.True(t, IsCollisionError(gateErr))
 		assert.True(t, IsCollisionError(errors.Wrap(gateErr, "apply change")))
-		assert.True(t, mdb.IsTransient(gateErr), "the text alone reads as transient: %v", gateErr)
+		assert.False(t, mdb.IsTransient(gateErr), "the text is no ground for a retry: %v", gateErr)
 	}
 
 	for _, other := range []error{

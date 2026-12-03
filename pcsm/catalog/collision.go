@@ -82,8 +82,7 @@ func IsTargetDatabaseError(err error) bool {
 
 // IsCollisionError reports whether err is or wraps a [MappingCollisionError]
 // or a [NamespaceCollisionError]. A collision is decided by its type and is
-// final: it is never retried, whatever its text says. The text names
-// databases, and [mdb.IsTransient] matches some transient errors by text.
+// final: it is never retried, whatever the databases its text names.
 func IsCollisionError(err error) bool {
 	var mapping MappingCollisionError
 	if errors.As(err, &mapping) {

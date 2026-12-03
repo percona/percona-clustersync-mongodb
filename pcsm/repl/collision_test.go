@@ -98,8 +98,7 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 }
 
 // keyNotFoundCollisions are the two collisions of a run that has a database
-// named KeyNotFound. Their text holds the name, which mdb.IsTransient takes
-// for the transient authentication error it matches by text.
+// named KeyNotFound. Their text holds the name of a transient server error.
 func keyNotFoundCollisions() map[string]error {
 	return map[string]error{
 		"mapping": &catalog.TargetDatabaseError{Err: catalog.MappingCollisionError{
@@ -126,7 +125,7 @@ func TestIsNonTransient_TargetDatabaseError(t *testing.T) {
 					err = errors.Wrap(err, "apply change")
 				}
 
-				require.True(t, mdb.IsTransient(err), "the text alone reads as transient")
+				require.False(t, mdb.IsTransient(err), "the text is no ground for a retry")
 				assert.True(t, isNonTransient(err), "a collision must not be retried")
 			})
 		}

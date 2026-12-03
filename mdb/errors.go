@@ -123,11 +123,11 @@ func IsTransient(err error) bool {
 		return true
 	}
 
-	if isAuthKeyNotFound(err) {
-		return true
-	}
-
 	transientErrorCodes := map[int]struct{}{
+		// KeyNotFound (no cluster time signing key is available yet). The driver
+		// converts the error of a failed authentication to a CommandError too.
+		// It is matched by code: a message can name a database KeyNotFound.
+		211:   {},
 		11602: {}, // InterruptedDueToReplStateChange
 		91:    {}, // ShutdownInProgress
 		189:   {}, // PrimarySteppedDown
@@ -195,8 +195,4 @@ func IsChunkMigrationTransient(err error) bool {
 	}
 
 	return isMongoCommandError(err, "Interrupted")
-}
-
-func isAuthKeyNotFound(err error) bool {
-	return strings.Contains(err.Error(), "KeyNotFound")
 }

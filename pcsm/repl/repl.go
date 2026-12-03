@@ -621,9 +621,7 @@ const (
 )
 
 // isNonTransient reports whether a retry loop must give up on err. A
-// collision is final by its type, before [mdb.IsTransient] reads the error
-// text: a collision names databases, and a database can be named like an
-// error the text check takes for transient.
+// collision is final by its type, whatever the databases its text names.
 func isNonTransient(err error) bool {
 	return catalog.IsCollisionError(err) || !mdb.IsTransient(err)
 }
