@@ -1095,6 +1095,17 @@ func (c *Catalog) CollectionUUID(db, coll string) (*bson.Binary, bool) {
 	return collectionEntry.UUID, true
 }
 
+// CollectionSharded reports whether the catalog holds collection db.coll of
+// source database db, and whether the run sharded it on the target.
+func (c *Catalog) CollectionSharded(db, coll string) (bool, bool) {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+
+	collectionEntry, ok := c.Databases[db].Collections[coll]
+
+	return collectionEntry.Sharded, ok
+}
+
 // SetCollectionUUID sets the UUID for a collection in the catalog.
 func (c *Catalog) SetCollectionUUID(ctx context.Context, db, coll string, uuid *bson.Binary) {
 	c.lock.Lock()

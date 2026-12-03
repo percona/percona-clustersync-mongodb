@@ -182,11 +182,23 @@ rename that crosses the namespace filter is replayed as without a mapping, each
 end in the target database of its own source database.
 
 A longer target name makes a namespace longer on the target than on the source.
-Before it prepares any target database, the clone fails on an inventory
-namespace past MongoDB's limit on the target: 255 bytes, or 235 for a
-collection sharded on a sharded target. As with a mapping collision at the
-start, `/start` answers ok; read the failure from `/status`. A collection
-created during replication meets the limit at the target server.
+Whether it fits depends on the collection name too, so the start checks can't
+refuse it. A namespace past MongoDB's limit on the target, 255 bytes or 235
+for a collection sharded on a sharded target, fails the run before any target
+command for it:
+
+- in the clone's inventory, before the clone prepares any target database. As
+  with a mapping collision at the start, `/start` answers ok; read the failure
+  from `/status`.
+- during replication, at the event that creates it on the target, before its
+  target database is checked or written: a create, an index build, a rename of
+  a collection the target holds into it, a `shardCollection`. A time-series
+  create is skipped, as time-series collections aren't supported.
+
+Each event is checked on its own. A collection the source shards after the
+clone's inventory, 236 to 255 bytes on the target, passes at its create, which
+can check and, under `dropDbs`, drop an occupied target database, and fails at
+its `shardCollection`.
 
 `ns` in logs and `namespace` in `finalization.unsuccessfulIndexes[]` are source
 namespaces. `targetNs` and `targetNamespace` are added beside them when the
@@ -247,6 +259,8 @@ The target user's roles are listed in
 | Namespace collision during replication | Drop the occupied target database, then `pcsm resume --from-failure`; the failed event is replayed |
 | Mapping collision at the start, before the clone | A new `/start` with a namespace filter or mapping that separates the two source databases |
 | Mapping collision during replication | The run can't continue: `pcsm resume --from-failure` replays the same event and fails again, and a new `/start` is refused for a run whose clone finished. Stop every instance and run the full reset ([Resets and upgrades](../ha/README.md#resets-and-upgrades)), then start with a namespace filter or mapping that separates the two source databases. Handle the data the first run left on the target as for any fresh start: clean it up, or start with `dropDbs` or `dropColls` |
+| Target namespace too long, before the clone | A new `/start` with a namespace filter that excludes the collection, or a shorter target name |
+| Target namespace too long, during replication | The run can't continue, as for a mapping collision during replication: run the full reset, then start with a namespace filter that excludes the collection, or a shorter target name |
 | `Unauthorized` on `dropDatabase` | Grant the action, then a new `/start` (start check) or `pcsm resume --from-failure` (replication) |
 
 ### Operating condition

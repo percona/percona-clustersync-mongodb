@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +34,7 @@ type Catalog interface {
 	collectionModifier
 
 	UUIDMap() catalog.UUIDMap
+	CollectionSharded(db, coll string) (bool, bool)
 	DropIndex(ctx context.Context, db, coll, index string) error
 	Rename(ctx context.Context, db, coll, toDB, toColl string) error
 }
@@ -914,6 +916,13 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 		case Insert, Update, Delete, Replace:
 			ns := findNamespaceByUUID(uuidMap, change)
 
+			err := r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
+			if err != nil {
+				r.setFailed(err, "Check target namespace")
+
+				return
+			}
+
 			if _, ok := r.recordedAt[ns.Database]; !ok {
 				if !r.useDatabase(ctx, ns.Database, change.ClusterTime) {
 					return
@@ -1011,6 +1020,13 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		return false
 	}
 
+	err = r.checkTargetNamespaces(change)
+	if err != nil {
+		r.setFailed(err, "Check target namespace")
+
+		return false
+	}
+
 	err = mdb.RetryWithBackoff(ctx, func() error {
 		return r.applyDDLChange(ctx, change)
 	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
@@ -1036,6 +1052,73 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 	metrics.AddEventsApplied(1)
 
 	return true
+}
+
+// checkTargetNamespaces refuses a parsed DDL event that would create a
+// namespace the target can't hold under the namespace mapping, before
+// applyDDLChange sends a target command, the database check included: under
+// dropDbs that check drops an occupied target database. A mapped database can
+// make a namespace longer on the target than on the source (see
+// [sel.Resolver.CheckTargetNamespace]).
+//
+// Only the events applyDDLChange turns into a new target namespace are
+// checked:
+//
+//   - a create it doesn't skip as time-series;
+//   - an index build with an index other than _id, which creates its
+//     collection when the target lacks it;
+//   - the destination of a rename of a collection the catalog holds, at the
+//     sharded limit when the run sharded that collection on a sharded target.
+//     A rename of a collection the target doesn't hold creates nothing;
+//   - a shardCollection on a sharded target.
+//
+// Another event addresses a namespace that exists on the target, or that
+// applyDDLChange skips or finds missing, as before. Every replay of a refused
+// event fails the same way, like a mapping collision.
+func (r *Repl) checkTargetNamespaces(change *ChangeEvent) error {
+	ns := change.Namespace
+
+	//nolint:wrapcheck // The resolver's error names both namespaces.
+	switch change.OperationType { //nolint:exhaustive // The others create no target namespace.
+	case Create:
+		if change.Event.(CreateEvent).IsTimeseries() { //nolint:forcetypeassert // Parsed as a create.
+			return nil
+		}
+
+		return r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
+
+	case CreateIndexes:
+		indexes := change.Event.(CreateIndexesEvent).OperationDescription.Indexes //nolint:forcetypeassert
+		if !slices.ContainsFunc(indexes, func(index *mdb.IndexSpecification) bool {
+			return index.Name != catalog.IDIndex
+		}) {
+			return nil // the catalog sends nothing
+		}
+
+		return r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
+
+	case Rename:
+		sharded, held := r.catalog.CollectionSharded(ns.Database, ns.Collection)
+		if !held {
+			return nil
+		}
+
+		limit := sel.MaxNamespaceBytes
+		if r.targetIsSharded && sharded {
+			limit = sel.MaxShardedNamespaceBytes
+		}
+
+		to := change.Event.(RenameEvent).OperationDescription.To //nolint:forcetypeassert // Parsed as a rename.
+
+		return r.resolver.CheckTargetNamespace(to.Database, to.Collection, limit)
+
+	case ShardCollection:
+		if r.targetIsSharded {
+			return r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxShardedNamespaceBytes)
+		}
+	}
+
+	return nil
 }
 
 // useDatabase runs the target database check before the first DML event of

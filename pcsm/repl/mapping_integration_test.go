@@ -877,6 +877,103 @@ func testMappedCompetingCreate(ctx context.Context, t *testing.T, newCase mapped
 	}
 }
 
+// Case 8: a source create of a namespace the mapped target name makes too
+// long for the target fails the run before any command addresses the target
+// database. The occupied target database is not checked, so dropDbs leaves
+// it as it was, and a resume from the failure fails the same way.
+func testMappedNamespaceTooLong(ctx context.Context, t *testing.T, newCase mappedFactory) {
+	t.Helper()
+
+	for _, resolution := range mappedResolutions {
+		t.Run("namespace_too_long_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			f.b = f.prefix + "_b_" + strings.Repeat("l", 40)
+			f.filter([]string{f.a + ".*"}, nil)
+
+			// One byte too long on the target, and shorter on the source by
+			// the difference of the database names.
+			coll := strings.Repeat("c", sel.MaxNamespaceBytes-len(f.b))
+			require.LessOrEqual(t, len(f.a)+1+len(coll), sel.MaxNamespaceBytes)
+
+			f.insert(ctx, f.admin, f.b, "occupied", "sentinel")
+			occupied := f.data(ctx, f.b)
+
+			start := f.anchor(ctx)
+			f.start(ctx, start, bson.Timestamp{})
+			from := f.mark(ctx, "started")
+
+			require.NoError(t, f.source.Database(f.a).CreateCollection(ctx, coll))
+			created := f.eventTime(ctx, start, Create, f.a, coll)
+
+			check := func(err error, from int) {
+				t.Helper()
+
+				require.ErrorContains(t, err, fmt.Sprintf("is %d bytes long, the limit is %d",
+					sel.MaxNamespaceBytes+1, sel.MaxNamespaceBytes))
+
+				sent := f.window(from, f.commands())
+				require.Empty(t, addressing(sent, f.b), "the create addressed target %s", f.b)
+				require.Empty(t, schemaCommands(sent))
+				require.Equal(t, occupied, f.data(ctx, f.b))
+				require.False(t, f.r.Status().CheckpointOpTime.After(created))
+			}
+
+			first := f.failed(ctx)
+			check(first, from)
+
+			from = f.commands()
+			f.resumeFromFailure(ctx)
+
+			again := f.failed(ctx)
+			require.EqualError(t, again, first.Error())
+			check(again, from)
+		})
+	}
+}
+
+// Case 9: an index build is the first event of a namespace the mapped target
+// name makes too long: the collection came into the namespace filter by a
+// rename the filter hides by its old name. The build would create the
+// collection on the target, so it fails the run before any command addresses
+// the target database, and dropDbs leaves the occupied one as it was.
+func testMappedIndexBuildTooLong(ctx context.Context, t *testing.T, newCase mappedFactory) {
+	t.Helper()
+
+	for _, resolution := range mappedResolutions {
+		t.Run("index_build_too_long_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			f.b = f.prefix + "_b_" + strings.Repeat("l", 40)
+
+			coll := strings.Repeat("c", sel.MaxNamespaceBytes-len(f.b))
+			f.filter([]string{f.a + "." + coll}, nil)
+
+			f.insert(ctx, f.source, f.a, "hidden", "doc")
+			f.insert(ctx, f.admin, f.b, "occupied", "sentinel")
+			occupied := f.data(ctx, f.b)
+
+			start := f.anchor(ctx)
+			f.start(ctx, start, bson.Timestamp{})
+			from := f.mark(ctx, "started")
+
+			f.rename(ctx, f.a, "hidden", f.a, coll)
+			_, err := f.source.Database(f.a).Collection(coll).Indexes().CreateOne(ctx,
+				mongo.IndexModel{Keys: bson.D{{Key: "x", Value: 1}}, Options: options.Index().SetName(mappedIndex)})
+			require.NoError(t, err)
+			built := f.eventTime(ctx, start, CreateIndexes, f.a, coll)
+
+			err = f.failed(ctx)
+			require.ErrorContains(t, err, fmt.Sprintf("is %d bytes long, the limit is %d",
+				sel.MaxNamespaceBytes+1, sel.MaxNamespaceBytes))
+
+			sent := f.window(from, f.commands())
+			require.Empty(t, addressing(sent, f.b), "the index build addressed target %s", f.b)
+			require.Empty(t, schemaCommands(sent))
+			require.Equal(t, occupied, f.data(ctx, f.b))
+			require.False(t, f.r.Status().CheckpointOpTime.After(built))
+		})
+	}
+}
+
 // Case 4: a write into source database b that no selected create preceded,
 // while target database b is recorded for source database a, fails the run
 // before the write is routed.
@@ -1382,7 +1479,8 @@ func TestRepl_MappedSourceDropIntegration(t *testing.T) {
 	})
 }
 
-// Mapping collisions met during replication: cases 3 and 4.
+// Mapping collisions and namespaces too long for the target, met during
+// replication: cases 3, 4, 8 and 9.
 //
 //nolint:tparallel // The cases share one source: see withMappedClusters.
 func TestRepl_MappingCollisionIntegration(t *testing.T) {
@@ -1391,5 +1489,7 @@ func TestRepl_MappingCollisionIntegration(t *testing.T) {
 	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
 		testMappedCompetingCreate(ctx, t, newCase)
 		testMappedCompetingDML(ctx, t, newCase)
+		testMappedNamespaceTooLong(ctx, t, newCase)
+		testMappedIndexBuildTooLong(ctx, t, newCase)
 	})
 }

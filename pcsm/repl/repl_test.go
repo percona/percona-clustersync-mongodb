@@ -90,6 +90,12 @@ type mockCatalog struct {
 
 	shardCollectionCalled bool
 
+	renameCalls int
+
+	// held is the catalog's collections by "db.coll", each with whether it
+	// is sharded on the target.
+	held map[string]bool
+
 	droppedIndexes []string
 	dropIndexErrs  map[string]error
 
@@ -228,7 +234,15 @@ func (m *mockCatalog) DropIndex(_ context.Context, _, _, index string) error {
 	return m.dropIndexErrs[index]
 }
 
+func (m *mockCatalog) CollectionSharded(db, coll string) (bool, bool) {
+	sharded, ok := m.held[db+"."+coll]
+
+	return sharded, ok
+}
+
 func (m *mockCatalog) Rename(_ context.Context, _, _, _, _ string) error {
+	m.renameCalls++
+
 	return nil
 }
 
