@@ -95,22 +95,33 @@ func (c *Catalog) CollisionResolution() CollisionResolution {
 }
 
 // PrepareDatabases checks the target databases the initial clone is about to
-// copy into and records them. It discards every earlier record first: one can
-// only come from an earlier preparation of the same run, restored after a
-// failover, and belongs to that preparation's source anchor.
+// copy into and records them. dbs are the distinct source databases of the
+// clone's inventory; each is resolved once.
+//
+// Two of them resolving to one target database is a mapping collision: it
+// fails with a [MappingCollisionError] under every collision resolution,
+// before anything else happens. Otherwise every earlier record is discarded
+// first: one can only come from an earlier preparation of the same run,
+// restored after a failover, and belongs to that preparation's source anchor.
 //
 // Under [CollisionFail] it fails with a [NamespaceCollisionError] naming every
-// occupied database and records nothing. Under [CollisionDropDatabases] it
-// drops each occupied database before recording it.
+// occupied target database and records nothing. Under
+// [CollisionDropDatabases] it drops each occupied target database before
+// recording it.
 func (c *Catalog) PrepareDatabases(ctx context.Context, dbs []string) error {
+	pairs := c.pairs(dbs)
+
+	conflict, collides := targetOwners(nil).preparationConflict(pairs)
+	if collides {
+		return &TargetDatabaseError{Err: conflict}
+	}
+
 	c.lock.Lock()
 	clear(c.targetDBs)
 	c.lock.Unlock()
 
 	if c.resolution == CollisionDropCollections {
-		c.recordDatabases(dbs...)
-
-		return nil
+		return c.recordPairs(pairs...)
 	}
 
 	listed, err := mdb.ListAllDatabaseNames(ctx, c.target)
@@ -118,67 +129,110 @@ func (c *Catalog) PrepareDatabases(ctx context.Context, dbs []string) error {
 		return &TargetDatabaseError{Err: errors.Wrap(err, "list target databases")}
 	}
 
-	var occupied []string
+	var occupied []databasePair
 
 	listedNames := make(map[string]struct{}, len(listed))
 	for _, db := range listed {
 		listedNames[db] = struct{}{}
 	}
 
-	for _, db := range dbs {
-		if _, ok := listedNames[db]; ok {
-			occupied = append(occupied, db)
+	for _, p := range pairs {
+		if _, ok := listedNames[p.target]; ok {
+			occupied = append(occupied, p)
 		}
 	}
 
 	if c.resolution == CollisionFail && len(occupied) != 0 {
-		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: occupied}}
+		targets := make([]string, len(occupied))
+		for i, p := range occupied {
+			targets[i] = p.target
+		}
+
+		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: targets}}
 	}
 
-	for _, db := range occupied {
-		err = c.dropOccupiedDatabase(ctx, db)
+	for _, p := range occupied {
+		err = c.dropOccupiedDatabase(ctx, p.target)
 		if err != nil {
 			return err
 		}
 
-		c.recordDatabases(db)
+		err = c.recordPairs(p)
+		if err != nil {
+			return err
+		}
 	}
 
-	c.recordDatabases(dbs...)
-
-	return nil
+	return c.recordPairs(pairs...)
 }
 
-// UseDatabase is the check before the run's first write into target database
-// db during replication. A recorded database needs nothing. Otherwise, under
-// [CollisionDropCollections] the database is recorded; under the other
-// resolutions it is recorded when the target does not list it, and an
+// UseDatabase is the check before the run's first write for source database
+// db during replication, into the target database db resolves to. A target
+// database recorded for db needs nothing. One recorded for another source
+// database is a mapping collision and fails with a [MappingCollisionError]
+// under every collision resolution, before any target command. Otherwise,
+// under [CollisionDropCollections] the target database is recorded; under the
+// other resolutions it is recorded when the target does not list it, and an
 // occupied one fails the run ([CollisionFail]) or is dropped first
 // ([CollisionDropDatabases]). The record is committed before it returns, and
 // under the other resolutions saved too (see [Catalog.SetRecordSaver]).
 func (c *Catalog) UseDatabase(ctx context.Context, db string) error {
+	return c.acquire(ctx, c.pairs([]string{db}))
+}
+
+// acquire is the check before one operation's first write into the target
+// databases of pairs. It classifies all pairs together first, so a mapping
+// collision is returned before any of them is listed, dropped, recorded or
+// saved.
+func (c *Catalog) acquire(ctx context.Context, pairs []databasePair) error {
 	c.lock.RLock()
-	_, recorded := c.targetDBs[db]
+	conflict, collides := c.targetDBs.acquisitionConflict(pairs)
 	c.lock.RUnlock()
 
-	if recorded {
+	if collides {
+		return &TargetDatabaseError{Err: conflict}
+	}
+
+	for _, p := range pairs {
+		err := c.acquirePair(ctx, p)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (c *Catalog) acquirePair(ctx context.Context, p databasePair) error {
+	c.lock.RLock()
+	class := c.targetDBs.class(p)
+	owner := c.targetDBs[p.target]
+	c.lock.RUnlock()
+
+	switch class {
+	case ownerOther:
+		return &TargetDatabaseError{Err: MappingCollisionError{Owner: owner, Claimant: p.source, Target: p.target}}
+	case ownerSame:
 		return nil
+	case ownerNone:
+		// The run has no record of the target database: check it below.
 	}
 
 	if c.resolution == CollisionDropCollections {
-		c.recordDatabases(db)
-
-		return nil
+		return c.recordPairs(p)
 	}
 
-	err := c.resolveOccupied(ctx, db)
+	err := c.resolveOccupied(ctx, p.target)
 	if err != nil {
 		return err
 	}
 
-	c.recordDatabases(db)
+	err = c.recordPairs(p)
+	if err != nil {
+		return err
+	}
 
-	return c.saveRecord(ctx, db)
+	return c.saveRecord(ctx, p)
 }
 
 // SetRecordSaver installs save, which saves a checkpoint of the run. Under
@@ -194,9 +248,9 @@ func (c *Catalog) SetRecordSaver(save func(ctx context.Context) error) {
 	c.recordSaver = save
 }
 
-// saveRecord saves the record of db just made. On error it removes the record
+// saveRecord saves the record of p just made. On error it removes the record
 // again, so a retried check checks and saves anew.
-func (c *Catalog) saveRecord(ctx context.Context, db string) error {
+func (c *Catalog) saveRecord(ctx context.Context, p databasePair) error {
 	c.lock.RLock()
 	save := c.recordSaver
 	c.lock.RUnlock()
@@ -208,21 +262,21 @@ func (c *Catalog) saveRecord(ctx context.Context, db string) error {
 	err := save(ctx)
 	if err != nil {
 		c.lock.Lock()
-		delete(c.targetDBs, db)
+		delete(c.targetDBs, p.target)
 		c.lock.Unlock()
 
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "save record of target database %q", db)}
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "save record of target database %q", p.target)}
 	}
 
 	return nil
 }
 
-// resolveOccupied applies [CollisionFail] or [CollisionDropDatabases] to db
-// when the target lists it.
-func (c *Catalog) resolveOccupied(ctx context.Context, db string) error {
-	exists, err := mdb.DatabaseExists(ctx, c.target, db)
+// resolveOccupied applies [CollisionFail] or [CollisionDropDatabases] to
+// target database targetDB when the target lists it.
+func (c *Catalog) resolveOccupied(ctx context.Context, targetDB string) error {
+	exists, err := mdb.DatabaseExists(ctx, c.target, targetDB)
 	if err != nil {
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "check target database %q", db)}
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "check target database %q", targetDB)}
 	}
 
 	if !exists {
@@ -230,107 +284,147 @@ func (c *Catalog) resolveOccupied(ctx context.Context, db string) error {
 	}
 
 	if c.resolution == CollisionFail {
-		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: []string{db}}}
+		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: []string{targetDB}}}
 	}
 
-	return c.dropOccupiedDatabase(ctx, db)
+	return c.dropOccupiedDatabase(ctx, targetDB)
 }
 
-// dropOccupiedDatabase drops occupied target database db under [CollisionDropDatabases].
-func (c *Catalog) dropOccupiedDatabase(ctx context.Context, db string) error {
-	if isProtectedDatabase(db) {
-		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: []string{db}}}
+// dropOccupiedDatabase drops occupied target database targetDB under
+// [CollisionDropDatabases].
+func (c *Catalog) dropOccupiedDatabase(ctx context.Context, targetDB string) error {
+	if isProtectedDatabase(targetDB) {
+		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: []string{targetDB}}}
 	}
 
-	err := c.dropTargetDatabase(ctx, db)
+	err := c.dropTargetDatabase(ctx, targetDB)
 	if err != nil {
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "drop occupied target database %q", db)}
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "drop occupied target database %q", targetDB)}
 	}
 
-	log.Ctx(ctx).Infof("Dropped occupied target database %q", db)
+	log.Ctx(ctx).Infof("Dropped occupied target database %q", targetDB)
 
 	return nil
 }
 
-// releaseDatabase ends the run's use of target database db after its source
-// database was dropped: it drops the target database, then removes its
-// collection entries and its record together. On error both stay.
-func (c *Catalog) releaseDatabase(ctx context.Context, db string) error {
-	err := c.dropTargetDatabase(ctx, db)
+// releaseDatabase ends the run's use of the target database of p after its
+// source database was dropped: it drops the target database, then removes the
+// source database's collection entries and the record together. On error both
+// stay. Its caller has decided that the target database is recorded for the
+// source database of p.
+func (c *Catalog) releaseDatabase(ctx context.Context, p databasePair) error {
+	err := c.dropTargetDatabase(ctx, p.target)
 	if err != nil {
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "release target database %q", db)}
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "release target database %q", p.target)}
 	}
 
 	c.lock.Lock()
-	delete(c.Databases, db)
-	delete(c.targetDBs, db)
+	delete(c.Databases, p.source)
+	delete(c.targetDBs, p.target)
 	c.lock.Unlock()
 
-	log.Ctx(ctx).Infof("Target database %q dropped and released", db)
+	log.Ctx(ctx).Infof("Target database %q dropped and released", p.target)
 
 	return nil
 }
 
-// releaseDatabaseRecord removes the record of target database db when the
-// catalog holds no collection of it, and reports whether it did. It sends
-// nothing to the target.
-func (c *Catalog) releaseDatabaseRecord(ctx context.Context, db string) bool {
+// releaseDatabaseRecord removes the record of the target database of p when
+// it is recorded for the source database of p and the catalog holds no
+// collection of that source database. Otherwise the record and the entry
+// stay. It sends nothing to the target.
+func (c *Catalog) releaseDatabaseRecord(ctx context.Context, p databasePair) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	_, recorded := c.targetDBs[db]
-	if !recorded || len(c.Databases[db].Collections) != 0 {
-		return false
+	if c.targetDBs.class(p) != ownerSame || len(c.Databases[p.source].Collections) != 0 {
+		return
 	}
 
-	delete(c.targetDBs, db)
-	log.Ctx(ctx).Infof("Target database %q released", db)
-
-	return true
+	delete(c.Databases, p.source)
+	delete(c.targetDBs, p.target)
+	log.Ctx(ctx).Infof("Target database %q released", p.target)
 }
 
-// IsDatabaseRecorded reports whether the run uses target database db.
+// IsDatabaseRecorded reports whether the run uses, for source database db,
+// the target database db resolves to. It is false when that target database
+// is recorded for another source database.
 func (c *Catalog) IsDatabaseRecorded(db string) bool {
+	p := c.pair(db)
+
 	c.lock.RLock()
 	defer c.lock.RUnlock()
 
-	_, recorded := c.targetDBs[db]
-
-	return recorded
+	return c.targetDBs.class(p) == ownerSame
 }
 
-// RecordedDatabases returns a snapshot of the target databases the run uses.
+// RecordedDatabases returns a snapshot of the source databases the run uses
+// a target database for.
 func (c *Catalog) RecordedDatabases() map[string]struct{} {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
 
 	dbs := make(map[string]struct{}, len(c.targetDBs))
-	for db := range c.targetDBs {
-		dbs[db] = struct{}{}
+	for _, source := range c.targetDBs {
+		dbs[source] = struct{}{}
 	}
 
 	return dbs
 }
 
-func (c *Catalog) recordDatabases(dbs ...string) {
+// targetDatabase returns the target database that source database sourceDB
+// is replicated into. It is the catalog's only call of the resolver, and its
+// argument is always a source database: a name it returned is never passed
+// to it again.
+func (c *Catalog) targetDatabase(sourceDB string) string {
+	return c.resolver.Target(sourceDB)
+}
+
+// pair resolves source database sourceDB once.
+func (c *Catalog) pair(sourceDB string) databasePair {
+	return databasePair{source: sourceDB, target: c.targetDatabase(sourceDB)}
+}
+
+// pairs resolves each of sourceDBs once, keeping their order.
+func (c *Catalog) pairs(sourceDBs []string) []databasePair {
+	pairs := make([]databasePair, len(sourceDBs))
+	for i, db := range sourceDBs {
+		pairs[i] = c.pair(db)
+	}
+
+	return pairs
+}
+
+// recordPairs records the target database of each pair for its source
+// database. A target database is never taken from another source database:
+// when one is recorded for another source database by now, it records
+// nothing and returns the mapping collision.
+func (c *Catalog) recordPairs(pairs ...databasePair) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	for _, db := range dbs {
-		c.targetDBs[db] = db
+	conflict, collides := c.targetDBs.acquisitionConflict(pairs)
+	if collides {
+		return &TargetDatabaseError{Err: conflict}
 	}
+
+	for _, p := range pairs {
+		c.targetDBs[p.target] = p.source
+	}
+
+	return nil
 }
 
-// dropTargetDatabase sends dropDatabase as a command, so the server's error is
-// kept: [mongo.Database.Drop] reports NamespaceNotFound as success.
-func (c *Catalog) dropTargetDatabase(ctx context.Context, db string) error {
+// dropTargetDatabase sends dropDatabase to target database targetDB as a
+// command, so the server's error is kept: [mongo.Database.Drop] reports
+// NamespaceNotFound as success.
+func (c *Catalog) dropTargetDatabase(ctx context.Context, targetDB string) error {
 	//nolint:forbidigo,wrapcheck // Gate and release drops must not acquire the database they drop.
 	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		err := c.target.Database(db).RunCommand(ctx, bson.D{
+		err := c.target.Database(targetDB).RunCommand(ctx, bson.D{
 			{"dropDatabase", 1},
 			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 		}).Err()
 
-		return errors.Wrapf(err, "drop database %s", db)
+		return errors.Wrapf(err, "drop database %s", targetDB)
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }

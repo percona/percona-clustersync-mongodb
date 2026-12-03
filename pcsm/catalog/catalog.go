@@ -155,8 +155,9 @@ type Catalog struct {
 	resolver  sel.Resolver
 	Databases map[string]databaseCatalog
 	// targetDBs records which source database each target database is used
-	// for. Unlike Databases it keeps a database without collections.
-	targetDBs map[string]string
+	// for, keyed by target database. Unlike Databases, which is keyed by
+	// source database, it keeps a database without collections.
+	targetDBs targetOwners
 	// recordSaver saves a checkpoint of the run; see [Catalog.SetRecordSaver].
 	recordSaver func(ctx context.Context) error
 }
@@ -200,7 +201,7 @@ func NewCatalog(
 		resolution: resolution,
 		resolver:   resolver,
 		Databases:  make(map[string]databaseCatalog),
-		targetDBs:  make(map[string]string),
+		targetDBs:  make(targetOwners),
 	}
 }
 
@@ -394,11 +395,20 @@ func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
 	return nil
 }
 
-// DropDatabase drops a database in the target MongoDB.
+// DropDatabase drops every collection of the target database that source
+// database db resolves to and removes the catalog entry of db. It does not
+// ask whose the target database is: [Catalog.ApplySourceDropDatabase] decides
+// that before it drops.
 func (c *Catalog) DropDatabase(ctx context.Context, db string) error {
+	return c.dropDatabaseCollections(ctx, c.pair(db))
+}
+
+// dropDatabaseCollections drops every collection of the target database of p
+// and removes the catalog entry of its source database.
+func (c *Catalog) dropDatabaseCollections(ctx context.Context, p databasePair) error {
 	lg := log.Ctx(ctx)
 
-	colls, err := mdb.ListCollectionNames(ctx, c.target, db)
+	colls, err := mdb.ListCollectionNames(ctx, c.target, p.target)
 	if err != nil {
 		return errors.Wrap(err, "list collection names")
 	}
@@ -409,23 +419,23 @@ func (c *Catalog) DropDatabase(ctx context.Context, db string) error {
 		eg.Go(func() error {
 			//nolint:forbidigo // Legacy source database drops do not acquire a database record.
 			err := mdb.RunWithRetry(grpCtx, func(ctx context.Context) error {
-				err := c.target.Database(db).Collection(coll).Drop(ctx)
+				err := c.target.Database(p.target).Collection(coll).Drop(ctx)
 
-				return errors.Wrapf(err, "drop namespace %s.%s", db, coll)
+				return errors.Wrapf(err, "drop namespace %s.%s", p.target, coll)
 			}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 			if err != nil {
 				return err //nolint:wrapcheck // The send closure wraps the command error.
 			}
 
-			lg.Debugf("Dropped collection %s.%s", db, coll)
+			lg.Debugf("Dropped collection %s.%s", p.target, coll)
 
 			return nil
 		})
 	}
 
-	lg.Debugf("Dropped database %s", db)
+	lg.Debugf("Dropped database %s", p.target)
 
-	c.deleteDatabaseFromCatalog(ctx, db)
+	c.deleteDatabaseFromCatalog(ctx, p.source)
 
 	return eg.Wait() //nolint:wrapcheck
 }
@@ -1475,16 +1485,18 @@ func (c *Catalog) ShardCollection(
 	return nil
 }
 
+// runWithDatabase sends fn after the check before the first write for each
+// of source databases dbs ([Catalog.UseDatabase]). The databases are resolved
+// once and classified together, so a mapping collision between them, or with
+// the record, is returned before any of them is listed, dropped or recorded.
 func (c *Catalog) runWithDatabase(
 	ctx context.Context,
 	dbs []string,
 	fn func(context.Context) error,
 ) error {
-	for _, db := range dbs {
-		err := c.UseDatabase(ctx, db)
-		if err != nil {
-			return err
-		}
+	err := c.acquire(ctx, c.pairs(dbs))
+	if err != nil {
+		return err
 	}
 
 	//nolint:forbidigo,wrapcheck // This is the gated catalog send path; preserve the closure's error.

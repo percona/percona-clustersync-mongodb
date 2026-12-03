@@ -1,6 +1,7 @@
 package catalog //nolint:testpackage // Tests unexported catalog records and checkpoint state.
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -153,4 +154,194 @@ func TestShardCollectionBookkeepingWithoutCatalogEntry(t *testing.T) {
 	assert.True(t, entry.Sharded)
 	assert.Equal(t, key, entry.ShardKey)
 	assert.Equal(t, map[string]string{"shop": "shop"}, cp.TargetDatabases)
+}
+
+// The record is keyed by target database and holds the source database; the
+// catalog's interface speaks in source databases.
+func TestRecordedDatabasesAreSourceDatabases(t *testing.T) {
+	t.Parallel()
+
+	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFail, mappedResolver(t, map[string]string{"a": "b"}))
+	require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{"b": "a"}}))
+
+	assert.Equal(t, map[string]struct{}{"a": {}}, cat.RecordedDatabases())
+	assert.True(t, cat.IsDatabaseRecorded("a"))
+	assert.False(t, cat.IsDatabaseRecorded("b"))
+	assert.Equal(t, map[string]string{"b": "a"}, collisionCheckpoint(t, cat).TargetDatabases)
+}
+
+func TestUseDatabaseRecordsTargetForSource(t *testing.T) {
+	t.Parallel()
+
+	// A chain resolves one hop: a uses b, b uses c.
+	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections,
+		mappedResolver(t, map[string]string{"a": "b", "b": "c"}))
+	require.NoError(t, cat.UseDatabase(t.Context(), "a"))
+	require.NoError(t, cat.UseDatabase(t.Context(), "b"))
+	require.NoError(t, cat.UseDatabase(t.Context(), "unmapped"))
+
+	assert.Equal(t, map[string]string{"b": "a", "c": "b", "unmapped": "unmapped"},
+		collisionCheckpoint(t, cat).TargetDatabases)
+	assert.Equal(t, map[string]struct{}{"a": {}, "b": {}, "unmapped": {}}, cat.RecordedDatabases())
+}
+
+// A recovered record for the source database is the run's own: the check
+// before its next write lists nothing, drops nothing and saves nothing.
+func TestUseDatabaseRecoveredRecordNeedsNothing(t *testing.T) {
+	t.Parallel()
+
+	for _, resolution := range allResolutions {
+		t.Run(string(resolution), func(t *testing.T) {
+			t.Parallel()
+
+			cat, sent := newMockTargetCatalog(t, resolution, mappedResolver(t, map[string]string{"a": "b"}))
+			saves := 0
+			cat.SetRecordSaver(func(context.Context) error {
+				saves++
+
+				return nil
+			})
+			require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{"b": "a"}}))
+
+			require.NoError(t, cat.UseDatabase(t.Context(), "a"))
+
+			assert.Empty(t, sent.all())
+			assert.Zero(t, saves)
+			assert.Equal(t, map[string]string{"b": "a"}, collisionCheckpoint(t, cat).TargetDatabases)
+		})
+	}
+}
+
+// A second source database resolving to a target database the run uses for
+// another one is a mapping collision under every resolution, dropColls
+// included, before any target command, record or save.
+func TestMappingCollisionOnAcquisition(t *testing.T) {
+	t.Parallel()
+
+	const message = `mapping collision: source databases "a" and "b" both resolve to target database "b"`
+
+	keys, err := bson.Marshal(bson.D{{"value", 1}})
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name string
+		// recorded tells whether target b is recorded for a beforehand.
+		recorded bool
+		acquire  func(t *testing.T, cat *Catalog) error
+	}{
+		{"UseDatabase against the record", true, func(t *testing.T, cat *Catalog) error {
+			t.Helper()
+
+			return cat.UseDatabase(t.Context(), "b")
+		}},
+		{"gated send against the record", true, func(t *testing.T, cat *Catalog) error {
+			t.Helper()
+
+			return cat.DropCollection(t.Context(), "b", "orders")
+		}},
+		{"CreateIndexes against the record", true, func(t *testing.T, cat *Catalog) error {
+			t.Helper()
+
+			return cat.CreateIndexes(t.Context(), "b", "orders",
+				[]*mdb.IndexSpecification{{Name: "value_1", KeysDocument: keys, Version: 2}})
+		}},
+		{"rename onto the record", true, func(t *testing.T, cat *Catalog) error {
+			t.Helper()
+
+			return cat.Rename(t.Context(), "a", "orders", "b", "orders")
+		}},
+		{"two unrecorded sources of one send", false, func(t *testing.T, cat *Catalog) error {
+			t.Helper()
+
+			return cat.runWithDatabase(t.Context(), []string{"a", "b"}, func(context.Context) error {
+				t.Error("the send must not run")
+
+				return nil
+			})
+		}},
+		{"rename between two unrecorded sources", false, func(t *testing.T, cat *Catalog) error {
+			t.Helper()
+
+			return cat.Rename(t.Context(), "a", "orders", "b", "orders")
+		}},
+	} {
+		for _, resolution := range allResolutions {
+			t.Run(tt.name+"/"+string(resolution), func(t *testing.T) {
+				t.Parallel()
+
+				// No response is queued: any command fails the acquisition
+				// with another error.
+				cat, sent := newMockTargetCatalog(t, resolution, mappedResolver(t, map[string]string{"a": "b"}))
+				saves := 0
+				cat.SetRecordSaver(func(context.Context) error {
+					saves++
+
+					return nil
+				})
+				if tt.recorded {
+					require.NoError(t, cat.Recover(&Checkpoint{
+						TargetDatabases: map[string]string{"b": "a"},
+						Catalog: map[string]databaseCatalog{"a": {
+							Collections: map[string]collectionCatalog{"orders": {}},
+						}},
+					}))
+				}
+				before := collisionCheckpoint(t, cat)
+
+				err := tt.acquire(t, cat)
+
+				require.EqualError(t, err, message)
+				assert.True(t, IsTargetDatabaseError(err))
+				var collision MappingCollisionError
+				require.ErrorAs(t, err, &collision)
+				assert.Equal(t, MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"}, collision)
+				assert.False(t, mdb.IsTransient(err), "a mapping collision is final")
+				assert.Empty(t, sent.all())
+				assert.Zero(t, saves)
+				assert.Equal(t, before, collisionCheckpoint(t, cat))
+				assert.False(t, cat.IsDatabaseRecorded("b"))
+				assert.Empty(t, cat.Databases["b"].Collections, "no index may be recorded as failed")
+			})
+		}
+	}
+}
+
+// The record of a target database is never taken from another source
+// database, also when the conflict appears between the check and the commit.
+func TestRecordPairsRefusesAnotherSourcesTarget(t *testing.T) {
+	t.Parallel()
+
+	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+	require.NoError(t, cat.recordPairs(databasePair{source: "a", target: "b"}))
+	require.NoError(t, cat.recordPairs(databasePair{source: "a", target: "b"}), "recording again is a no-op")
+
+	err := cat.recordPairs(databasePair{source: "x", target: "y"}, databasePair{source: "b", target: "b"})
+
+	require.EqualError(t, err, `mapping collision: source databases "a" and "b" both resolve to target database "b"`)
+	assert.True(t, IsTargetDatabaseError(err))
+	assert.Equal(t, map[string]string{"b": "a"}, collisionCheckpoint(t, cat).TargetDatabases,
+		"a refused commit records none of its pairs")
+}
+
+// A mapping collision among the databases of a preparation is found before
+// the earlier records are discarded or anything is sent.
+func TestPrepareDatabasesMappingCollisionKeepsEverything(t *testing.T) {
+	t.Parallel()
+
+	for _, resolution := range allResolutions {
+		t.Run(string(resolution), func(t *testing.T) {
+			t.Parallel()
+
+			cat, sent := newMockTargetCatalog(t, resolution, mappedResolver(t, map[string]string{"a": "b"}))
+			require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{"earlier": "earlier"}}))
+
+			err := cat.PrepareDatabases(t.Context(), []string{"a", "b"})
+
+			require.EqualError(t, err,
+				`mapping collision: source databases "a" and "b" both resolve to target database "b"`)
+			assert.True(t, IsTargetDatabaseError(err))
+			assert.Empty(t, sent.all())
+			assert.Equal(t, map[string]string{"earlier": "earlier"}, collisionCheckpoint(t, cat).TargetDatabases)
+		})
+	}
 }

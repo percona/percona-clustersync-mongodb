@@ -39,7 +39,9 @@ type Catalog interface {
 
 // targetDatabaseRecords is the catalog's record of the target databases the
 // run uses, with the collision check before a first use and the release after
-// a source dropDatabase.
+// a source dropDatabase. Every database passed to it or returned by it is a
+// source database: the catalog resolves the target database and keeps the
+// record of which source database it is used for.
 type targetDatabaseRecords interface {
 	CollisionResolution() catalog.CollisionResolution
 	RecordedDatabases() map[string]struct{}
@@ -150,10 +152,11 @@ type Repl struct {
 	// cloneFinishTS ends the clone window: a source event after it is newer
 	// than everything the clone copied.
 	cloneFinishTS bson.Timestamp
-	// recordedAt is the dispatcher's view of the recorded target databases,
-	// each with the cluster time of the event that first used it in this run
-	// (zero when recorded before the run started). Only the dispatcher
-	// goroutine touches it.
+	// recordedAt is the dispatcher's view of the source databases the run
+	// uses a target database for, keyed by source database, each with the
+	// cluster time of the event that first used it in this run (zero when
+	// recorded before the run started). Only the dispatcher goroutine touches
+	// it.
 	recordedAt map[string]bson.Timestamp
 
 	lock sync.Mutex
@@ -823,6 +826,7 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 	}()
 
 	uuidMap := r.catalog.UUIDMap()
+	// The catalog returns source databases, the key of recordedAt.
 	r.recordedAt = make(map[string]bson.Timestamp)
 	for db := range r.catalog.RecordedDatabases() {
 		r.recordedAt[db] = bson.Timestamp{}
@@ -1035,11 +1039,12 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 	return true
 }
 
-// useDatabase runs the target database check before the first DML event into
-// db, a database the run has no record of. Under dropColls it only records the
-// database. Under the other resolutions it can list or drop target databases,
-// so it runs behind a worker barrier like a DDL. It returns false when the run
-// must stop; the event is then neither routed nor passed by the checkpoint.
+// useDatabase runs the target database check before the first DML event of
+// source database db, which the run has no record for. Under dropColls it
+// only records the database. Under the other resolutions it can list or drop
+// target databases, so it runs behind a worker barrier like a DDL. It returns
+// false when the run must stop; the event is then neither routed nor passed
+// by the checkpoint.
 func (r *Repl) useDatabase(ctx context.Context, db string, ts bson.Timestamp) bool {
 	if r.catalog.CollisionResolution() != catalog.CollisionDropCollections {
 		defer r.pool.ReleaseBarrier()
@@ -1471,9 +1476,12 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent) error {
 }
 
 // applyDropDatabase replays a source dropDatabase. It reaches here when the
-// namespace filter selects it or the run uses the target database.
+// namespace filter selects it or the run uses a target database for the
+// dropped source database.
 //
-// The catalog decides its effect from the event facts and its database record.
+// The catalog decides its effect from the event facts and its database
+// record: it does nothing when the target database the dropped source
+// database resolves to is recorded for another source database.
 func (r *Repl) applyDropDatabase(ctx context.Context, change *ChangeEvent) error {
 	db := change.Namespace.Database
 	// A reconnect redelivers events from the resume floor on, after events
