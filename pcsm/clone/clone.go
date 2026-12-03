@@ -553,6 +553,15 @@ func (c *Clone) cloneTask(
 			break // OK: collection has not been renamed
 		}
 
+		// The inventory was checked under the old name.
+		renamed := ns
+		renamed.Collection = name
+
+		err = c.checkTargetNamespaces(ctx, []namespaceInfo{renamed}, c.isShardedOnSource)
+		if err != nil {
+			return errors.Wrap(err, "check target namespaces")
+		}
+
 		prevNS := ns
 		ns.Collection = name
 

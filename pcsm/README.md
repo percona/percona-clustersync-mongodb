@@ -189,7 +189,8 @@ command for it:
 
 - in the clone's inventory, before the clone prepares any target database. As
   with a mapping collision at the start, `/start` answers ok; read the failure
-  from `/status`.
+  from `/status`. A collection the source renames during the clone is checked
+  under its new name before the clone copies it again.
 - during replication, at the event that creates it on the target, before its
   target database is checked or written: a create, an index build, a rename of
   a collection the target holds into it, a `shardCollection`. A time-series
