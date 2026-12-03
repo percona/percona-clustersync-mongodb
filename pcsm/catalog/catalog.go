@@ -325,8 +325,8 @@ func (c *Catalog) doCreateCollection(
 		cmd = append(cmd, bson.E{"indexOptionDefaults", opts.IndexOptionDefaults})
 	}
 
-	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
-		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
+	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context, targets []*mongo.Database) error {
+		err := targets[0].RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "create collection %s.%s", db, coll)
 	})
@@ -334,7 +334,7 @@ func (c *Catalog) doCreateCollection(
 		return err
 	}
 
-	log.Ctx(ctx).Debugf("Created collection %s.%s", db, coll)
+	c.nsLogger(ctx, db, coll).Debugf("Created collection %s.%s", db, coll)
 
 	c.lock.Lock()
 	c.addCollectionToCatalog(ctx, db, coll, opts.Capped != nil && *opts.Capped)
@@ -361,8 +361,8 @@ func (c *Catalog) doCreateView(
 		cmd = append(cmd, bson.E{"collation", opts.Collation})
 	}
 
-	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
-		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
+	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context, targets []*mongo.Database) error {
+		err := targets[0].RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "create view %s.%s", db, view)
 	})
@@ -370,15 +370,15 @@ func (c *Catalog) doCreateView(
 		return err
 	}
 
-	log.Ctx(ctx).Debugf("Created view %s.%s", db, view)
+	c.nsLogger(ctx, db, view).Debugf("Created view %s.%s", db, view)
 
 	return nil
 }
 
 // DropCollection drops a collection in the target MongoDB.
 func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
-	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
-		err := c.target.Database(db).Collection(coll).Drop(ctx)
+	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context, targets []*mongo.Database) error {
+		err := targets[0].Collection(coll).Drop(ctx)
 
 		return errors.Wrapf(err, "drop collection %s.%s", db, coll)
 	})
@@ -386,7 +386,7 @@ func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
 		return err
 	}
 
-	log.Ctx(ctx).Debugf("Dropped collection %s.%s", db, coll)
+	c.nsLogger(ctx, db, coll).Debugf("Dropped collection %s.%s", db, coll)
 
 	c.lock.Lock()
 	c.deleteCollectionFromCatalog(ctx, db, coll)
@@ -413,16 +413,19 @@ func (c *Catalog) dropDatabaseCollections(ctx context.Context, p databasePair) e
 		return errors.Wrap(err, "list collection names")
 	}
 
+	target := c.targetHandle(p)
 	eg, grpCtx := errgroup.WithContext(ctx)
 
 	for _, coll := range colls {
 		eg.Go(func() error {
-			//nolint:forbidigo // Legacy source database drops do not acquire a database record.
-			err := mdb.RunWithRetry(grpCtx, func(ctx context.Context) error {
-				err := c.target.Database(p.target).Collection(coll).Drop(ctx)
+			drop := func(ctx context.Context) error {
+				err := target.Collection(coll).Drop(ctx)
 
 				return errors.Wrapf(err, "drop namespace %s.%s", p.target, coll)
-			}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+			}
+
+			//nolint:forbidigo // Legacy source database drops do not acquire a database record.
+			err := mdb.RunWithRetry(grpCtx, drop, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 			if err != nil {
 				return err //nolint:wrapcheck // The send closure wraps the command error.
 			}
@@ -447,7 +450,8 @@ func (c *Catalog) CreateIndexes(
 	coll string,
 	indexes []*mdb.IndexSpecification,
 ) error {
-	lg := log.Ctx(ctx)
+	p := c.pair(db)
+	lg := p.withTargetNS(log.Ctx(ctx), coll)
 
 	if len(indexes) == 0 {
 		lg.Error(nil, "No indexes to create")
@@ -519,11 +523,14 @@ func (c *Catalog) CreateIndexes(
 	// NOTE: [mongo.IndexView.CreateMany] uses [mongo.IndexModel]
 	// which does not support `prepareUnique`.
 	for _, index := range idxs {
-		err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
-			err := c.target.Database(db).RunCommand(ctx, bson.D{
+		// The catalog keeps index as the source returned it; see targetIndexSpec.
+		sent := p.targetIndexSpec(index, coll)
+
+		err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context, targets []*mongo.Database) error {
+			err := targets[0].RunCommand(ctx, bson.D{
 				{"createIndexes", coll},
 				{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-				{"indexes", bson.A{index}},
+				{"indexes", bson.A{sent}},
 			}).Err()
 
 			return errors.Wrapf(err, "create index %s.%s.%s", db, coll, index.Name)
@@ -687,8 +694,8 @@ func (c *Catalog) ModifyCappedCollection(
 		cmd = append(cmd, bson.E{"cappedMax", maxDocs})
 	}
 
-	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
-		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
+	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context, targets []*mongo.Database) error {
+		err := targets[0].RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify capped collection %s.%s", db, coll)
 	})
@@ -703,8 +710,8 @@ func (c *Catalog) ModifyView(ctx context.Context, db, view, viewOn string, pipel
 		{"pipeline", pipeline},
 	}
 
-	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
-		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
+	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context, targets []*mongo.Database) error {
+		err := targets[0].RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify view %s.%s", db, view)
 	})
@@ -723,8 +730,8 @@ func (c *Catalog) ModifyChangeStreamPreAndPostImages(
 		{"changeStreamPreAndPostImages", bson.D{{"enabled", enabled}}},
 	}
 
-	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
-		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
+	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context, targets []*mongo.Database) error {
+		err := targets[0].RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify changeStreamPreAndPostImages %s.%s", db, coll)
 	})
@@ -752,8 +759,8 @@ func (c *Catalog) ModifyValidation(
 		cmd = append(cmd, bson.E{"validationAction", validationAction})
 	}
 
-	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
-		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
+	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context, targets []*mongo.Database) error {
+		err := targets[0].RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify validation %s.%s", db, coll)
 	})
@@ -771,8 +778,8 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 			}},
 		}
 
-		err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
-			err := c.target.Database(db).RunCommand(ctx, cmd).Err()
+		err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context, targets []*mongo.Database) error {
+			err := targets[0].RunCommand(ctx, cmd).Err()
 
 			return errors.Wrapf(err, "modify index %s.%s.%s", db, coll, mods.Name)
 		})
@@ -811,20 +818,25 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 
 // Rename renames a collection in the target MongoDB.
 func (c *Catalog) Rename(ctx context.Context, db, coll, toDB, toColl string) error {
-	lg := log.Ctx(ctx)
+	lg := c.nsLogger(ctx, db, coll)
 
-	opts := bson.D{
-		{"renameCollection", db + "." + coll},
-		{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-		{"to", toDB + "." + toColl},
-		{"dropTarget", true},
-	}
+	send := func(ctx context.Context, targets []*mongo.Database) error {
+		// Each endpoint is named by the target database of its own source
+		// database.
+		cmd := bson.D{
+			{"renameCollection", targets[0].Name() + "." + coll},
+			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
+			{"to", targets[1].Name() + "." + toColl},
+			{"dropTarget", true},
+		}
 
-	err := c.runWithDatabase(ctx, []string{db, toDB}, func(ctx context.Context) error {
-		err := c.target.Database("admin").RunCommand(ctx, opts).Err()
+		//nolint:forbidigo // renameCollection is an admin command; the checked databases are in its payload.
+		err := c.target.Database("admin").RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "rename collection %s.%s to %s.%s", db, coll, toDB, toColl)
-	})
+	}
+
+	err := c.runWithDatabase(ctx, []string{db, toDB}, send)
 	if err != nil {
 		if IsTargetDatabaseError(err) {
 			return err
@@ -848,10 +860,10 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, toDB, toColl string) err
 
 // DropIndex drops an index in the target MongoDB.
 func (c *Catalog) DropIndex(ctx context.Context, db, coll, index string) error {
-	lg := log.Ctx(ctx)
+	lg := c.nsLogger(ctx, db, coll)
 
-	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
-		err := c.target.Database(db).Collection(coll).Indexes().DropOne(ctx, index)
+	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context, targets []*mongo.Database) error {
+		err := targets[0].Collection(coll).Indexes().DropOne(ctx, index)
 
 		return errors.Wrapf(err, "drop index %s.%s.%s", db, coll, index)
 	})
@@ -1011,8 +1023,12 @@ func (c *Catalog) Finalize(ctx context.Context) []UnsuccessfulIndex {
 		)
 
 		for db, colls := range c.Databases {
+			// db keys the catalog and names the source; the sends below
+			// resolve it themselves.
+			p := c.pair(db)
+
 			for coll, collEntry := range colls.Collections {
-				nsLg := lg.With(log.NS(db, coll))
+				nsLg := p.withTargetNS(lg.With(log.NS(db, coll)), coll)
 
 				for _, index := range collEntry.Indexes {
 					if index.Unsuccessful() {
@@ -1029,11 +1045,12 @@ func (c *Catalog) Finalize(ctx context.Context) []UnsuccessfulIndex {
 
 					modifyFailed := func(wrappedErr error) {
 						report = append(report, UnsuccessfulIndex{
-							Namespace: db + "." + coll,
-							Name:      index.Name,
-							Keys:      index.KeysDocument,
-							Type:      IndexFailed,
-							Reason:    wrappedErr.Error(),
+							Namespace:       db + "." + coll,
+							TargetNamespace: p.targetNamespace(coll),
+							Name:            index.Name,
+							Keys:            index.KeysDocument,
+							Type:            IndexFailed,
+							Reason:          wrappedErr.Error(),
 						})
 					}
 
@@ -1141,9 +1158,11 @@ func (c *Catalog) doModifyIndexOption(
 	propName string,
 	value any,
 ) error {
-	//nolint:forbidigo // Finalize operates on existing catalog entries without acquiring records.
-	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		err := c.target.Database(db).RunCommand(ctx, bson.D{
+	p := c.pair(db)
+	target := c.targetHandle(p)
+
+	modify := func(ctx context.Context) error {
+		err := target.RunCommand(ctx, bson.D{
 			{"collMod", coll},
 			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 			{"index", bson.D{
@@ -1153,9 +1172,12 @@ func (c *Catalog) doModifyIndexOption(
 		}).Err()
 
 		return errors.Wrapf(err, "modify index %s.%s.%s: %s", db, coll, indexName, propName)
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	}
+
+	//nolint:forbidigo // Finalize operates on existing catalog entries without acquiring records.
+	err := mdb.RunWithRetry(ctx, modify, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if mdb.IsNamespaceNotFound(err) {
-		log.Ctx(ctx).Warn(err.Error())
+		p.withTargetNS(log.Ctx(ctx), coll).Warn(err.Error())
 
 		return nil
 	}
@@ -1183,39 +1205,47 @@ func (c *Catalog) dropAndRecreateIndex(
 	coll string,
 	indexName string,
 ) error {
-	lg := log.Ctx(ctx)
+	p := c.pair(db)
+	lg := p.withTargetNS(log.Ctx(ctx), coll)
 
+	// The catalog is keyed by the source database.
 	spec := c.getIndexFromCatalog(db, coll, indexName)
 	if spec == nil {
 		return errors.Errorf("cannot recreate index: spec is nil for %s.%s.%s", db, coll, indexName)
 	}
 
-	//nolint:forbidigo // Finalize's conflict fallback operates on an existing catalog index.
-	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
+	target := c.targetHandle(p)
+
+	drop := func(ctx context.Context) error {
 		return errors.Wrapf(
-			c.target.Database(db).RunCommand(ctx, bson.D{
+			target.RunCommand(ctx, bson.D{
 				{"dropIndexes", coll},
 				{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 				{"index", indexName},
 			}).Err(),
 			"drop index %s.%s.%s before recreate", db, coll, indexName,
 		)
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	}
+
+	//nolint:forbidigo // Finalize's conflict fallback operates on an existing catalog index.
+	err := mdb.RunWithRetry(ctx, drop, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return err //nolint:wrapcheck // The send closure wraps the command error.
 	}
 
-	//nolint:forbidigo // Finalize recreates the existing index without acquiring a record.
-	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
+	recreate := func(ctx context.Context) error {
 		return errors.Wrapf(
-			c.target.Database(db).RunCommand(ctx, bson.D{
+			target.RunCommand(ctx, bson.D{
 				{"createIndexes", coll},
 				{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-				{"indexes", bson.A{spec}},
+				{"indexes", bson.A{p.targetIndexSpec(spec, coll)}},
 			}).Err(),
 			"recreate index %s.%s.%s after conflict", db, coll, indexName,
 		)
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	}
+
+	//nolint:forbidigo // Finalize recreates the existing index without acquiring a record.
+	err = mdb.RunWithRetry(ctx, recreate, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return err //nolint:wrapcheck // The send closure wraps the command error.
 	}
@@ -1442,22 +1472,23 @@ func (c *Catalog) ShardCollection(
 	shardKey bson.D,
 	unique bool,
 ) error {
-	cmd := bson.D{
-		{Key: "shardCollection", Value: db + "." + coll},
-		{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-		{Key: "key", Value: shardKey},
-		{"collation", bson.D{{"locale", "simple"}}},
-	}
+	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context, targets []*mongo.Database) error {
+		cmd := bson.D{
+			{Key: "shardCollection", Value: targets[0].Name() + "." + coll},
+			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
+			{Key: "key", Value: shardKey},
+			{"collation", bson.D{{"locale", "simple"}}},
+		}
 
-	if unique {
-		cmd = append(
-			cmd,
-			bson.E{Key: "unique", Value: true},
-			bson.E{Key: "enforceUniquenessCheck", Value: false},
-		)
-	}
+		if unique {
+			cmd = append(
+				cmd,
+				bson.E{Key: "unique", Value: true},
+				bson.E{Key: "enforceUniquenessCheck", Value: false},
+			)
+		}
 
-	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+		//nolint:forbidigo // shardCollection is an admin command; the checked database is in its payload.
 		err := c.target.Database("admin").RunCommand(ctx, cmd).Err()
 
 		return errors.Wrap(err, "shard collection")
@@ -1466,7 +1497,7 @@ func (c *Catalog) ShardCollection(
 		return err
 	}
 
-	log.Ctx(ctx).Debugf("Sharded collection %s.%s", db, coll)
+	c.nsLogger(ctx, db, coll).Debugf("Sharded collection %s.%s", db, coll)
 
 	c.lock.Lock()
 	databaseEntry := c.Databases[db]
@@ -1489,16 +1520,90 @@ func (c *Catalog) ShardCollection(
 // of source databases dbs ([Catalog.UseDatabase]). The databases are resolved
 // once and classified together, so a mapping collision between them, or with
 // the record, is returned before any of them is listed, dropped or recorded.
+//
+// fn receives the target database of each of dbs, in their order: the
+// databases a send addresses are the ones this call checked. fn never names
+// a target database itself; a command sent to admin takes the names for its
+// payload from these handles.
 func (c *Catalog) runWithDatabase(
 	ctx context.Context,
 	dbs []string,
-	fn func(context.Context) error,
+	fn func(ctx context.Context, targets []*mongo.Database) error,
 ) error {
-	err := c.acquire(ctx, c.pairs(dbs))
+	pairs := c.pairs(dbs)
+
+	err := c.acquire(ctx, pairs)
 	if err != nil {
 		return err
 	}
 
+	targets := make([]*mongo.Database, len(pairs))
+	for i, p := range pairs {
+		targets[i] = c.targetHandle(p)
+	}
+
+	send := func(ctx context.Context) error { return fn(ctx, targets) }
+
 	//nolint:forbidigo,wrapcheck // This is the gated catalog send path; preserve the closure's error.
-	return mdb.RunWithRetry(ctx, fn, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	return mdb.RunWithRetry(ctx, send, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+}
+
+// targetHandle returns the handle of the target database of p. It is the only
+// place the catalog builds the handle of an application database, and it
+// takes a pair, so the name is one the resolver returned for a source
+// database. Lint forbids c.target.Database everywhere else, except for
+// commands sent to the literal admin database.
+func (c *Catalog) targetHandle(p databasePair) *mongo.Database {
+	//nolint:forbidigo // The one handle of an application database, named by a resolved pair.
+	return c.target.Database(p.target)
+}
+
+// renamed reports whether the source database of p has another name on the
+// target.
+func (p databasePair) renamed() bool {
+	return p.target != p.source
+}
+
+// targetNamespace returns the namespace of coll in the target database of p
+// when the source database has another name on the target, "" otherwise. It
+// is what a report shows beside the source namespace.
+func (p databasePair) targetNamespace(coll string) string {
+	if !p.renamed() {
+		return ""
+	}
+
+	return p.target + "." + coll
+}
+
+// withTargetNS returns lg with the target namespace of coll in p as targetNs
+// when the source database has another name on the target, lg otherwise.
+func (p databasePair) withTargetNS(lg log.Logger, coll string) log.Logger {
+	if !p.renamed() {
+		return lg
+	}
+
+	return lg.With(log.TargetNS(p.target, coll))
+}
+
+// targetIndexSpec returns spec as it is sent to collection coll of the target
+// database of p. The server ignores the ns of an index specification, but a
+// specification that names its source namespace is sent naming the target
+// one: as a copy, so the catalog entry keeps what the source returned. A
+// specification without a namespace is sent as it is.
+func (p databasePair) targetIndexSpec(spec *mdb.IndexSpecification, coll string) *mdb.IndexSpecification {
+	if spec.Namespace == "" || !p.renamed() {
+		return spec
+	}
+
+	sent := *spec
+	sent.Namespace = p.target + "." + coll
+
+	return &sent
+}
+
+// nsLogger returns the context's logger for an operation on collection coll
+// of source database db. It names the target namespace as targetNs when db
+// has another name on the target.
+func (c *Catalog) nsLogger(ctx context.Context, db, coll string) log.Logger {
+	return c.pair(db).withTargetNS(log.Ctx(ctx), coll)
 }

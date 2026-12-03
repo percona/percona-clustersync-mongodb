@@ -253,7 +253,7 @@ func TestMappingCollisionOnAcquisition(t *testing.T) {
 		{"two unrecorded sources of one send", false, func(t *testing.T, cat *Catalog) error {
 			t.Helper()
 
-			return cat.runWithDatabase(t.Context(), []string{"a", "b"}, func(context.Context) error {
+			return cat.runWithDatabase(t.Context(), []string{"a", "b"}, func(context.Context, []*mongo.Database) error {
 				t.Error("the send must not run")
 
 				return nil

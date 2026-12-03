@@ -152,7 +152,7 @@ func (c *Catalog) PrepareDatabases(ctx context.Context, dbs []string) error {
 	}
 
 	for _, p := range occupied {
-		err = c.dropOccupiedDatabase(ctx, p.target)
+		err = c.dropOccupiedDatabase(ctx, p)
 		if err != nil {
 			return err
 		}
@@ -222,7 +222,7 @@ func (c *Catalog) acquirePair(ctx context.Context, p databasePair) error {
 		return c.recordPairs(p)
 	}
 
-	err := c.resolveOccupied(ctx, p.target)
+	err := c.resolveOccupied(ctx, p)
 	if err != nil {
 		return err
 	}
@@ -272,11 +272,11 @@ func (c *Catalog) saveRecord(ctx context.Context, p databasePair) error {
 }
 
 // resolveOccupied applies [CollisionFail] or [CollisionDropDatabases] to
-// target database targetDB when the target lists it.
-func (c *Catalog) resolveOccupied(ctx context.Context, targetDB string) error {
-	exists, err := mdb.DatabaseExists(ctx, c.target, targetDB)
+// the target database of p when the target lists it.
+func (c *Catalog) resolveOccupied(ctx context.Context, p databasePair) error {
+	exists, err := mdb.DatabaseExists(ctx, c.target, p.target)
 	if err != nil {
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "check target database %q", targetDB)}
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "check target database %q", p.target)}
 	}
 
 	if !exists {
@@ -284,25 +284,25 @@ func (c *Catalog) resolveOccupied(ctx context.Context, targetDB string) error {
 	}
 
 	if c.resolution == CollisionFail {
-		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: []string{targetDB}}}
+		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: []string{p.target}}}
 	}
 
-	return c.dropOccupiedDatabase(ctx, targetDB)
+	return c.dropOccupiedDatabase(ctx, p)
 }
 
-// dropOccupiedDatabase drops occupied target database targetDB under
+// dropOccupiedDatabase drops the occupied target database of p under
 // [CollisionDropDatabases].
-func (c *Catalog) dropOccupiedDatabase(ctx context.Context, targetDB string) error {
-	if isProtectedDatabase(targetDB) {
-		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: []string{targetDB}}}
+func (c *Catalog) dropOccupiedDatabase(ctx context.Context, p databasePair) error {
+	if isProtectedDatabase(p.target) {
+		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: []string{p.target}}}
 	}
 
-	err := c.dropTargetDatabase(ctx, targetDB)
+	err := c.dropTargetDatabase(ctx, p)
 	if err != nil {
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "drop occupied target database %q", targetDB)}
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "drop occupied target database %q", p.target)}
 	}
 
-	log.Ctx(ctx).Infof("Dropped occupied target database %q", targetDB)
+	log.Ctx(ctx).Infof("Dropped occupied target database %q", p.target)
 
 	return nil
 }
@@ -313,7 +313,7 @@ func (c *Catalog) dropOccupiedDatabase(ctx context.Context, targetDB string) err
 // stay. Its caller has decided that the target database is recorded for the
 // source database of p.
 func (c *Catalog) releaseDatabase(ctx context.Context, p databasePair) error {
-	err := c.dropTargetDatabase(ctx, p.target)
+	err := c.dropTargetDatabase(ctx, p)
 	if err != nil {
 		return &TargetDatabaseError{Err: errors.Wrapf(err, "release target database %q", p.target)}
 	}
@@ -414,17 +414,21 @@ func (c *Catalog) recordPairs(pairs ...databasePair) error {
 	return nil
 }
 
-// dropTargetDatabase sends dropDatabase to target database targetDB as a
+// dropTargetDatabase sends dropDatabase to the target database of p as a
 // command, so the server's error is kept: [mongo.Database.Drop] reports
 // NamespaceNotFound as success.
-func (c *Catalog) dropTargetDatabase(ctx context.Context, targetDB string) error {
-	//nolint:forbidigo,wrapcheck // Gate and release drops must not acquire the database they drop.
-	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		err := c.target.Database(targetDB).RunCommand(ctx, bson.D{
+func (c *Catalog) dropTargetDatabase(ctx context.Context, p databasePair) error {
+	target := c.targetHandle(p)
+
+	drop := func(ctx context.Context) error {
+		err := target.RunCommand(ctx, bson.D{
 			{"dropDatabase", 1},
 			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 		}).Err()
 
-		return errors.Wrapf(err, "drop database %s", targetDB)
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+		return errors.Wrapf(err, "drop database %s", p.target)
+	}
+
+	//nolint:forbidigo,wrapcheck // Gate and release drops must not acquire the database they drop.
+	return mdb.RunWithRetry(ctx, drop, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }

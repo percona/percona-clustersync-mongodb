@@ -227,7 +227,7 @@ func TestRunWithDatabaseMappingCollisionBeforeFirstAcquisition(t *testing.T) {
 			}
 			sent := false
 
-			err := cat.runWithDatabase(t.Context(), dbs, func(context.Context) error {
+			err := cat.runWithDatabase(t.Context(), dbs, func(context.Context, []*mongo.Database) error {
 				sent = true
 
 				return nil

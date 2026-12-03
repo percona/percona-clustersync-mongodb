@@ -26,6 +26,10 @@ linters:
         - pattern: '^(fmt\.Print(|f|ln)|print|println)$'
         - pattern: '^mdb\.RunWithRetry(Val)?$'
           msg: Catalog sends must use runWithDatabase.
+        # A source database can have another name on the target, so a handle
+        # built from a bare name can address the wrong database.
+        - pattern: '^\w+\.target\.Database$'
+          msg: Catalog target database handles come from targetHandle.
     govet:
       disable:
         - composites
@@ -45,6 +49,14 @@ linters:
         linters:
           - forbidigo
         text: Catalog sends must use runWithDatabase
+      - path-except: ^pcsm/catalog/
+        linters:
+          - forbidigo
+        text: Catalog target database handles come from targetHandle
+      - path: _test\.go
+        linters:
+          - forbidigo
+        text: Catalog target database handles come from targetHandle
       - path: _test\.go
         linters:
           - goconst
