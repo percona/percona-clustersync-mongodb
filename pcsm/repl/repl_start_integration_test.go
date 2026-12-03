@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -65,7 +66,7 @@ func TestRepl_Start_exposesStartAtImmediately(t *testing.T) {
 		r := NewRepl(
 			client,
 			client,
-			catalog.NewCatalog(client, client, sourceVersion),
+			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections),
 			sel.AllowAllFilter,
 			&Options{NumWorkers: 1},
 			sourceVersion,
@@ -93,7 +94,7 @@ func TestRepl_Start_exposesStartAtImmediately(t *testing.T) {
 		t.Cleanup(stopRepl)
 
 		// When
-		require.NoError(t, r.Start(replCtx, startAt))
+		require.NoError(t, r.Start(replCtx, startAt, bson.Timestamp{}))
 		select {
 		case <-aggregateStarted:
 		case <-setupCtx.Done():

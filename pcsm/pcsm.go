@@ -15,7 +15,6 @@ package pcsm
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"sync"
 	"time"
@@ -68,9 +67,9 @@ type Cloner interface {
 
 // Replicator defines the interface for the replication component.
 type Replicator interface {
-	Start(ctx context.Context, startAt bson.Timestamp) error
+	Start(ctx context.Context, startAt, cloneFinishTS bson.Timestamp) error
 	Pause(ctx context.Context) error
-	Resume(ctx context.Context) error
+	Resume(ctx context.Context, cloneFinishTS bson.Timestamp) error
 	Done() <-chan struct{}
 	Status() repl.Status
 	Checkpoint() *repl.Checkpoint
@@ -94,6 +93,8 @@ type Status struct {
 	// PauseOnInitialSync indicates whether the run pauses once the initial
 	// sync completes.
 	PauseOnInitialSync bool
+	// NSCollisionResolution is the run's namespace collision resolution.
+	NSCollisionResolution catalog.CollisionResolution
 
 	// Repl is the status of the replication process.
 	Repl repl.Status
@@ -162,20 +163,14 @@ type PCSM struct {
 	sourceIsSharded bool
 	targetIsSharded bool
 
-	nsInclude []string
-	nsExclude []string
-	nsFilter  sel.NSFilter // Namespace filter
+	settings runSettings
 
 	onStateChanged OnStateChangedFunc // onStateChanged is invoked on each state change
 	saveTransition TransitionSaver
+	saveCurrent    CheckpointSaver
 	startPending   bool
 
 	pauseOnInitialSync bool
-	targetWriteConcern string
-	// cloneOptions and replOptions are the run's tuning as requested, with
-	// zero values still auto, so a checkpoint never pins the resolved values.
-	cloneOptions clone.Options
-	replOptions  repl.Options
 
 	state State // Current state of the PCSM
 
@@ -229,6 +224,8 @@ type checkpoint struct {
 	TargetWriteConcern string   `bson:"targetWriteConcern,omitempty"`
 	NSInclude          []string `bson:"nsInclude,omitempty"`
 	NSExclude          []string `bson:"nsExclude,omitempty"`
+	// NSCollisionResolution is stored by every run, the default included.
+	NSCollisionResolution catalog.CollisionResolution `bson:"nsCollisionResolution"`
 	// Options is absent in a checkpoint written before it was persisted.
 	Options *runOptions `bson:"options,omitempty"`
 
@@ -251,6 +248,48 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 	return p.checkpointLocked(p.state)
 }
 
+// newComponents builds the run's catalog, clone and repl from s. The
+// catalog's target database checks save a checkpoint of the run after
+// recording a database the run had not used, before the first write into it.
+// The clone saves one after it starts, before its first copy write.
+// The clone and repl resolve auto tuning in place, so each gets its own copy.
+func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *repl.Repl) {
+	nsFilter := sel.MakeFilter(s.nsInclude, s.nsExclude)
+
+	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, s.nsCollisionResolution)
+	cat.SetRecordSaver(p.saveCheckpoint)
+
+	cloneOptions := s.clone
+	cloneOptions.WriteConcern = s.writeConcern
+	replOptions := s.repl
+	replOptions.WriteConcern = s.writeConcern
+
+	cln := clone.NewClone(p.source, p.target, cat, nsFilter, &cloneOptions, p.targetIsSharded)
+	cln.SetStartSaver(p.saveCheckpoint)
+	rpl := repl.NewRepl(
+		p.source, p.target, cat, nsFilter, &replOptions,
+		p.sourceVer, p.sourceIsSharded, p.targetIsSharded,
+	)
+
+	return cat, cln, rpl
+}
+
+// saveCheckpoint has the tenure's writer save the run's snapshot as of the
+// write and returns once the writer acknowledges it. The writer captures the
+// snapshot, so one built here cannot overwrite a newer state, such as a pause
+// accepted meanwhile. Without a writer it saves nothing.
+func (p *PCSM) saveCheckpoint(ctx context.Context) error {
+	p.lock.Lock()
+	save := p.saveCurrent
+	p.lock.Unlock()
+
+	if save == nil {
+		return nil
+	}
+
+	return save(ctx)
+}
+
 // checkpointLocked captures the components for state, which can be a
 // candidate transition not yet published to readers.
 func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
@@ -262,21 +301,10 @@ func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
 	p.catalog.LockWrite()
 	defer p.catalog.UnlockWrite()
 
-	cp := &checkpoint{
-		NSInclude: p.nsInclude,
-		NSExclude: p.nsExclude,
-		Options:   newRunOptions(p.pauseOnInitialSync, &p.cloneOptions, &p.replOptions),
-
-		Catalog: p.catalog.Checkpoint(),
-		Clone:   p.clone.Checkpoint(),
-		Repl:    p.repl.Checkpoint(),
-
-		State: state,
-	}
-
-	if p.targetWriteConcern != "majority" {
-		cp.TargetWriteConcern = p.targetWriteConcern
-	}
+	cp := p.settings.checkpoint(state, p.pauseOnInitialSync)
+	cp.Catalog = p.catalog.Checkpoint()
+	cp.Clone = p.clone.Checkpoint()
+	cp.Repl = p.repl.Checkpoint()
 
 	switch {
 	case p.err != nil:
@@ -329,29 +357,12 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 		return nil
 	}
 
-	wc, err := config.ParseTargetWriteConcern(cp.TargetWriteConcern)
+	settings, err := cp.settings()
 	if err != nil {
-		return errors.Wrap(err, "recover target write concern")
+		return err
 	}
 
-	runOpts := cp.Options
-	if runOpts == nil {
-		runOpts = &runOptions{}
-	}
-
-	nsFilter := sel.MakeFilter(cp.NSInclude, cp.NSExclude)
-	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer)
-	// Restore the run's data-write concern and requested tuning. The
-	// components resolve auto values in place, so they get their own copies.
-	cloneOptions := runOpts.cloneOptions()
-	cloneOptions.WriteConcern = wc
-	replOptions := runOpts.replOptions()
-	replOptions.WriteConcern = wc
-	cln := clone.NewClone(p.source, p.target, cat, nsFilter, &cloneOptions, p.targetIsSharded)
-	rpl := repl.NewRepl(
-		p.source, p.target, cat, nsFilter, &replOptions,
-		p.sourceVer, p.sourceIsSharded, p.targetIsSharded,
-	)
+	cat, cln, rpl := p.newComponents(&settings)
 
 	if cp.Catalog != nil {
 		err = cat.Recover(cp.Catalog)
@@ -396,13 +407,8 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 		}
 	}
 
-	p.nsInclude = cp.NSInclude
-	p.targetWriteConcern = fmt.Sprint(wc.W)
-	p.nsExclude = cp.NSExclude
-	p.nsFilter = nsFilter
-	p.pauseOnInitialSync = runOpts.PauseOnInitialSync
-	p.cloneOptions = runOpts.cloneOptions()
-	p.replOptions = runOpts.replOptions()
+	p.settings = settings
+	p.pauseOnInitialSync = cp.Options != nil && cp.Options.PauseOnInitialSync
 	p.catalog = cat
 	p.clone = cln
 	p.repl = rpl
@@ -464,11 +470,12 @@ func (p *PCSM) Status(ctx context.Context) *Status {
 	}
 
 	s := &Status{
-		State:              p.state,
-		Clone:              p.clone.Status(),
-		Repl:               p.repl.Status(),
-		FinalizeStatus:     copyFinalizeStatus(p.finalizeStatus),
-		PauseOnInitialSync: p.pauseOnInitialSync,
+		State:                 p.state,
+		Clone:                 p.clone.Status(),
+		Repl:                  p.repl.Status(),
+		FinalizeStatus:        copyFinalizeStatus(p.finalizeStatus),
+		PauseOnInitialSync:    p.pauseOnInitialSync,
+		NSCollisionResolution: p.settings.nsCollisionResolution,
 	}
 
 	switch {
@@ -550,6 +557,9 @@ type StartOptions struct {
 	IncludeNamespaces []string
 	// ExcludeNamespaces are the namespaces to exclude.
 	ExcludeNamespaces []string
+	// NSCollisionResolution is what the run does on a namespace collision;
+	// empty means [catalog.CollisionFail].
+	NSCollisionResolution catalog.CollisionResolution
 
 	// Clone contains clone tuning options.
 	Clone clone.Options
@@ -758,6 +768,9 @@ func (p *PCSM) run(ctx context.Context) {
 // runClone runs the initial clone when it has not finished and reports
 // whether replication may start. A clone ended by the cancellation of the
 // tenure is not a failure: the pipeline is discarded with the tenure.
+//
+// Start checks target databases before copying, so a namespace collision
+// leaves the clone unstarted and a new /start admitted.
 func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 	cloneStatus := p.clone.Status()
 	if cloneStatus.IsFinished() {
@@ -766,7 +779,9 @@ func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 
 	err := p.clone.Start(ctx)
 	if err != nil {
-		p.setFailed(errors.Wrap(err, "start clone"))
+		if ctx.Err() == nil {
+			p.setFailed(errors.Wrap(err, "start clone"))
+		}
 
 		return cloneStatus, false
 	}
@@ -797,9 +812,10 @@ func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 func (p *PCSM) startRepl(ctx context.Context, replStatus *repl.Status, cloneStatus *clone.Status) bool {
 	var err error
 	if replStatus.IsStarted() {
-		err = errors.Wrap(p.repl.Resume(ctx), "resume change replication")
+		err = errors.Wrap(p.repl.Resume(ctx, cloneStatus.FinishTS), "resume change replication")
 	} else {
-		err = errors.Wrap(p.repl.Start(ctx, cloneStatus.StartTS), "start change replication")
+		err = errors.Wrap(p.repl.Start(ctx, cloneStatus.StartTS, cloneStatus.FinishTS),
+			"start change replication")
 	}
 
 	if err == nil {

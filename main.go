@@ -33,6 +33,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/metrics"
 	"github.com/percona/percona-clustersync-mongodb/pcsm"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
 	"github.com/percona/percona-clustersync-mongodb/util"
@@ -226,6 +227,15 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 				ExcludeNamespaces:  excludeNamespaces,
 			}
 
+			if cmd.Flags().Changed("ns-collision-resolution") {
+				v, _ := cmd.Flags().GetString("ns-collision-resolution")
+				_, err := catalog.ParseCollisionResolution(v)
+				if err != nil {
+					return errors.Wrap(err, "ns-collision-resolution")
+				}
+				startOptions.NSCollisionResolution = v
+			}
+
 			if cmd.Flags().Changed("target-write-concern") || cfg.TargetWriteConcern != "majority" {
 				_, err := config.ParseTargetWriteConcern(cfg.TargetWriteConcern)
 				if err != nil {
@@ -315,6 +325,9 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 		"Namespaces to include in the replication (e.g. db1.collection1,db2.collection2)")
 	cmd.Flags().StringSlice("exclude-namespaces", nil,
 		"Namespaces to exclude from the replication (e.g. db3.collection3,db4.*)")
+	cmd.Flags().String("ns-collision-resolution", string(catalog.CollisionFail),
+		"What to do when a target database the run is about to write into already exists: "+
+			"fail, dropDbs (drop the database) or dropColls (drop each collection before creating it)")
 
 	cmd.Flags().Int("clone-num-parallel-collections", 0,
 		"Number of collections to clone in parallel (0 = auto)")
@@ -971,6 +984,7 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res.PauseOnInitialSync = status.PauseOnInitialSync
+	res.NSCollisionResolution = status.NSCollisionResolution
 	res.EventsRead = status.Repl.EventsRead
 	res.EventsApplied = status.Repl.EventsApplied
 	res.LagTimeSeconds = status.TotalLagTimeSeconds
@@ -1074,6 +1088,11 @@ func resolveStartOptions(cfg *config.Config, params startRequest) (*pcsm.StartOp
 	options.PauseOnInitialSync = params.PauseOnInitialSync
 	options.IncludeNamespaces = params.IncludeNamespaces
 	options.ExcludeNamespaces = params.ExcludeNamespaces
+
+	options.NSCollisionResolution, err = catalog.ParseCollisionResolution(params.NSCollisionResolution)
+	if err != nil {
+		return nil, errors.Wrap(err, "nsCollisionResolution")
+	}
 
 	if params.TargetWriteConcern != nil {
 		_, err = config.ParseTargetWriteConcern(*params.TargetWriteConcern)
@@ -1569,6 +1588,9 @@ type startRequest struct {
 	IncludeNamespaces []string `json:"includeNamespaces,omitempty"`
 	// ExcludeNamespaces are the namespaces to exclude from the replication.
 	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`
+	// NSCollisionResolution is what the run does on a namespace collision:
+	// fail (also when omitted), dropDbs or dropColls.
+	NSCollisionResolution string `json:"nsCollisionResolution,omitempty"`
 
 	// Clone tuning options (pointer types to distinguish "not set" from zero value)
 	// CloneNumParallelCollections is the number of collections to clone in parallel.
@@ -1644,6 +1666,8 @@ type statusResponse struct {
 	// PauseOnInitialSync indicates whether the run pauses once the initial
 	// sync completes.
 	PauseOnInitialSync bool `json:"pauseOnInitialSync,omitempty"`
+	// NSCollisionResolution is the run's namespace collision resolution.
+	NSCollisionResolution catalog.CollisionResolution `json:"nsCollisionResolution,omitempty"`
 
 	// Ok indicates if the operation was successful.
 	Ok bool `json:"ok"`

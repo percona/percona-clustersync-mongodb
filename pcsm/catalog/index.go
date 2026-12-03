@@ -159,7 +159,8 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context) []Unsuccessfu
 						index.Name, db, coll)
 				}
 
-				err := runWithRetry(ctx, func(ctx context.Context) error {
+				//nolint:forbidigo // Finalize retries existing catalog indexes without acquiring records.
+				err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 					err := c.target.Database(db).RunCommand(ctx, bson.D{
 						{"createIndexes", coll},
 						{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
@@ -167,7 +168,7 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context) []Unsuccessfu
 					}).Err()
 
 					return errors.Wrapf(err, "recreate index %s.%s.%s", db, coll, index.Name)
-				})
+				}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 				if err != nil {
 					lg.Warnf("Failed to recreate unsuccessful index %s on %s.%s: %v",
 						index.Name, db, coll, err)

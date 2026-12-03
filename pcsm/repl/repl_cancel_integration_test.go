@@ -158,7 +158,7 @@ func TestRepl_CancelSuspendsAtFloorAndResumeReplays(t *testing.T) {
 
 		sourceVersion, err := mdb.Version(ctx, source)
 		require.NoError(t, err)
-		r := NewRepl(source, target, catalog.NewCatalog(source, target, sourceVersion),
+		r := NewRepl(source, target, catalog.NewCatalog(source, target, sourceVersion, catalog.CollisionDropCollections),
 			sel.AllowAllFilter, &Options{NumWorkers: 1}, sourceVersion, false, false)
 
 		startAt, err := mdb.AdvanceClusterTime(ctx, source)
@@ -166,7 +166,7 @@ func TestRepl_CancelSuspendsAtFloorAndResumeReplays(t *testing.T) {
 
 		runCtx, cancelRun := context.WithCancel(ctx)
 		defer cancelRun()
-		require.NoError(t, r.Start(runCtx, startAt))
+		require.NoError(t, r.Start(runCtx, startAt, bson.Timestamp{}))
 		done := r.Done()
 
 		_, err = source.Database(cancelTestDB).Collection(cancelTestColl).
@@ -203,7 +203,7 @@ func TestRepl_CancelSuspendsAtFloorAndResumeReplays(t *testing.T) {
 		// And: resuming replays from the inclusive floor and the write lands once.
 		resumeCtx, cancelResume := context.WithCancel(ctx)
 		defer cancelResume()
-		require.NoError(t, r.Resume(resumeCtx))
+		require.NoError(t, r.Resume(resumeCtx, bson.Timestamp{}))
 		resumedDone := r.Done()
 
 		awaitSignal(ctx, t, gate.succeeded, "the resumed run never replayed the marker write")

@@ -2,19 +2,11 @@ package pcsm
 
 import (
 	"context"
-	"fmt"
-	"slices"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
-	"github.com/percona/percona-clustersync-mongodb/config"
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/log"
-	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
-	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
-	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
-	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 var (
@@ -47,36 +39,24 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 	var opts StartOptions
 	if options != nil {
 		opts = *options
-		// The writer may install these after the caller has stopped waiting.
-		opts.IncludeNamespaces = slices.Clone(options.IncludeNamespaces)
-		opts.ExcludeNamespaces = slices.Clone(options.ExcludeNamespaces)
 	}
 
-	wc, err := config.ParseTargetWriteConcern(opts.TargetWriteConcern)
+	settings, err := newRunSettings(&opts)
 	if err != nil {
 		p.lock.Unlock()
 
-		return errors.Wrap(err, "start target write concern")
+		return err
 	}
 
 	save := p.saveTransition
 	if save == nil {
 		defer p.lock.Unlock()
 
-		return p.launchStartLocked(parent, opts, wc)
+		return p.launchStartLocked(parent, settings, opts.PauseOnInitialSync)
 	}
 
 	// A fresh run has no catalog entries, clone progress or repl progress.
-	cp := &checkpoint{
-		NSInclude: opts.IncludeNamespaces,
-		NSExclude: opts.ExcludeNamespaces,
-		Options:   newRunOptions(opts.PauseOnInitialSync, &opts.Clone, &opts.Repl),
-		State:     StateRunning,
-	}
-	if wc.W != "majority" {
-		cp.TargetWriteConcern = fmt.Sprint(wc.W)
-	}
-	data, err := bson.Marshal(cp)
+	data, err := bson.Marshal(settings.checkpoint(StateRunning, opts.PauseOnInitialSync))
 	if err != nil {
 		p.lock.Unlock()
 
@@ -94,7 +74,7 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 		if !saved {
 			return nil
 		}
-		launchErr := p.launchStartLocked(parent, opts, wc)
+		launchErr := p.launchStartLocked(parent, settings, opts.PauseOnInitialSync)
 		if launchErr != nil {
 			// The next ACTIVE can restore this run even though we cannot
 			// launch it on the tenure that saved it.
@@ -128,31 +108,16 @@ func (p *PCSM) checkStartStateLocked() error {
 	return nil
 }
 
-func (p *PCSM) launchStartLocked(parent context.Context, options StartOptions, wc *writeconcern.WriteConcern) error {
+func (p *PCSM) launchStartLocked(parent context.Context, settings runSettings, pauseOnInitialSync bool) error {
 	execCtx, execution, err := p.admitExecution(parent, &p.runExec)
 	if err != nil {
 		return err
 	}
 
 	p.err = nil
-	p.targetWriteConcern = fmt.Sprint(wc.W)
-	p.nsInclude = options.IncludeNamespaces
-	p.nsExclude = options.ExcludeNamespaces
-	p.nsFilter = sel.MakeFilter(p.nsInclude, p.nsExclude)
-	p.pauseOnInitialSync = options.PauseOnInitialSync
-	p.cloneOptions = options.Clone
-	p.replOptions = options.Repl
-
-	cloneOptions := options.Clone
-	cloneOptions.WriteConcern = wc
-	replOptions := options.Repl
-	replOptions.WriteConcern = wc
-	p.catalog = catalog.NewCatalog(p.source, p.target, p.sourceVer)
-	p.clone = clone.NewClone(p.source, p.target, p.catalog, p.nsFilter, &cloneOptions, p.targetIsSharded)
-	p.repl = repl.NewRepl(
-		p.source, p.target, p.catalog, p.nsFilter, &replOptions,
-		p.sourceVer, p.sourceIsSharded, p.targetIsSharded,
-	)
+	p.settings = settings
+	p.pauseOnInitialSync = pauseOnInitialSync
+	p.catalog, p.clone, p.repl = p.newComponents(&settings)
 	p.finalizeStatus = nil
 	p.state = StateRunning
 	p.startRun(execCtx, execution)

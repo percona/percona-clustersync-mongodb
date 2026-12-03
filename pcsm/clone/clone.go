@@ -32,6 +32,7 @@ type Catalog interface {
 	AddIncompleteIndexes(ctx context.Context, db, coll string, indexes []*mdb.IndexSpecification)
 	AddInconsistentIndexes(ctx context.Context, db, coll string, indexes []*mdb.IndexSpecification)
 	SetCollectionTimestamp(ctx context.Context, db, coll string, ts bson.Timestamp)
+	PrepareDatabases(ctx context.Context, dbs []string) error
 }
 
 // Options configures the clone behavior.
@@ -69,10 +70,16 @@ type Clone struct {
 
 	targetIsSharded bool
 
-	lock sync.Mutex
-	err  error // Error encountered during the cloning process
+	lock     sync.Mutex
+	err      error // Error encountered during the cloning process
+	starting bool  // Start is preparing; a concurrent Start is rejected
 
 	doneCh chan struct{}
+
+	// namespaces is the inventory Start collected.
+	namespaces []namespaceInfo
+	// startSaver saves a checkpoint of the run; see [Clone.SetStartSaver].
+	startSaver func(ctx context.Context) error
 
 	sizeMap    sizeMap
 	totalSize  uint64        // Estimated total bytes to be cloned
@@ -232,13 +239,88 @@ func (c *Clone) Done() <-chan struct{} {
 	return c.doneCh
 }
 
-// Start starts the cloning process.
-func (c *Clone) Start(ctx context.Context) error {
+// SetStartSaver installs save, which saves a checkpoint of the run and returns
+// once it is acknowledged. [Clone.Start] calls it after marking the clone
+// started and before the first copy write, so a run restored after that write
+// finds the clone interrupted instead of cloning again into its own partial
+// copy.
+func (c *Clone) SetStartSaver(save func(ctx context.Context) error) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	lg := log.New("clone")
+	c.startSaver = save
+}
 
+// Start captures the oplog anchor and inventory, checks the target databases,
+// saves the started clone (see [Clone.SetStartSaver]), then starts copying. A
+// failed start leaves the clone unstarted.
+//
+// Start reserves the clone before preparing, so a concurrent Start is rejected
+// before it can replace the anchor, the inventory or the database records.
+func (c *Clone) Start(ctx context.Context) error {
+	c.lock.Lock()
+	err := c.checkStartableLocked()
+	if err == nil {
+		c.starting = true
+	}
+	c.lock.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	defer func() {
+		c.lock.Lock()
+		c.starting = false
+		c.lock.Unlock()
+	}()
+
+	ctx = log.New("clone").WithContext(ctx)
+
+	namespaces, err := c.prepare(ctx)
+	if err != nil {
+		return err
+	}
+
+	dbs := make([]string, 0, len(namespaces))
+	for _, ns := range namespaces {
+		dbs = append(dbs, ns.Database)
+	}
+
+	slices.Sort(dbs)
+
+	err = c.catalog.PrepareDatabases(ctx, slices.Compact(dbs))
+	if err != nil {
+		return errors.Wrap(err, "check target databases")
+	}
+
+	c.lock.Lock()
+	c.namespaces = namespaces
+	c.startTime = time.Now()
+	save := c.startSaver
+	c.lock.Unlock()
+
+	// The save captures the clone's checkpoint, which takes c.lock.
+	if save != nil {
+		err = save(ctx)
+		if err != nil {
+			c.lock.Lock()
+			c.namespaces = nil
+			c.startTime = time.Time{}
+			c.lock.Unlock()
+
+			return errors.Wrap(err, "save started clone")
+		}
+	}
+
+	log.New("clone").Info("Starting Data Clone")
+
+	go c.runToCompletion(ctx)
+
+	return nil
+}
+
+func (c *Clone) checkStartableLocked() error {
 	if c.err != nil {
 		return errors.Wrap(c.err, "cannot start due an existing error")
 	}
@@ -251,11 +333,9 @@ func (c *Clone) Start(ctx context.Context) error {
 		return errors.New("already started")
 	}
 
-	lg.Info("Starting Data Clone")
-
-	c.startTime = time.Now()
-
-	go c.runToCompletion(ctx)
+	if c.starting {
+		return errors.New("already starting")
+	}
 
 	return nil
 }
@@ -303,13 +383,12 @@ func (c *Clone) run(ctx context.Context) error {
 	lg := log.New("clone")
 	ctx = lg.WithContext(ctx)
 
-	namespaces, err := c.prepare(ctx)
-	if err != nil {
-		return err
-	}
+	c.lock.Lock()
+	namespaces := c.namespaces
+	c.lock.Unlock()
 
 	if len(namespaces) != 0 {
-		err = c.doClone(ctx, namespaces)
+		err := c.doClone(ctx, namespaces)
 		if err != nil {
 			return errors.Wrap(err, "copy")
 		}

@@ -500,7 +500,8 @@ func TestBarrier_WorkerAlreadyDead(t *testing.T) {
 
 	// Wait for the worker to report its error before calling Barrier.
 	select {
-	case <-pool.Err():
+	case err := <-pool.Err():
+		require.Error(t, err)
 		// Worker 0 is confirmed dead.
 	case <-time.After(barrierTimeout):
 		t.Fatal("timed out waiting for worker 0 to report error")

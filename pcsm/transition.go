@@ -27,3 +27,18 @@ func (p *PCSM) SetTransitionSaver(save TransitionSaver) {
 
 	p.saveTransition = save
 }
+
+// CheckpointSaver has the tenure's writer capture the pipeline's snapshot at
+// the write and save it, and returns once the writer acknowledges the save.
+// It fails like a [TransitionSaver] does.
+type CheckpointSaver func(ctx context.Context) error
+
+// SetCheckpointSaver connects the run to the tenure's checkpoint writer: a
+// started clone is saved before its first copy write, and a target database
+// record before the first write into its database.
+func (p *PCSM) SetCheckpointSaver(save CheckpointSaver) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	p.saveCurrent = save
+}

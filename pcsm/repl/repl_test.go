@@ -1,8 +1,10 @@
 package repl //nolint
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -70,6 +72,7 @@ type mockCatalog struct {
 	collectionUUIDExists bool
 
 	dropCollectionCalled bool
+	dropCollectionCalls  int
 	dropCollectionDB     string
 	dropCollectionColl   string
 	dropCollectionErr    error
@@ -89,6 +92,18 @@ type mockCatalog struct {
 
 	droppedIndexes []string
 	dropIndexErrs  map[string]error
+
+	// resolution defaults to dropColls, which checks no target database.
+	resolution     catalog.CollisionResolution
+	recorded       map[string]struct{}
+	useDatabaseErr error
+	sourceDropErr  error
+	sourceDrops    []sourceDropFacts
+}
+
+type sourceDropFacts struct {
+	db                          string
+	selected, afterClone, stale bool
 }
 
 type mockPool struct {
@@ -120,6 +135,7 @@ func (m *mockCatalog) CollectionExists(_, _ string) bool {
 
 func (m *mockCatalog) DropCollection(_ context.Context, db, coll string) error {
 	m.dropCollectionCalled = true
+	m.dropCollectionCalls++
 	m.dropCollectionDB = db
 	m.dropCollectionColl = coll
 
@@ -167,8 +183,38 @@ func (m *mockCatalog) CollectionUUID(_, _ string) (*bson.Binary, bool) {
 	return m.collectionUUIDResult, m.collectionUUIDExists
 }
 
-func (m *mockCatalog) DropDatabase(_ context.Context, _ string) error {
+func (m *mockCatalog) CollisionResolution() catalog.CollisionResolution {
+	return cmp.Or(m.resolution, catalog.CollisionDropCollections)
+}
+
+func (m *mockCatalog) RecordedDatabases() map[string]struct{} {
+	return maps.Clone(m.recorded)
+}
+
+func (m *mockCatalog) UseDatabase(_ context.Context, db string) error {
+	if m.useDatabaseErr != nil {
+		return m.useDatabaseErr
+	}
+
+	if m.recorded == nil {
+		m.recorded = make(map[string]struct{})
+	}
+
+	m.recorded[db] = struct{}{}
+
 	return nil
+}
+
+func (m *mockCatalog) IsDatabaseRecorded(db string) bool {
+	_, ok := m.recorded[db]
+
+	return ok
+}
+
+func (m *mockCatalog) ApplySourceDropDatabase(_ context.Context, db string, selected, afterClone, stale bool) error {
+	m.sourceDrops = append(m.sourceDrops, sourceDropFacts{db, selected, afterClone, stale})
+
+	return m.sourceDropErr
 }
 
 func (m *mockCatalog) DropIndex(_ context.Context, _, _, index string) error {

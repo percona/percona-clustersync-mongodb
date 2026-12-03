@@ -244,7 +244,8 @@ Common options:
 | `PCSM_RECOVERY_CHECKPOINT_INTERVAL` | `--recovery-checkpoint-interval` | Hidden server option |
 
 Nonpositive checkpoint intervals use 15s. Only explicitly bound configuration
-keys have environment support; namespace filters and `resume --from-failure`
+keys have environment support; namespace filters, `start --ns-collision-resolution`
+and `resume --from-failure`
 are read directly from flags. The complete bindings are in
 [`config/config.go`](config/config.go), and flag declarations and defaults are
 in [`main.go`](main.go).
@@ -412,7 +413,7 @@ For scope comparable to `e2etests.yml`:
 
 - RS jobs select `test_collections`, `test_documents`, `test_indexes`,
   `test_selective`, `test_transactions`, `test_pipeline_updates`,
-  `test_idle_index_build`, and `test_target_outage`.
+  `test_idle_index_build`, `test_target_outage`, and `test_ns_collision`.
 - Normal sharded jobs discover broadly and deselect
   `tests/test_documents.py::test_clone_auto_segment_size_not_byte_count`.
 - The 8.0 three-source/two-target-shard case runs only

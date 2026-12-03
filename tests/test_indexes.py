@@ -180,7 +180,7 @@ def test_drop_cloned(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].create_index([("i", 1)])
     t.target["db_1"]["coll_1"].create_index([("i", 1)])
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         t.source["db_1"]["coll_1"].drop_index([("i", 1)])
 
     t.compare_all()

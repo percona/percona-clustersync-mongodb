@@ -84,6 +84,7 @@ class PCSM:
         repl_num_workers=None,
         repl_bulk_ops_size=None,
         target_write_concern: str | None = None,
+        ns_collision_resolution: str | None = None,
     ):
         """Start the PCSM service with the given parameters."""
         options: dict[str, bool | str | int | list[str]] = {
@@ -91,6 +92,8 @@ class PCSM:
         }
         if target_write_concern is not None:
             options["targetWriteConcern"] = target_write_concern
+        if ns_collision_resolution is not None:
+            options["nsCollisionResolution"] = ns_collision_resolution
         if include_namespaces:
             options["includeNamespaces"] = include_namespaces
         if exclude_namespaces:
@@ -130,9 +133,10 @@ class PCSM:
 
         return payload
 
-    def resume(self):
+    def resume(self, from_failure: bool = False):
         """Resume the PCSM service."""
-        res = requests.post(f"{self.uri}/resume", timeout=DFL_REQ_TIMEOUT)
+        body = {"fromFailure": True} if from_failure else None
+        res = requests.post(f"{self.uri}/resume", json=body, timeout=DFL_REQ_TIMEOUT)
         res.raise_for_status()
 
         payload = res.json()
@@ -250,15 +254,23 @@ class Runner:
 
     def wait_for_state(self, state: PCSM.State):
         """Wait for the PCSM service to reach the specified state."""
-        if self.pcsm.status()["state"] == state:
+
+        def get_status():
+            if state == PCSM.State.FAILED:
+                return self.pcsm.raw_status()[1]
+            return self.pcsm.status()
+
+        payload = get_status()
+        if payload["state"] == state:
             return
 
         for _ in range(self.wait_timeout * 2):
             time.sleep(0.5)
-            if self.pcsm.status()["state"] == state:
+            payload = get_status()
+            if payload["state"] == state:
                 return
 
-        raise WaitTimeoutError()
+        raise WaitTimeoutError(f"expected state {state}, last status: {payload}")
 
     def wait_for_current_optime(self):
         """Wait for the current operation time to be applied."""
