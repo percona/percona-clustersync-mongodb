@@ -15,8 +15,6 @@ func AllowAllFilter(string, string) bool {
 }
 
 func MakeFilter(include, exclude []string) NSFilter {
-	lg := log.New("filter")
-
 	if len(include) == 0 && len(exclude) == 0 {
 		return AllowAllFilter
 	}
@@ -24,39 +22,37 @@ func MakeFilter(include, exclude []string) NSFilter {
 	includeFilter := doMakeFilter(include)
 	excludeFilter := doMakeFilter(exclude)
 
-	lg.Infof("Include filter: %v", strings.Join(include, ", "))
-	lg.Infof("Exclude filter: %v", strings.Join(exclude, ", "))
+	logFilter(include, exclude)
 
 	return func(db, coll string) bool {
-		_, dbIncluded := includeFilter[db]
-
-		nsIncluded := len(includeFilter) > 0 && includeFilter.Has(db, coll)
-		nsExcluded := len(excludeFilter) > 0 && excludeFilter.Has(db, coll)
-
-		// Exclusion takes precedence - if explicitly excluded, deny immediately.
-		if nsExcluded {
-			return false
-		}
-
-		// If include filter exists, use whitelist logic (deny by default).
-		if len(includeFilter) > 0 {
-			// Allow if namespace is explicitly included.
-			if nsIncluded {
-				return true
-			}
-			// DB is in include filter but collection is not - deny.
-			if dbIncluded {
-				return false
-			}
-			// DB not in include filter at all - deny.
-			return false
-		}
-
-		// No include filter (exclude-only or no filters).
-		// Allow by default since exclusions are already handled above.
-
-		return true
+		return selects(includeFilter, excludeFilter, db, coll)
 	}
+}
+
+func logFilter(include, exclude []string) {
+	lg := log.New("filter")
+
+	lg.Infof("Include filter: %v", strings.Join(include, ", "))
+	lg.Infof("Exclude filter: %v", strings.Join(exclude, ", "))
+}
+
+// selects reports whether the compiled include and exclude lists select the
+// namespace. Empty lists select everything.
+func selects(include, exclude filterMap, db, coll string) bool {
+	// Exclusion takes precedence - if explicitly excluded, deny immediately.
+	if exclude.Has(db, coll) {
+		return false
+	}
+
+	// If include filter exists, use whitelist logic (deny by default).
+	if len(include) > 0 {
+		return include.Has(db, coll)
+	}
+
+	// No include filter (exclude-only or no filters).
+	// Allow by default since exclusions are already handled above.
+
+	return true
 }
 
 type filterMap map[string][]string

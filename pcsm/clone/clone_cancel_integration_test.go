@@ -44,8 +44,8 @@ func TestClone_CancellationPreservesInterruptedCheckpoint(t *testing.T) {
 	// The filter selects nothing and dropColls checks no target database, so
 	// the clone needs no target.
 	c := clone.NewClone(source, nil,
-		catalog.NewCatalog(source, nil, sourceVer, catalog.CollisionDropCollections),
-		sel.MakeFilter([]string{"pcsm352_selects_nothing.c"}, nil), &clone.Options{}, false)
+		catalog.NewCatalog(source, nil, sourceVer, catalog.CollisionDropCollections, sel.Resolver{}),
+		includeResolver(t, "pcsm352_selects_nothing.c"), &clone.Options{}, false)
 	done := c.Done()
 
 	armed.Store(true)

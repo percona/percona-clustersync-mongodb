@@ -18,6 +18,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 const testDB = "pcsm_test_catalog"
@@ -178,7 +179,7 @@ func TestCreateCollection_Idempotency(t *testing.T) {
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
-	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 
 	db := testDB + "_coll"
 	coll := "test_create_collection"
@@ -210,7 +211,7 @@ func TestCreateView_Idempotency(t *testing.T) {
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
-	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 
 	db := testDB + "_view"
 	sourceColl := "test_view_source"

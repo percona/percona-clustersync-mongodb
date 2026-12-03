@@ -85,15 +85,19 @@ class PCSM:
         repl_bulk_ops_size=None,
         target_write_concern: str | None = None,
         ns_collision_resolution: str | None = None,
+        namespace_mapping: dict[str, str] | None = None,
     ):
         """Start the PCSM service with the given parameters."""
-        options: dict[str, bool | str | int | list[str]] = {
+        options: dict[str, bool | str | int | list[str] | dict[str, str]] = {
             "pauseOnInitialSync": pause_on_initial_sync
         }
         if target_write_concern is not None:
             options["targetWriteConcern"] = target_write_concern
         if ns_collision_resolution is not None:
             options["nsCollisionResolution"] = ns_collision_resolution
+        if namespace_mapping is not None:
+            # source database -> target database; an unmapped database keeps its name
+            options["namespaceMapping"] = namespace_mapping
         if include_namespaces:
             options["includeNamespaces"] = include_namespaces
         if exclude_namespaces:

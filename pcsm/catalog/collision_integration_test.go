@@ -24,6 +24,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/config"
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 type collisionCommands struct {
@@ -135,7 +136,7 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 				}
 			}
 
-			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution, sel.Resolver{})
 			err := cat.PrepareDatabases(t.Context(), dbs)
 			commands := monitor.take()
 			names := collisionCommandNames(t, commands)
@@ -193,7 +194,7 @@ func TestUseDatabaseRuntimeListing(t *testing.T) {
 
 			client, monitor := collisionClient(t, targetMongoURI)
 			db := collisionDatabase(t, client)
-			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution, sel.Resolver{})
 			require.NoError(t, cat.UseDatabase(t.Context(), db))
 			commands := monitor.take()
 			if resolution == CollisionDropCollections {
@@ -218,7 +219,7 @@ func TestPrepareDatabasesProtectsPCSMDatabase(t *testing.T) {
 		require.NoError(t, client.Database(config.PCSMDatabase).Collection("collision_sentinel").Drop(context.Background()))
 	})
 	monitor.take()
-	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropDatabases)
+	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropDatabases, sel.Resolver{})
 	err := cat.PrepareDatabases(t.Context(), []string{config.PCSMDatabase})
 	assert.True(t, IsTargetDatabaseError(err))
 	var collision NamespaceCollisionError
@@ -247,7 +248,7 @@ func TestDatabaseListingFailureRecordsNothing(t *testing.T) {
 	for _, prepare := range []bool{false, true} {
 		t.Run(fmt.Sprint("prepare=", prepare), func(t *testing.T) {
 			client, _ := collisionClient(t, targetMongoURI)
-			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail, sel.Resolver{})
 			collisionFailCommand(t, client, "listDatabases", 13)
 			var err error
 			if prepare {
@@ -279,7 +280,7 @@ func TestDropDatabaseFailurePreservesCatalog(t *testing.T) {
 			t.Run(fmt.Sprintf("code=%d/release=%t", code, release), func(t *testing.T) {
 				client, monitor := collisionClient(t, targetMongoURI)
 				db := collisionDatabase(t, client)
-				cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropDatabases)
+				cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropDatabases, sel.Resolver{})
 				if release {
 					require.NoError(t, cat.UseDatabase(t.Context(), db))
 					require.NoError(t, cat.CreateCollection(t.Context(), db, "foreign", &CreateCollectionOptions{}))
@@ -290,7 +291,7 @@ func TestDropDatabaseFailurePreservesCatalog(t *testing.T) {
 				collisionFailCommand(t, client, "dropDatabase", code)
 				monitor.take()
 				if release {
-					err = cat.releaseDatabase(t.Context(), db)
+					err = cat.releaseDatabase(t.Context(), cat.pair(db))
 				} else {
 					err = cat.UseDatabase(t.Context(), db)
 				}
@@ -327,7 +328,7 @@ func TestCatalogRecordSurvivesCollectionAndViewDrops(t *testing.T) {
 
 			client, _ := collisionClient(t, targetMongoURI)
 			db := collisionDatabase(t, client)
-			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropCollections)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 			opts := &CreateCollectionOptions{}
 			if view {
 				opts.ViewOn = "absent"
@@ -356,8 +357,8 @@ func TestApplySourceDropDatabaseStaleKeepsNewerData(t *testing.T) {
 			db := collisionDatabase(t, client)
 			_, err := client.Database(db).Collection("orders").InsertOne(t.Context(), bson.D{{"_id", "newer"}})
 			require.NoError(t, err)
-			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution)
-			cat.recordDatabases(db)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution, sel.Resolver{})
+			require.NoError(t, cat.recordPairs(cat.pair(db)))
 
 			require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), db, true, true, true))
 
@@ -383,7 +384,7 @@ func TestUseDatabaseSavesRecordBeforeFirstWrite(t *testing.T) {
 
 			client, _ := collisionClient(t, targetMongoURI)
 			db := collisionDatabase(t, client)
-			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution, sel.Resolver{})
 			saves := 0
 			cat.SetRecordSaver(func(ctx context.Context) error {
 				saves++
@@ -415,7 +416,7 @@ func TestUseDatabaseFailedSaveForgetsRecord(t *testing.T) {
 
 	client, commands := collisionClient(t, targetMongoURI)
 	db := collisionDatabase(t, client)
-	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail, sel.Resolver{})
 	errWriterGone := errors.New("checkpoint writer gone")
 	saveErr := errWriterGone
 	saves := 0
@@ -449,7 +450,7 @@ func TestRenameGatesEveryDatabase(t *testing.T) {
 			to := collisionDatabase(t, client)
 			require.NoError(t, client.Database(from).CreateCollection(t.Context(), "orders"))
 			require.NoError(t, client.Database(to).CreateCollection(t.Context(), "foreign"))
-			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail, sel.Resolver{})
 			occupied := from
 			if destination {
 				require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{from: from}}))
@@ -477,7 +478,7 @@ func TestCreateIndexesReturnsGateRejection(t *testing.T) {
 	client, monitor := collisionClient(t, targetMongoURI)
 	db := collisionDatabase(t, client)
 	require.NoError(t, client.Database(db).CreateCollection(t.Context(), "foreign"))
-	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail, sel.Resolver{})
 	keys, err := bson.Marshal(bson.D{{"value", 1}})
 	require.NoError(t, err)
 	monitor.take()
@@ -541,8 +542,8 @@ func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
 		_, err = admin.Database(db).Collection("foreign").InsertOne(ctx, bson.D{{"_id", 1}})
 		require.NoError(t, err)
 	}
-	acquire := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropDatabases)
-	release := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+	acquire := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropDatabases, sel.Resolver{})
+	release := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail, sel.Resolver{})
 	require.NoError(t, release.Recover(&Checkpoint{
 		TargetDatabases: map[string]string{releaseDB: releaseDB},
 		Catalog: map[string]databaseCatalog{releaseDB: {
@@ -552,7 +553,7 @@ func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
 	before := collisionCheckpoint(t, release)
 	assertTargetCommandError(t, acquire.UseDatabase(ctx, acquireDB), 13)
 	assert.Empty(t, acquire.RecordedDatabases())
-	assertTargetCommandError(t, release.releaseDatabase(ctx, releaseDB), 13)
+	assertTargetCommandError(t, release.releaseDatabase(ctx, release.pair(releaseDB)), 13)
 	assert.Equal(t, before, collisionCheckpoint(t, release))
 	for _, db := range []string{acquireDB, releaseDB} {
 		count, countErr := admin.Database(db).Collection("foreign").CountDocuments(ctx, bson.D{})
@@ -573,7 +574,7 @@ func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
 	}).Err())
 	require.NoError(t, acquire.UseDatabase(ctx, acquireDB))
 	assert.Equal(t, map[string]struct{}{acquireDB: {}}, acquire.RecordedDatabases())
-	require.NoError(t, release.releaseDatabase(ctx, releaseDB))
+	require.NoError(t, release.releaseDatabase(ctx, release.pair(releaseDB)))
 	assert.Nil(t, collisionCheckpoint(t, release))
 	for _, db := range []string{acquireDB, releaseDB} {
 		colls, listErr := admin.Database(db).ListCollectionNames(ctx, bson.D{})

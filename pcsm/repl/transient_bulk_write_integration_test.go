@@ -16,6 +16,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 // TestBulkWriteRetriesUnlabeledTransientError returns a PrimarySteppedDown
@@ -80,7 +81,7 @@ func TestBulkWriteRetriesUnlabeledTransientError(t *testing.T) {
 
 				opts := &Options{}
 				opts.applyDefaults()
-				w := newWorker(0, opts, client, client, tt.collectionBulk, false, make(chan error, 1))
+				w := newWorker(0, opts, client, client, sel.Resolver{}, tt.collectionBulk, false, make(chan error, 1))
 				bw := w.newBulkWriter()
 				id := bson.NewObjectID()
 				raw, err := bson.Marshal(bson.D{{"_id", id}})

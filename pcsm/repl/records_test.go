@@ -1,11 +1,15 @@
 package repl //nolint:testpackage // Exercises dispatcher stamps with the real catalog.
 
 import (
+	"context"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/drivertest"
@@ -40,10 +44,10 @@ func newRecordTestRepl(t *testing.T, responses ...bson.D) (*Repl, *snapshotCount
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Disconnect(t.Context())) })
 	cat := &snapshotCountingCatalog{
-		Catalog: catalog.NewCatalog(nil, client, mdb.ServerVersion{}, catalog.CollisionDropCollections),
+		Catalog: catalog.NewCatalog(nil, client, mdb.ServerVersion{}, catalog.CollisionDropCollections, sel.Resolver{}),
 	}
 	r := &Repl{
-		catalog: cat, nsFilter: sel.AllowAllFilter, recordedAt: make(map[string]bson.Timestamp),
+		catalog: cat, resolver: sel.Resolver{}, recordedAt: make(map[string]bson.Timestamp),
 		pool: makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
 	}
 
@@ -136,5 +140,80 @@ func TestRecordedDatabasesCrossDatabaseRename(t *testing.T) {
 			assert.True(t, cat.IsDatabaseRecorded("archive"))
 			assert.Zero(t, cat.snapshots, "DDL must query only the affected names")
 		})
+	}
+}
+
+// Under mapping a=b with target b used for source a, a dropDatabase of source
+// b resolves to target b as well. Replaying it before, at and after the clone
+// finish timestamp must send nothing to the target, keep the record and the
+// stamps, and let replay continue.
+func TestDropDatabaseOfOtherSourceSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	cloneFinish := bson.Timestamp{T: 20}
+
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFail, catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+	} {
+		for _, eventTS := range []bson.Timestamp{{T: 19}, cloneFinish, {T: 21}} {
+			t.Run(fmt.Sprintf("%s/event=%d", resolution, eventTS.T), func(t *testing.T) {
+				t.Parallel()
+
+				var (
+					sent   []string
+					sentMu sync.Mutex
+				)
+				// No response is queued: any command fails the replay.
+				opts := options.Client().SetMonitor(&event.CommandMonitor{
+					Started: func(_ context.Context, e *event.CommandStartedEvent) {
+						sentMu.Lock()
+						defer sentMu.Unlock()
+
+						sent = append(sent, e.CommandName+" on "+e.DatabaseName)
+					},
+				})
+				require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", drivertest.NewMockDeployment()))
+				client, err := mongo.Connect(opts)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
+
+				resolver, err := sel.NewResolver(nil, nil, map[string]string{"a": "b"})
+				require.NoError(t, err)
+				cat := catalog.NewCatalog(nil, client, mdb.ServerVersion{}, resolution, resolver)
+				require.NoError(t, cat.Recover(&catalog.Checkpoint{TargetDatabases: map[string]string{"b": "a"}}))
+
+				// Seeded as run does: the catalog returns source databases.
+				recordedAt := make(map[string]bson.Timestamp)
+				for db := range cat.RecordedDatabases() {
+					recordedAt[db] = bson.Timestamp{}
+				}
+				require.Equal(t, map[string]bson.Timestamp{"a": {}}, recordedAt)
+
+				r := &Repl{
+					catalog: cat, resolver: resolver, recordedAt: recordedAt, cloneFinishTS: cloneFinish,
+					pool: makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
+				}
+				raw, err := bson.Marshal(bson.D{
+					{"operationType", DropDatabase},
+					{"clusterTime", eventTS},
+					{"ns", bson.D{{"db", "b"}}},
+				})
+				require.NoError(t, err)
+				drop := &ChangeEvent{RawData: raw}
+				require.NoError(t, parseEventHeader(raw, &drop.EventHeader))
+
+				require.True(t, r.applyDDL(t.Context(), drop), "replay must continue")
+
+				sentMu.Lock()
+				defer sentMu.Unlock()
+
+				assert.Empty(t, sent)
+				require.NoError(t, r.Status().Err)
+				assert.True(t, cat.IsDatabaseRecorded("a"))
+				assert.False(t, cat.IsDatabaseRecorded("b"))
+				assert.Equal(t, map[string]struct{}{"a": {}}, cat.RecordedDatabases())
+				assert.Equal(t, map[string]bson.Timestamp{"a": {}}, r.recordedAt)
+			})
+		}
 	}
 }
