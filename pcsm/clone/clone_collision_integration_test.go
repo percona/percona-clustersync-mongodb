@@ -93,8 +93,8 @@ func TestCloneStart_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
-	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
-	c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{db + ".*"}, nil), &clone.Options{}, false)
+	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail, sel.Resolver{})
+	c := clone.NewClone(source, target, cat, includeResolver(t, db+".*"), &clone.Options{}, false)
 
 	commands.reset()
 	err = c.Start(ctx)
@@ -157,8 +157,8 @@ func TestCloneStart_SavesStartedCloneBeforeFirstWrite(t *testing.T) {
 
 			sourceVer, err := mdb.Version(ctx, source)
 			require.NoError(t, err)
-			cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
-			c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{db + ".*"}, nil), &clone.Options{}, false)
+			cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail, sel.Resolver{})
+			c := clone.NewClone(source, target, cat, includeResolver(t, db+".*"), &clone.Options{}, false)
 
 			var saved *clone.Checkpoint
 			var sentBeforeSave []string
@@ -222,8 +222,8 @@ func TestCloneStart_ChecksOnlyInventoryDatabases(t *testing.T) {
 
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
-	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
-	c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{selected + ".*"}, nil), &clone.Options{}, false)
+	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail, sel.Resolver{})
+	c := clone.NewClone(source, target, cat, includeResolver(t, selected+".*"), &clone.Options{}, false)
 
 	require.NoError(t, c.Start(ctx))
 	assert.Equal(t, map[string]struct{}{selected: {}}, cat.RecordedDatabases())
@@ -252,12 +252,12 @@ func TestCloneStart_RestoredRecordsFollowTheNewInventory(t *testing.T) {
 
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
-	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
+	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail, sel.Resolver{})
 	require.NoError(t, cat.Recover(&catalog.Checkpoint{
 		TargetDatabases: map[string]string{kept: kept, gone: gone},
 	}))
 	c := clone.NewClone(source, target, cat,
-		sel.MakeFilter([]string{kept + ".*", gone + ".*"}, nil), &clone.Options{}, false)
+		includeResolver(t, kept+".*", gone+".*"), &clone.Options{}, false)
 
 	require.NoError(t, c.Start(ctx))
 	awaitClone(ctx, t, c.Done(), "clone did not finish")

@@ -124,7 +124,7 @@ func (f *collisionFixture) start(ctx context.Context, start, finish bson.Timesta
 	if len(include) != 0 {
 		include = append(include, f.control+".marker")
 	}
-	f.r = NewRepl(f.source, f.target, f.cat, sel.MakeFilter(include, nil), &Options{}, f.ver, false, false)
+	f.r = NewRepl(f.source, f.target, f.cat, includeResolver(f.t, include...), &Options{}, f.ver, false, false)
 	runCtx, cancel := context.WithCancel(ctx)
 	r := f.r
 	f.t.Cleanup(func() {
@@ -252,10 +252,10 @@ func (f *collisionFixture) restore(
 	ctx context.Context, catCP *catalog.Checkpoint, replCP *Checkpoint, include ...string,
 ) {
 	f.t.Helper()
-	cat := catalog.NewCatalog(f.source, f.target, f.ver, f.cat.CollisionResolution())
+	cat := catalog.NewCatalog(f.source, f.target, f.ver, f.cat.CollisionResolution(), sel.Resolver{})
 	require.NoError(f.t, cat.Recover(catCP))
 	include = append(include, f.control+".marker")
-	r := NewRepl(f.source, f.target, cat, sel.MakeFilter(include, nil), &Options{}, f.ver, false, false)
+	r := NewRepl(f.source, f.target, cat, includeResolver(f.t, include...), &Options{}, f.ver, false, false)
 	require.NoError(f.t, r.Recover(ctx, replCP))
 	f.cat, f.r = cat, r
 	runCtx, cancel := context.WithCancel(ctx)
@@ -829,7 +829,7 @@ func TestRepl_CollisionIntegration(t *testing.T) {
 			db := fmt.Sprintf("collision_%d", sequence)
 			commands := &collisionCommands{}
 			target := connectReplTestClient(ctx, t, targetURI, commands.monitor())
-			cat := catalog.NewCatalog(source, target, ver, resolution)
+			cat := catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{})
 			f := &collisionFixture{
 				t: t, source: source, target: target, cat: cat, ver: ver,
 				db: db, control: db + "_control", commands: commands,

@@ -34,7 +34,7 @@ type Catalog interface {
 
 	UUIDMap() catalog.UUIDMap
 	DropIndex(ctx context.Context, db, coll, index string) error
-	Rename(ctx context.Context, db, coll, targetDB, targetColl string) error
+	Rename(ctx context.Context, db, coll, toDB, toColl string) error
 }
 
 // targetDatabaseRecords is the catalog's record of the target databases the
@@ -140,7 +140,7 @@ type Repl struct {
 
 	sourceVer mdb.ServerVersion
 
-	nsFilter sel.NSFilter // Namespace filter
+	resolver sel.Resolver // Namespace resolver
 	catalog  Catalog      // Catalog for managing collections and indexes
 
 	options *Options // Replication options
@@ -214,7 +214,7 @@ func (s *Status) IsPaused() bool {
 func NewRepl(
 	source, target *mongo.Client,
 	cat Catalog,
-	nsFilter sel.NSFilter,
+	resolver sel.Resolver,
 	opts *Options,
 	sourceVer mdb.ServerVersion,
 	sourceIsSharded bool,
@@ -237,7 +237,7 @@ func NewRepl(
 		source:          source,
 		target:          target,
 		sourceVer:       sourceVer,
-		nsFilter:        nsFilter,
+		resolver:        resolver,
 		catalog:         cat,
 		options:         opts,
 		pauseCh:         make(chan struct{}),
@@ -889,7 +889,7 @@ func (r *Repl) run(ctx context.Context, opts *options.ChangeStreamOptionsBuilder
 		// A source dropDatabase of a database the run uses is handled even when
 		// the filter hides it: the filter is asked with an empty collection
 		// name, which a collection-level include does not select.
-		handled := r.nsFilter(change.Namespace.Database, change.Namespace.Collection)
+		handled := r.resolver.Selected(change.Namespace.Database, change.Namespace.Collection)
 		if !handled && change.OperationType == DropDatabase {
 			_, handled = r.recordedAt[change.Namespace.Database]
 		}
@@ -1482,7 +1482,7 @@ func (r *Repl) applyDropDatabase(ctx context.Context, change *ChangeEvent) error
 	// newer writes, and the ones below the advanced floor are not replayed.
 	usedAt := r.recordedAt[db]
 	stale := usedAt.After(change.ClusterTime)
-	selected := r.nsFilter(db, "")
+	selected := r.resolver.Selected(db, "")
 	afterClone := change.ClusterTime.After(r.cloneFinishTS)
 
 	//nolint:wrapcheck // wrapped by applyDDLChange

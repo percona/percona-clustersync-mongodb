@@ -26,7 +26,7 @@ func TestCloneAndCopyManagerWriteConcernDefaults(t *testing.T) {
 			t.Parallel()
 
 			opts := &Options{WriteConcern: tt.wc}
-			cln := NewClone(nil, nil, nil, sel.AllowAllFilter, opts, false)
+			cln := NewClone(nil, nil, nil, sel.Resolver{}, opts, false)
 			assert.Equal(t, tt.want, cln.options.WriteConcern.W)
 			copyOpts := CopyManagerOptions{WriteConcern: cln.options.WriteConcern}
 			copyOpts.applyDefaults()

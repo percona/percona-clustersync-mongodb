@@ -44,7 +44,7 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 				before := bson.Timestamp{T: 10}
 				eventTS := bson.Timestamp{T: 20}
 				r := &Repl{
-					catalog: cat, pool: pool, nsFilter: sel.AllowAllFilter,
+					catalog: cat, pool: pool, resolver: sel.Resolver{},
 					checkpointOpTime: before, lastReplicatedOpTime: before,
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
 				}
@@ -97,37 +97,42 @@ func TestCollision_RedeliveredDropDatabaseKeepsNewerGeneration(t *testing.T) {
 
 	for _, tt := range []struct {
 		name        string
-		filter      sel.NSFilter
+		resolver    sel.Resolver
 		usedAt      bson.Timestamp
 		cloneFinish bson.Timestamp
 		want        sourceDropFacts
 	}{
 		{
-			"newer use", sel.AllowAllFilter,
+			"newer use",
+			sel.Resolver{},
 			bson.Timestamp{T: 30},
 			bson.Timestamp{T: 10},
 			sourceDropFacts{"shop", true, true, true},
 		},
 		{
-			"hidden newer use", sel.MakeFilter([]string{"shop.orders"}, nil),
+			"hidden newer use",
+			includeResolver(t, "shop.orders"),
 			bson.Timestamp{T: 30},
 			bson.Timestamp{T: 10},
 			sourceDropFacts{"shop", false, true, true},
 		},
 		{
-			"equal use and clone finish", sel.AllowAllFilter,
+			"equal use and clone finish",
+			sel.Resolver{},
 			bson.Timestamp{T: 20},
 			bson.Timestamp{T: 20},
 			sourceDropFacts{"shop", true, false, false},
 		},
 		{
-			"prepared record inside clone window", sel.AllowAllFilter,
+			"prepared record inside clone window",
+			sel.Resolver{},
 			bson.Timestamp{},
 			bson.Timestamp{T: 30},
 			sourceDropFacts{"shop", true, false, false},
 		},
 		{
-			"older use", sel.AllowAllFilter,
+			"older use",
+			sel.Resolver{},
 			bson.Timestamp{T: 19},
 			bson.Timestamp{T: 10},
 			sourceDropFacts{"shop", true, true, false},
@@ -138,7 +143,7 @@ func TestCollision_RedeliveredDropDatabaseKeepsNewerGeneration(t *testing.T) {
 
 			cat := &mockCatalog{}
 			r := &Repl{
-				catalog: cat, nsFilter: tt.filter, cloneFinishTS: tt.cloneFinish,
+				catalog: cat, resolver: tt.resolver, cloneFinishTS: tt.cloneFinish,
 				recordedAt: map[string]bson.Timestamp{"shop": tt.usedAt},
 			}
 			drop := &ChangeEvent{
@@ -149,4 +154,15 @@ func TestCollision_RedeliveredDropDatabaseKeepsNewerGeneration(t *testing.T) {
 			require.Equal(t, []sourceDropFacts{tt.want}, cat.sourceDrops)
 		})
 	}
+}
+
+// includeResolver returns a resolver whose filter includes the given
+// namespaces.
+func includeResolver(t *testing.T, include ...string) sel.Resolver {
+	t.Helper()
+
+	resolver, err := sel.NewResolver(include, nil, nil)
+	require.NoError(t, err)
+
+	return resolver
 }

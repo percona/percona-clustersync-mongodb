@@ -16,6 +16,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
@@ -38,7 +39,7 @@ func TestCatalogRawDDLWriteConcern(t *testing.T) {
 		defer func() { require.NoError(t, client.Disconnect(ctx)) }()
 		db := "pcsm311_catalog_" + bson.NewObjectID().Hex()
 		defer func() { require.NoError(t, client.Database(db).Drop(ctx)) }()
-		cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections)
+		cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 		require.NoError(t, cat.CreateCollection(ctx, db, "data", &CreateCollectionOptions{}))
 		require.NoError(t, cat.CreateCollection(ctx, db, "view",
 			&CreateCollectionOptions{ViewOn: "data", Pipeline: bson.A{}}))

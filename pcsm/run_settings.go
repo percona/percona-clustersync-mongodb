@@ -11,19 +11,22 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 // runSettings is what a run keeps from its start to its end: the target
-// data-write concern, the namespace lists, the collision resolution and the
-// requested clone and repl tuning. Start admits them from the request
-// (newRunSettings) and Recover decodes them from the checkpoint
-// (checkpoint.settings); newComponents builds the run's components from
-// them. pauseOnInitialSync is not one of them: the run clears it once it
+// data-write concern, the namespace lists and the resolver built from them,
+// the collision resolution and the requested clone and repl tuning. Start
+// admits them from the request (newRunSettings) and Recover decodes them from
+// the checkpoint (checkpoint.settings); newComponents builds the run's
+// components from them. The checkpoint stores the namespace lists, never the
+// resolver. pauseOnInitialSync is not one of them: the run clears it once it
 // pauses.
 type runSettings struct {
 	writeConcern          *writeconcern.WriteConcern
 	nsInclude             []string
 	nsExclude             []string
+	resolver              sel.Resolver
 	nsCollisionResolution catalog.CollisionResolution
 	// clone and repl are the tuning as requested, without a write concern.
 	// Zero values stay auto, so a checkpoint never pins the values resolved
@@ -47,10 +50,19 @@ func newRunSettings(opts *StartOptions) (runSettings, error) {
 		return runSettings{}, errors.Wrap(err, "start")
 	}
 
+	nsInclude := slices.Clone(opts.IncludeNamespaces)
+	nsExclude := slices.Clone(opts.ExcludeNamespaces)
+
+	resolver, err := sel.NewResolver(nsInclude, nsExclude, nil)
+	if err != nil {
+		return runSettings{}, errors.Wrap(err, "start")
+	}
+
 	s := runSettings{
 		writeConcern:          wc,
-		nsInclude:             slices.Clone(opts.IncludeNamespaces),
-		nsExclude:             slices.Clone(opts.ExcludeNamespaces),
+		nsInclude:             nsInclude,
+		nsExclude:             nsExclude,
+		resolver:              resolver,
 		nsCollisionResolution: resolution,
 		clone:                 opts.Clone,
 		repl:                  opts.Repl,
@@ -77,6 +89,11 @@ func (cp *checkpoint) settings() (runSettings, error) {
 		return runSettings{}, errors.Wrap(err, "recover namespace collision resolution")
 	}
 
+	resolver, err := sel.RestoreResolver(cp.NSInclude, cp.NSExclude, nil)
+	if err != nil {
+		return runSettings{}, errors.Wrap(err, "recover")
+	}
+
 	var tuning runOptions
 	if cp.Options != nil {
 		tuning = *cp.Options
@@ -86,6 +103,7 @@ func (cp *checkpoint) settings() (runSettings, error) {
 		writeConcern:          wc,
 		nsInclude:             cp.NSInclude,
 		nsExclude:             cp.NSExclude,
+		resolver:              resolver,
 		nsCollisionResolution: resolution,
 		clone:                 tuning.cloneOptions(),
 		repl:                  tuning.replOptions(),

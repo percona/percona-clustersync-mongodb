@@ -17,6 +17,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 // ErrTimeseriesUnsupported is returned when a timeseries collection is encountered.
@@ -150,7 +151,9 @@ type Catalog struct {
 	target     *mongo.Client
 	sourceVer  mdb.ServerVersion
 	resolution CollisionResolution
-	Databases  map[string]databaseCatalog
+	// resolver is the run's namespace resolver.
+	resolver  sel.Resolver
+	Databases map[string]databaseCatalog
 	// targetDBs records which source database each target database is used
 	// for. Unlike Databases it keeps a database without collections.
 	targetDBs map[string]string
@@ -188,12 +191,14 @@ func NewCatalog(
 	source, target *mongo.Client,
 	sourceVer mdb.ServerVersion,
 	resolution CollisionResolution,
+	resolver sel.Resolver,
 ) *Catalog {
 	return &Catalog{
 		source:     source,
 		target:     target,
 		sourceVer:  sourceVer,
 		resolution: resolution,
+		resolver:   resolver,
 		Databases:  make(map[string]databaseCatalog),
 		targetDBs:  make(map[string]string),
 	}
@@ -795,20 +800,20 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 }
 
 // Rename renames a collection in the target MongoDB.
-func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl string) error {
+func (c *Catalog) Rename(ctx context.Context, db, coll, toDB, toColl string) error {
 	lg := log.Ctx(ctx)
 
 	opts := bson.D{
 		{"renameCollection", db + "." + coll},
 		{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-		{"to", targetDB + "." + targetColl},
+		{"to", toDB + "." + toColl},
 		{"dropTarget", true},
 	}
 
-	err := c.runWithDatabase(ctx, []string{db, targetDB}, func(ctx context.Context) error {
+	err := c.runWithDatabase(ctx, []string{db, toDB}, func(ctx context.Context) error {
 		err := c.target.Database("admin").RunCommand(ctx, opts).Err()
 
-		return errors.Wrapf(err, "rename collection %s.%s to %s.%s", db, coll, targetDB, targetColl)
+		return errors.Wrapf(err, "rename collection %s.%s to %s.%s", db, coll, toDB, toColl)
 	})
 	if err != nil {
 		if IsTargetDatabaseError(err) {
@@ -824,9 +829,9 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl str
 		return err
 	}
 
-	lg.Debugf("Renamed collection %s.%s to %s.%s", db, coll, targetDB, targetColl)
+	lg.Debugf("Renamed collection %s.%s to %s.%s", db, coll, toDB, toColl)
 
-	c.renameCollectionInCatalog(ctx, db, coll, targetDB, targetColl)
+	c.renameCollectionInCatalog(ctx, db, coll, toDB, toColl)
 
 	return nil
 }

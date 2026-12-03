@@ -17,6 +17,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 // componentOptions returns the options held by a reconstructed clone or repl,
@@ -118,7 +119,7 @@ func TestPauseOnInitialSyncPausesOnce(t *testing.T) {
 		r := &drainingReplicator{}
 		p := &PCSM{
 			state: StateRunning, pauseOnInitialSync: true,
-			catalog: catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
+			catalog: catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail, sel.Resolver{}),
 			clone:   finishedLifecycleCloner(), repl: r,
 			runDone: make(chan struct{}),
 		}

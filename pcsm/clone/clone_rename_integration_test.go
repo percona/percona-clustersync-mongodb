@@ -142,8 +142,8 @@ func TestClone_RenameBeforeCopyFollowsNewName(t *testing.T) {
 
 		sourceVer, err := mdb.Version(ctx, source)
 		require.NoError(t, err)
-		c := clone.NewClone(source, target, catalog.NewCatalog(source, target, sourceVer, catalog.CollisionDropCollections),
-			sel.MakeFilter([]string{dbName + ".*"}, nil), &clone.Options{Parallelism: 1}, false)
+		c := clone.NewClone(source, target, catalog.NewCatalog(source, target, sourceVer, catalog.CollisionDropCollections, sel.Resolver{}),
+			includeResolver(t, dbName+".*"), &clone.Options{Parallelism: 1}, false)
 
 		// When: src is renamed between its creation on the target and its copy.
 		require.NoError(t, c.Start(ctx))

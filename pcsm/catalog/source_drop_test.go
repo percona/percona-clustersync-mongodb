@@ -16,6 +16,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/xoptions"
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 func TestApplySourceDropDatabase(t *testing.T) {
@@ -83,7 +84,7 @@ func TestApplySourceDropDatabase(t *testing.T) {
 					client, err := mongo.Connect(opts)
 					require.NoError(t, err)
 					defer func() { require.NoError(t, client.Disconnect(t.Context())) }()
-					cat := NewCatalog(nil, client, mdb.ServerVersion{}, tt.resolution)
+					cat := NewCatalog(nil, client, mdb.ServerVersion{}, tt.resolution, sel.Resolver{})
 					cat.addCollectionToCatalog(t.Context(), "shop", "orders", false)
 					if tt.recorded {
 						cat.recordDatabases("shop")
@@ -110,7 +111,7 @@ func TestApplySourceDropDatabase(t *testing.T) {
 func TestApplySourceDropDatabaseReleasesEmptyHiddenRecord(t *testing.T) {
 	t.Parallel()
 
-	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	require.NoError(t, cat.UseDatabase(t.Context(), "shop"))
 
 	require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "shop", false, true, false))

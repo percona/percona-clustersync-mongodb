@@ -165,6 +165,17 @@ func connect(t *testing.T, uri string) *mongo.Client {
 	return client
 }
 
+// includeResolver returns a resolver whose filter includes the given
+// namespaces.
+func includeResolver(t *testing.T, include ...string) sel.Resolver {
+	t.Helper()
+
+	resolver, err := sel.NewResolver(include, nil, nil)
+	require.NoError(t, err)
+
+	return resolver
+}
+
 const (
 	// oplogHole is how long the failpoint keeps each in-flight insert invisible.
 	// It must exceed the clone's startTS-capture-plus-scan window.
@@ -258,9 +269,8 @@ func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err, "source server version")
 
-	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionDropCollections)
-	nsFilter := sel.MakeFilter([]string{dbName + ".*"}, nil)
-	c := clone.NewClone(source, target, cat, nsFilter, &clone.Options{}, false)
+	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionDropCollections, sel.Resolver{})
+	c := clone.NewClone(source, target, cat, includeResolver(t, dbName+".*"), &clone.Options{}, false)
 
 	require.NoError(t, c.Start(ctx), "clone start")
 

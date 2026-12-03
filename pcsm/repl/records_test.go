@@ -40,10 +40,10 @@ func newRecordTestRepl(t *testing.T, responses ...bson.D) (*Repl, *snapshotCount
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Disconnect(t.Context())) })
 	cat := &snapshotCountingCatalog{
-		Catalog: catalog.NewCatalog(nil, client, mdb.ServerVersion{}, catalog.CollisionDropCollections),
+		Catalog: catalog.NewCatalog(nil, client, mdb.ServerVersion{}, catalog.CollisionDropCollections, sel.Resolver{}),
 	}
 	r := &Repl{
-		catalog: cat, nsFilter: sel.AllowAllFilter, recordedAt: make(map[string]bson.Timestamp),
+		catalog: cat, resolver: sel.Resolver{}, recordedAt: make(map[string]bson.Timestamp),
 		pool: makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
 	}
 

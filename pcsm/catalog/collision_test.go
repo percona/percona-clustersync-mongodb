@@ -13,6 +13,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 func TestParseCollisionResolution(t *testing.T) {
@@ -95,7 +96,7 @@ func collisionCheckpoint(t *testing.T, cat *Catalog) *Checkpoint {
 func TestCatalogCheckpointRecordsWithoutCollections(t *testing.T) {
 	t.Parallel()
 
-	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	require.Nil(t, collisionCheckpoint(t, cat))
 	require.NoError(t, cat.UseDatabase(t.Context(), "shop"))
 	cp := collisionCheckpoint(t, cat)
@@ -103,7 +104,7 @@ func TestCatalogCheckpointRecordsWithoutCollections(t *testing.T) {
 	assert.Empty(t, cp.Catalog)
 	assert.Equal(t, map[string]string{"shop": "shop"}, cp.TargetDatabases)
 
-	restored := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFail)
+	restored := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFail, sel.Resolver{})
 	require.NoError(t, restored.Recover(cp))
 	assert.Equal(t, map[string]struct{}{"shop": {}}, restored.RecordedDatabases())
 	require.NoError(t, restored.UseDatabase(t.Context(), "shop"), "recorded path must need no client")
@@ -113,7 +114,7 @@ func TestCatalogCheckpointRecordsWithoutCollections(t *testing.T) {
 func TestCatalogRecordSurvivesLastCollectionRemoval(t *testing.T) {
 	t.Parallel()
 
-	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	require.NoError(t, cat.UseDatabase(t.Context(), "shop"))
 	cat.lock.Lock()
 	cat.addCollectionToCatalog(t.Context(), "shop", "last", false)
@@ -127,7 +128,7 @@ func TestCatalogRecordSurvivesLastCollectionRemoval(t *testing.T) {
 func TestPrepareDatabasesDiscardsEarlierRecords(t *testing.T) {
 	t.Parallel()
 
-	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	require.NoError(t, cat.UseDatabase(t.Context(), "earlier"))
 	require.NoError(t, cat.PrepareDatabases(t.Context(), []string{"current"}))
 	assert.Equal(t, map[string]struct{}{"current": {}}, cat.RecordedDatabases())
@@ -144,7 +145,7 @@ func TestShardCollectionBookkeepingWithoutCatalogEntry(t *testing.T) {
 	client, err := mongo.Connect(opts)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, client.Disconnect(t.Context())) }()
-	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	key := bson.D{{"tenant", int32(1)}, {"_id", int32(1)}}
 	require.NoError(t, cat.ShardCollection(t.Context(), "shop", "orders", key, false))
 	cp := collisionCheckpoint(t, cat)
