@@ -41,7 +41,7 @@ An interrupted clone requires a new `/start` to re-clone. Wait for
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/status` | GET | Pipeline status |
-| `/start` | POST | Start with optional namespace filters, collision resolution, clone/repl tuning, and write concern |
+| `/start` | POST | Start with optional namespace filters, namespace mapping, collision resolution, clone/repl tuning, and write concern |
 | `/pause` | POST | Accept a pause of running change replication, not an in-flight clone |
 | `/resume` | POST | Resume paused replication or eligible explicit failure recovery |
 | `/finalize` | POST | Wait for replication to stop, then schedule catalog finalization |
@@ -59,6 +59,7 @@ HA role checks and the optional response envelope are documented in
 | `state` | string | Current pipeline state |
 | `info` | string | Human-readable detail, omitted when empty |
 | `nsCollisionResolution` | string | The run's [collision resolution](#namespace-collisions), present when a run exists |
+| `namespaceMapping` | object | The run's [namespace mapping](#namespace-mapping), source database to target database, omitted when the run has none |
 | `pauseOnInitialSync` | bool | Automatic pause on initial sync is still pending, omitted once accepted or when not requested |
 | `lagTimeSeconds` | int64 | Logical source-to-target lag |
 | `eventsRead` | int64 | Change-stream events read, excluding tick events |
@@ -73,7 +74,7 @@ HA role checks and the optional response envelope are documented in
 | `finalization.completed` | bool | Finalization completed successfully |
 | `finalization.startedAt` | time | Finalization start, when available |
 | `finalization.completedAt` | time | Finalization completion, when available |
-| `finalization.unsuccessfulIndexes[]` | array | Reports with `namespace`, `indexName`, `type` (`failed`, `incomplete`, `inconsistent`), optional `keys`, and `reason` |
+| `finalization.unsuccessfulIndexes[]` | array | Reports with `namespace`, optional [`targetNamespace`](#namespace-mapping), `indexName`, `type` (`failed`, `incomplete`, `inconsistent`), optional `keys`, and `reason` |
 
 Idle status omits initial-sync, optime, and finalization objects while numeric
 counters remain zero. Optime is absent until a frontier is available.
@@ -149,6 +150,61 @@ Inside the clone window, a source `dropDatabase` is handled as with
 hides it. The database isn't released. Only a `dropDatabase` the change stream
 delivers can be a release.
 
+### Namespace mapping
+
+A namespace mapping replicates a source database under another target database
+name. Collection names don't change. It's set with
+`pcsm start --namespace-mapping src=dst`, repeated or comma-separated, or
+`{"namespaceMapping":{"src":"dst"}}` in the `/start` body. It's stored with the
+run, applies for the whole run, and survives failover.
+
+The namespace filter matches source names, and an unmapped database keeps its
+name. An entry that maps a database to itself changes nothing. A repeated
+source keeps its last target. In the body, an omitted field or `{}` means no
+mapping; `null`, a value that isn't an object, and an entry whose value isn't a
+string are refused. `pcsm start` refuses an empty value and an entry that isn't
+`src=dst`.
+
+The start is refused at the first check an entry fails, in this order:
+
+| Start check | Rule |
+| --- | --- |
+| Source name | 1 to 63 bytes, without NUL, `/`, `\`, `.`, space, `"`, `$` or `*` |
+| Target name | The source name rule, and without `<`, `>`, `:`, `\|` or `?` |
+| Reserved target | Not `admin`, `config`, `local` or `percona_clustersync_mongodb`, ASCII case ignored |
+| Duplicate target | No two sources have the same target, ASCII case ignored |
+| Selected source | The namespace filter selects at least part of the source database |
+
+`/start` doesn't refuse a mapping because its target could also be selected as
+a source database. While a run is in progress, target names are compared
+exactly: names that differ only by case are left to the target server. A source
+rename that crosses the namespace filter is replayed as without a mapping, each
+end in the target database of its own source database.
+
+`ns` in logs and `namespace` in `finalization.unsuccessfulIndexes[]` are source
+namespaces. `targetNs` and `targetNamespace` are added beside them when the
+target namespace differs.
+
+### Mapping collisions
+
+A mapping collision is two source databases of one run that resolve to the
+same target database at the same time. It takes an unmapped source database
+with the name of another one's target, in the clone's inventory or first used
+during replication.
+
+A mapping collision fails the run under every collision resolution: at the
+start, before the clone copies anything, or during replication, before the
+second source database's first write to the target database. The error names
+both source databases and the target database. At the start, `/start` still
+answers ok; read the collision from `/status`. Dropping the target database
+doesn't fix a mapping collision: that database holds the first source
+database's data.
+
+A source `dropDatabase` acts on a target database, and releases it, only for
+the source database the run uses it for. For another source database that
+resolves to it, the drop does nothing and replication continues. After a
+release, another source database of the run can use the target database.
+
 ### Privileges
 
 The target user's roles are listed in
@@ -178,8 +234,10 @@ The target user's roles are listed in
 
 | Failure | Operator action |
 | --- | --- |
-| Collision at the start, before the clone | Clean up the target or pick another resolution, then a new `/start` |
-| Collision during replication | Drop the occupied target database, then `pcsm resume --from-failure`; the failed event is replayed |
+| Namespace collision at the start, before the clone | Clean up the target or pick another resolution, then a new `/start` |
+| Namespace collision during replication | Drop the occupied target database, then `pcsm resume --from-failure`; the failed event is replayed |
+| Mapping collision at the start, before the clone | A new `/start` with a namespace filter or mapping that separates the two source databases |
+| Mapping collision during replication | The run can't continue: `pcsm resume --from-failure` replays the same event and fails again, and a new `/start` is refused for a run whose clone finished. Stop every instance and run the full reset ([Resets and upgrades](../ha/README.md#resets-and-upgrades)), then start with a namespace filter or mapping that separates the two source databases. Handle the data the first run left on the target as for any fresh start: clean it up, or start with `dropDbs` or `dropColls` |
 | `Unauthorized` on `dropDatabase` | Grant the action, then a new `/start` (start check) or `pcsm resume --from-failure` (replication) |
 
 ### Operating condition
