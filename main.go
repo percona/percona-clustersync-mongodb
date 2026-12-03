@@ -213,6 +213,11 @@ func newStatusCmd(cfg *config.Config) *cobra.Command {
 }
 
 func newStartCmd(cfg *config.Config) *cobra.Command {
+	// namespaceMappingArgs holds every --namespace-mapping occurrence as
+	// typed. It is read directly: GetStringArray rebuilds the value from its
+	// CSV form and returns no entries for a sole empty occurrence.
+	var namespaceMappingArgs []string
+
 	cmd := &cobra.Command{
 		Use:   "start",
 		Short: "Start Cluster Replication",
@@ -235,6 +240,12 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 				}
 				startOptions.NSCollisionResolution = v
 			}
+
+			mapping, err := parseNamespaceMappingArgs(namespaceMappingArgs)
+			if err != nil {
+				return err
+			}
+			startOptions.NamespaceMapping = mapping
 
 			if cmd.Flags().Changed("target-write-concern") || cfg.TargetWriteConcern != "majority" {
 				_, err := config.ParseTargetWriteConcern(cfg.TargetWriteConcern)
@@ -328,6 +339,12 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 	cmd.Flags().String("ns-collision-resolution", string(catalog.CollisionFail),
 		"What to do when a target database the run is about to write into already exists: "+
 			"fail, dropDbs (drop the database) or dropColls (drop each collection before creating it)")
+	// StringArray, not StringSlice: StringSlice turns an empty occurrence into
+	// zero entries, which would start a run without the mapping.
+	cmd.Flags().StringArrayVar(&namespaceMappingArgs, "namespace-mapping", nil,
+		"Source databases to write into another target database, as src=dst "+
+			"(e.g. db1=db1_copy,db2=db2_copy). Unlisted databases keep their name; "+
+			"the namespace filters match source names")
 
 	cmd.Flags().Int("clone-num-parallel-collections", 0,
 		"Number of collections to clone in parallel (0 = auto)")
@@ -985,6 +1002,7 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 
 	res.PauseOnInitialSync = status.PauseOnInitialSync
 	res.NSCollisionResolution = status.NSCollisionResolution
+	res.NamespaceMapping = status.NamespaceMapping
 	res.EventsRead = status.Repl.EventsRead
 	res.EventsApplied = status.Repl.EventsApplied
 	res.LagTimeSeconds = status.TotalLagTimeSeconds
@@ -1088,6 +1106,7 @@ func resolveStartOptions(cfg *config.Config, params startRequest) (*pcsm.StartOp
 	options.PauseOnInitialSync = params.PauseOnInitialSync
 	options.IncludeNamespaces = params.IncludeNamespaces
 	options.ExcludeNamespaces = params.ExcludeNamespaces
+	options.NamespaceMapping = params.NamespaceMapping
 
 	options.NSCollisionResolution, err = catalog.ParseCollisionResolution(params.NSCollisionResolution)
 	if err != nil {
@@ -1591,6 +1610,9 @@ type startRequest struct {
 	// NSCollisionResolution is what the run does on a namespace collision:
 	// fail (also when omitted), dropDbs or dropColls.
 	NSCollisionResolution string `json:"nsCollisionResolution,omitempty"`
+	// NamespaceMapping maps a source database to the target database the run
+	// writes it into. Omitted or {} means no mapping; null is refused.
+	NamespaceMapping namespaceMapping `json:"namespaceMapping,omitempty"`
 
 	// Clone tuning options (pointer types to distinguish "not set" from zero value)
 	// CloneNumParallelCollections is the number of collections to clone in parallel.
@@ -1624,6 +1646,84 @@ type startRequest struct {
 	// UseCollectionBulkWrite indicates whether to use collection-level bulk write
 	// instead of client bulk write.
 	UseCollectionBulkWrite *bool `json:"useCollectionBulkWrite,omitempty"`
+}
+
+// namespaceMapping is the namespaceMapping field of the /start body: source
+// database to target database.
+type namespaceMapping map[string]string
+
+// UnmarshalJSON accepts only an object whose every value is a string. A null,
+// a value of another type, or an entry whose value is null or not a string is
+// an error: decoding those into a plain map would drop the mapping the caller
+// supplied and start a run without it. A repeated source keeps its last
+// target. An empty object decodes to nil, the same as an absent field.
+func (m *namespaceMapping) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.Wrap(err, "namespaceMapping")
+	}
+
+	if tok != json.Delim('{') {
+		return errors.New("namespaceMapping: not an object")
+	}
+
+	var mapping namespaceMapping
+
+	for dec.More() {
+		tok, err = dec.Token()
+		if err != nil {
+			return errors.Wrap(err, "namespaceMapping")
+		}
+
+		src, _ := tok.(string) // An object key is always a string.
+
+		tok, err = dec.Token()
+		if err != nil {
+			return errors.Wrap(err, "namespaceMapping")
+		}
+
+		dst, ok := tok.(string)
+		if !ok {
+			return errors.Errorf("namespaceMapping: entry %q is not a string", src)
+		}
+
+		if mapping == nil {
+			mapping = make(namespaceMapping)
+		}
+
+		mapping[src] = dst
+	}
+
+	*m = mapping
+
+	return nil
+}
+
+// parseNamespaceMappingArgs builds the mapping from the --namespace-mapping
+// occurrences. Each occurrence is a comma-separated list of src=dst entries;
+// a repeated source keeps its last target. An empty occurrence or entry is an
+// error, never "no mapping".
+func parseNamespaceMappingArgs(args []string) (namespaceMapping, error) {
+	var mapping namespaceMapping
+
+	for _, arg := range args {
+		for entry := range strings.SplitSeq(arg, ",") {
+			src, dst, _ := strings.Cut(entry, "=")
+			if src == "" || dst == "" || strings.Contains(dst, "=") {
+				return nil, errors.Errorf("invalid --namespace-mapping entry %q: expected src=dst", entry)
+			}
+
+			if mapping == nil {
+				mapping = make(namespaceMapping)
+			}
+
+			mapping[src] = dst
+		}
+	}
+
+	return mapping, nil
 }
 
 // clientResponse is implemented by all API response types to allow
@@ -1668,6 +1768,9 @@ type statusResponse struct {
 	PauseOnInitialSync bool `json:"pauseOnInitialSync,omitempty"`
 	// NSCollisionResolution is the run's namespace collision resolution.
 	NSCollisionResolution catalog.CollisionResolution `json:"nsCollisionResolution,omitempty"`
+	// NamespaceMapping is the run's namespace mapping, source database to
+	// target database. Omitted when the run has none.
+	NamespaceMapping map[string]string `json:"namespaceMapping,omitempty"`
 
 	// Ok indicates if the operation was successful.
 	Ok bool `json:"ok"`
@@ -1741,8 +1844,11 @@ type statusFinalizationResponse struct {
 
 // unsuccessfulIndexResponse describes a single index that did not finalize cleanly.
 type unsuccessfulIndexResponse struct {
-	// Namespace is the database and collection (db.coll) of the index.
+	// Namespace is the database and collection (db.coll) of the index on the source.
 	Namespace string `json:"namespace"`
+	// TargetNamespace is the namespace of the index on the target. Omitted
+	// when the target database has the source database's name.
+	TargetNamespace string `json:"targetNamespace,omitempty"`
 	// IndexName is the name of the index.
 	IndexName string `json:"indexName"`
 	// Type categorizes why the index is unsuccessful: "failed", "incomplete", or "inconsistent".
@@ -1779,11 +1885,12 @@ func makeFinalizationResponse(fs *pcsm.FinalizeStatus) *statusFinalizationRespon
 
 		for _, idx := range fs.UnsuccessfulIndexes {
 			out.UnsuccessfulIndexes = append(out.UnsuccessfulIndexes, unsuccessfulIndexResponse{
-				Namespace: idx.Namespace,
-				IndexName: idx.Name,
-				Type:      string(idx.Type),
-				Keys:      indexKeysToJSON(idx.Keys),
-				Reason:    idx.Reason,
+				Namespace:       idx.Namespace,
+				TargetNamespace: idx.TargetNamespace,
+				IndexName:       idx.Name,
+				Type:            string(idx.Type),
+				Keys:            indexKeysToJSON(idx.Keys),
+				Reason:          idx.Reason,
 			})
 		}
 	}
