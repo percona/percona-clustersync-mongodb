@@ -40,9 +40,12 @@ func TestStartStoresNSCollisionResolution(t *testing.T) {
 		opts *StartOptions
 		want catalog.CollisionResolution
 	}{
-		{"nil options", nil, catalog.CollisionFail},
-		{"omitted", &StartOptions{}, catalog.CollisionFail},
-		{"fail", &StartOptions{NSCollisionResolution: catalog.CollisionFail}, catalog.CollisionFail},
+		{"nil options", nil, catalog.CollisionFailDatabases},
+		{"omitted", &StartOptions{}, catalog.CollisionFailDatabases},
+		{
+			"failDbs", &StartOptions{NSCollisionResolution: catalog.CollisionFailDatabases},
+			catalog.CollisionFailDatabases,
+		},
 		{
 			"dropDbs", &StartOptions{NSCollisionResolution: catalog.CollisionDropDatabases},
 			catalog.CollisionDropDatabases,
@@ -70,8 +73,8 @@ func TestRecoverNSCollisionResolution(t *testing.T) {
 		stored catalog.CollisionResolution
 		want   catalog.CollisionResolution
 	}{
-		{"absent reads as fail", "", catalog.CollisionFail},
-		{"fail", catalog.CollisionFail, catalog.CollisionFail},
+		{"absent reads as failDbs", "", catalog.CollisionFailDatabases},
+		{"failDbs", catalog.CollisionFailDatabases, catalog.CollisionFailDatabases},
 		{"dropDbs", catalog.CollisionDropDatabases, catalog.CollisionDropDatabases},
 		{"dropColls", catalog.CollisionDropCollections, catalog.CollisionDropCollections},
 	} {
@@ -149,7 +152,7 @@ func TestRecoverInstallsRecordSaver(t *testing.T) {
 	t.Parallel()
 
 	data, err := bson.Marshal(checkpoint{
-		State: StatePaused, NSCollisionResolution: catalog.CollisionFail,
+		State: StatePaused, NSCollisionResolution: catalog.CollisionFailDatabases,
 		Catalog: &catalog.Checkpoint{TargetDatabases: map[string]string{"shop": "shop"}},
 	})
 	require.NoError(t, err)

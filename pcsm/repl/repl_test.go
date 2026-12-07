@@ -39,7 +39,7 @@ func TestMatchDMLGeneration_UnknownUUIDAfterCloneWindow(t *testing.T) {
 	}{
 		{catalog.CollisionDropCollections, false},
 		{catalog.CollisionDropDatabases, false},
-		{catalog.CollisionFail, true},
+		{catalog.CollisionFailDatabases, true},
 	} {
 		t.Run(string(tt.resolution), func(t *testing.T) {
 			t.Parallel()
@@ -61,7 +61,7 @@ func TestMatchDMLGeneration_UnknownUUIDAfterCloneWindow(t *testing.T) {
 		t.Parallel()
 
 		r := &Repl{
-			catalog:       &mockCatalog{resolution: catalog.CollisionFail},
+			catalog:       &mockCatalog{resolution: catalog.CollisionFailDatabases},
 			cloneFinishTS: bson.Timestamp{T: 20},
 		}
 		_, gen := r.matchDMLGeneration(uuidMap, change)

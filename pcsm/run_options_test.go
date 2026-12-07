@@ -118,7 +118,7 @@ func TestPauseOnInitialSyncPausesOnce(t *testing.T) {
 		r := &drainingReplicator{}
 		p := &PCSM{
 			state: StateRunning, pauseOnInitialSync: true,
-			catalog: catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
+			catalog: catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases),
 			clone:   finishedLifecycleCloner(), repl: r,
 			runDone: make(chan struct{}),
 		}

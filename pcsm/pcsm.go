@@ -574,7 +574,7 @@ type StartOptions struct {
 	// ExcludeNamespaces are the namespaces to exclude.
 	ExcludeNamespaces []string
 	// NSCollisionResolution is what the run does on a namespace collision;
-	// empty means [catalog.CollisionFail].
+	// empty means [catalog.CollisionFailDatabases].
 	NSCollisionResolution catalog.CollisionResolution
 
 	// Clone contains clone tuning options.

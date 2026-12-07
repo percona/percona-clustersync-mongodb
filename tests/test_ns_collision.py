@@ -19,7 +19,7 @@ def test_collision_default_fails_before_clone_and_allows_fresh_start(t: Testing)
     assert code == 200, status
     assert status["state"] == PCSM.State.FAILED, status
     assert "namespace collision" in status["error"] and "shop" in status["error"], status
-    assert status["nsCollisionResolution"] == "fail", status
+    assert status["nsCollisionResolution"] == "failDbs", status
     assert list(t.target["shop"]["orders"].find()) == [foreign]
 
     t.target.drop_database("shop")
@@ -58,7 +58,7 @@ def test_collision_drop_colls_replaces_selected_and_preserves_foreign_collection
         testing.compare_namespace(t.source, t.target, "shop", "orders")
 
 
-@pytest.mark.parametrize("resolution", ["fail", "dropDbs"])
+@pytest.mark.parametrize("resolution", ["failDbs", "dropDbs"])
 def test_collision_runtime_create_and_resume_from_failure(t: Testing, resolution: str):
     foreign = {"_id": 1, "value": "foreign"}
     t.target["shop"]["orders"].insert_one(foreign)
@@ -71,7 +71,7 @@ def test_collision_runtime_create_and_resume_from_failure(t: Testing, resolution
     r.wait_for_initial_sync()
 
     t.source["shop"]["orders"].insert_one({"_id": 1, "value": "source"})
-    if resolution == "fail":
+    if resolution == "failDbs":
         r.wait_for_state(PCSM.State.FAILED)
         _, status = t.pcsm.raw_status()
         assert status["state"] == PCSM.State.FAILED, status
@@ -116,7 +116,7 @@ def test_collision_runtime_rename_without_selected_create_fails(t: Testing):
     assert t.target["shop"]["orders"].find_one({"_id": 1}) == {"_id": 1, "value": "source"}
 
 
-@pytest.mark.parametrize("resolution", ["fail", "dropDbs"])
+@pytest.mark.parametrize("resolution", ["failDbs", "dropDbs"])
 def test_collision_recorded_database_drop_removes_sentinel_and_allows_recreation(
     t: Testing, resolution: str
 ):

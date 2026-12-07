@@ -166,7 +166,7 @@ def test_failover_data_integrity(ha_cluster: PCSMCluster, source_conn, target_co
 
 
 @pytest.mark.timeout(180)
-@pytest.mark.parametrize("resolution", ["fail", "dropDbs", "dropColls"])
+@pytest.mark.parametrize("resolution", ["failDbs", "dropDbs", "dropColls"])
 def test_failover_preserves_collision_resolution(
     ha_cluster: PCSMCluster, source_conn, target_conn, resolution: str
 ):
@@ -209,7 +209,7 @@ def test_failover_preserves_collision_resolution(
     target_conn["shop"]["sentinel"].insert_one({"_id": "foreign"})
 
     source_conn["shop"]["orders"].insert_one({"_id": 1, "value": "source"})
-    if resolution == "fail":
+    if resolution == "failDbs":
         r.wait_for_state(PCSM.State.FAILED)
         _, status = promoted.client.raw_status()
         assert status["state"] == PCSM.State.FAILED, status

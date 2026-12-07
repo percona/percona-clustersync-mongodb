@@ -25,7 +25,7 @@ linters:
         # Preserve forbidigo's default print restrictions.
         - pattern: '^(fmt\.Print(|f|ln)|print|println)$'
         - pattern: '^mdb\.RunWithRetry(Val)?$'
-          msg: Catalog sends must use runWithDatabase.
+          msg: Catalog sends must use runAdmitted.
     govet:
       disable:
         - composites
@@ -40,11 +40,11 @@ linters:
       - path-except: ^pcsm/catalog/
         linters:
           - forbidigo
-        text: Catalog sends must use runWithDatabase
+        text: Catalog sends must use runAdmitted
       - path: _test\.go
         linters:
           - forbidigo
-        text: Catalog sends must use runWithDatabase
+        text: Catalog sends must use runAdmitted
       - path: _test\.go
         linters:
           - goconst

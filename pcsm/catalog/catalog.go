@@ -151,7 +151,11 @@ type Catalog struct {
 	target     *mongo.Client
 	sourceVer  mdb.ServerVersion
 	resolution CollisionResolution
-	Databases  map[string]databaseCatalog
+	// policy is what resolution does before the run acts on the target, and
+	// port is how it reads and drops target databases itself.
+	policy    collisionPolicy
+	port      targetPort
+	Databases map[string]databaseCatalog
 	// targetDBs records which source database each target database is used
 	// for. Unlike Databases it keeps a database without collections.
 	targetDBs map[string]string
@@ -195,6 +199,8 @@ func NewCatalog(
 		target:     target,
 		sourceVer:  sourceVer,
 		resolution: resolution,
+		policy:     policyFor(resolution),
+		port:       mongoTarget{client: target},
 		Databases:  make(map[string]databaseCatalog),
 		targetDBs:  make(map[string]string),
 	}
@@ -320,7 +326,8 @@ func (c *Catalog) doCreateCollection(
 		cmd = append(cmd, bson.E{"indexOptionDefaults", opts.IndexOptionDefaults})
 	}
 
-	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+	ns := Namespace{Database: db, Collection: coll}
+	err := c.runAdmitted(ctx, []admission{{IntentCreate, ns}}, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "create collection %s.%s", db, coll)
@@ -356,7 +363,8 @@ func (c *Catalog) doCreateView(
 		cmd = append(cmd, bson.E{"collation", opts.Collation})
 	}
 
-	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+	ns := Namespace{Database: db, Collection: view}
+	err := c.runAdmitted(ctx, []admission{{IntentCreate, ns}}, func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "create view %s.%s", db, view)
@@ -372,7 +380,8 @@ func (c *Catalog) doCreateView(
 
 // DropCollection drops a collection in the target MongoDB.
 func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
-	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+	ns := Namespace{Database: db, Collection: coll}
+	err := c.runAdmitted(ctx, []admission{{IntentDrop, ns}}, func(ctx context.Context) error {
 		err := c.target.Database(db).Collection(coll).Drop(ctx)
 
 		return errors.Wrapf(err, "drop collection %s.%s", db, coll)
@@ -512,7 +521,7 @@ func (c *Catalog) CreateIndexes(
 	// NOTE: [mongo.IndexView.CreateMany] uses [mongo.IndexModel]
 	// which does not support `prepareUnique`.
 	for _, index := range idxs {
-		err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+		err := c.runAdmitted(ctx, writes(db, coll), func(ctx context.Context) error {
 			err := c.target.Database(db).RunCommand(ctx, bson.D{
 				{"createIndexes", coll},
 				{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
@@ -680,7 +689,7 @@ func (c *Catalog) ModifyCappedCollection(
 		cmd = append(cmd, bson.E{"cappedMax", maxDocs})
 	}
 
-	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+	return c.runAdmitted(ctx, writes(db, coll), func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify capped collection %s.%s", db, coll)
@@ -696,7 +705,7 @@ func (c *Catalog) ModifyView(ctx context.Context, db, view, viewOn string, pipel
 		{"pipeline", pipeline},
 	}
 
-	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+	return c.runAdmitted(ctx, writes(db, view), func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify view %s.%s", db, view)
@@ -716,7 +725,7 @@ func (c *Catalog) ModifyChangeStreamPreAndPostImages(
 		{"changeStreamPreAndPostImages", bson.D{{"enabled", enabled}}},
 	}
 
-	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+	return c.runAdmitted(ctx, writes(db, coll), func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify changeStreamPreAndPostImages %s.%s", db, coll)
@@ -745,7 +754,7 @@ func (c *Catalog) ModifyValidation(
 		cmd = append(cmd, bson.E{"validationAction", validationAction})
 	}
 
-	return c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+	return c.runAdmitted(ctx, writes(db, coll), func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify validation %s.%s", db, coll)
@@ -764,7 +773,7 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 			}},
 		}
 
-		err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+		err := c.runAdmitted(ctx, writes(db, coll), func(ctx context.Context) error {
 			err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 			return errors.Wrapf(err, "modify index %s.%s.%s", db, coll, mods.Name)
@@ -813,7 +822,11 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl str
 		{"dropTarget", true},
 	}
 
-	err := c.runWithDatabase(ctx, []string{db, targetDB}, func(ctx context.Context) error {
+	admissions := []admission{
+		{IntentRenameFrom, Namespace{Database: db, Collection: coll}},
+		{IntentRenameTo, Namespace{Database: targetDB, Collection: targetColl}},
+	}
+	err := c.runAdmitted(ctx, admissions, func(ctx context.Context) error {
 		err := c.target.Database("admin").RunCommand(ctx, opts).Err()
 
 		return errors.Wrapf(err, "rename collection %s.%s to %s.%s", db, coll, targetDB, targetColl)
@@ -858,7 +871,7 @@ func (c *Catalog) ReconcileRename(ctx context.Context, db, coll, targetDB, targe
 func (c *Catalog) DropIndex(ctx context.Context, db, coll, index string) error {
 	lg := log.Ctx(ctx)
 
-	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+	err := c.runAdmitted(ctx, writes(db, coll), func(ctx context.Context) error {
 		err := c.target.Database(db).Collection(coll).Indexes().DropOne(ctx, index)
 
 		return errors.Wrapf(err, "drop index %s.%s.%s", db, coll, index)
@@ -1462,7 +1475,7 @@ func (c *Catalog) ShardCollection(
 		)
 	}
 
-	err := c.runWithDatabase(ctx, []string{db}, func(ctx context.Context) error {
+	err := c.runAdmitted(ctx, writes(db, coll), func(ctx context.Context) error {
 		err := c.target.Database("admin").RunCommand(ctx, cmd).Err()
 
 		return errors.Wrap(err, "shard collection")
@@ -1490,18 +1503,13 @@ func (c *Catalog) ShardCollection(
 	return nil
 }
 
-func (c *Catalog) runWithDatabase(
-	ctx context.Context,
-	dbs []string,
-	fn func(context.Context) error,
-) error {
-	for _, db := range dbs {
-		err := c.UseDatabase(ctx, db)
-		if err != nil {
-			return err
-		}
-	}
+// writes admits a command that writes into db.coll.
+func writes(db, coll string) []admission {
+	return []admission{{IntentWrite, Namespace{Database: db, Collection: coll}}}
+}
 
-	//nolint:forbidigo,wrapcheck // This is the gated catalog send path; preserve the closure's error.
+// send sends an admitted command with retries.
+func (c *Catalog) send(ctx context.Context, fn func(context.Context) error) error {
+	//nolint:forbidigo,wrapcheck // This is the admitted catalog send path; preserve the closure's error.
 	return mdb.RunWithRetry(ctx, fn, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }

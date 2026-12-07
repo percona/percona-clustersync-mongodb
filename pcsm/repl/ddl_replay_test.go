@@ -472,7 +472,7 @@ func TestMatchDDLGeneration(t *testing.T) {
 		actsOn     string
 	}{
 		{
-			name: "view replays by name", op: Modify, ts: after, resolution: catalog.CollisionFail,
+			name: "view replays by name", op: Modify, ts: after, resolution: catalog.CollisionFailDatabases,
 			want: generationActs, actsOn: "a",
 		},
 		{name: "create copied under any name", op: Create, uuid: u1, ts: inside, want: generationSkipped},
@@ -486,12 +486,12 @@ func TestMatchDDLGeneration(t *testing.T) {
 		{name: "rename from the current name", op: Rename, uuid: u1, ts: inside, to: "c", want: generationActs, actsOn: "b"},
 		{name: "known UUID after the window", op: Drop, uuid: u1, ts: after, want: generationActs, actsOn: "a"},
 		{
-			name: "gone before the inventory", op: Drop, uuid: u2, ts: inside, resolution: catalog.CollisionFail,
+			name: "gone before the inventory", op: Drop, uuid: u2, ts: inside, resolution: catalog.CollisionFailDatabases,
 			want: generationSkipped,
 		},
 		{
 			name: "unknown after the window, failing", op: CreateIndexes, uuid: u2, ts: after,
-			resolution: catalog.CollisionFail, want: generationUnknown,
+			resolution: catalog.CollisionFailDatabases, want: generationUnknown,
 		},
 		{
 			name: "unknown after the window, dropping", op: CreateIndexes, uuid: u2, ts: after,

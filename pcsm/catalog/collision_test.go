@@ -22,8 +22,8 @@ func TestParseCollisionResolution(t *testing.T) {
 		input string
 		want  CollisionResolution
 	}{
-		{"", CollisionFail},
-		{"fail", CollisionFail},
+		{"", CollisionFailDatabases},
+		{"failDbs", CollisionFailDatabases},
 		{"dropDbs", CollisionDropDatabases},
 		{"dropColls", CollisionDropCollections},
 	} {
@@ -36,10 +36,12 @@ func TestParseCollisionResolution(t *testing.T) {
 		})
 	}
 
-	got, err := ParseCollisionResolution("invalid")
-	assert.Empty(t, got)
-	assert.EqualError(t, err,
-		`invalid namespace collision resolution "invalid": valid values are "fail", "dropDbs" and "dropColls"`)
+	for _, invalid := range []string{"invalid", "fail"} {
+		got, err := ParseCollisionResolution(invalid)
+		assert.Empty(t, got)
+		assert.EqualError(t, err, `invalid namespace collision resolution "`+invalid+
+			`": valid values are "failDbs", "dropDbs" and "dropColls"`)
+	}
 }
 
 func TestNamespaceCollisionError(t *testing.T) {
@@ -103,7 +105,7 @@ func TestCatalogCheckpointRecordsWithoutCollections(t *testing.T) {
 	assert.Empty(t, cp.Catalog)
 	assert.Equal(t, map[string]string{"shop": "shop"}, cp.TargetDatabases)
 
-	restored := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFail)
+	restored := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFailDatabases)
 	require.NoError(t, restored.Recover(cp))
 	assert.Equal(t, map[string]struct{}{"shop": {}}, restored.RecordedDatabases())
 	require.NoError(t, restored.UseDatabase(t.Context(), "shop"), "recorded path must need no client")

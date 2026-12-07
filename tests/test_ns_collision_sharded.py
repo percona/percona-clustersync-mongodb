@@ -59,7 +59,7 @@ def test_collision_empty_sharded_target_database_keeps_primary(t: Testing):
 
     with t.run(Runner.Phase.APPLY) as r:
         r.wait_for_initial_sync()
-        assert t.pcsm.status()["nsCollisionResolution"] == "fail"
+        assert t.pcsm.status()["nsCollisionResolution"] == "failDbs"
         assert t.target["config"]["databases"].find_one({"_id": "shop"})["primary"] == primary
         assert list(t.target["shop"]["orders"].find()) == [{"_id": "source"}]
 

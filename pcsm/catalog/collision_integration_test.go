@@ -73,20 +73,19 @@ func collisionCommandNames(t *testing.T, commands []bson.Raw) []string {
 	return names
 }
 
-func assertCollisionListing(t *testing.T, command bson.Raw, db string) {
+// assertCollisionListing checks a complete-or-fail database listing that asks
+// for exactly dbs.
+func assertCollisionListing(t *testing.T, command bson.Raw, dbs ...string) {
 	t.Helper()
 	assert.True(t, command.Lookup("nameOnly").Boolean())
 	assert.False(t, command.Lookup("authorizedDatabases").Boolean())
-	if db == "" {
-		filter := command.Lookup("filter")
-		if filter.Type != 0 {
-			elements, err := filter.Document().Elements()
-			require.NoError(t, err)
-			assert.Empty(t, elements)
-		}
-	} else {
-		assert.Equal(t, db, command.Lookup("filter", "name").StringValue())
+	values, err := command.Lookup("filter", "name", "$in").Array().Values()
+	require.NoError(t, err)
+	names := make([]string, 0, len(values))
+	for _, v := range values {
+		names = append(names, v.StringValue())
 	}
+	assert.ElementsMatch(t, dbs, names)
 }
 
 func collisionDatabase(t *testing.T, client *mongo.Client) string {
@@ -100,7 +99,7 @@ func collisionDatabase(t *testing.T, client *mongo.Client) string {
 func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []CollisionResolution{CollisionFail, CollisionDropDatabases, CollisionDropCollections} {
+	for _, resolution := range []CollisionResolution{CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections} {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 
@@ -140,7 +139,7 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 			commands := monitor.take()
 			names := collisionCommandNames(t, commands)
 			switch resolution {
-			case CollisionFail:
+			case CollisionFailDatabases:
 				require.Error(t, err)
 				assert.True(t, IsTargetDatabaseError(err))
 				var collision NamespaceCollisionError
@@ -173,7 +172,7 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 			}
 			if resolution != CollisionDropCollections {
 				require.NotEmpty(t, commands)
-				assertCollisionListing(t, commands[0], "")
+				assertCollisionListing(t, commands[0], dbs...)
 			}
 			if resolution != CollisionDropDatabases {
 				count, countErr := admin.Database(dbs[0]).Collection("foreign").CountDocuments(t.Context(), bson.D{})
@@ -187,7 +186,7 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 func TestUseDatabaseRuntimeListing(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []CollisionResolution{CollisionFail, CollisionDropDatabases, CollisionDropCollections} {
+	for _, resolution := range []CollisionResolution{CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections} {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 
@@ -247,7 +246,7 @@ func TestDatabaseListingFailureRecordsNothing(t *testing.T) {
 	for _, prepare := range []bool{false, true} {
 		t.Run(fmt.Sprint("prepare=", prepare), func(t *testing.T) {
 			client, _ := collisionClient(t, targetMongoURI)
-			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFailDatabases)
 			collisionFailCommand(t, client, "listDatabases", 13)
 			var err error
 			if prepare {
@@ -348,7 +347,7 @@ func TestCatalogRecordSurvivesCollectionAndViewDrops(t *testing.T) {
 func TestApplySourceDropDatabaseStaleKeepsNewerData(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []CollisionResolution{CollisionFail, CollisionDropDatabases, CollisionDropCollections} {
+	for _, resolution := range []CollisionResolution{CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections} {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 
@@ -376,7 +375,7 @@ func TestUseDatabaseSavesRecordBeforeFirstWrite(t *testing.T) {
 	t.Parallel()
 
 	for _, resolution := range []CollisionResolution{
-		CollisionFail, CollisionDropDatabases, CollisionDropCollections,
+		CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections,
 	} {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
@@ -415,7 +414,7 @@ func TestUseDatabaseFailedSaveForgetsRecord(t *testing.T) {
 
 	client, commands := collisionClient(t, targetMongoURI)
 	db := collisionDatabase(t, client)
-	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFailDatabases)
 	errWriterGone := errors.New("checkpoint writer gone")
 	saveErr := errWriterGone
 	saves := 0
@@ -449,7 +448,7 @@ func TestRenameGatesEveryDatabase(t *testing.T) {
 			to := collisionDatabase(t, client)
 			require.NoError(t, client.Database(from).CreateCollection(t.Context(), "orders"))
 			require.NoError(t, client.Database(to).CreateCollection(t.Context(), "foreign"))
-			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+			cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFailDatabases)
 			occupied := from
 			if destination {
 				require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{from: from}}))
@@ -477,7 +476,7 @@ func TestCreateIndexesReturnsGateRejection(t *testing.T) {
 	client, monitor := collisionClient(t, targetMongoURI)
 	db := collisionDatabase(t, client)
 	require.NoError(t, client.Database(db).CreateCollection(t.Context(), "foreign"))
-	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFailDatabases)
 	keys, err := bson.Marshal(bson.D{{"value", 1}})
 	require.NoError(t, err)
 	monitor.take()
@@ -542,7 +541,7 @@ func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
 		require.NoError(t, err)
 	}
 	acquire := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropDatabases)
-	release := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFail)
+	release := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFailDatabases)
 	require.NoError(t, release.Recover(&Checkpoint{
 		TargetDatabases: map[string]string{releaseDB: releaseDB},
 		Catalog: map[string]databaseCatalog{releaseDB: {

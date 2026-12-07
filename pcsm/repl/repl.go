@@ -1454,7 +1454,7 @@ func (r *Repl) syncDDLRecords(change *ChangeEvent) {
 // so it runs behind a worker barrier like a DDL. It returns false when the run
 // must stop; the event is then neither routed nor passed by the checkpoint.
 func (r *Repl) useDatabase(ctx context.Context, db string, ts bson.Timestamp) bool {
-	if r.catalog.CollisionResolution() != catalog.CollisionDropCollections {
+	if r.catalog.CollisionResolution().ChecksFirstUse() {
 		defer r.pool.ReleaseBarrier()
 
 		err := r.pool.Barrier()

@@ -27,10 +27,10 @@ func TestApplySourceDropDatabase(t *testing.T) {
 		selectedCommand, hiddenCommand   string
 		selectedRecorded, hiddenRecorded bool
 	}{
-		{CollisionFail, false, false, "", "", false, false},
-		{CollisionFail, false, true, "", "", false, false},
-		{CollisionFail, true, false, "drop", "", true, true},
-		{CollisionFail, true, true, "dropDatabase", "dropDatabase", false, false},
+		{CollisionFailDatabases, false, false, "", "", false, false},
+		{CollisionFailDatabases, false, true, "", "", false, false},
+		{CollisionFailDatabases, true, false, "drop", "", true, true},
+		{CollisionFailDatabases, true, true, "dropDatabase", "dropDatabase", false, false},
 		{CollisionDropDatabases, false, false, "", "", false, false},
 		{CollisionDropDatabases, false, true, "", "", false, false},
 		{CollisionDropDatabases, true, false, "drop", "", true, true},

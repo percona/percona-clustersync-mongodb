@@ -38,7 +38,7 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 				defer cancel()
 				cause := mongo.CommandError{Code: code, Name: name, Message: "target command rejected"}
 				dbErr := &catalog.TargetDatabaseError{Err: cause}
-				cat := &mockCatalog{resolution: catalog.CollisionFail}
+				cat := &mockCatalog{resolution: catalog.CollisionFailDatabases}
 				pool := makeTestPoolLiveWithParent(t, ctx, []bulkWriter{&mockBulkWriter{}},
 					func() bulkWriter { return &mockBulkWriter{} })
 				before := bson.Timestamp{T: 10}

@@ -93,7 +93,7 @@ func TestCloneStart_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
-	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
+	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases)
 	c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{db + ".*"}, nil), &clone.Options{}, false)
 
 	commands.reset()
@@ -157,7 +157,7 @@ func TestCloneStart_SavesStartedCloneBeforeFirstWrite(t *testing.T) {
 
 			sourceVer, err := mdb.Version(ctx, source)
 			require.NoError(t, err)
-			cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
+			cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases)
 			c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{db + ".*"}, nil), &clone.Options{}, false)
 
 			var saved *clone.Checkpoint
@@ -222,7 +222,7 @@ func TestCloneStart_ChecksOnlyInventoryDatabases(t *testing.T) {
 
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
-	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
+	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases)
 	c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{selected + ".*"}, nil), &clone.Options{}, false)
 
 	require.NoError(t, c.Start(ctx))
@@ -252,7 +252,7 @@ func TestCloneStart_RestoredRecordsFollowTheNewInventory(t *testing.T) {
 
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
-	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFail)
+	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases)
 	require.NoError(t, cat.Recover(&catalog.Checkpoint{
 		TargetDatabases: map[string]string{kept: kept, gone: gone},
 	}))

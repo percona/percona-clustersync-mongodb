@@ -49,7 +49,7 @@ func recoveredFinalizingPipeline(ctx context.Context, t *testing.T) *PCSM {
 		lifecycleCtx: t.Context(),
 		source:       unreachableSource(ctx, t),
 		state:        StateFinalizing,
-		catalog:      catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
+		catalog:      catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases),
 		clone: &mockCloner{status: clone.Status{
 			StartTime:  time.Unix(1, 0),
 			FinishTime: time.Unix(2, 0),
