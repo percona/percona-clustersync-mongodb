@@ -219,6 +219,59 @@ def test_rename_sharded_with_namespace_mapping(t: Testing, phase: Runner.Phase):
     assert testing.database_contents(t.target, "db_1") == decoy
 
 
+# moveCollection is a resharding operation: five minutes at least by default.
+@pytest.mark.timeout(600)
+def test_moved_unsharded_collection_with_namespace_mapping(t: Testing):
+    # MongoDB 8.0 tracks a collection moveCollection moved in config.collections, with key
+    # {_id: 1} and unsplittable: true, without sharding it. The clone copies it unsharded,
+    # held to the unsharded limit: its mapped namespace is 241 bytes, over the sharded limit
+    # (235) and under the unsharded one (255). A database name is at most 63 bytes, so the
+    # length comes from the collection name.
+    if not t.source.is_mongos or not t.target.is_mongos:
+        pytest.skip("requires sharded source and target")
+    versions = [int(c.server_info()["version"].split(".")[0]) for c in (t.source, t.target)]
+    src_shards = sorted(s["_id"] for s in t.source.admin.command("listShards")["shards"])
+    tgt_shards = sorted(s["_id"] for s in t.target.admin.command("listShards")["shards"])
+    if min(versions) < 8 or len(src_shards) < 2 or len(tgt_shards) < 2:
+        pytest.skip("requires MongoDB 8.0+ source and target with two shards each")
+
+    target_db = "shop_" + "x" * 25
+    ns_mapping = {"shop": target_db}
+    coll = "c" * 210
+    assert len(f"{target_db}.{coll}".encode()) == 241
+
+    t.source.admin.command("enableSharding", "shop", primaryShard=src_shards[0])
+    docs = [{"_id": i, "sku": f"sku-{i}"} for i in range(10)]
+    t.source["shop"][coll].insert_many(docs)
+    t.source["shop"][coll].create_index("sku", unique=True)
+    t.source.admin.command("moveCollection", f"shop.{coll}", toShard=src_shards[1])
+
+    entry = t.source["config"]["collections"].find_one({"_id": f"shop.{coll}"})
+    assert entry is not None and entry.get("unsplittable") is True, entry
+    chunks = list(t.source["config"]["chunks"].find({"uuid": entry["uuid"]}))
+    assert chunks and {c["shard"] for c in chunks} == {src_shards[1]}, chunks
+    print(f"source config.collections entry: {entry}")
+
+    # The target database named like the source one must stay as it is.
+    t.target["shop"]["decoy"].insert_one({"_id": "decoy"})
+    decoy = testing.database_contents(t.target, "shop")
+
+    with t.run(Runner.Phase.CLONE, wait_timeout=60, options={"namespace_mapping": ns_mapping}):
+        pass
+
+    # A collection missing at the destination is a failure, not an unsharded clone.
+    dest = t.target[target_db][coll]
+    assert list(dest.find(sort=[("_id", 1)])) == docs
+    sku = dest.index_information().get("sku_1")
+    assert sku is not None and sku.get("unique") is True, dest.index_information()
+    assert not testing.is_sharded(
+        t.target["config"]["collections"].find_one({"_id": f"{target_db}.{coll}"})
+    )
+    t.compare_all_sharded(db_map=ns_mapping, decoys={"shop"})
+    assert testing.sharded_namespaces(t.target, "shop") == set()
+    assert testing.database_contents(t.target, "shop") == decoy
+
+
 @pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
 def test_drop_database_sharded_with_namespace_mapping(t: Testing, phase: Runner.Phase):
     ns_mapping = {"db_1": "dst_1"}

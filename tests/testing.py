@@ -84,8 +84,8 @@ class Testing:
                     {"_id": f"{target_db}.{coll}"}
                 )
 
-                source_sharded = source_config is not None and source_config.get("key") is not None
-                target_sharded = target_config is not None and target_config.get("key") is not None
+                source_sharded = is_sharded(source_config)
+                target_sharded = is_sharded(target_config)
                 assert source_sharded == target_sharded, (
                     f"{db}.{coll}: sharded={source_sharded} != {target_sharded}"
                 )
@@ -218,6 +218,15 @@ def database_contents(client: MongoClient, db: str):
         }
 
     return contents
+
+
+def is_sharded(entry: dict | None) -> bool:
+    """Return whether a config.collections entry is of a sharded collection.
+
+    MongoDB 8.0+ also tracks unsharded collections there, such as one moveCollection moved:
+    with a key ({_id: 1}) and unsplittable: true.
+    """
+    return entry is not None and entry.get("key") is not None and not entry.get("unsplittable")
 
 
 def sharded_namespaces(client: MongoClient, db: str) -> set[str]:
