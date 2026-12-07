@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -238,6 +239,11 @@ type mockCatalog struct {
 	// useDatabaseCalls counts the gate calls, failed ones included.
 	useDatabaseCalls int
 
+	// mappingChecks holds the databases of each mapping-collision check;
+	// mappingCollisionErr is its answer.
+	mappingChecks       [][]string
+	mappingCollisionErr error
+
 	// stateReads counts the reads of target namespace states, which the
 	// pending save of a rename makes; modifyValidationCalls the collMod sends
 	// of a validation change.
@@ -355,6 +361,12 @@ func (m *mockCatalog) IsDatabaseRecorded(db string) bool {
 	_, ok := m.recorded[db]
 
 	return ok
+}
+
+func (m *mockCatalog) CheckMappingCollision(dbs ...string) error {
+	m.mappingChecks = append(m.mappingChecks, slices.Clone(dbs))
+
+	return m.mappingCollisionErr
 }
 
 func (m *mockCatalog) ApplySourceDropDatabase(_ context.Context, db string, selected, afterClone, stale bool) error {

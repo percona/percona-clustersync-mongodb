@@ -111,8 +111,11 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 			},
 		},
 		{
-			name:  "drop, as before",
-			event: bson.D{{"operationType", Drop}, {"ns", ns("a", tooLong)}},
+			// The name makes the mapping invalid, also where the run creates
+			// nothing (see TestApplyDDL_RefusesNamespaceTooLongBeforeFirstUse).
+			name:    "drop",
+			event:   bson.D{{"operationType", Drop}, {"ns", ns("a", tooLong)}},
+			wantErr: "is 256 bytes long, the limit is 255",
 		},
 		{
 			name:          "rename of a sharded collection, over the sharded limit",
@@ -148,10 +151,12 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 			held:          map[string]bool{"a.final": true},
 		},
 		{
+			// Not held, so the destination takes the unsharded limit.
 			name:          "replayed rename of a collection the target doesn't hold, over the limit",
 			event:         renameOf("old", tooLong),
 			targetSharded: true,
 			held:          map[string]bool{"a.final": true},
+			wantErr:       "is 256 bytes long, the limit is 255",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -198,6 +203,7 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 			}
 
 			require.False(t, applied)
+			require.ErrorContains(t, status.Err, "invalid namespace mapping: target namespace")
 			require.ErrorContains(t, status.Err, tt.wantErr)
 			assert.Equal(t, before, status.CheckpointOpTime)
 			assert.Zero(t, status.EventsApplied)
@@ -208,4 +214,50 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 			assert.False(t, cat.shardCollectionCalled)
 		})
 	}
+}
+
+// Under a failing resolution a rename out of the scope writes only at its old
+// name, which drops the run's copy: an excluded destination too long for the
+// target is neither checked nor gated.
+func TestApplyDDL_RenameOutOfScopeIgnoresExcludedDestinationLength(t *testing.T) {
+	t.Parallel()
+
+	tooLong := strings.Repeat("c", 225) // 256 bytes on the target
+
+	resolver, err := sel.NewResolver(nil, []string{"a." + tooLong}, map[string]string{"a": strings.Repeat("t", 30)})
+	require.NoError(t, err)
+
+	cat := &mockCatalog{resolution: catalog.CollisionFailDatabases}
+	pool := makeTestPoolLiveWithParent(t, t.Context(), []bulkWriter{&mockBulkWriter{}},
+		func() bulkWriter { return &mockBulkWriter{} })
+	eventTS := bson.Timestamp{T: 20}
+	r := &Repl{
+		catalog: cat, pool: pool, resolver: resolver,
+		checkpointOpTime: bson.Timestamp{T: 10}, lastReplicatedOpTime: bson.Timestamp{T: 10},
+		pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
+		recordedAt: map[string]bson.Timestamp{},
+	}
+
+	raw, err := bson.Marshal(bson.D{
+		{"clusterTime", eventTS},
+		{"operationType", Rename},
+		{"ns", bson.D{{"db", "a"}, {"coll", "c"}}},
+		{"operationDescription", bson.D{{"to", bson.D{{"db", "a"}, {"coll", tooLong}}}}},
+	})
+	require.NoError(t, err)
+
+	change := &ChangeEvent{RawData: raw}
+	require.NoError(t, parseEventHeader(raw, &change.EventHeader))
+
+	applied := r.applyDDL(t.Context(), change)
+	status := r.Status()
+
+	require.True(t, applied, "%v", status.Err)
+	require.NoError(t, status.Err)
+	assert.Equal(t, eventTS, status.CheckpointOpTime)
+	assert.Equal(t, [][]string{{"a"}}, cat.mappingChecks)
+	assert.Equal(t, 1, cat.useDatabaseCalls)
+	assert.Equal(t, 1, cat.dropCollectionCalls, "the run's copy is dropped")
+	assert.Equal(t, "c", cat.dropCollectionColl)
+	assert.Zero(t, cat.renameCalls)
 }

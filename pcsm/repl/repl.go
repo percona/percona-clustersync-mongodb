@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,6 +68,10 @@ type targetDatabaseRecords interface {
 	CollisionResolution() catalog.CollisionResolution
 	RecordedDatabases() map[string]struct{}
 	IsDatabaseRecorded(db string) bool
+	// CheckMappingCollision returns the mapping collision among dbs, which
+	// one operation uses together, or with the record. It reads the record
+	// only.
+	CheckMappingCollision(dbs ...string) error
 	UseDatabase(ctx context.Context, db string) error
 	ApplySourceDropDatabase(ctx context.Context, db string, selected, afterClone, stale bool) error
 }
@@ -1426,6 +1429,16 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		return false
 	}
 
+	// Two databases of one event that resolve to one target database, or one
+	// that another source database owns, fail the run before the first is
+	// checked: the check of one database can drop it under dropDbs.
+	err = r.catalog.CheckMappingCollision(dbs...)
+	if err != nil {
+		r.setFailed(err, "Check target database")
+
+		return false
+	}
+
 	// Check every target database first: a first use saves its record, and
 	// no save may run while the event is being sent.
 	for _, db := range dbs {
@@ -1611,63 +1624,46 @@ func (r *Repl) applyUnsavedDDL(ctx context.Context, change *ChangeEvent, apply b
 	return true
 }
 
-// checkTargetNamespaces refuses a parsed DDL event that would create a
-// namespace the target can't hold under the namespace mapping, before
-// applyDDLChange sends a target command, the database check included: under
-// dropDbs that check drops an occupied target database. A mapped database can
-// make a namespace longer on the target than on the source (see
-// [sel.Resolver.CheckTargetNamespace]).
+// checkTargetNamespaces refuses a parsed DDL event that sends a command
+// (ddlTargetDatabases) and acts on a namespace the target can't hold under the
+// namespace mapping, before its databases are checked, it is saved as pending
+// or sent: under dropDbs the database check drops an occupied target database,
+// and the target would refuse the command only after the save. A mapped
+// database can make a namespace longer on the target than on the source (see
+// [sel.Resolver.CheckTargetNamespace]); such a name makes the mapping invalid,
+// whether or not the run uses the database or holds the collection.
 //
-// Only the events applyDDLChange turns into a new target namespace are
-// checked:
+// Every namespace the command writes or removes is checked:
 //
-//   - a create it doesn't skip as time-series;
-//   - an index build with an index other than _id, which creates its
-//     collection when the target lacks it;
-//   - the destination of a rename of a collection the catalog holds, at the
-//     sharded limit when the run sharded that collection on a sharded target.
-//     A rename of a collection the target doesn't hold creates nothing;
-//   - a shardCollection on a sharded target.
+//   - a shardCollection, which sends only on a sharded target, at the sharded
+//     limit;
+//   - a rename at its old name, and at its destination unless it leaves the
+//     scope under a failing resolution, which writes nothing there. The
+//     destination takes the sharded limit when the catalog holds the old
+//     name as sharded on a sharded target;
+//   - any other event at its namespace. A dropDatabase names no collection.
 //
-// Another event addresses a namespace that exists on the target, or that
-// applyDDLChange skips or finds missing, as before. Every replay of a refused
-// event fails the same way, like a mapping collision.
+// Every replay of a refused event fails the same way, like a mapping
+// collision.
 func (r *Repl) checkTargetNamespaces(change *ChangeEvent) error {
 	ns := change.Namespace
 
 	//nolint:wrapcheck // The resolver's error names both namespaces.
-	switch change.OperationType { //nolint:exhaustive // The others create no target namespace.
-	case Create:
-		if change.Event.(CreateEvent).IsTimeseries() { //nolint:forcetypeassert // Parsed as a create.
-			return nil
-		}
+	switch change.OperationType { //nolint:exhaustive // The default case acts on its namespace.
+	case DropDatabase:
+		return nil
 
-		return r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
-
-	case CreateIndexes:
-		indexes := change.Event.(CreateIndexesEvent).OperationDescription.Indexes //nolint:forcetypeassert
-		if !slices.ContainsFunc(indexes, func(index *mdb.IndexSpecification) bool {
-			return index.Name != catalog.IDIndex
-		}) {
-			return nil // the catalog sends nothing
-		}
-
-		return r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
+	case ShardCollection:
+		return r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxShardedNamespaceBytes)
 
 	case Rename:
-		// Under a failing resolution a rename out of scope only drops the
-		// run's copy: it creates nothing at its destination.
-		if r.leavesScope(change) {
-			return nil
-		}
-
-		sharded, held := r.catalog.CollectionSharded(ns.Database, ns.Collection)
-		if !held {
-			return nil
+		err := r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
+		if err != nil || r.leavesScope(change) {
+			return err
 		}
 
 		limit := sel.MaxNamespaceBytes
-		if r.targetIsSharded && sharded {
+		if sharded, held := r.catalog.CollectionSharded(ns.Database, ns.Collection); r.targetIsSharded && held && sharded {
 			limit = sel.MaxShardedNamespaceBytes
 		}
 
@@ -1675,13 +1671,9 @@ func (r *Repl) checkTargetNamespaces(change *ChangeEvent) error {
 
 		return r.resolver.CheckTargetNamespace(to.Database, to.Collection, limit)
 
-	case ShardCollection:
-		if r.targetIsSharded {
-			return r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxShardedNamespaceBytes)
-		}
+	default:
+		return r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
 	}
-
-	return nil
 }
 
 // syncDDLRecords reconciles the dispatcher's record stamps of the databases

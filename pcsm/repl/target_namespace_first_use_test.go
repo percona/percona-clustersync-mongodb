@@ -2,6 +2,7 @@ package repl //nolint:testpackage // Exercises the DDL path of the dispatcher.
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -226,6 +227,72 @@ func TestApplyDDL_NamespaceThatFitsIsSavedAndSent(t *testing.T) {
 			assert.Equal(t, eventTS, status.CheckpointOpTime)
 			assert.Equal(t, 2, saves, "saved as pending, then as applied")
 			assert.Equal(t, 1, tt.sent(cat))
+		})
+	}
+}
+
+// Every database of one event is checked for a mapping collision in one call,
+// the recorded ones included, before the first is checked for occupancy:
+// under dropDbs that check drops it. A collision fails the run with nothing
+// checked, read, saved or sent.
+func TestApplyDDL_ChecksEveryDatabaseForMappingCollisionFirst(t *testing.T) {
+	t.Parallel()
+
+	resolver, err := sel.NewResolver(nil, nil, map[string]string{"a": "b"})
+	require.NoError(t, err)
+
+	collision := &catalog.TargetDatabaseError{
+		Err: catalog.MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
+	}
+
+	for _, recorded := range [][]string{nil, {"a"}, {"b"}} {
+		t.Run(fmt.Sprintf("recorded %v", recorded), func(t *testing.T) {
+			t.Parallel()
+
+			cat := &mockCatalog{resolution: catalog.CollisionDropDatabases, mappingCollisionErr: collision}
+			pool := makeTestPoolLiveWithParent(t, t.Context(), []bulkWriter{&mockBulkWriter{}},
+				func() bulkWriter { return &mockBulkWriter{} })
+			before := bson.Timestamp{T: 10}
+			r := &Repl{
+				catalog: cat, pool: pool, resolver: resolver,
+				checkpointOpTime: before, lastReplicatedOpTime: before,
+				pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
+				recordedAt: map[string]bson.Timestamp{},
+			}
+
+			for _, db := range recorded {
+				r.recordedAt[db] = bson.Timestamp{}
+			}
+
+			saves := 0
+			r.SetCheckpointSaver(func(context.Context) error {
+				saves++
+
+				return nil
+			})
+
+			raw, err := bson.Marshal(bson.D{
+				{"clusterTime", bson.Timestamp{T: 20}},
+				{"operationType", Rename},
+				{"ns", bson.D{{"db", "a"}, {"coll", "c"}}},
+				{"operationDescription", bson.D{{"to", bson.D{{"db", "b"}, {"coll", "c"}}}}},
+			})
+			require.NoError(t, err)
+
+			change := &ChangeEvent{RawData: raw}
+			require.NoError(t, parseEventHeader(raw, &change.EventHeader))
+
+			applied := r.applyDDL(t.Context(), change)
+			status := r.Status()
+
+			require.False(t, applied)
+			require.ErrorIs(t, status.Err, collision)
+			assert.Equal(t, [][]string{{"a", "b"}}, cat.mappingChecks)
+			assert.Zero(t, cat.useDatabaseCalls, "a database was checked")
+			assert.Zero(t, saves, "the event was saved")
+			assert.Zero(t, cat.stateReads, "the target was read for the pending save")
+			assert.Zero(t, cat.renameCalls)
+			assert.Equal(t, before, status.CheckpointOpTime)
 		})
 	}
 }

@@ -151,9 +151,11 @@ func (r Resolver) Target(sourceDB string) string {
 }
 
 // CheckTargetNamespace reports the target namespace of source namespace
-// db.coll when it is longer than limit bytes. Only a mapped database can make
-// a target namespace longer than its source namespace, which the source
-// already holds, so an unmapped database always passes.
+// db.coll when it is longer than limit bytes. Such a name makes the mapping
+// invalid, as a mapping [NewResolver] refuses is: the error has the same
+// prefix. Only a mapped database can make a target namespace longer than its
+// source namespace, which the source already holds, so an unmapped database
+// always passes.
 func (r Resolver) CheckTargetNamespace(db, coll string, limit int) error {
 	target := r.Target(db)
 	if target == db {
@@ -161,8 +163,8 @@ func (r Resolver) CheckTargetNamespace(db, coll string, limit int) error {
 	}
 
 	if n := len(target) + 1 + len(coll); n > limit {
-		return errors.Errorf("target namespace %q of source namespace %q is %d bytes long, the limit is %d",
-			target+"."+coll, db+"."+coll, n, limit)
+		return errors.Wrap(errors.Errorf("target namespace %q of source namespace %q is %d bytes long, the limit is %d",
+			target+"."+coll, db+"."+coll, n, limit), "invalid namespace mapping")
 	}
 
 	return nil

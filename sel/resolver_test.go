@@ -858,13 +858,15 @@ func TestResolverCheckTargetNamespace(t *testing.T) {
 		{
 			name: "mapped, a byte over the limit", db: "a", coll: strings.Repeat("c", 225),
 			limit: sel.MaxNamespaceBytes,
-			wantErr: fmt.Sprintf("target namespace %q of source namespace %q is 256 bytes long, the limit is 255",
+			wantErr: fmt.Sprintf("invalid namespace mapping: "+
+				"target namespace %q of source namespace %q is 256 bytes long, the limit is 255",
 				strings.Repeat("t", 30)+"."+strings.Repeat("c", 225), "a."+strings.Repeat("c", 225)),
 		},
 		{
 			name: "mapped, over the sharded limit only", db: "a", coll: strings.Repeat("c", 210),
 			limit: sel.MaxShardedNamespaceBytes,
-			wantErr: fmt.Sprintf("target namespace %q of source namespace %q is 241 bytes long, the limit is 235",
+			wantErr: fmt.Sprintf("invalid namespace mapping: "+
+				"target namespace %q of source namespace %q is 241 bytes long, the limit is 235",
 				strings.Repeat("t", 30)+"."+strings.Repeat("c", 210), "a."+strings.Repeat("c", 210)),
 		},
 		{

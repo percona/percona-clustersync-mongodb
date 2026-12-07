@@ -140,6 +140,15 @@ func (c *Catalog) admit(ctx context.Context, admissions ...admission) ([]databas
 	return pairs, nil
 }
 
+// CheckMappingCollision returns the mapping collision among source databases
+// dbs, which one operation uses together, or with the record, as a
+// *TargetDatabaseError, or nil. A caller that checks or records the databases
+// one at a time asks it first: the check of one database can drop it under
+// [CollisionDropDatabases] before the next is found to collide.
+func (c *Catalog) CheckMappingCollision(dbs ...string) error {
+	return c.mappingCollision(c.pairs(dbs))
+}
+
 // mappingCollision returns the mapping collision among pairs or with the
 // record, as a *TargetDatabaseError, or nil. It reads the record only: it
 // lists, drops, records and saves nothing.
