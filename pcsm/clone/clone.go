@@ -33,6 +33,8 @@ type Catalog interface {
 	AddInconsistentIndexes(ctx context.Context, db, coll string, indexes []*mdb.IndexSpecification)
 	SetCollectionTimestamp(ctx context.Context, db, coll string, ts bson.Timestamp)
 	PrepareDatabases(ctx context.Context, dbs []string) error
+	CheckCollections(ctx context.Context, nss []catalog.Namespace) error
+	CollisionResolution() catalog.CollisionResolution
 }
 
 // Options configures the clone behavior.
@@ -66,7 +68,9 @@ type Clone struct {
 	target  *mongo.Client // Target MongoDB client
 	catalog Catalog       // Catalog for managing collections and indexes
 	scope   *sel.Scope    // namespace resolution
-	options *Options      // Clone options
+	// claims gives each clone task its target name alone.
+	claims  nameClaims
+	options *Options // Clone options
 
 	targetIsSharded bool
 
@@ -294,6 +298,16 @@ func (c *Clone) Start(ctx context.Context) error {
 		return errors.Wrap(err, "check target databases")
 	}
 
+	nss := make([]catalog.Namespace, 0, len(namespaces))
+	for _, ns := range namespaces {
+		nss = append(nss, ns.Namespace)
+	}
+
+	err = c.catalog.CheckCollections(ctx, nss)
+	if err != nil {
+		return errors.Wrap(err, "check target collections")
+	}
+
 	c.lock.Lock()
 	c.namespaces = namespaces
 	c.startTime = time.Now()
@@ -519,6 +533,14 @@ func (c *Clone) cloneTask(
 	// cancellation cannot stand in for it.
 	abortTask := func(cause error) { abort(errors.Wrap(cause, ns.String())) }
 
+	// A task works on its target name alone: a sibling whose collection was
+	// renamed onto it waits for it, then works on the run's own copy.
+	release, err := c.claims.claim(ctx, ns.Namespace)
+	if err != nil {
+		return errors.Wrap(err, ns.String())
+	}
+	defer func() { release() }()
+
 	for {
 		n, err := c.doCollectionClone(ctx, copyManager, abortTask, ns)
 		copied += n
@@ -557,8 +579,16 @@ func (c *Clone) cloneTask(
 		c.sizeMap[ns.String()] = elem
 		c.lock.Unlock()
 
-		lg.Infof("Collection %s was renamed to %s. Retrying to clone the collection",
-			prevNS.Namespace, ns.Namespace)
+		// The new name is resolved like any other: a failing resolution does
+		// not copy a collection renamed out of the run's scope.
+		leaves := c.catalog.CollisionResolution().Fails() && !c.scope.Selected(ns.Database, ns.Collection)
+		if leaves {
+			lg.Warnf("Collection %s was renamed to %s, outside the replicated namespaces; "+
+				"its copy is dropped and not cloned", prevNS.Namespace, ns.Namespace)
+		} else {
+			lg.Infof("Collection %s was renamed to %s. Retrying to clone the collection",
+				prevNS.Namespace, ns.Namespace)
+		}
 
 		err = c.catalog.DropCollection(ctx, prevNS.Database, prevNS.Collection)
 		if err != nil {
@@ -572,6 +602,19 @@ func (c *Clone) cloneTask(
 		copied -= n
 
 		lg.Infof("Previous collection %s was dropped", prevNS.Namespace)
+
+		if leaves {
+			c.commitTask(ctx, ns, copied)
+
+			return nil
+		}
+
+		release()
+
+		release, err = c.claims.claim(ctx, ns.Namespace)
+		if err != nil {
+			return errors.Wrap(err, ns.String())
+		}
 	}
 
 	c.commitTask(ctx, ns, copied)
@@ -757,7 +800,11 @@ func (c *Clone) doCollectionClone(
 			case mdb.IsCollectionDropped(err):
 				lg.Warnf("Collection %q has been dropped during clone: %s", ns, err)
 
-				c.forgetDroppedCollection(ctx, ns)
+				dropErr := c.forgetDroppedCollection(ctx, ns)
+				if dropErr != nil {
+					fatal = errors.Wrap(dropErr, ns.Collection)
+					abort(fatal)
+				}
 
 			case mdb.IsCollectionRenamed(err):
 				lg.Warnf("Collection %q has been renamed during clone: %s", ns, err)
@@ -839,17 +886,19 @@ func (c *Clone) doCollectionClone(
 }
 
 // forgetDroppedCollection drops from the target, and from the size estimate,
-// a collection dropped on the source while it was being copied.
-func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespace) {
+// a collection dropped on the source while it was being copied. A failed drop
+// fails the clone: a collision there is a write the run may not make, and a
+// copy left behind would be met as occupied.
+func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespace) error {
 	copyLogger := log.Ctx(ctx)
 	lg := copyLogger.With(log.NS(ns.Database, ns.Collection))
 
 	err := c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
 	if err != nil {
-		lg.Errorf(err, "Drop collection %q", ns)
-	} else {
-		lg.Infof("Collection %q has been dropped on target", ns)
+		return errors.Wrapf(err, "drop collection %q", ns)
 	}
+
+	lg.Infof("Collection %q has been dropped on target", ns)
 
 	// update estimated size
 	c.lock.Lock()
@@ -862,6 +911,8 @@ func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespac
 
 	copyLogger.With(log.Size(totalSize)).
 		Infof("Estimated Total Size %s [updated]", humanize.Bytes(totalSize))
+
+	return nil
 }
 
 type sizeMap map[string]sizeMapElem

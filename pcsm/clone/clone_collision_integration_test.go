@@ -264,3 +264,65 @@ func TestCloneStart_RestoredRecordsFollowTheNewInventory(t *testing.T) {
 	require.NoError(t, c.Status().Err)
 	assert.Equal(t, map[string]struct{}{kept: {}}, cat.RecordedDatabases())
 }
+
+// With failColls, the start check lists every inventory name once and stops
+// the clone on those the target already holds, naming each, before any write.
+// Other collections of the database never collide, and the database itself
+// is no collision: the run copies next to them.
+func TestCloneStart_FailCollsChecksOnlyInventoryNames(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	source := connect(t, sourceURI)
+	var commands commandLog
+	target := connectWithMonitor(t, targetURI, commands.monitor())
+	db := uniqueDB("pcsm232_colls")
+	dropAfter(t, []*mongo.Client{source, target}, db)
+
+	for _, coll := range []string{"orders", "items", "fresh"} {
+		_, err := source.Database(db).Collection(coll).InsertOne(ctx, bson.D{{"_id", 1}})
+		require.NoError(t, err)
+	}
+	for _, coll := range []string{"orders", "items", "foreign"} {
+		_, err := target.Database(db).Collection(coll).InsertOne(ctx, bson.D{{"_id", "foreign"}})
+		require.NoError(t, err)
+	}
+
+	sourceVer, err := mdb.Version(ctx, source)
+	require.NoError(t, err)
+	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailCollections)
+	c := clone.NewClone(source, target, cat, sel.NewScope([]string{db + ".*"}, nil), &clone.Options{}, false)
+
+	commands.reset()
+	err = c.Start(ctx)
+
+	require.True(t, catalog.IsTargetDatabaseError(err), "got %v", err)
+	var collision catalog.NamespaceCollisionError
+	require.ErrorAs(t, err, &collision)
+	assert.Equal(t, []string{db + ".items", db + ".orders"}, collision.Namespaces)
+	sent := commands.sent()
+	for _, write := range []string{"drop", "dropDatabase", "create", "createIndexes", "insert"} {
+		assert.NotContains(t, sent, write, "the start check must not write to the target")
+	}
+	status := c.Status()
+	assert.False(t, status.IsStarted())
+
+	// Only the foreign collection is left: the run copies next to it.
+	require.NoError(t, target.Database(db).Collection("orders").Drop(ctx))
+	require.NoError(t, target.Database(db).Collection("items").Drop(ctx))
+	cat = catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailCollections)
+	c = clone.NewClone(source, target, cat, sel.NewScope([]string{db + ".*"}, nil), &clone.Options{}, false)
+	require.NoError(t, c.Start(ctx))
+	awaitClone(ctx, t, c.Done(), "clone did not finish")
+	require.NoError(t, c.Status().Err)
+
+	names, err := target.Database(db).ListCollectionNames(ctx, bson.D{})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"orders", "items", "fresh", "foreign"}, names)
+	n, err := target.Database(db).Collection("foreign").CountDocuments(ctx, bson.D{})
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, n, "another writer's collection is never touched")
+	for _, coll := range []string{"orders", "items", "fresh"} {
+		assert.True(t, cat.CollectionRecorded(db, coll), "the clone records what it created")
+	}
+}
