@@ -224,6 +224,9 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "start",
 		Short: "Start Cluster Replication",
+		// A value after a list flag is a separate argument: without this,
+		// "--namespace-mapping a=b c=d" would start a run that maps a only.
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			pauseOnInitialSync, _ := cmd.Flags().GetBool("pause-on-initial-sync")
 			includeNamespaces, _ := cmd.Flags().GetStringSlice("include-namespaces")
