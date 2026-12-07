@@ -24,6 +24,9 @@ type PendingDDL struct {
 	Coll        string         `bson:"coll,omitempty"`
 	ToDB        string         `bson:"toDb,omitempty"`
 	ToColl      string         `bson:"toColl,omitempty"`
+	// Source is the event's own namespace when it acts on DB.Coll, the
+	// catalog's current name for its source UUID, instead.
+	Source *catalog.Namespace `bson:"source,omitempty"`
 	// Pre is what the target listed under the names the event acts on, read
 	// at the event's barrier before it was sent: for a rename, the old name
 	// first and the destination second.
@@ -39,8 +42,15 @@ type TargetNamespace struct {
 
 // matchesHeader compares the parts of change every event header carries.
 func (p *PendingDDL) matchesHeader(change *ChangeEvent) bool {
+	ns := catalog.Namespace{Database: p.DB, Collection: p.Coll}
+	if p.Source != nil {
+		ns = *p.Source
+	}
+
+	event := change.eventNamespace()
+
 	return p.Op == change.OperationType && p.ClusterTime == change.ClusterTime &&
-		p.DB == change.Namespace.Database && p.Coll == change.Namespace.Collection
+		ns.Database == event.Database && ns.Collection == event.Collection
 }
 
 // matches reports whether the parsed change is the redelivery of the pending
@@ -80,6 +90,7 @@ func (r *Repl) newPendingDDL(ctx context.Context, change *ChangeEvent) (*Pending
 		ClusterTime: change.ClusterTime,
 		DB:          change.Namespace.Database,
 		Coll:        change.Namespace.Collection,
+		Source:      change.SourceNamespace,
 	}
 
 	if change.OperationType != Rename {

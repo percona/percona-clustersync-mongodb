@@ -116,8 +116,8 @@ func TestRepl_ReplayRenameAfterRestore_KeepsDestinationData(t *testing.T) {
 							db: db, control: db + "_control", commands: commands,
 							snapshots: &snapshotLog{},
 						}
-						require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
 						f.record(ctx)
+						f.copyMarker(ctx)
 
 						start := f.anchor(ctx)
 						want := make([]string, 0, renameReplayPreDocs+1)

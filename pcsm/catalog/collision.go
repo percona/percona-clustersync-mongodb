@@ -27,6 +27,12 @@ const (
 	CollisionDropCollections CollisionResolution = "dropColls"
 )
 
+// Fails reports whether r fails the run on a namespace collision instead of
+// dropping what it meets.
+func (r CollisionResolution) Fails() bool {
+	return r == CollisionFail
+}
+
 // ParseCollisionResolution parses a collision resolution. Empty means
 // [CollisionFail].
 func ParseCollisionResolution(s string) (CollisionResolution, error) {

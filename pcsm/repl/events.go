@@ -514,6 +514,20 @@ type ChangeEvent struct {
 
 	Event   any
 	RawData bson.Raw // raw BSON for deferred DML parsing by workers
+
+	// SourceNamespace is the event's own namespace when the event acts on
+	// the catalog's current name for its source UUID instead (a clone-window
+	// replay); Namespace then holds that name.
+	SourceNamespace *catalog.Namespace
+}
+
+// eventNamespace returns the namespace the source event names.
+func (e *ChangeEvent) eventNamespace() catalog.Namespace {
+	if e.SourceNamespace != nil {
+		return *e.SourceNamespace
+	}
+
+	return e.Namespace
 }
 
 // parseEventHeader extracts only the header fields from raw BSON.

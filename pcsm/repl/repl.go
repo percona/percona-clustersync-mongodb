@@ -3,7 +3,6 @@ package repl
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"fmt"
 	"runtime"
 	"strings"
@@ -167,6 +166,9 @@ type Repl struct {
 	// them.
 	lastHandled   bson.Raw
 	lastHandledTS bson.Timestamp
+	// uuidMap is the dispatcher's map of the catalog's source UUIDs, renewed
+	// after every DDL event. Only the dispatcher goroutine touches it.
+	uuidMap catalog.UUIDMap
 
 	// saver saves a checkpoint of the run and returns once it is
 	// acknowledged; see [Repl.SetCheckpointSaver].
@@ -966,7 +968,7 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 		}
 	}()
 
-	uuidMap := r.catalog.UUIDMap()
+	r.uuidMap = r.catalog.UUIDMap()
 	r.recordedAt = make(map[string]bson.Timestamp)
 	for db := range r.catalog.RecordedDatabases() {
 		r.recordedAt[db] = bson.Timestamp{}
@@ -1067,16 +1069,9 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 
 		switch change.OperationType { //nolint:exhaustive
 		case Insert, Update, Delete, Replace:
-			ns := findNamespaceByUUID(uuidMap, change)
-
-			if _, ok := r.recordedAt[ns.Database]; !ok {
-				if !r.useDatabase(ctx, ns.Database, change.ClusterTime) {
-					return
-				}
+			if !r.dispatchDML(ctx, change, &lastRoutedTS) {
+				return
 			}
-
-			r.pool.Route(change, ns)
-			lastRoutedTS = change.ClusterTime
 
 		case Invalidate:
 			err := r.handleInvalidate(ctx, change, r.pool)
@@ -1091,12 +1086,52 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 				return
 			}
 
-			uuidMap = r.catalog.UUIDMap()
+			r.uuidMap = r.catalog.UUIDMap()
 			lastRoutedTS = bson.Timestamp{} // barrier flushed everything
 		}
 
 		r.markHandled(change)
 	}
+}
+
+// dispatchDML routes a DML event to the workers under the target namespace of
+// its source generation, after the target database check of its first use.
+// It returns false when the run must stop.
+func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedTS *bson.Timestamp) bool {
+	ns, gen := r.matchDMLGeneration(r.uuidMap, change)
+	if gen == generationSkipped {
+		log.New("repl").With(log.NS(change.Namespace.Database, change.Namespace.Collection),
+			log.OpTime(change.ClusterTime.T, change.ClusterTime.I)).
+			Trace("event of a collection gone before the clone inventory skipped")
+
+		if r.poolIdle(*lastRoutedTS) {
+			r.lock.Lock()
+			r.advanceCheckpoint(change.ClusterTime)
+			r.eventsApplied++
+			r.lock.Unlock()
+
+			metrics.AddEventsApplied(1)
+		}
+
+		return true
+	}
+
+	if _, ok := r.recordedAt[ns.Database]; !ok {
+		if !r.useDatabase(ctx, ns.Database, change.ClusterTime) {
+			return false
+		}
+	}
+
+	if gen == generationUnknown {
+		r.setFailed(unknownGeneration(change), "Match source generation")
+
+		return false
+	}
+
+	r.pool.Route(change, ns)
+	*lastRoutedTS = change.ClusterTime
+
+	return true
 }
 
 // redeliversPending checks the first event of a run restored with a pending
@@ -1220,6 +1255,8 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		return false
 	}
 
+	gen := r.matchDDLGeneration(r.uuidMap, change)
+
 	r.lock.Lock()
 	replay := r.pending
 	r.lock.Unlock()
@@ -1232,9 +1269,16 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		return false
 	}
 
+	if gen == generationSkipped {
+		loggerForEvent(change).Debug("Event already reflected by the clone or of a collection gone " +
+			"before its inventory; skipped")
+
+		return r.applyUnsavedDDL(ctx, change, false)
+	}
+
 	dbs, sends := r.ddlTargetDatabases(change)
 	if !sends {
-		return r.applyUnsavedDDL(ctx, change)
+		return r.applyUnsavedDDL(ctx, change, true)
 	}
 
 	// Check every target database first: a first use saves its record, and
@@ -1243,6 +1287,10 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		if _, ok := r.recordedAt[db]; !ok && !r.gateDatabase(ctx, db, change.ClusterTime, string(change.OperationType)) {
 			return false
 		}
+	}
+
+	if gen == generationUnknown {
+		return r.applyUnknownGeneration(ctx, change)
 	}
 
 	if replay == nil && !r.savePendingDDL(ctx, change) {
@@ -1325,21 +1373,59 @@ func (r *Repl) savePendingDDL(ctx context.Context, change *ChangeEvent) bool {
 	return true
 }
 
-// applyUnsavedDDL applies a DDL event that sends nothing to the target: its
-// replay changes nothing, so it is not checkpointed.
-func (r *Repl) applyUnsavedDDL(ctx context.Context, change *ChangeEvent) bool {
-	err := mdb.RetryWithBackoff(ctx, func() error {
-		return r.applyDDLChange(ctx, change, nil)
-	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
-	if err != nil {
-		if ctx.Err() == nil {
-			r.setFailed(err, "Apply change")
+// applyUnknownGeneration handles a target-writing DDL event of a source UUID
+// the run never saw, after the clone window under a failing resolution. A
+// drop the target already reflects, its name absent, is passed; anything else
+// stops the run.
+func (r *Repl) applyUnknownGeneration(ctx context.Context, change *ChangeEvent) bool {
+	if change.OperationType == Drop {
+		var states map[string]mdb.NamespaceState
+
+		err := mdb.RetryWithBackoff(ctx, func() error {
+			var err error
+
+			states, err = r.catalog.TargetNamespaceStates(ctx, change.Namespace.Database, change.Namespace.Collection)
+
+			return err //nolint:wrapcheck // wrapped below
+		}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
+		if err != nil {
+			if ctx.Err() == nil {
+				r.setFailed(errors.Wrap(err, "drop"), "Match source generation")
+			}
+
+			return false
 		}
 
-		return false
+		if !states[change.Namespace.Collection].Exists {
+			loggerForEvent(change).Debug("Drop of a collection the run never saw, absent on the target; skipped")
+
+			return r.applyUnsavedDDL(ctx, change, false)
+		}
 	}
 
-	r.syncDDLRecords(change)
+	r.setFailed(unknownGeneration(change), "Match source generation")
+
+	return false
+}
+
+// applyUnsavedDDL applies a DDL event that sends nothing to the target, or
+// only passes it when apply is false: its replay changes nothing, so it is not
+// checkpointed.
+func (r *Repl) applyUnsavedDDL(ctx context.Context, change *ChangeEvent, apply bool) bool {
+	if apply {
+		err := mdb.RetryWithBackoff(ctx, func() error {
+			return r.applyDDLChange(ctx, change, nil)
+		}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
+		if err != nil {
+			if ctx.Err() == nil {
+				r.setFailed(err, "Apply change")
+			}
+
+			return false
+		}
+
+		r.syncDDLRecords(change)
+	}
 
 	r.lock.Lock()
 	r.pending = nil // a replayed event that now sends nothing
@@ -1596,29 +1682,6 @@ func (r *Repl) poolIdle(lastRoutedTS bson.Timestamp) bool {
 	}
 
 	return r.pool.Idle()
-}
-
-// findNamespaceByUUID resolves change.CollectionUUID to a catalog namespace.
-//
-// DML events carry collectionUUID only when the stream is opened with
-// showExpandedEvents (MongoDB 6.0+); the only UUID-less ops are invalidate,
-// dropDatabase and endOfTransaction, none of which reach here, so a nil UUID on
-// this path is unexpected and falls back to the raw event namespace. See:
-// https://www.mongodb.com/docs/manual/reference/change-events/insert/
-//
-//go:inline
-func findNamespaceByUUID(uuidMap catalog.UUIDMap, change *ChangeEvent) catalog.Namespace {
-	if change.CollectionUUID == nil {
-		return change.Namespace
-	}
-
-	if ns, ok := uuidMap[hex.EncodeToString(change.CollectionUUID.Data)]; ok {
-		return ns
-	}
-
-	// UUID absent from snapshot = collection recreated/moved under a different
-	// UUID; a name match would be a different generation, so use the event ns.
-	return change.Namespace
 }
 
 // uuidEqual reports whether two BSON UUID binaries refer to the same UUID.

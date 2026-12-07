@@ -21,7 +21,7 @@ var (
 	errDropIndex            = errors.New("drop index failed")
 )
 
-func TestFindNamespaceByUUIDFallsBackToEventNamespaceOnUUIDMiss(t *testing.T) {
+func TestMatchDMLGeneration_UnknownUUIDAfterCloneWindow(t *testing.T) {
 	t.Parallel()
 
 	eventNS := catalog.Namespace{Database: "db", Collection: "orders"}
@@ -29,11 +29,44 @@ func TestFindNamespaceByUUIDFallsBackToEventNamespaceOnUUIDMiss(t *testing.T) {
 	change := &ChangeEvent{
 		Namespace:      eventNS,
 		CollectionUUID: &bson.Binary{Subtype: 4, Data: []byte("missing-uuid")},
+		ClusterTime:    bson.Timestamp{T: 20},
+	}
+	uuidMap := catalog.UUIDMap{"other": nameMatchedCurrentNS}
+
+	for _, tt := range []struct {
+		resolution catalog.CollisionResolution
+		fails      bool
+	}{
+		{catalog.CollisionDropCollections, false},
+		{catalog.CollisionDropDatabases, false},
+		{catalog.CollisionFail, true},
+	} {
+		t.Run(string(tt.resolution), func(t *testing.T) {
+			t.Parallel()
+
+			r := &Repl{catalog: &mockCatalog{resolution: tt.resolution}, cloneFinishTS: bson.Timestamp{T: 10}}
+			ns, gen := r.matchDMLGeneration(uuidMap, change)
+			assert.Equal(t, eventNS, ns)
+			if tt.fails {
+				assert.Equal(t, generationUnknown, gen, "a name alone is no evidence of the generation")
+
+				return
+			}
+
+			assert.Equal(t, generationActs, gen, "the dropping resolutions keep the event's own name")
+		})
 	}
 
-	resolved := findNamespaceByUUID(catalog.UUIDMap{"other": nameMatchedCurrentNS}, change)
+	t.Run("inside the clone window", func(t *testing.T) {
+		t.Parallel()
 
-	assert.Equal(t, eventNS, resolved)
+		r := &Repl{
+			catalog:       &mockCatalog{resolution: catalog.CollisionFail},
+			cloneFinishTS: bson.Timestamp{T: 20},
+		}
+		_, gen := r.matchDMLGeneration(uuidMap, change)
+		assert.Equal(t, generationSkipped, gen, "a collection gone before the inventory is skipped")
+	})
 }
 
 func TestDispatcherUUIDMapRefreshAfterDDLRestoresShardedMetadata(t *testing.T) {
@@ -53,12 +86,14 @@ func TestDispatcherUUIDMapRefreshAfterDDLRestoresShardedMetadata(t *testing.T) {
 	change := &ChangeEvent{
 		Namespace:      staleNS,
 		CollectionUUID: &bson.Binary{Subtype: 4, Data: []byte("new-uuid")},
+		ClusterTime:    bson.Timestamp{T: 20},
 	}
 
+	r := &Repl{catalog: cat}
 	uuidMap := cat.UUIDMap()
-	resolvedBeforeRefresh := findNamespaceByUUID(uuidMap, change)
+	resolvedBeforeRefresh, _ := r.matchDMLGeneration(uuidMap, change)
 	uuidMap = cat.UUIDMap()
-	resolvedAfterRefresh := findNamespaceByUUID(uuidMap, change)
+	resolvedAfterRefresh, _ := r.matchDMLGeneration(uuidMap, change)
 
 	assert.Equal(t, staleNS, resolvedBeforeRefresh)
 	assert.Equal(t, refreshedNS, resolvedAfterRefresh)

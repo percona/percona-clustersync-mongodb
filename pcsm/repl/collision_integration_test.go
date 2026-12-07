@@ -177,9 +177,24 @@ func (f *collisionFixture) has(ctx context.Context, client *mongo.Client, db, co
 	}
 }
 
+// record prepares f.control and f.db the way the clone's start does, before
+// it copied anything: the marker's copy goes, its catalog entry stays and its
+// replicated writes recreate it.
 func (f *collisionFixture) record(ctx context.Context) {
 	f.t.Helper()
+	require.NoError(f.t, f.target.Database(f.control).Drop(ctx))
 	require.NoError(f.t, f.cat.PrepareDatabases(ctx, []string{f.control, f.db}))
+}
+
+// copyMarker creates the marker collection on the source and copies it the
+// way the clone does: on the target, with its source UUID in the catalog.
+func (f *collisionFixture) copyMarker(ctx context.Context) {
+	f.t.Helper()
+	require.NoError(f.t, f.source.Database(f.control).CreateCollection(ctx, "marker"))
+	require.NoError(f.t, f.cat.CreateCollection(ctx, f.control, "marker", &catalog.CreateCollectionOptions{}))
+	spec, err := mdb.GetCollectionSpec(ctx, f.source, f.control, "marker")
+	require.NoError(f.t, err)
+	f.cat.SetCollectionUUID(ctx, f.control, "marker", spec.UUID)
 }
 
 func (f *collisionFixture) copyOrders(ctx context.Context) {
@@ -244,12 +259,19 @@ func (f *collisionFixture) resume(ctx context.Context) {
 
 func (f *collisionFixture) failed(parent context.Context) {
 	f.t.Helper()
+	f.stopped(parent, "namespace collision")
+}
+
+// stopped waits for the run to fail with an error naming f.db and reason,
+// before it recorded f.db.
+func (f *collisionFixture) stopped(parent context.Context, reason string) {
+	f.t.Helper()
 	require.NoError(f.t, util.CtxWithTimeout(parent, 15*time.Second, func(ctx context.Context) error {
 		awaitSignal(ctx, f.t, f.r.Done(), "replication did not fail")
 
 		return nil
 	}))
-	require.ErrorContains(f.t, f.r.Status().Err, "namespace collision")
+	require.ErrorContains(f.t, f.r.Status().Err, reason)
 	require.ErrorContains(f.t, f.r.Status().Err, f.db)
 	require.NotContains(f.t, f.cat.RecordedDatabases(), f.db)
 }
@@ -911,7 +933,7 @@ func TestRepl_CollisionIntegration(t *testing.T) {
 				db: db, control: db + "_control", commands: commands,
 			}
 			require.NoError(t, cat.PrepareDatabases(ctx, []string{f.control}))
-			require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
+			f.copyMarker(ctx)
 
 			return f
 		}

@@ -450,3 +450,77 @@ func TestStopRun_SavesPauseTokenAfterCleanDrain(t *testing.T) {
 		assert.Nil(t, r.Checkpoint().ResumeToken)
 	})
 }
+
+func TestMatchDDLGeneration(t *testing.T) {
+	t.Parallel()
+
+	u1, u2 := testUUID(1), testUUID(2)
+	uuidMap := catalog.UUIDMap{
+		hex.EncodeToString(u1.Data): {Database: "shop", Collection: "b"},
+	}
+	cloneFinish := bson.Timestamp{T: 50}
+	inside, after := bson.Timestamp{T: 40}, bson.Timestamp{T: 60}
+
+	for _, tt := range []struct {
+		name       string
+		op         OperationType
+		uuid       *bson.Binary
+		ts         bson.Timestamp
+		resolution catalog.CollisionResolution
+		to         string
+		want       generation
+		actsOn     string
+	}{
+		{
+			name: "view replays by name", op: Modify, ts: after, resolution: catalog.CollisionFail,
+			want: generationActs, actsOn: "a",
+		},
+		{name: "create copied under any name", op: Create, uuid: u1, ts: inside, want: generationSkipped},
+		{name: "create of a new collection", op: Create, uuid: u2, ts: inside, want: generationActs, actsOn: "a"},
+		{name: "create after the window", op: Create, uuid: u1, ts: after, want: generationActs, actsOn: "a"},
+		{
+			name: "known UUID acts on its current name", op: CreateIndexes, uuid: u1, ts: inside,
+			want: generationActs, actsOn: "b",
+		},
+		{name: "rename the clone reflects", op: Rename, uuid: u1, ts: inside, to: "b", want: generationSkipped},
+		{name: "rename from the current name", op: Rename, uuid: u1, ts: inside, to: "c", want: generationActs, actsOn: "b"},
+		{name: "known UUID after the window", op: Drop, uuid: u1, ts: after, want: generationActs, actsOn: "a"},
+		{
+			name: "gone before the inventory", op: Drop, uuid: u2, ts: inside, resolution: catalog.CollisionFail,
+			want: generationSkipped,
+		},
+		{
+			name: "unknown after the window, failing", op: CreateIndexes, uuid: u2, ts: after,
+			resolution: catalog.CollisionFail, want: generationUnknown,
+		},
+		{
+			name: "unknown after the window, dropping", op: CreateIndexes, uuid: u2, ts: after,
+			resolution: catalog.CollisionDropCollections, want: generationActs, actsOn: "a",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := &Repl{catalog: &mockCatalog{resolution: tt.resolution}, cloneFinishTS: cloneFinish}
+			change := &ChangeEvent{
+				OperationType: tt.op, ClusterTime: tt.ts, CollectionUUID: tt.uuid,
+				Namespace: catalog.Namespace{Database: "shop", Collection: "a"},
+			}
+			if tt.op == Rename {
+				change.Event = RenameEvent{OperationDescription: renameOpDesc{
+					To: catalog.Namespace{Database: "shop", Collection: tt.to},
+				}}
+			}
+
+			got := r.matchDDLGeneration(uuidMap, change)
+			require.Equal(t, tt.want, got)
+			if tt.actsOn != "" {
+				assert.Equal(t, tt.actsOn, change.Namespace.Collection)
+			}
+			if tt.actsOn == "b" {
+				require.NotNil(t, change.SourceNamespace, "the event's own name is kept for matching")
+				assert.Equal(t, "a", change.SourceNamespace.Collection)
+			}
+		})
+	}
+}
