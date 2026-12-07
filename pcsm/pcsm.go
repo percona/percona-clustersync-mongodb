@@ -257,7 +257,15 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 // The clone saves one after it starts, before its first copy write.
 // The clone and repl resolve auto tuning in place, so each gets its own copy.
 func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *repl.Repl) {
-	scope := sel.NewScope(s.nsInclude, s.nsExclude)
+	var scopeOptions []sel.ScopeOption
+	if s.nsCollisionResolution.Fails() {
+		// A server temporary collection is in scope when its database has a
+		// selected collection: $out into a selected collection under an exact
+		// include renames it inside the scope instead of into it.
+		scopeOptions = append(scopeOptions, sel.WithServerTemporaryCollections())
+	}
+
+	scope := sel.NewScope(s.nsInclude, s.nsExclude, scopeOptions...)
 
 	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, s.nsCollisionResolution)
 	cat.SetRecordSaver(p.saveCheckpoint)

@@ -265,7 +265,7 @@ func (r *Repl) ddlTargetDatabases(change *ChangeEvent) ([]string, bool) {
 	case Rename:
 		event := change.Event.(RenameEvent) //nolint:forcetypeassert
 		to := event.OperationDescription.To.Database
-		if to == db {
+		if to == db || r.leavesScope(change) {
 			return []string{db}, true
 		}
 

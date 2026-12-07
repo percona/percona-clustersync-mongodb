@@ -62,6 +62,9 @@ type collisionPolicy interface {
 	// readsTarget reports whether admitting a first use can read or change
 	// the target; replication drains its workers before such a use.
 	readsTarget() bool
+	// overwritesOnRename reports whether a rename onto to may replace what
+	// the target holds there. It is asked before the rename is admitted.
+	overwritesOnRename(c *Catalog, to Namespace) bool
 }
 
 // policyFor returns the policy of r. An unknown value, which parsing rejects
@@ -196,6 +199,14 @@ func (databaseUnitPolicy) sourceDropDatabase(
 
 func (databaseUnitPolicy) readsTarget() bool { return true }
 
+// overwritesOnRename: under failDbs a rename replaces its destination only in
+// a database the run already uses, the database being the collision unit; a
+// catalog entry is no evidence the run created the destination. dropDbs
+// replaces it as before.
+func (p databaseUnitPolicy) overwritesOnRename(c *Catalog, to Namespace) bool {
+	return p.dropOccupied || c.IsDatabaseRecorded(to.Database)
+}
+
 // dropCollectionsPolicy checks nothing: each collection is dropped right
 // before the run creates it, as PCSM did before collision resolutions.
 type dropCollectionsPolicy struct{}
@@ -237,6 +248,8 @@ func (dropCollectionsPolicy) sourceDropDatabase(
 
 func (dropCollectionsPolicy) readsTarget() bool { return false }
 
+func (dropCollectionsPolicy) overwritesOnRename(*Catalog, Namespace) bool { return true }
+
 // unknownPolicy admits nothing: an unknown resolution must never fall into a
 // dropping path.
 type unknownPolicy struct {
@@ -256,3 +269,5 @@ func (p unknownPolicy) sourceDropDatabase(context.Context, *Catalog, string, boo
 }
 
 func (unknownPolicy) readsTarget() bool { return true }
+
+func (unknownPolicy) overwritesOnRename(*Catalog, Namespace) bool { return false }

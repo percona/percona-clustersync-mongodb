@@ -51,23 +51,30 @@ func ParseCollisionResolution(s string) (CollisionResolution, error) {
 	}
 }
 
-// NamespaceCollisionError reports occupied target databases the run was about
-// to write into.
+// NamespaceCollisionError reports occupied target databases, or occupied
+// target collections, the run was about to write into.
 type NamespaceCollisionError struct {
 	Databases []string
+	// Namespaces are occupied target collections, as db.coll.
+	Namespaces []string
 }
 
 func (e NamespaceCollisionError) Error() string {
-	quoted := make([]string, len(e.Databases))
-	for i, db := range e.Databases {
-		quoted[i] = `"` + db + `"`
+	kind, names := "database", e.Databases
+	if len(e.Namespaces) != 0 {
+		kind, names = "collection", e.Namespaces
+	}
+
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = `"` + name + `"`
 	}
 
 	if len(quoted) == 1 {
-		return "namespace collision: target database " + quoted[0] + " already exists"
+		return "namespace collision: target " + kind + " " + quoted[0] + " already exists"
 	}
 
-	return "namespace collision: target databases " + strings.Join(quoted, ", ") + " already exist"
+	return "namespace collision: target " + kind + "s " + strings.Join(quoted, ", ") + " already exist"
 }
 
 // TargetDatabaseError is returned when the run may not go on writing into a

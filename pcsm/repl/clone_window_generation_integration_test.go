@@ -575,9 +575,9 @@ func TestCloneThenRepl_GenerationChangeInCloneWindow(t *testing.T) {
 
 // TestCloneThenRepl_UnknownGenerationAfterCloneWindow renames an excluded
 // collection into a selected name after the clone finished and writes to it.
-// The writes carry a source UUID the run never saw: under the failing
-// resolutions the run stops instead of writing them by name, under the
-// dropping ones they replay by name as before.
+// The writes carry a source UUID the run never saw. Under the failing
+// resolutions the run stops at the rename into scope, before any write; under
+// the dropping ones the writes replay by name as before.
 //
 //nolint:paralleltest // One source/target container pair shared by serial subtests.
 func TestCloneThenRepl_UnknownGenerationAfterCloneWindow(t *testing.T) {
@@ -625,9 +625,9 @@ func TestCloneThenRepl_UnknownGenerationAfterCloneWindow(t *testing.T) {
 
 						return nil
 					}))
-					var unknown UnknownGenerationError
-					require.ErrorAs(t, f.r.Status().Err, &unknown)
-					assert.Equal(t, catalog.Namespace{Database: db, Collection: "b"}, unknown.Namespace)
+					var intoScope RenameIntoScopeError
+					require.ErrorAs(t, f.r.Status().Err, &intoScope)
+					assert.Equal(t, catalog.Namespace{Database: db, Collection: "b"}, intoScope.To)
 					f.has(ctx, target, db, "b", "late", false)
 
 					return

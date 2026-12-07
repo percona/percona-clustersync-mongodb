@@ -1044,15 +1044,9 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 			continue
 		}
 
-		// A source dropDatabase of a database the run uses is handled even when
-		// the scope does not select the database: a collection-level include
-		// selects none.
-		handled := r.scope.Selected(change.Namespace.Database, change.Namespace.Collection)
-		if change.OperationType == DropDatabase {
-			handled = r.scope.DatabaseSelected(change.Namespace.Database)
-		}
-		if !handled && change.OperationType == DropDatabase {
-			_, handled = r.recordedAt[change.Namespace.Database]
+		handled, ok := r.selects(change)
+		if !ok {
+			return
 		}
 
 		if !handled {
@@ -1135,6 +1129,28 @@ func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedT
 	*lastRoutedTS = change.ClusterTime
 
 	return true
+}
+
+// selects reports whether the dispatcher handles change, and false as its
+// second value once a rename into scope has failed the run. A source
+// dropDatabase of a database the run uses is handled even when the scope does
+// not select the database: a collection-level include selects none.
+func (r *Repl) selects(change *ChangeEvent) (bool, bool) {
+	if change.OperationType == DropDatabase {
+		if r.scope.DatabaseSelected(change.Namespace.Database) {
+			return true, true
+		}
+
+		_, recorded := r.recordedAt[change.Namespace.Database]
+
+		return recorded, true
+	}
+
+	if r.scope.Selected(change.Namespace.Database, change.Namespace.Collection) {
+		return true, true
+	}
+
+	return false, r.checkRenameIntoScope(change)
 }
 
 // redeliversPending checks the first event of a run restored with a pending
@@ -1817,23 +1833,12 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent, replay *
 		err = r.doModify(ctx, change.Namespace, &event)
 
 	case Rename:
-		reflected, rerr := r.renameReflected(ctx, change, replay)
-		if rerr != nil || reflected {
-			return rerr
-		}
+		var done bool
 
-		event := change.Event.(RenameEvent) //nolint:forcetypeassert
-		err = r.catalog.Rename(ctx,
-			change.Namespace.Database,
-			change.Namespace.Collection,
-			event.OperationDescription.To.Database,
-			event.OperationDescription.To.Collection)
-		if err != nil {
-			break
+		done, err = r.applyRename(ctx, change, replay)
+		if done {
+			return err
 		}
-
-		lg.Infof("Collection %q has been renamed to %q",
-			change.Namespace, event.OperationDescription.To)
 
 	case ShardCollection:
 		if !r.targetIsSharded {

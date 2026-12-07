@@ -86,7 +86,7 @@ def test_collision_runtime_create_and_resume_from_failure(t: Testing, resolution
     t.compare_all()
 
 
-def test_collision_runtime_rename_without_selected_create_fails(t: Testing):
+def test_collision_runtime_rename_into_scope_fails(t: Testing):
     t.source["shop"]["audit"].insert_one({"_id": 0})
     foreign = {"_id": 1, "value": "foreign"}
     t.target["shop"]["orders"].insert_one(foreign)
@@ -103,17 +103,16 @@ def test_collision_runtime_rename_without_selected_create_fails(t: Testing):
     r.wait_for_state(PCSM.State.FAILED)
     _, status = t.pcsm.raw_status()
     assert status["state"] == PCSM.State.FAILED, status
-    assert "namespace collision" in status["error"] and "shop" in status["error"], status
+    assert "shop.audit" in status["error"] and "into its scope" in status["error"], status
     assert list(t.target["shop"]["orders"].find()) == [foreign]
 
-    # The clone finished, so only resume --from-failure recovers the run. The
-    # document renamed in from the excluded name is not replicated (rename
-    # filtering is unchanged), so the namespaces are not compared.
-    t.target.drop_database("shop")
+    # The document renamed in from the excluded name was never copied. Resuming
+    # replays the same rename and fails again: only a new run recovers.
     assert t.pcsm.resume(from_failure=True)["ok"]
-    r.wait_for_state(PCSM.State.RUNNING)
-    r.finalize()
-    assert t.target["shop"]["orders"].find_one({"_id": 1}) == {"_id": 1, "value": "source"}
+    r.wait_for_state(PCSM.State.FAILED)
+    _, status = t.pcsm.raw_status()
+    assert "into its scope" in status["error"], status
+    assert list(t.target["shop"]["orders"].find()) == [foreign]
 
 
 @pytest.mark.parametrize("resolution", ["failDbs", "dropDbs"])
@@ -160,3 +159,59 @@ def test_collision_unrecorded_database_drop_preserves_sentinel_after_marker(t: T
         t.wait_target_count("control", "marker", 1)
         assert t.target["control"]["marker"].find_one({"_id": "after-drop"}) is not None
         assert list(t.target["shop"]["sentinel"].find()) == [foreign]
+
+
+def test_collision_out_under_exact_include_reaches_target(t: Testing):
+    t.source["shop"]["src"].insert_many([{"_id": 1}, {"_id": 2}])
+    t.source["shop"]["report"].insert_one({"_id": "stale"})
+
+    with t.run(
+        Runner.Phase.APPLY,
+        options={"include_namespaces": ["shop.report"]},
+    ) as r:
+        r.wait_for_initial_sync()
+        # $out builds its result in a server temporary collection, then
+        # renames it onto shop.report. Under the failing resolutions the
+        # temporary collection is in scope, so the rename stays inside it.
+        list(t.source["shop"]["src"].aggregate([{"$out": "report"}]))
+        t.wait_target_count("shop", "report", 2)
+
+    testing.compare_namespace(t.source, t.target, "shop", "report")
+    assert sorted(t.target["shop"].list_collection_names()) == ["report"]
+
+
+def test_collision_convert_to_capped_replicates(t: Testing):
+    t.source["shop"]["orders"].insert_many([{"_id": i} for i in range(5)])
+
+    with t.run(Runner.Phase.APPLY) as r:
+        r.wait_for_initial_sync()
+        t.source["shop"].command({"convertToCapped": "orders", "size": 1 << 20})
+        t.source["shop"]["orders"].insert_one({"_id": "after"})
+        t.wait_target_count("shop", "orders", 6)
+
+    t.compare_all()
+    assert t.target["shop"]["orders"].options().get("capped") is True
+
+
+@pytest.mark.parametrize("resolution", ["failDbs", "dropDbs"])
+def test_collision_rename_out_of_scope(t: Testing, resolution: str):
+    t.source["shop"]["orders"].insert_one({"_id": 1})
+    t.source["control"].create_collection("marker")
+
+    with t.run(
+        Runner.Phase.APPLY,
+        options={
+            "include_namespaces": ["shop.orders", "control.marker"],
+            "ns_collision_resolution": resolution,
+        },
+    ) as r:
+        r.wait_for_initial_sync()
+        t.source["shop"]["orders"].rename("archive")
+        t.source["control"]["marker"].insert_one({"_id": "after-rename"})
+        t.wait_target_count("control", "marker", 1)
+
+    if resolution == "failDbs":
+        # The run drops its own copy and writes nothing outside its scope.
+        assert t.target["shop"].list_collection_names() == []
+    else:
+        assert t.target["shop"].list_collection_names() == ["archive"]

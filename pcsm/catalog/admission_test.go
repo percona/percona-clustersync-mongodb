@@ -9,6 +9,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/drivertest"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/xoptions"
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
@@ -265,6 +271,71 @@ func TestPrepareDatabases_PolicyJudgesEveryCloneDatabase(t *testing.T) {
 			slices.Sort(drops)
 			assert.Equal(t, tt.drops, drops)
 			assert.Equal(t, map[string]struct{}{"a": {}, "b": {}, "c": {}}, c.RecordedDatabases())
+		})
+	}
+}
+
+// A rename replaces its destination only when the destination is the run's:
+// under failDbs a name in a database the run already uses. Otherwise an
+// existing destination is a collision, whatever the namespace lists say.
+func TestRename_ReplacesDestinationOnlyWhenTheRunsOwn(t *testing.T) {
+	t.Parallel()
+
+	namespaceExists := bson.D{{"ok", 0}, {"code", 48}, {"codeName", "NamespaceExists"}, {"errmsg", "exists"}}
+	for _, tt := range []struct {
+		name         string
+		resolution   CollisionResolution
+		destRecorded bool
+		reply        bson.D
+		dropTarget   bool
+		collision    bool
+	}{
+		{"failDbs, destination database in use", CollisionFailDatabases, true, bson.D{{"ok", 1}}, true, false},
+		{"failDbs, destination database new", CollisionFailDatabases, false, bson.D{{"ok", 1}}, false, false},
+		{"failDbs, destination occupied", CollisionFailDatabases, false, namespaceExists, false, true},
+		{"dropDbs", CollisionDropDatabases, false, bson.D{{"ok", 1}}, true, false},
+		{"dropColls", CollisionDropCollections, false, bson.D{{"ok", 1}}, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mu sync.Mutex
+			var sent []bson.Raw
+			deployment := drivertest.NewMockDeployment(tt.reply)
+			opts := options.Client().SetMonitor(&event.CommandMonitor{
+				Started: func(_ context.Context, e *event.CommandStartedEvent) {
+					mu.Lock()
+					defer mu.Unlock()
+					sent = append(sent, e.Command)
+				},
+			})
+			require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", deployment))
+			client, err := mongo.Connect(opts)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, client.Disconnect(t.Context())) })
+
+			c := NewCatalog(nil, client, mdb.ServerVersion{}, tt.resolution)
+			c.port = newMemoryTarget()
+			c.recordDatabases("shop")
+			if tt.destRecorded {
+				c.recordDatabases("archive")
+			}
+
+			err = c.Rename(t.Context(), "shop", "orders", "archive", "orders")
+			if tt.collision {
+				require.True(t, IsTargetDatabaseError(err))
+				var collision NamespaceCollisionError
+				require.ErrorAs(t, err, &collision)
+				assert.Equal(t, []string{"archive.orders"}, collision.Namespaces)
+				require.EqualError(t, collision, `namespace collision: target collection "archive.orders" already exists`)
+			} else {
+				require.NoError(t, err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.Len(t, sent, 1)
+			assert.Equal(t, tt.dropTarget, sent[0].Lookup("dropTarget").Boolean())
 		})
 	}
 }

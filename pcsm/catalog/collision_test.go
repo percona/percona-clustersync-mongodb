@@ -48,16 +48,27 @@ func TestNamespaceCollisionError(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
-		dbs  []string
+		err  NamespaceCollisionError
 		want string
 	}{
-		{[]string{"shop"}, `namespace collision: target database "shop" already exists`},
-		{[]string{"a", "b"}, `namespace collision: target databases "a", "b" already exist`},
+		{NamespaceCollisionError{Databases: []string{"shop"}}, `namespace collision: target database "shop" already exists`},
+		{
+			NamespaceCollisionError{Databases: []string{"a", "b"}},
+			`namespace collision: target databases "a", "b" already exist`,
+		},
+		{
+			NamespaceCollisionError{Namespaces: []string{"shop.orders"}},
+			`namespace collision: target collection "shop.orders" already exists`,
+		},
+		{
+			NamespaceCollisionError{Namespaces: []string{"a.x", "b.y"}},
+			`namespace collision: target collections "a.x", "b.y" already exist`,
+		},
 	} {
 		t.Run(tt.want, func(t *testing.T) {
 			t.Parallel()
 
-			assert.EqualError(t, NamespaceCollisionError{Databases: tt.dbs}, tt.want)
+			assert.EqualError(t, tt.err, tt.want)
 		})
 	}
 }

@@ -34,6 +34,13 @@ func IsNamespaceExists(err error) bool {
 	return isMongoCommandError(err, "NamespaceExists")
 }
 
+// IsCommandNotSupportedOnView reports CommandNotSupportedOnView (166), which a
+// 6.0 mongos returns for a rename onto a view where a replica set answers
+// NamespaceExists.
+func IsCommandNotSupportedOnView(err error) bool {
+	return isMongoCommandError(err, "CommandNotSupportedOnView")
+}
+
 func IsCollectionDropped(err error) bool {
 	var cmdErr mongo.CommandError
 	if errors.As(err, &cmdErr) && cmdErr.Name == "QueryPlanKilled" {

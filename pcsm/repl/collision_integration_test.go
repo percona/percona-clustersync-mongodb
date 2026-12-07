@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/event"
@@ -186,6 +187,15 @@ func (f *collisionFixture) record(ctx context.Context) {
 	require.NoError(f.t, f.cat.PrepareDatabases(ctx, []string{f.control, f.db}))
 }
 
+// runScope builds the scope a run with resolution and include gets.
+func runScope(resolution catalog.CollisionResolution, include []string) *sel.Scope {
+	if resolution.Fails() {
+		return sel.NewScope(include, nil, sel.WithServerTemporaryCollections())
+	}
+
+	return sel.NewScope(include, nil)
+}
+
 // copyMarker creates the marker collection on the source and copies it the
 // way the clone does: on the target, with its source UUID in the catalog.
 func (f *collisionFixture) copyMarker(ctx context.Context) {
@@ -210,7 +220,8 @@ func (f *collisionFixture) start(ctx context.Context, start, finish bson.Timesta
 	if len(include) != 0 {
 		include = append(include, f.control+".marker")
 	}
-	f.r = NewRepl(f.source, f.target, f.cat, sel.NewScope(include, nil), &Options{}, f.ver, false, false)
+	f.r = NewRepl(f.source, f.target, f.cat, runScope(f.cat.CollisionResolution(), include), &Options{},
+		f.ver, false, false)
 	runCtx, cancel := context.WithCancel(ctx)
 	r := f.r
 	f.t.Cleanup(func() {
@@ -349,7 +360,8 @@ func (f *collisionFixture) restore(
 	cat := catalog.NewCatalog(f.source, f.target, f.ver, f.cat.CollisionResolution())
 	require.NoError(f.t, cat.Recover(catCP))
 	include = append(include, f.control+".marker")
-	r := NewRepl(f.source, f.target, cat, sel.NewScope(include, nil), &Options{}, f.ver, false, false)
+	r := NewRepl(f.source, f.target, cat, runScope(cat.CollisionResolution(), include), &Options{},
+		f.ver, false, false)
 	require.NoError(f.t, r.Recover(ctx, replCP))
 	f.cat, f.r = cat, r
 	runCtx, cancel := context.WithCancel(ctx)
@@ -443,7 +455,12 @@ func testCollisionDML(ctx context.Context, t *testing.T, newCase collisionFactor
 				require.NoError(t, f.source.Database(f.db).Collection("orders").Drop(ctx))
 			}
 			f.start(ctx, start, bson.Timestamp{}, f.db+".orders")
-			f.failed(ctx)
+			if shape == "rename_into_filter" {
+				// The rename into scope stops the run before the write.
+				f.stopped(ctx, "into its scope")
+			} else {
+				f.failed(ctx)
+			}
 			var doc bson.M
 			require.NoError(t, f.target.Database(f.db).Collection("orders").FindOne(ctx, bson.D{}).Decode(&doc))
 			require.Equal(t, bson.M{"_id": "same_id"}, doc)
@@ -575,8 +592,23 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 					finish = f.anchor(ctx)
 				}
 				f.start(ctx, start, finish, f.db+".orders")
-				f.marker(ctx, "window")
-				f.pause(ctx)
+				if resolution.Fails() {
+					// A rename into scope stops the run, inside the clone
+					// window too: nothing proves the clone copied the
+					// renamed collection, here it happens to have.
+					require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
+						awaitSignal(ctx, t, f.r.Done(), "replication did not fail")
+
+						return nil
+					}))
+					var intoScope RenameIntoScopeError
+					require.ErrorAs(t, f.r.Status().Err, &intoScope)
+					assert.Equal(t, catalog.Namespace{Database: f.db, Collection: "staging"}, intoScope.From)
+					assert.Equal(t, catalog.Namespace{Database: f.db, Collection: "orders"}, intoScope.To)
+				} else {
+					f.marker(ctx, "window")
+					f.pause(ctx)
+				}
 				require.Empty(t, f.commands.names(f.db))
 				require.Zero(t, f.commands.count("", "listDatabases"))
 				f.has(ctx, f.target, f.db, "orders", "copied_only", true)
@@ -944,5 +976,102 @@ func TestRepl_CollisionIntegration(t *testing.T) {
 		testCollisionCloneWindow(ctx, t, newCase)
 		testCollisionRecovery(ctx, t, newCase)
 		testCollisionRecordSaves(ctx, t, newCase)
+		testCollisionScopeRenames(ctx, t, newCase)
 	})
+}
+
+// testCollisionScopeRenames covers renames that cross the run's scope and the
+// server temporary collections the failing resolutions keep in scope.
+func testCollisionScopeRenames(ctx context.Context, t *testing.T, newCase collisionFactory) {
+	t.Helper()
+
+	resolutions := []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+	}
+
+	for _, resolution := range resolutions {
+		t.Run("rename_out_of_scope_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			f.record(ctx)
+			f.insert(ctx, f.source, f.db, "orders", "old")
+			f.copyOrders(ctx)
+			f.insert(ctx, f.target, f.db, "orders", "old")
+			start := f.anchor(ctx)
+			f.rename(ctx, f.db, "orders", f.db, "archive")
+			f.start(ctx, start, bson.Timestamp{}, f.db+".orders")
+			f.marker(ctx, "renamed")
+			f.pause(ctx)
+
+			names, err := f.target.Database(f.db).ListCollectionNames(ctx, bson.D{})
+			require.NoError(t, err)
+			if resolution.Fails() {
+				// The run drops its own copy and writes nothing outside its
+				// scope.
+				assert.Empty(t, names)
+				assert.Zero(t, f.commands.count("admin", "renameCollection"))
+				assert.False(t, f.cat.CollectionExists(f.db, "orders"))
+			} else {
+				assert.Equal(t, []string{"archive"}, names, "the dropping resolutions apply it as before")
+			}
+		})
+
+		t.Run("server_temporary_collection_under_exact_include_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			f.record(ctx)
+			f.insert(ctx, f.source, f.db, "src", "doc")
+			start := f.anchor(ctx)
+			cur, err := f.source.Database(f.db).Collection("src").Aggregate(ctx,
+				mongo.Pipeline{{{Key: "$out", Value: "report"}}})
+			require.NoError(t, err)
+			require.NoError(t, cur.Close(ctx))
+			f.start(ctx, start, bson.Timestamp{}, f.db+".report")
+			f.marker(ctx, "out")
+			f.pause(ctx)
+
+			if resolution.Fails() {
+				// The temporary collection is in scope, its rename onto
+				// report is inside it: the result reaches the target.
+				f.has(ctx, f.target, f.db, "report", "doc", true)
+			} else {
+				// By name the temporary collection is excluded and its
+				// rename into scope is skipped, as before.
+				f.has(ctx, f.target, f.db, "report", "doc", false)
+			}
+			names, err := f.target.Database(f.db).ListCollectionNames(ctx, bson.D{})
+			require.NoError(t, err)
+			for _, name := range names {
+				assert.False(t, sel.IsServerTemporary(name), "no temporary collection is left: %s", name)
+			}
+		})
+	}
+
+	for _, resolution := range resolutions {
+		t.Run("rename_into_scope_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			f.record(ctx)
+			f.insert(ctx, f.source, f.db, "staging", "old")
+			start := f.anchor(ctx)
+			f.rename(ctx, f.db, "staging", f.db, "orders")
+			f.insert(ctx, f.source, f.db, "orders", "new")
+			f.start(ctx, start, bson.Timestamp{}, f.db+".orders")
+			if resolution.Fails() {
+				require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
+					awaitSignal(ctx, t, f.r.Done(), "replication did not fail")
+
+					return nil
+				}))
+				var intoScope RenameIntoScopeError
+				require.ErrorAs(t, f.r.Status().Err, &intoScope)
+				f.has(ctx, f.target, f.db, "orders", "new", false)
+
+				return
+			}
+
+			f.marker(ctx, "into")
+			f.pause(ctx)
+			// Skipped by name as before: only later writes arrive.
+			f.has(ctx, f.target, f.db, "orders", "old", false)
+			f.has(ctx, f.target, f.db, "orders", "new", true)
+		})
+	}
 }

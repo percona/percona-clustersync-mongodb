@@ -811,20 +811,27 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 	return nil
 }
 
-// Rename renames a collection in the target MongoDB.
+// Rename renames a collection in the target MongoDB. Under a failing
+// resolution the caller sends only renames inside the run's scope, and the
+// rename replaces its destination only when the destination is the run's
+// (see collisionPolicy.overwritesOnRename); otherwise an existing destination
+// is a namespace collision.
 func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl string) error {
 	lg := log.Ctx(ctx)
+
+	to := Namespace{Database: targetDB, Collection: targetColl}
+	dropTarget := c.policy.overwritesOnRename(c, to)
 
 	opts := bson.D{
 		{"renameCollection", db + "." + coll},
 		{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 		{"to", targetDB + "." + targetColl},
-		{"dropTarget", true},
+		{"dropTarget", dropTarget},
 	}
 
 	admissions := []admission{
 		{IntentRenameFrom, Namespace{Database: db, Collection: coll}},
-		{IntentRenameTo, Namespace{Database: targetDB, Collection: targetColl}},
+		{IntentRenameTo, to},
 	}
 	err := c.runAdmitted(ctx, admissions, func(ctx context.Context) error {
 		err := c.target.Database("admin").RunCommand(ctx, opts).Err()
@@ -834,6 +841,11 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl str
 	if err != nil {
 		if IsTargetDatabaseError(err) {
 			return err
+		}
+
+		if !dropTarget && (mdb.IsNamespaceExists(err) || mdb.IsCommandNotSupportedOnView(err)) {
+			return &TargetDatabaseError{Err: errors.Wrapf(NamespaceCollisionError{Namespaces: []string{to.String()}},
+				"rename %s.%s", db, coll)}
 		}
 
 		if mdb.IsNamespaceNotFound(err) {
