@@ -546,11 +546,14 @@ func (c *Clone) cloneTask(
 		n, err := c.doCollectionClone(ctx, copyManager, abortTask, ns)
 		copied += n
 
-		if errors.Is(err, errDroppedDuringCopy) {
-			// The copy returned with every insert batch of it: none can
-			// recreate the collection after this drop, without the catalog
-			// entry catch-up matches the source drop by. Its bytes and
-			// placement charge go with it, as a renamed collection's do.
+		// The copy returned with every insert batch of it: none can recreate
+		// the collection after the drop its reader met, without the catalog
+		// entry catch-up matches the source drop by. Its bytes and placement
+		// charge go with it, as a renamed collection's do. The drop can be of
+		// another collection that took the name: the task's own is still
+		// resolved by UUID below and copied again if it survives.
+		removed := errors.Is(err, errDroppedDuringCopy)
+		if removed {
 			err = c.forgetDroppedCollection(ctx, ns.Namespace, ns.UUID)
 			if err != nil {
 				return errors.Wrap(err, ns.String())
@@ -559,8 +562,7 @@ func (c *Clone) cloneTask(
 			c.targetShardSizes.release(ns.String())
 			c.copiedSize.Add(^(n - 1))
 			copied -= n
-
-			break
+			n = 0
 		}
 
 		if err != nil && !errors.As(err, &NamespaceNotFoundError{}) {
@@ -585,7 +587,13 @@ func (c *Clone) cloneTask(
 		}
 
 		if name == ns.Collection {
-			break // OK: collection has not been renamed
+			if !removed {
+				break // OK: collection has not been renamed
+			}
+
+			lg.Infof("Collection %s survived the drop its copy met; copying it again", ns.Namespace)
+
+			continue
 		}
 
 		prevNS := ns
@@ -905,11 +913,13 @@ func (c *Clone) doCollectionClone(
 	return totalCopiedSizeBytes, nil
 }
 
-// errDroppedDuringCopy is a copy that met its source collection's drop. The
+// errDroppedDuringCopy is a copy whose reader met a drop under its name. The
 // task removes the copy once the copy returned, never before: an insert batch
 // still in flight would recreate the collection. Only the copy's own reader
 // proves the drop: a source UUID gone by the time the task looks it up can be
-// a movePrimary, which leaves the copy current.
+// a movePrimary, which leaves the copy current. The reader opens the name, so
+// the drop can be of another collection that took it: the task then resolves
+// its own by UUID.
 var errDroppedDuringCopy = errors.New("collection dropped during its copy")
 
 // forgetDroppedCollection drops from the target, and from the size estimate,

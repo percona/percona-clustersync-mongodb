@@ -236,3 +236,108 @@ func TestCloneThenRepl_SourceDropDuringCopy(t *testing.T) {
 		return nil
 	}))
 }
+
+// TestCloneThenRepl_ReplacementDroppedDuringCopy renames a to b right after
+// the clone task checked a still holds its collection, and creates a new a:
+// the task's reader opens the replacement by name and meets its drop. The
+// task removed the copy and stopped, so its own collection, now b, was never
+// copied, and catch-up cannot bring back b's documents from before the
+// anchor.
+//
+//nolint:paralleltest // One source/target container pair shared by serial subtests.
+func TestCloneThenRepl_ReplacementDroppedDuringCopy(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 6*time.Minute, func(ctx context.Context) error {
+		sourceURI := newReplTestReplicaSet(ctx, t)
+		source := connectReplTestClient(ctx, t, sourceURI, nil)
+		targetURI := newReplTestReplicaSet(ctx, t)
+		ver, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+
+		// 2 KB documents: the replacement's reader needs a getMore after its
+		// first 16 MB batch.
+		const replacementDocs = 10_000
+		pad := strings.Repeat("x", 2000)
+
+		for i, resolution := range []catalog.CollisionResolution{
+			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+		} {
+			t.Run(string(resolution), func(t *testing.T) {
+				db := fmt.Sprintf("replacement_drop_%d", i)
+				_, err := source.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs(cloneWindowU1IDs))
+				require.NoError(t, err)
+
+				var specChecked, replaced, droppedReplacement atomic.Bool
+				hookErr := make(chan error, 2)
+				mon := &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
+					if e.DatabaseName != db {
+						return
+					}
+
+					switch e.CommandName {
+					case "listCollections":
+						// The task's check of a by name; the inventory filters
+						// by a document.
+						if name, ok := e.Command.Lookup("filter", "name").StringValueOK(); ok && name == "a" {
+							specChecked.Store(true)
+						}
+
+					case "aggregate":
+						coll, _ := e.Command.Lookup("aggregate").StringValueOK()
+						if coll != "a" || !specChecked.Load() || !replaced.CompareAndSwap(false, true) {
+							return
+						}
+
+						err := cloneWindowRenameColl(ctx, source, db, "a", "b")
+						if err == nil {
+							docs := make([]any, 0, replacementDocs)
+							for id := range replacementDocs {
+								docs = append(docs, bson.D{{Key: "_id", Value: fmt.Sprintf("r%05d", id)}, {Key: "pad", Value: pad}})
+							}
+							_, err = source.Database(db).Collection("a").InsertMany(ctx, docs)
+						}
+						hookErr <- err
+
+					case "getMore":
+						coll, _ := e.Command.Lookup("collection").StringValueOK()
+						if coll != "a" || !replaced.Load() || !droppedReplacement.CompareAndSwap(false, true) {
+							return
+						}
+
+						hookErr <- source.Database(db).Collection("a").Drop(ctx)
+					}
+				}}
+
+				target := connectReplTestClient(ctx, t, targetURI, nil)
+				f := &collisionFixture{
+					t: t, source: source, target: target,
+					cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
+					db: db, control: db + "_control", commands: &collisionCommands{},
+				}
+				require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
+
+				cloneSource := connectReplTestClient(ctx, t, sourceURI, mon)
+				c := clone.NewClone(cloneSource, target, f.cat,
+					runScope(resolution, []string{db + ".*", f.control + ".marker"}),
+					&clone.Options{Parallelism: 1, ReadWorkers: 1}, false)
+				require.NoError(t, c.Start(ctx))
+				awaitSignal(ctx, t, c.Done(), "clone did not finish")
+				require.True(t, droppedReplacement.Load(), "the reader never met the replacement's drop")
+				require.NoError(t, <-hookErr, "rename a and create the replacement")
+				require.NoError(t, <-hookErr, "drop the replacement")
+				status := c.Status()
+				require.NoError(t, status.Err)
+
+				f.start(ctx, status.StartTS, status.FinishTS, db+".*")
+				f.marker(ctx, "caught_up")
+				f.pause(ctx)
+
+				assert.Equal(t, cloneWindowState(ctx, t, source, db), cloneWindowState(ctx, t, target, db),
+					"target after clone and catch-up")
+				require.NoError(t, f.r.Status().Err)
+			})
+		}
+
+		return nil
+	}))
+}
