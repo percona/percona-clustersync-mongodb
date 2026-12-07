@@ -261,6 +261,11 @@ func (c *Catalog) Recover(cp *Checkpoint) error {
 		return errors.New("cannot restore")
 	}
 
+	err := checkCollectionRecords(cp.TargetCollections)
+	if err != nil {
+		return err
+	}
+
 	if cp.Catalog != nil {
 		c.Databases = cp.Catalog
 	}
@@ -271,6 +276,24 @@ func (c *Catalog) Recover(cp *Checkpoint) error {
 
 	if cp.TargetCollections != nil {
 		c.targetColls = cp.TargetCollections
+	}
+
+	return nil
+}
+
+// checkCollectionRecords refuses stored failColls records a run never writes:
+// a key that isn't db.coll, or a record without exactly one guard. Restoring
+// one would let a destructive command go out unguarded.
+func checkCollectionRecords(records map[string]CollectionRecord) error {
+	for key, rec := range records {
+		db, coll, ok := strings.Cut(key, ".")
+		if !ok || db == "" || coll == "" {
+			return errors.Errorf("target collection record %q: not a db.coll name", key)
+		}
+
+		if !rec.identified() {
+			return errors.Errorf("target collection record %q: no collection UUID or view definition to guard it", key)
+		}
 	}
 
 	return nil

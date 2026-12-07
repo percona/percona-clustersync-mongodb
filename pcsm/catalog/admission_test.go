@@ -34,6 +34,9 @@ type memoryTarget struct {
 	nextUUID   byte
 	ackLost    bool
 	infeasible error
+	// created, when set, is what a create leaves listed under its name, as
+	// if another writer replaced the new collection right after it.
+	created *mdb.NamespaceState
 }
 
 func newMemoryTarget(dbs ...string) *memoryTarget {
@@ -154,6 +157,12 @@ func (t *memoryTarget) createCollection(_ context.Context, ns Namespace, options
 
 			return nil
 		}
+	}
+
+	if t.created != nil {
+		t.put(ns, *t.created)
+
+		return nil
 	}
 
 	t.put(ns, mdb.NamespaceState{Exists: true, UUID: t.newUUID()})

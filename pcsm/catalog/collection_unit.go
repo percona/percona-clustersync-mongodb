@@ -20,6 +20,26 @@ type CollectionRecord struct {
 	View *mdb.ViewDefinition `bson:"view,omitempty"`
 }
 
+// uuidLength is the length of a collection UUID.
+const uuidLength = 16
+
+// identified reports whether rec holds exactly one guard: a collection UUID,
+// or a view definition naming what the view is on. Every destructive command
+// on the run's own name carries that guard; a record without one would let a
+// drop be sent against whatever holds the name.
+func (rec CollectionRecord) identified() bool {
+	switch {
+	case rec.UUID != nil && rec.View != nil:
+		return false
+	case rec.UUID != nil:
+		return len(rec.UUID.Data) == uuidLength
+	case rec.View != nil:
+		return rec.View.ViewOn != ""
+	default:
+		return false
+	}
+}
+
 type replayKey struct{}
 
 // WithReplay marks ctx as replaying a DDL event that may already have reached
@@ -170,6 +190,12 @@ func (c *Catalog) recordCreated(ctx context.Context, ns Namespace) error {
 		rec = CollectionRecord{View: state.Definition}
 	}
 
+	// Listed with nothing to guard with, such as a time-series collection,
+	// the name holds something the run never creates.
+	if !rec.identified() {
+		return collectionCollision(ns)
+	}
+
 	c.setCollectionRecord(ns, rec)
 
 	return nil
@@ -238,11 +264,19 @@ func (c *Catalog) createOwned(ctx context.Context, ns Namespace, options bson.D)
 	}
 
 	err = c.recordCreated(ctx, ns)
-	if err != nil {
+	if err != nil && !isCollision(err) {
 		c.markUnreadCreate(ns)
 	}
 
 	return true, err
+}
+
+// isCollision reports a namespace collision: the target was read and holds
+// something that isn't the run's.
+func isCollision(err error) bool {
+	var collision NamespaceCollisionError
+
+	return errors.As(err, &collision)
 }
 
 // markUnreadCreate remembers, in this process only, that the run created ns

@@ -291,6 +291,7 @@ The target user's roles are listed in
 | Rename into scope | A new run: stop every instance, run `pcsm reset`, clean the target, then `pcsm start`. `/start` is rejected for a run whose clone finished, and a resume replays the rename |
 | Replayed rename with a partial or vanished outcome | The same as a rename into scope |
 | `Unauthorized` on `dropDatabase` | Grant the action, then a new `/start` (start check) or `pcsm resume --from-failure` (replication) |
+| Restore refuses a `failColls` collection record with no UUID or view definition (a corrupted or edited checkpoint); every instance relinquishes the lease | A new run: stop every instance, run `pcsm reset`, clean the target, then `pcsm start` |
 
 ### Operating condition
 
