@@ -24,6 +24,7 @@ func TestParseCollisionResolution(t *testing.T) {
 	}{
 		{"", CollisionFailDatabases},
 		{"failDbs", CollisionFailDatabases},
+		{"failColls", CollisionFailCollections},
 		{"dropDbs", CollisionDropDatabases},
 		{"dropColls", CollisionDropCollections},
 	} {
@@ -40,7 +41,7 @@ func TestParseCollisionResolution(t *testing.T) {
 		got, err := ParseCollisionResolution(invalid)
 		assert.Empty(t, got)
 		assert.EqualError(t, err, `invalid namespace collision resolution "`+invalid+
-			`": valid values are "failDbs", "dropDbs" and "dropColls"`)
+			`": valid values are "failDbs", "failColls", "dropDbs" and "dropColls"`)
 	}
 }
 

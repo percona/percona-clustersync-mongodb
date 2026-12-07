@@ -944,9 +944,29 @@ func (c *Catalog) TargetNamespaceStates(
 }
 
 // ReconcileRename moves the catalog entry of db.coll to targetDB.targetColl
-// for a rename the target already reflects. It sends nothing.
-func (c *Catalog) ReconcileRename(ctx context.Context, db, coll, targetDB, targetColl string) {
+// for a rename the target already reflects, and under failColls its record:
+// within a database the UUID stays, across databases the destination's UUID
+// is read back. It sends no command.
+func (c *Catalog) ReconcileRename(ctx context.Context, db, coll, targetDB, targetColl string) error {
+	from := Namespace{Database: db, Collection: coll}
+	to := Namespace{Database: targetDB, Collection: targetColl}
+
+	if rec, ok := c.collectionRecord(from); ok {
+		if db == targetDB {
+			c.setCollectionRecord(to, rec)
+		} else {
+			err := c.recordCreated(ctx, to)
+			if err != nil {
+				return err
+			}
+		}
+
+		c.deleteCollectionRecord(from)
+	}
+
 	c.renameCollectionInCatalog(ctx, db, coll, targetDB, targetColl)
+
+	return nil
 }
 
 // DropIndex drops an index in the target MongoDB.

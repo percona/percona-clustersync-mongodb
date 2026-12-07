@@ -457,7 +457,8 @@ func TestCloneThenRepl_GenerationChangeInCloneWindow(t *testing.T) {
 
 		sequence := 0
 		for _, resolution := range []catalog.CollisionResolution{
-			catalog.CollisionFailDatabases, catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
 		} {
 			for _, shape := range cloneWindowShapes() {
 				t.Run(fmt.Sprintf("%s/%s", resolution, shape.name), func(t *testing.T) {
@@ -589,7 +590,8 @@ func TestCloneThenRepl_UnknownGenerationAfterCloneWindow(t *testing.T) {
 
 		sequence := 0
 		for _, resolution := range []catalog.CollisionResolution{
-			catalog.CollisionFailDatabases, catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
 		} {
 			t.Run(string(resolution), func(t *testing.T) {
 				sequence++

@@ -100,7 +100,8 @@ func TestRepl_ReplayRenameAfterRestore_KeepsDestinationData(t *testing.T) {
 
 		sequence := 0
 		for _, resolution := range []catalog.CollisionResolution{
-			catalog.CollisionFailDatabases, catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
 		} {
 			for _, shape := range shapes {
 				for _, crash := range []string{renameReplayPending, renameReplayLatest} {

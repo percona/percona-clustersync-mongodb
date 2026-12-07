@@ -193,7 +193,7 @@ def test_collision_convert_to_capped_replicates(t: Testing):
     assert t.target["shop"]["orders"].options().get("capped") is True
 
 
-@pytest.mark.parametrize("resolution", ["failDbs", "dropDbs"])
+@pytest.mark.parametrize("resolution", ["failDbs", "failColls", "dropDbs"])
 def test_collision_rename_out_of_scope(t: Testing, resolution: str):
     t.source["shop"]["orders"].insert_one({"_id": 1})
     t.source["control"].create_collection("marker")
@@ -210,8 +210,65 @@ def test_collision_rename_out_of_scope(t: Testing, resolution: str):
         t.source["control"]["marker"].insert_one({"_id": "after-rename"})
         t.wait_target_count("control", "marker", 1)
 
-    if resolution == "failDbs":
+    if resolution in ("failDbs", "failColls"):
         # The run drops its own copy and writes nothing outside its scope.
         assert t.target["shop"].list_collection_names() == []
     else:
         assert t.target["shop"].list_collection_names() == ["archive"]
+
+
+def test_collision_fail_colls_reuses_database_next_to_foreign_collection(t: Testing):
+    t.source["shop"]["orders"].insert_one({"_id": 1})
+    foreign = {"_id": "foreign"}
+    t.target["shop"]["foreign"].insert_one(foreign)
+
+    with t.run(Runner.Phase.APPLY, options={"ns_collision_resolution": "failColls"}) as r:
+        r.wait_for_initial_sync()
+        t.source["shop"]["orders"].insert_one({"_id": 2})
+        t.source["shop"]["created"].insert_one({"_id": 1})
+        t.wait_target_count("shop", "created", 1)
+
+    testing.compare_namespace(t.source, t.target, "shop", "orders")
+    testing.compare_namespace(t.source, t.target, "shop", "created")
+    assert list(t.target["shop"]["foreign"].find()) == [foreign]
+
+
+def test_collision_fail_colls_same_name_fails_before_clone(t: Testing):
+    t.source["shop"]["orders"].insert_one({"_id": 1, "value": "source"})
+    t.source["shop"]["items"].insert_one({"_id": 1})
+    foreign = {"_id": 1, "value": "foreign"}
+    t.target["shop"]["orders"].insert_one(foreign)
+    r = t.run(Runner.Phase.MANUAL, wait_timeout=30)
+
+    assert t.pcsm.start(ns_collision_resolution="failColls")["ok"]
+    r.wait_for_state(PCSM.State.FAILED)
+    _, status = t.pcsm.raw_status()
+    assert 'target collection "shop.orders" already exists' in status["error"], status
+    assert list(t.target["shop"]["orders"].find()) == [foreign]
+    assert t.target["shop"].list_collection_names() == ["orders"], "nothing is copied"
+
+
+def test_collision_fail_colls_runtime_create_onto_foreign_collection_fails(t: Testing):
+    t.source["shop"]["orders"].insert_one({"_id": 1})
+    foreign = {"_id": "foreign"}
+
+    r = t.run(
+        Runner.Phase.MANUAL,
+        wait_timeout=30,
+        options={"ns_collision_resolution": "failColls"},
+    )
+    r.start()
+    r.wait_for_initial_sync()
+    t.target["shop"]["late"].insert_one(foreign)
+    t.source["shop"]["late"].insert_one({"_id": 1})
+    r.wait_for_state(PCSM.State.FAILED)
+    _, status = t.pcsm.raw_status()
+    assert 'target collection "shop.late" already exists' in status["error"], status
+    assert list(t.target["shop"]["late"].find()) == [foreign]
+
+    # Recovery: remove the foreign collection, resume from the failure.
+    t.target["shop"].drop_collection("late")
+    assert t.pcsm.resume(from_failure=True)["ok"]
+    r.wait_for_state(PCSM.State.RUNNING)
+    r.finalize()
+    t.compare_all()

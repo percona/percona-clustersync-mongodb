@@ -979,6 +979,112 @@ func TestRepl_CollisionIntegration(t *testing.T) {
 		testCollisionRecovery(ctx, t, newCase)
 		testCollisionRecordSaves(ctx, t, newCase)
 		testCollisionScopeRenames(ctx, t, newCase)
+		testCollisionFailColls(ctx, t, newCase)
+	})
+}
+
+// testCollisionFailColls covers replication under failColls: the run reuses a
+// target database next to other writers' collections and never writes into,
+// overwrites or drops one of them.
+func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collisionFactory) {
+	t.Helper()
+
+	t.Run("failColls_reuses_database_next_to_foreign_collections", func(t *testing.T) {
+		f := newCase(t, catalog.CollisionFailCollections)
+		f.insert(ctx, f.target, f.db, "foreign", "kept")
+		start := f.anchor(ctx)
+		f.insert(ctx, f.source, f.db, "orders", "source")
+		f.rename(ctx, f.db, "orders", f.db, "archive")
+		f.insert(ctx, f.source, f.db, "archive", "after")
+		f.start(ctx, start, bson.Timestamp{}, f.db+".*")
+		f.marker(ctx, "reused")
+		f.pause(ctx)
+		f.has(ctx, f.target, f.db, "foreign", "kept", true)
+		f.has(ctx, f.target, f.db, "archive", "source", true)
+		f.has(ctx, f.target, f.db, "archive", "after", true)
+		assert.True(t, f.cat.CollectionRecorded(f.db, "archive"), "the record moves with the rename")
+		assert.False(t, f.cat.CollectionRecorded(f.db, "orders"))
+		assert.False(t, f.cat.CollectionRecorded(f.db, "foreign"))
+		assert.Zero(t, f.commands.count(f.db, "dropDatabase"))
+	})
+
+	t.Run("failColls_create_onto_foreign_collection_fails", func(t *testing.T) {
+		f := newCase(t, catalog.CollisionFailCollections)
+		f.insert(ctx, f.target, f.db, "orders", "foreign")
+		start := f.anchor(ctx)
+		f.insert(ctx, f.source, f.db, "orders", "source")
+		f.start(ctx, start, bson.Timestamp{}, f.db+".*")
+		require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
+			awaitSignal(ctx, t, f.r.Done(), "replication did not fail")
+
+			return nil
+		}))
+		require.ErrorContains(t, f.r.Status().Err, `target collection "`+f.db+`.orders" already exists`)
+		var doc bson.M
+		require.NoError(t, f.target.Database(f.db).Collection("orders").FindOne(ctx, bson.D{}).Decode(&doc))
+		require.Equal(t, bson.M{"_id": "foreign"}, doc)
+		require.Zero(t, f.commands.count(f.db, "drop"), "nothing the run did not create is dropped")
+	})
+
+	t.Run("failColls_rename_onto_foreign_collection_fails", func(t *testing.T) {
+		f := newCase(t, catalog.CollisionFailCollections)
+		f.insert(ctx, f.target, f.db, "archive", "foreign")
+		start := f.anchor(ctx)
+		f.insert(ctx, f.source, f.db, "orders", "source")
+		f.rename(ctx, f.db, "orders", f.db, "archive")
+		f.start(ctx, start, bson.Timestamp{}, f.db+".*")
+		require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
+			awaitSignal(ctx, t, f.r.Done(), "replication did not fail")
+
+			return nil
+		}))
+		require.ErrorContains(t, f.r.Status().Err, `target collection "`+f.db+`.archive" already exists`)
+		f.has(ctx, f.target, f.db, "archive", "foreign", true)
+		f.has(ctx, f.target, f.db, "orders", "source", true)
+	})
+
+	t.Run("failColls_source_drop_database_drops_only_own", func(t *testing.T) {
+		f := newCase(t, catalog.CollisionFailCollections)
+		f.insert(ctx, f.target, f.db, "foreign", "kept")
+		start := f.anchor(ctx)
+		f.insert(ctx, f.source, f.db, "orders", "source")
+		f.drop(ctx)
+		f.start(ctx, start, bson.Timestamp{}, f.db+".*")
+		f.marker(ctx, "dropped")
+		f.pause(ctx)
+		f.has(ctx, f.target, f.db, "foreign", "kept", true)
+		names, err := f.target.Database(f.db).ListCollectionNames(ctx, bson.D{})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"foreign"}, names)
+		assert.Zero(t, f.commands.count(f.db, "dropDatabase"), "failColls never drops a database")
+		assert.False(t, f.cat.IsDatabaseRecorded(f.db), "the drop after the clone window releases")
+	})
+
+	t.Run("failColls_restore_after_rename_keeps_records", func(t *testing.T) {
+		f := newCase(t, catalog.CollisionFailCollections)
+		f.snapshots = &snapshotLog{}
+		f.insert(ctx, f.target, f.db, "foreign", "kept")
+		start := f.anchor(ctx)
+		f.insert(ctx, f.source, f.db, "orders", "source")
+		f.start(ctx, start, bson.Timestamp{}, f.db+".*")
+		f.marker(ctx, "created")
+		f.rename(ctx, f.db, "orders", f.db, "archive")
+		f.marker(ctx, "renamed")
+		f.pause(ctx)
+
+		pending, ok := f.snapshots.last(func(s savedRun) bool {
+			return s.repl.PendingDDL != nil && s.repl.PendingDDL.Op == Rename
+		})
+		require.True(t, ok)
+		require.Contains(t, pending.cat.TargetCollections, f.db+".orders", "the pending save holds the record")
+		f.restore(ctx, pending.cat, pending.repl, f.db+".*")
+		f.marker(ctx, "restored")
+		f.pause(ctx)
+		require.NoError(t, f.r.Status().Err)
+		f.has(ctx, f.target, f.db, "archive", "source", true)
+		f.has(ctx, f.target, f.db, "foreign", "kept", true)
+		assert.True(t, f.cat.CollectionRecorded(f.db, "archive"))
+		assert.Zero(t, f.commands.count("admin", "renameCollection"), "the replayed rename is reflected")
 	})
 }
 
@@ -988,7 +1094,8 @@ func testCollisionScopeRenames(ctx context.Context, t *testing.T, newCase collis
 	t.Helper()
 
 	resolutions := []catalog.CollisionResolution{
-		catalog.CollisionFailDatabases, catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+		catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+		catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
 	}
 
 	for _, resolution := range resolutions {

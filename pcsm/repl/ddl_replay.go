@@ -340,8 +340,13 @@ func (r *Repl) renameReflected(ctx context.Context, change *ChangeEvent, replay 
 	}
 
 	event := change.Event.(RenameEvent) //nolint:forcetypeassert // DDL parsing supplied the rename body.
-	r.catalog.ReconcileRename(ctx, change.Namespace.Database, change.Namespace.Collection,
+
+	err = r.catalog.ReconcileRename(ctx, change.Namespace.Database, change.Namespace.Collection,
 		event.OperationDescription.To.Database, event.OperationDescription.To.Collection)
+	if err != nil {
+		return false, errors.Wrap(err, string(change.OperationType))
+	}
+
 	log.Ctx(ctx).Infof("Replayed rename of %q to %q already reflected on the target",
 		change.Namespace, event.OperationDescription.To)
 

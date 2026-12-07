@@ -268,7 +268,11 @@ func (m *mockCatalog) TargetNamespaceStates(
 	return map[string]mdb.NamespaceState{}, nil
 }
 
-func (m *mockCatalog) ReconcileRename(_ context.Context, _, _, _, _ string) {}
+func (m *mockCatalog) ReconcileRename(_ context.Context, _, _, _, _ string) error { return nil }
+
+func (m *mockCatalog) CollectionRecorded(_, _ string) bool { return false }
+
+func (m *mockCatalog) ClaimCollection(context.Context, catalog.Namespace, bool) error { return nil }
 
 func (m *mockCatalog) ModifyIndex(_ context.Context, _, _ string, _ *catalog.ModifyIndexOption) error {
 	return nil

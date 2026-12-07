@@ -47,14 +47,11 @@ func ParseCollisionResolution(s string) (CollisionResolution, error) {
 	switch r := CollisionResolution(s); r {
 	case "":
 		return CollisionFailDatabases, nil
-	case CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections:
+	case CollisionFailDatabases, CollisionFailCollections, CollisionDropDatabases, CollisionDropCollections:
 		return r, nil
-	case CollisionFailCollections:
-		// Not yet accepted: replication does not claim collections yet.
-		fallthrough
 	default:
-		return "", errors.Errorf("invalid namespace collision resolution %q: valid values are %q, %q and %q",
-			s, CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections)
+		return "", errors.Errorf("invalid namespace collision resolution %q: valid values are %q, %q, %q and %q",
+			s, CollisionFailDatabases, CollisionFailCollections, CollisionDropDatabases, CollisionDropCollections)
 	}
 }
 

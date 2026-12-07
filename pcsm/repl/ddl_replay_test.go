@@ -77,8 +77,10 @@ func (c *ddlCatalog) Rename(context.Context, string, string, string, string) err
 	return nil
 }
 
-func (c *ddlCatalog) ReconcileRename(context.Context, string, string, string, string) {
+func (c *ddlCatalog) ReconcileRename(context.Context, string, string, string, string) error {
 	c.reconciled++
+
+	return nil
 }
 
 // renameChange builds the source event of a rename of shop.a.
@@ -521,6 +523,61 @@ func TestMatchDDLGeneration(t *testing.T) {
 				require.NotNil(t, change.SourceNamespace, "the event's own name is kept for matching")
 				assert.Equal(t, "a", change.SourceNamespace.Collection)
 			}
+		})
+	}
+}
+
+// claimCatalog records the claims of a failColls run.
+type claimCatalog struct {
+	*mockCatalog
+
+	claims   []catalog.Namespace
+	saved    []bool
+	claimErr error
+}
+
+func (c *claimCatalog) CollectionRecorded(_, _ string) bool { return false }
+
+func (c *claimCatalog) ClaimCollection(_ context.Context, ns catalog.Namespace, save bool) error {
+	c.claims = append(c.claims, ns)
+	c.saved = append(c.saved, save)
+
+	return c.claimErr
+}
+
+func TestDispatchDML_FailCollsClaimsBeforeTheFirstWrite(t *testing.T) {
+	t.Parallel()
+
+	for name, claimErr := range map[string]error{
+		"claimed":   nil,
+		"collision": &catalog.TargetDatabaseError{Err: catalog.NamespaceCollisionError{Namespaces: []string{"shop.a"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cat := &claimCatalog{
+				mockCatalog: &mockCatalog{resolution: catalog.CollisionFailCollections}, claimErr: claimErr,
+			}
+			r := newDDLTestRepl(t, cat)
+			change := makeChangeEvent(bson.D{{Key: "_id", Value: 1}}, catalog.Namespace{Database: "shop", Collection: "a"})
+			change.OperationType = Insert
+			change.ClusterTime = bson.Timestamp{T: 30}
+
+			var lastRouted bson.Timestamp
+			ok := r.dispatchDML(t.Context(), change, &lastRouted)
+
+			require.Equal(t, []catalog.Namespace{{Database: "shop", Collection: "a"}}, cat.claims)
+			assert.Equal(t, []bool{true}, cat.saved, "the record is saved before the write is routed")
+			if claimErr != nil {
+				require.False(t, ok)
+				require.ErrorIs(t, r.Status().Err, claimErr)
+				assert.True(t, lastRouted.IsZero(), "nothing is routed after a failed claim")
+
+				return
+			}
+
+			require.True(t, ok)
+			assert.Equal(t, change.ClusterTime, lastRouted)
 		})
 	}
 }

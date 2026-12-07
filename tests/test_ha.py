@@ -228,6 +228,60 @@ def test_failover_preserves_collision_resolution(
     r.finalize()
 
 
+@pytest.mark.timeout(180)
+def test_failover_fail_colls_keeps_foreign_sibling(
+    ha_cluster: PCSMCluster, source_conn, target_conn
+):
+    # failColls reuses a target database next to another writer's collection.
+    # A failover must neither meet the run's own collections as occupied nor
+    # touch the sibling. The other HA tests drop the database before they
+    # compare, which would hide that.
+    source_conn["shop"]["orders"].insert_one({"_id": 1})
+    source_conn["control"]["marker"].insert_one({"_id": "before"})
+    sibling = {"_id": "foreign"}
+    target_conn["shop"]["sibling"].insert_one(sibling)
+    active = ha_cluster.active()
+    pipeline = [
+        {
+            "$match": {
+                "fullDocument.data.state": "running",
+                "fullDocument.data.nsCollisionResolution": "failColls",
+                "fullDocument.data.clone.finishTime": {"$exists": True},
+                "fullDocument.data.repl": {"$exists": True},
+            }
+        }
+    ]
+    with target_conn["percona_clustersync_mongodb"]["checkpoints"].watch(
+        pipeline, full_document="updateLookup"
+    ) as checkpoints:
+        active.client.start(
+            ns_collision_resolution="failColls",
+            include_namespaces=["shop.*", "control.marker"],
+        )
+        _wait_initial_sync(active)
+        with timeout(45):
+            checkpoint = next(checkpoints)["fullDocument"]["data"]
+        assert "shop.orders" in checkpoint["catalog"]["targetCollections"], checkpoint["catalog"]
+
+    ha_cluster.kill_active()
+    ha_cluster.wait_for_single_active()
+    _assert_active_running(ha_cluster)
+    promoted = ha_cluster.active()
+    assert promoted.port != active.port
+    assert promoted.client.status()["nsCollisionResolution"] == "failColls"
+    t = testing.Testing(source_conn, target_conn, promoted.client)
+    r = t.run(Runner.Phase.MANUAL, wait_timeout=60)
+
+    source_conn["shop"]["orders"].insert_one({"_id": 2})
+    source_conn["shop"]["created_after_failover"].insert_one({"_id": 1})
+    r.wait_for_current_optime()
+    testing.compare_namespace(source_conn, target_conn, "shop", "orders")
+    testing.compare_namespace(source_conn, target_conn, "shop", "created_after_failover")
+    assert list(target_conn["shop"]["sibling"].find()) == [sibling]
+    r.finalize()
+    assert list(target_conn["shop"]["sibling"].find()) == [sibling]
+
+
 def _assert_active_running(cluster, timeout=15):
     """Assert the current ACTIVE reaches state 'running', catching a promoted
     instance that stays idle because it could not resume the previous run."""

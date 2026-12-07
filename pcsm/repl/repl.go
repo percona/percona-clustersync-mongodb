@@ -40,7 +40,12 @@ type Catalog interface {
 	TargetNamespaceStates(ctx context.Context, db string, colls ...string) (map[string]mdb.NamespaceState, error)
 	// ReconcileRename moves the catalog entry of a rename the target already
 	// reflects, without sending anything.
-	ReconcileRename(ctx context.Context, db, coll, targetDB, targetColl string)
+	ReconcileRename(ctx context.Context, db, coll, targetDB, targetColl string) error
+	// CollectionRecorded reports whether a failColls run created db.coll.
+	CollectionRecorded(db, coll string) bool
+	// ClaimCollection makes ns the run's before a first write into it under
+	// failColls, saving the record when save is set.
+	ClaimCollection(ctx context.Context, ns catalog.Namespace, save bool) error
 }
 
 // targetDatabaseRecords is the catalog's record of the target databases the
@@ -1125,6 +1130,11 @@ func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedT
 		return false
 	}
 
+	if r.catalog.CollisionResolution() == catalog.CollisionFailCollections &&
+		!r.catalog.CollectionRecorded(ns.Database, ns.Collection) && !r.claimCollection(ctx, ns) {
+		return false
+	}
+
 	r.pool.Route(change, ns)
 	*lastRoutedTS = change.ClusterTime
 
@@ -1491,6 +1501,43 @@ func (r *Repl) useDatabase(ctx context.Context, db string, ts bson.Timestamp) bo
 	}
 
 	return r.gateDatabase(ctx, db, ts, "")
+}
+
+// claimCollection makes ns the run's before the first write into it under
+// failColls, behind a worker barrier like a DDL: the name must be absent, it
+// is created with default options, recorded and saved before the write is
+// routed. It returns false when the run must stop; the event is then neither
+// routed nor passed by the checkpoint.
+func (r *Repl) claimCollection(ctx context.Context, ns catalog.Namespace) bool {
+	defer r.pool.ReleaseBarrier()
+
+	err := r.pool.Barrier()
+	if err != nil {
+		if ctx.Err() == nil {
+			r.setFailed(err, "Worker error during barrier")
+		}
+
+		return false
+	}
+
+	if ctx.Err() != nil {
+		return false
+	}
+
+	err = mdb.RetryWithBackoff(ctx, func() error {
+		return r.catalog.ClaimCollection(ctx, ns, true)
+	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.setFailed(err, "Claim target collection")
+		}
+
+		return false
+	}
+
+	r.uuidMap = r.catalog.UUIDMap()
+
+	return true
 }
 
 // gateDatabase runs the catalog's check before the first use of target
