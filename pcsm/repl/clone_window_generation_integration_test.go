@@ -473,6 +473,34 @@ func cloneWindowShapes() []cloneWindowShape {
 			inventory: map[string]string{"a": cloneWindowU1, "b": cloneWindowNow},
 		},
 		{
+			// Drop a(u1), create a(x) and write it, drop it, recreate a(u2):
+			// the clone copies a(u2). The create of x is history the copy
+			// passed, not a movePrimary phantom: it must not relabel the
+			// copy, or x's write would land in it.
+			name:  "stale_generation_create_before_inventory",
+			point: cloneWindowBeforeInventory,
+			window: func(ctx context.Context, src *mongo.Client, db string) error {
+				err := src.Database(db).Collection("a").Drop(ctx)
+				if err != nil {
+					return errors.Wrap(err, "drop a")
+				}
+				_, err = src.Database(db).Collection("a").InsertOne(ctx, bson.D{{Key: "_id", Value: "x_stale"}})
+				if err != nil {
+					return errors.Wrap(err, "create x")
+				}
+				err = src.Database(db).Collection("a").Drop(ctx)
+				if err != nil {
+					return errors.Wrap(err, "drop x")
+				}
+
+				return cloneWindowRecreate(ctx, src, db)
+			},
+			windowOp: func(db string) bson.D {
+				return bson.D{{Key: "op", Value: "c"}, {Key: "ns", Value: db + ".$cmd"}, {Key: "o.drop", Value: "a"}}
+			},
+			inventory: map[string]string{"a": cloneWindowNow},
+		},
+		{
 			name:  "control_no_rename_before_inventory",
 			point: cloneWindowBeforeInventory,
 			window: func(ctx context.Context, src *mongo.Client, db string) error {
@@ -708,76 +736,96 @@ func TestCloneThenRepl_UnknownGenerationAfterCloneWindow(t *testing.T) {
 	}))
 }
 
-// TestCloneThenRepl_RenameOntoCopiedSibling copies b before a, then, as the
-// clone starts on a, the source renames b to e and a to b. The task copying a
-// follows it to b, where its sibling's copy of the old b sits: that copy must
-// follow its own collection to e instead of being dropped, and catch-up must
-// leave the target equal to the source.
+// TestCloneThenRepl_RenameOntoCopiedSibling copies the larger collections
+// first, then, as the clone starts on a, the source renames them along a
+// chain that ends with a taking b's name. The task copying a follows it to b,
+// where a sibling's copy sits: each copy in the way must follow its own source
+// collection instead of being dropped or overwritten, and catch-up must leave
+// the target equal to the source.
 //
 //nolint:paralleltest // One source/target container pair shared by serial subtests.
 func TestCloneThenRepl_RenameOntoCopiedSibling(t *testing.T) {
-	require.NoError(t, util.CtxWithTimeout(t.Context(), 4*time.Minute, func(ctx context.Context) error {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 6*time.Minute, func(ctx context.Context) error {
 		sourceURI := newReplTestReplicaSet(ctx, t)
 		source := connectReplTestClient(ctx, t, sourceURI, nil)
 		targetURI := newReplTestReplicaSet(ctx, t)
 		ver, err := mdb.Version(ctx, source)
 		require.NoError(t, err)
 
+		chains := []struct {
+			name    string
+			sizes   map[string]int // padded documents per collection seeded besides a
+			renames [][2]string
+		}{
+			{"two_tasks", map[string]int{"b": 50}, [][2]string{{"b", "e"}, {"a", "b"}}},
+			{"three_tasks", map[string]int{"b": 50, "c": 100}, [][2]string{{"c", "e"}, {"b", "c"}, {"a", "b"}}},
+		}
+
 		sequence := 0
-		for _, resolution := range []catalog.CollisionResolution{
-			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
-			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
-		} {
-			t.Run(string(resolution), func(t *testing.T) {
-				sequence++
-				db := fmt.Sprintf("copied_sibling_%d", sequence)
-				target := connectReplTestClient(ctx, t, targetURI, nil)
-				f := &collisionFixture{
-					t: t, source: source, target: target,
-					cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
-					db: db, control: db + "_control", commands: &collisionCommands{},
-				}
-				require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
-				_, err := source.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs(cloneWindowU1IDs))
-				require.NoError(t, err)
-				big := make([]any, 0, 50)
-				for i := range 50 {
-					big = append(big, bson.D{{Key: "_id", Value: fmt.Sprintf("b_%d", i)}, {Key: "pad", Value: strings.Repeat("x", 4096)}})
-				}
-				_, err = source.Database(db).Collection("b").InsertMany(ctx, big)
-				require.NoError(t, err)
-
-				hook := &cloneWindowHook{
-					db: db, point: cloneWindowBeforeCopy, done: make(chan error, 1),
-					inject: func() error {
-						err := cloneWindowRenameColl(ctx, source, db, "b", "e")
-						if err != nil {
-							return err
+		for _, chain := range chains {
+			for _, resolution := range []catalog.CollisionResolution{
+				catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+				catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+			} {
+				t.Run(chain.name+"/"+string(resolution), func(t *testing.T) {
+					sequence++
+					db := fmt.Sprintf("copied_sibling_%d", sequence)
+					target := connectReplTestClient(ctx, t, targetURI, nil)
+					f := &collisionFixture{
+						t: t, source: source, target: target,
+						cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
+						db: db, control: db + "_control", commands: &collisionCommands{},
+					}
+					require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
+					_, err := source.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs(cloneWindowU1IDs))
+					require.NoError(t, err)
+					for coll, n := range chain.sizes {
+						docs := make([]any, 0, n)
+						for i := range n {
+							docs = append(docs, bson.D{
+								{Key: "_id", Value: fmt.Sprintf("%s_%d", coll, i)},
+								{Key: "pad", Value: strings.Repeat("x", 4096)},
+							})
 						}
+						_, err = source.Database(db).Collection(coll).InsertMany(ctx, docs)
+						require.NoError(t, err)
+					}
 
-						return cloneWindowRenameColl(ctx, source, db, "a", "b")
-					},
-				}
-				cloneSource := connectReplTestClient(ctx, t, sourceURI, hook.monitor())
-				c := clone.NewClone(cloneSource, target, f.cat,
-					runScope(resolution, []string{db + ".*", f.control + ".marker"}), &clone.Options{Parallelism: 1}, false)
+					hook := &cloneWindowHook{
+						db: db, point: cloneWindowBeforeCopy, done: make(chan error, 1),
+						inject: func() error {
+							for _, step := range chain.renames {
+								err := cloneWindowRenameColl(ctx, source, db, step[0], step[1])
+								if err != nil {
+									return err
+								}
+							}
 
-				hook.armed.Store(true)
-				require.NoError(t, c.Start(ctx))
-				awaitSignal(ctx, t, c.Done(), "clone did not finish")
-				hook.armed.Store(false)
-				require.NoError(t, <-hook.done, "renames on the source")
-				status := c.Status()
-				require.NoError(t, status.Err)
+							return nil
+						},
+					}
+					cloneSource := connectReplTestClient(ctx, t, sourceURI, hook.monitor())
+					c := clone.NewClone(cloneSource, target, f.cat,
+						runScope(resolution, []string{db + ".*", f.control + ".marker"}),
+						&clone.Options{Parallelism: 1}, false)
 
-				f.start(ctx, status.StartTS, status.FinishTS, db+".*")
-				f.marker(ctx, "caught_up")
-				f.pause(ctx)
+					hook.armed.Store(true)
+					require.NoError(t, c.Start(ctx))
+					awaitSignal(ctx, t, c.Done(), "clone did not finish")
+					hook.armed.Store(false)
+					require.NoError(t, <-hook.done, "renames on the source")
+					status := c.Status()
+					require.NoError(t, status.Err)
 
-				assert.Equal(t, cloneWindowState(ctx, t, source, db), cloneWindowState(ctx, t, target, db),
-					"target after clone and catch-up")
-				require.NoError(t, f.r.Status().Err)
-			})
+					f.start(ctx, status.StartTS, status.FinishTS, db+".*")
+					f.marker(ctx, "caught_up")
+					f.pause(ctx)
+
+					assert.Equal(t, cloneWindowState(ctx, t, source, db), cloneWindowState(ctx, t, target, db),
+						"target after clone and catch-up")
+					require.NoError(t, f.r.Status().Err)
+				})
+			}
 		}
 
 		return nil

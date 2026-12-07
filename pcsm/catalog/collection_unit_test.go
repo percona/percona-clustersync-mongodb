@@ -452,3 +452,49 @@ func TestFailColls_SourceDropDatabase(t *testing.T) {
 		assert.Empty(t, port.sent)
 	})
 }
+
+// A release drops every owned collection first: a failure keeps every record,
+// so a replay judges each name against the set the release began with.
+func TestFailColls_FailedReleaseKeepsItsRecords(t *testing.T) {
+	t.Parallel()
+
+	port := collectionPort(shopOrders, shopArchive)
+	c := failCollsCatalog(t, port, shopOrders, shopArchive)
+	c.recordDatabases("shop")
+	port.put(shopOrders, mdb.NamespaceState{Exists: true, UUID: port.newUUID()}) // replaced: its drop collides
+
+	err := c.ApplySourceDropDatabase(t.Context(), "shop", true, true, false)
+	requireCollision(t, err, shopOrders)
+	assert.True(t, c.CollectionRecorded("shop", "archive"), "a record goes only with the whole release")
+	assert.True(t, c.CollectionRecorded("shop", "orders"))
+	assert.True(t, c.IsDatabaseRecorded("shop"))
+}
+
+// Across databases the server guards nothing: a replaced old name collides
+// before anything is dropped or moved.
+func TestFailColls_RenameAcrossDatabasesChecksTheOldName(t *testing.T) {
+	t.Parallel()
+
+	port := collectionPort(shopOrders, pastOrders)
+	c := failCollsCatalog(t, port, shopOrders, pastOrders)
+	port.put(shopOrders, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
+
+	requireCollision(t, c.Rename(t.Context(), "shop", "orders", "past", "orders"), shopOrders)
+	assert.Empty(t, sends(port, "drop "))
+	assert.Empty(t, sends(port, "renameCollection"))
+}
+
+// A create whose UUID read failed is the run's own on the retry.
+func TestFailColls_CreateRetriedAfterAFailedRead(t *testing.T) {
+	t.Parallel()
+
+	port := collectionPort()
+	c := failCollsCatalog(t, port)
+	c.markUnreadCreate(shopOrders)
+	port.put(shopOrders, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
+
+	require.NoError(t, c.CreateCollection(t.Context(), "shop", "orders", &CreateCollectionOptions{}))
+	assert.True(t, c.CollectionRecorded("shop", "orders"))
+	requireCollision(t, newPortCatalog(CollisionFailCollections, port).CreateCollection(t.Context(),
+		"shop", "orders", &CreateCollectionOptions{}), shopOrders)
+}

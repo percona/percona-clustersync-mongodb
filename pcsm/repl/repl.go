@@ -1371,8 +1371,24 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 	r.held = true
 	r.lock.Unlock()
 
+	// A failed attempt may have reached the target before its reply was lost:
+	// every later attempt is judged as a replay of the pending event.
+	attempt := replay
+	replayCtx := catalog.WithReplay(ctx)
+
 	err = mdb.RetryWithBackoff(ctx, func() error {
-		return r.applyDDLChange(ctx, change, replay)
+		attemptCtx := ctx
+		if attempt != nil {
+			attemptCtx = replayCtx
+		}
+
+		err := r.applyDDLChange(attemptCtx, change, attempt)
+
+		r.lock.Lock()
+		attempt = r.pending
+		r.lock.Unlock()
+
+		return err
 	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
 	if err != nil {
 		r.lock.Lock()
@@ -1650,6 +1666,7 @@ func (r *Repl) handleInvalidate(ctx context.Context, change *ChangeEvent, bc bar
 
 	if r.sourceIsPre8AndMongos() && r.takeExpectedMovePrimaryInvalidate() {
 		r.lock.Lock()
+		r.acceptInvalidateToken(change)
 		r.advanceCheckpoint(change.ClusterTime)
 		// pre-8 mongos movePrimary recovery advances the checkpoint past the
 		// invalidate and counts one synthetic applied event that never went
@@ -1664,6 +1681,10 @@ func (r *Repl) handleInvalidate(ctx context.Context, change *ChangeEvent, bc bar
 	}
 
 	if r.sourceIsSharded && r.takeExpectedMovePrimaryInvalidate() {
+		r.lock.Lock()
+		r.acceptInvalidateToken(change)
+		r.lock.Unlock()
+
 		log.New("repl:invalidate").With(
 			log.OpTime(change.ClusterTime.T, change.ClusterTime.I),
 			log.NS(change.Namespace.Database, change.Namespace.Collection),
@@ -1680,6 +1701,20 @@ func (r *Repl) handleInvalidate(ctx context.Context, change *ChangeEvent, bc bar
 	r.setFailed(invalidateErr, "Invalidate event")
 
 	return invalidateErr
+}
+
+// acceptInvalidateToken saves an expected invalidate's token, after the
+// workers drained, as where a restored run resumes: a timestamp would deliver
+// the invalidate again, and the expectation that accepted it is not
+// checkpointed. Caller must hold r.lock.
+func (r *Repl) acceptInvalidateToken(change *ChangeEvent) {
+	if r.pending != nil || len(change.ID) == 0 {
+		return
+	}
+
+	r.resumeToken = cloneRaw(change.ID)
+	r.resumeTokenTS = change.ClusterTime
+	r.resumeTokenInvalidate = true
 }
 
 // trackPoolProgress follows worker commits independently of the dispatcher,

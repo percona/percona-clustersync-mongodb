@@ -87,11 +87,13 @@ func TestFailColls_ServerContract(t *testing.T) {
 	assert.False(t, view.View.Equal(refreshed.View), "a collMod refreshes the recorded definition")
 
 	// A restore from before the collMod's own save holds the old definition
-	// while the target already has the new one: the replayed collMod is
-	// reflected and sends nothing.
+	// while the target already has the new one. On a first delivery that is
+	// another definition, a collision; replayed, the collMod is reflected and
+	// sends nothing.
 	cat.setCollectionRecord(ns(db, "v"), view)
+	requireCollision(t, cat.ModifyView(ctx, db, "v", "foreign", bson.A{}), ns(db, "v"))
 	monitor.take()
-	require.NoError(t, cat.ModifyView(ctx, db, "v", "foreign", bson.A{}))
+	require.NoError(t, cat.ModifyView(WithReplay(ctx), db, "v", "foreign", bson.A{}))
 	assert.NotContains(t, collisionCommandNames(t, monitor.take()), "collMod")
 	reflected, _ := cat.collectionRecord(ns(db, "v"))
 	assert.True(t, refreshed.View.Equal(reflected.View), "the record follows the reflected collMod")

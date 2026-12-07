@@ -20,6 +20,22 @@ type CollectionRecord struct {
 	View *mdb.ViewDefinition `bson:"view,omitempty"`
 }
 
+type replayKey struct{}
+
+// WithReplay marks ctx as replaying a DDL event that may already have reached
+// the target: after a restore, or in a retry after an attempt whose reply was
+// lost. Only then does a failColls command take the target holding exactly
+// the event's own outcome as already reflected.
+func WithReplay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, replayKey{}, true)
+}
+
+func isReplay(ctx context.Context) bool {
+	replay, _ := ctx.Value(replayKey{}).(bool)
+
+	return replay
+}
+
 // collectionUnitPolicy is failColls: the run owns only the collections and
 // views it created, never a database. The database record only maps the
 // target database to its source database; collection admission is done by
@@ -200,6 +216,10 @@ func (c *Catalog) createOwned(ctx context.Context, ns Namespace, options bson.D)
 	switch {
 	case state.Exists && recorded && holdsRecord(state, rec):
 		return false, nil
+	case state.Exists && c.takeUnreadCreate(ns):
+		// This run created ns in an attempt that failed before reading its
+		// UUID back.
+		return true, c.recordCreated(ctx, ns)
 	case state.Exists:
 		return false, collectionCollision(ns)
 	case recorded:
@@ -217,7 +237,37 @@ func (c *Catalog) createOwned(ctx context.Context, ns Namespace, options bson.D)
 		return false, guardFailed(err)
 	}
 
-	return true, c.recordCreated(ctx, ns)
+	err = c.recordCreated(ctx, ns)
+	if err != nil {
+		c.markUnreadCreate(ns)
+	}
+
+	return true, err
+}
+
+// markUnreadCreate remembers, in this process only, that the run created ns
+// but could not read its UUID back, so a retry records it instead of meeting
+// it as occupied. A restore forgets it: a create without a saved record is
+// then the documented crash-window collision.
+func (c *Catalog) markUnreadCreate(ns Namespace) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	if c.unreadCreates == nil {
+		c.unreadCreates = make(map[string]struct{})
+	}
+
+	c.unreadCreates[recordKey(ns)] = struct{}{}
+}
+
+func (c *Catalog) takeUnreadCreate(ns Namespace) bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	_, ok := c.unreadCreates[recordKey(ns)]
+	delete(c.unreadCreates, recordKey(ns))
+
+	return ok
 }
 
 // ClaimCollection makes ns the run's before a write into it, under failColls:
@@ -415,7 +465,7 @@ func (c *Catalog) renameOwned(ctx context.Context, from, to Namespace) error {
 	if from.Database == to.Database {
 		err = c.renameWithinDatabase(ctx, from, to, fromRec, toRec, toOwned)
 	} else {
-		err = c.renameAcrossDatabases(ctx, from, to, toRec, toOwned)
+		err = c.renameAcrossDatabases(ctx, from, to, fromRec, toRec, toOwned)
 	}
 
 	if err != nil {
@@ -482,23 +532,39 @@ func (c *Catalog) renameApplied(ctx context.Context, from, to Namespace, fromRec
 }
 
 func (c *Catalog) renameAcrossDatabases(
-	ctx context.Context, from, to Namespace, toRec CollectionRecord, toOwned bool,
+	ctx context.Context, from, to Namespace, fromRec, toRec CollectionRecord, toOwned bool,
 ) error {
+	// The server takes no UUID guard across databases: the old name must hold
+	// the run's collection before anything is dropped or moved for it.
+	state, err := c.listNamespace(ctx, from)
+	if err != nil {
+		return err
+	}
+
+	if !holdsRecord(state, fromRec) {
+		if !state.Exists {
+			return guardFailed(errors.Wrapf(mdb.ErrNotFound, "rename %s to %s: no collection under the old name",
+				from, to))
+		}
+
+		return collectionCollision(from)
+	}
+
 	if toOwned {
-		err := c.port.renameFeasible(ctx, from, to)
+		err = c.port.renameFeasible(ctx, from, to)
 		if err != nil {
 			return &TargetDatabaseError{Err: errors.Wrapf(err, "rename %s to %s", from, to)}
 		}
 
+		// The destination's record stays until the rename succeeded: a
+		// pending replay judges the destination against it.
 		err = c.sendOwnedDrop(ctx, to, toRec)
 		if err != nil {
 			return err
 		}
-
-		c.deleteCollectionRecord(to)
 	}
 
-	err := c.port.renameCollection(ctx, from, to, nil, false)
+	err = c.port.renameCollection(ctx, from, to, nil, false)
 	if err != nil {
 		if mdb.IsNamespaceExists(err) || mdb.IsCommandNotSupportedOnView(err) {
 			return collectionCollision(to)
@@ -560,12 +626,27 @@ func (c *Catalog) dropOwnedDatabase(ctx context.Context, db string, release bool
 
 	slices.SortFunc(owned, func(a, b Namespace) int { return strings.Compare(a.Collection, b.Collection) })
 
+	// Every guarded drop first; the records go only once all succeeded, so a
+	// replay of a failed release judges each name against the set it began
+	// with.
 	for _, ns := range owned {
-		err := c.dropOwned(ctx, ns)
+		rec, ok := c.collectionRecord(ns)
+		if !ok {
+			continue
+		}
+
+		err := c.sendOwnedDrop(ctx, ns, rec)
 		if err != nil {
 			return err
 		}
 	}
+
+	c.lock.Lock()
+	for _, ns := range owned {
+		delete(c.targetColls, recordKey(ns))
+		c.deleteCollectionFromCatalog(ctx, ns.Database, ns.Collection)
+	}
+	c.lock.Unlock()
 
 	if !release {
 		log.Ctx(ctx).Infof("Collections of database %q created by the run have been dropped", db)

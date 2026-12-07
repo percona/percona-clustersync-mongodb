@@ -87,7 +87,8 @@ def test_collision_system_views_only_sharded_target_fails_start(t: Testing):
     t.compare_all()
 
 
-@pytest.mark.timeout(120)
+# moveCollection is a resharding operation: five minutes at least by default.
+@pytest.mark.timeout(600)
 def test_collision_fail_colls_moved_target_collection_collides(t: Testing):
     # Through mongos the collection listing is the database primary shard's.
     # A collection moved to another shard (moveCollection, 8.0) must still be

@@ -672,3 +672,50 @@ func TestMatchDDLGeneration_CloneCopiedAfterTheEvent(t *testing.T) {
 	assert.Equal(t, generationActs, r.matchDDLGeneration(uuidMap, rename(40, "b")),
 		"a rename after the copy acts on the copy's name")
 }
+
+// A rename attempt whose reply is lost is followed by an attempt judged as a
+// replay of the pending event: applied, it sends nothing more.
+func TestApplyDDL_RetryAfterLostReplyIsJudgedAsReplay(t *testing.T) {
+	t.Parallel()
+
+	ddlTS := bson.Timestamp{T: 20}
+	cat := &ddlCatalog{
+		mockCatalog: &mockCatalog{},
+		states:      map[string]mdb.NamespaceState{"shop.a": present(1)},
+		renameErr:   mongo.CommandError{Code: 189, Name: "PrimarySteppedDown", Message: "reply lost"},
+	}
+	cat.onRename = func() { cat.states = map[string]mdb.NamespaceState{"shop.b": present(1)} }
+	r := newDDLTestRepl(t, cat)
+
+	require.True(t, r.applyDDL(t.Context(), renameChange(t, ddlTS, testToken(ddlTS, 1), "shop", "b")))
+	require.NoError(t, r.Status().Err)
+	assert.Equal(t, 1, cat.renames, "the applied rename is not sent again")
+	assert.Equal(t, 1, cat.reconciled)
+}
+
+func TestJudgeRename_DestinationClearedForTheRename(t *testing.T) {
+	t.Parallel()
+
+	cat := &ddlCatalog{mockCatalog: &mockCatalog{}, states: map[string]mdb.NamespaceState{"shop.a": present(1)}}
+	r := newDDLTestRepl(t, cat)
+	outcome, err := r.judgeRename(t.Context(), &PendingDDL{
+		Op: Rename, DB: "shop", Coll: "a", ToDB: "archive", ToColl: "b",
+		Pre: []TargetNamespace{{DB: "shop", Coll: "a", State: present(1)}, {DB: "archive", Coll: "b", State: present(7)}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, renameNotStarted, outcome, "the run's own destination dropped, the rename itself not run")
+}
+
+func TestHandleInvalidate_ExpectedSavesItsToken(t *testing.T) {
+	t.Parallel()
+
+	token := testToken(bson.Timestamp{T: 123, I: 1}, 1)
+	for _, ver := range []mdb.ServerVersion{{7, 0, 0, 0}, {8, 0, 0, 0}} {
+		r := newInvalidateTestRepl(true, ver)
+		r.armExpectedMovePrimaryInvalidate()
+		change := &ChangeEvent{ID: token, OperationType: Invalidate, ClusterTime: bson.Timestamp{T: 123, I: 1}}
+		require.NoError(t, r.handleInvalidate(t.Context(), change, &mockPool{}))
+		assert.Equal(t, token, r.resumeToken, "a restore resumes after the accepted invalidate")
+		assert.True(t, r.resumeTokenInvalidate)
+	}
+}

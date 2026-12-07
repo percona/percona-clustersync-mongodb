@@ -50,3 +50,30 @@ func (n *nameClaims) claim(ctx context.Context, ns catalog.Namespace) (func(), e
 		}
 	}
 }
+
+// tryClaim takes ns when it is free and reports whether it did. It never
+// waits: a task holding one name may not wait for another.
+func (n *nameClaims) tryClaim(ns catalog.Namespace) (func(), bool) {
+	key := ns.String()
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if n.held == nil {
+		n.held = make(map[string]chan struct{})
+	}
+
+	if _, busy := n.held[key]; busy {
+		return func() {}, false
+	}
+
+	done := make(chan struct{})
+	n.held[key] = done
+
+	return sync.OnceFunc(func() {
+		n.mu.Lock()
+		delete(n.held, key)
+		n.mu.Unlock()
+		close(done)
+	}), true
+}

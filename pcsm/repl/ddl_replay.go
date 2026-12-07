@@ -175,6 +175,10 @@ func (r *Repl) judgeRename(ctx context.Context, pending *PendingDDL) (renameOutc
 	case oldNow.SameAs(preOld) && newNow.SameAs(preNew):
 		return renameNotStarted, nil
 
+	case oldNow.SameAs(preOld) && !newNow.Exists:
+		// The destination was cleared for the rename, which has not run.
+		return renameNotStarted, nil
+
 	case preOld.Exists && !oldNow.Exists && newNow.Exists:
 		sameDB := pending.DB == pending.ToDB
 		if sameDB && newNow.SameAs(preOld) {

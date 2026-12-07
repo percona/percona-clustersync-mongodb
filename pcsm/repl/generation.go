@@ -62,7 +62,8 @@ func (r *Repl) inCloneWindow(change *ChangeEvent) bool {
 // holds (ADR 0003). An event without a source UUID (a view, dropDatabase) is
 // replayed by name. Inside the clone window:
 //   - a create whose UUID the catalog holds under any name was copied by the
-//     clone and is skipped;
+//     clone and is skipped, and so is one of a name the clone copied a later
+//     generation under;
 //   - an event of a known UUID at or before the cluster time the clone
 //     captured right before copying that collection is reflected by the copy
 //     and is skipped;
@@ -86,7 +87,7 @@ func (r *Repl) matchDDLGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) 
 
 	switch {
 	case change.OperationType == Create:
-		if known && inside {
+		if inside && (known || r.createSuperseded(change)) {
 			return generationSkipped
 		}
 
@@ -127,6 +128,22 @@ func (r *Repl) matchDDLGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) 
 	}
 
 	return generationUnknown
+}
+
+// createSuperseded reports a clone-window create of a name the catalog holds
+// under another source UUID, copied by the clone after the create: a later
+// generation took the name before the copy, so this create, and every event
+// of its generation, is history the copy already passed. It is never a
+// movePrimary phantom of the copied collection.
+func (r *Repl) createSuperseded(change *ChangeEvent) bool {
+	occupant, ok := r.catalog.CollectionUUID(change.Namespace.Database, change.Namespace.Collection)
+	if !ok || occupant == nil || change.CollectionUUID == nil || uuidEqual(occupant, change.CollectionUUID) {
+		return false
+	}
+
+	return !change.ClusterTime.After(
+		r.catalog.CollectionAddedAt(change.Namespace.Database, change.Namespace.Collection),
+	)
 }
 
 // renameSuperseded reports a clone-window rename the target must not apply:

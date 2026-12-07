@@ -167,6 +167,9 @@ type Catalog struct {
 	// the run created, by db.coll: the target UUID it read right after the
 	// create, or the view's definition.
 	targetColls map[string]CollectionRecord
+	// unreadCreates are names this process created under failColls without
+	// reading their UUID back; never checkpointed.
+	unreadCreates map[string]struct{}
 	// recordSaver saves a checkpoint of the run; see [Catalog.SetRecordSaver].
 	recordSaver func(ctx context.Context) error
 }
@@ -792,14 +795,22 @@ func (c *Catalog) ModifyView(ctx context.Context, db, view, viewOn string, pipel
 
 // viewReflects reports whether the run's own view ns already holds the
 // definition a collMod to viewOn and pipeline makes.
+// Only a replayed or retried collMod may find its own outcome there; on a
+// first delivery the recorded definition is required. A collMod keeps the
+// collation, so the recorded one must hold too.
 func (c *Catalog) viewReflects(ctx context.Context, ns Namespace, viewOn string, pipeline any) (bool, error) {
+	if !isReplay(ctx) {
+		return false, nil
+	}
+
 	rec, ok := c.collectionRecord(ns)
 	if !ok || rec.View == nil {
 		return false, nil
 	}
 
 	state, err := c.listNamespace(ctx, ns)
-	if err != nil || !state.View || state.Definition == nil || state.Definition.ViewOn != viewOn {
+	if err != nil || !state.View || state.Definition == nil || state.Definition.ViewOn != viewOn ||
+		string(state.Definition.Collation) != string(rec.View.Collation) {
 		return false, err
 	}
 
