@@ -34,11 +34,13 @@ func TestRecoverRefusesCollectionRecordWithoutIdentity(t *testing.T) {
 
 	uuid := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: make([]byte, uuidLength)}
 	short := bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte{1, 2, 3}}
+	generic := bson.Binary{Subtype: bson.TypeBinaryGeneric, Data: make([]byte, uuidLength)}
 
 	for name, entry := range map[string]bson.E{
 		"empty record":          {"shop.orders", bson.D{}},
 		"view without a viewOn": {"shop.orders", bson.D{{"view", bson.D{}}}},
 		"short UUID":            {"shop.orders", bson.D{{"uuid", short}}},
+		"generic binary":        {"shop.orders", bson.D{{"uuid", generic}}},
 		"UUID and view":         {"shop.orders", bson.D{{"uuid", uuid}, {"view", bson.D{{"viewOn", "a"}}}}},
 		"no collection name":    {"shop.", bson.D{{"uuid", uuid}}},
 		"no database name":      {".orders", bson.D{{"uuid", uuid}}},

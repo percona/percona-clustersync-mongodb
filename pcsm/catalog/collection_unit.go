@@ -23,8 +23,9 @@ type CollectionRecord struct {
 // uuidLength is the length of a collection UUID.
 const uuidLength = 16
 
-// identified reports whether rec holds exactly one guard: a collection UUID,
-// or a view definition naming what the view is on. Every destructive command
+// identified reports whether rec holds exactly one guard: a collection UUID
+// (16 bytes of the UUID binary subtype, as the server takes it in
+// collectionUUID), or a view definition naming what the view is on. Every destructive command
 // on the run's own name carries that guard; a record without one would let a
 // drop be sent against whatever holds the name.
 func (rec CollectionRecord) identified() bool {
@@ -32,7 +33,7 @@ func (rec CollectionRecord) identified() bool {
 	case rec.UUID != nil && rec.View != nil:
 		return false
 	case rec.UUID != nil:
-		return len(rec.UUID.Data) == uuidLength
+		return rec.UUID.Subtype == bson.TypeBinaryUUID && len(rec.UUID.Data) == uuidLength
 	case rec.View != nil:
 		return rec.View.ViewOn != ""
 	default:
