@@ -46,7 +46,7 @@ def test_update_one(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
     t.target["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         for i in range(5):
             t.source["db_1"]["coll_1"].update_one(
                 {"i": i},
@@ -85,7 +85,7 @@ def test_update_one_complex(t: Testing, phase: Runner.Phase):
         ]
     )
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         for i in range(5):
             t.source["db_1"]["coll_1"].update_one(
                 {"i": i},
@@ -132,7 +132,7 @@ def test_update_one_to_slice_array(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].insert_many(docs)
     t.target["db_1"]["coll_1"].insert_many(docs)
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         t.source["db_1"]["coll_1"].update_one(
             {"_id": 0},
             {"$push": {"arr": {"$each": [], "$slice": 3}}},
@@ -174,7 +174,7 @@ def test_update_one_with_nested_path(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].insert_many(docs)
     t.target["db_1"]["coll_1"].insert_many(docs)
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         t.source["db_1"]["coll_1"].update_one({"_id": 0}, {"$set": {"a": {"0": "changed"}}})
         t.source["db_1"]["coll_1"].update_one({"_id": 1}, {"$set": {"a.0": "changed"}})
         t.source["db_1"]["coll_1"].update_one({"_id": 2}, {"$set": {"a.0": "changed"}})
@@ -206,7 +206,7 @@ def test_update_one_multiple_arrays(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].insert_one(doc)
     t.target["db_1"]["coll_1"].insert_one(doc)
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         t.source["db_1"]["coll_1"].update_one(
             {"_id": ""},
             [
@@ -263,7 +263,7 @@ def test_update_one_with_trucated_arrays(t: Testing, phase: Runner.Phase):
         }
     )
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         t.source["db_1"]["coll_1"].update_one(
             {"i": "f1"},
             [
@@ -431,7 +431,7 @@ def test_pcsm_305_bufbuilder_overflow(t: Testing, phase: Runner.Phase):
     def apply_one(doc_id):
         t.source["db_1"]["coll_1"].update_one({"_id": doc_id}, update_pipeline)
 
-    with t.run(phase, wait_timeout=10):
+    with t.run(phase, wait_timeout=10, options={"ns_collision_resolution": "dropColls"}):
         with ThreadPoolExecutor(max_workers=parallel_workers) as ex:
             futures = [ex.submit(apply_one, doc_id) for doc_id in range(total_docs)]
             for fut in as_completed(futures):
@@ -445,7 +445,7 @@ def test_update_many(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
     t.target["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         t.source["db_1"]["coll_1"].update_many({}, {"$inc": {"i": 100}})
 
     t.compare_all()
@@ -456,7 +456,7 @@ def test_replace_one(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
     t.target["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         for i in range(5):
             t.source["db_1"]["coll_1"].replace_one(
                 {"i": i},
@@ -471,7 +471,7 @@ def test_delete_one(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
     t.target["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         t.source["db_1"]["coll_1"].delete_one({"i": 4})
 
     t.compare_all()
@@ -484,7 +484,7 @@ def test_delete_many(t: Testing, phase: Runner.Phase):
 
     assert t.source["db_1"]["coll_1"].count_documents({}) == 5
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         t.source["db_1"]["coll_1"].delete_many({"i": {"$gt": 2}})
 
     assert t.source["db_1"]["coll_1"].count_documents({}) == 3
@@ -497,7 +497,7 @@ def test_find_one_and_update(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
     t.target["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         for i in range(5):
             t.source["db_1"]["coll_1"].find_one_and_update(
                 {"i": i},
@@ -515,7 +515,7 @@ def test_find_one_and_replace(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
     t.target["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         for i in range(5):
             t.source["db_1"]["coll_1"].find_one_and_replace(
                 {"i": i},
@@ -533,7 +533,7 @@ def test_find_one_and_delete(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
     t.target["db_1"]["coll_1"].insert_many([{"i": i} for i in range(5)])
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         t.source["db_1"]["coll_1"].find_one_and_delete({"i": 4})
 
     t.compare_all()

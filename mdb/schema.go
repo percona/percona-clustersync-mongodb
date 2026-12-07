@@ -2,6 +2,7 @@ package mdb
 
 import (
 	"context"
+	"slices"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -63,6 +64,35 @@ func ListDatabaseNames(ctx context.Context, m *mongo.Client) ([]string, error) {
 	names, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]string, error) {
 		return m.ListDatabaseNames(ctx,
 			bson.D{{"name", bson.D{{"$nin", bson.A{"admin", "config", "local"}}}}}) //nolint:wrapcheck
+	}, DefaultRetryInterval, DefaultMaxRetries)
+
+	return names, err //nolint:wrapcheck
+}
+
+// ListAllDatabaseNames returns every database the cluster lists, the system
+// databases included. It sends authorizedDatabases false, so a user without the
+// listDatabases action gets an error instead of a list shortened to the
+// databases it is authorized on.
+func ListAllDatabaseNames(ctx context.Context, m *mongo.Client) ([]string, error) {
+	return listAllDatabaseNames(ctx, m, bson.D{})
+}
+
+// DatabaseExists reports whether the cluster lists database name. Like
+// [ListAllDatabaseNames], it fails rather than miss the database for lack of
+// privilege.
+func DatabaseExists(ctx context.Context, m *mongo.Client, name string) (bool, error) {
+	names, err := listAllDatabaseNames(ctx, m, bson.D{{"name", name}})
+	if err != nil {
+		return false, err
+	}
+
+	return slices.Contains(names, name), nil
+}
+
+func listAllDatabaseNames(ctx context.Context, m *mongo.Client, filter bson.D) ([]string, error) {
+	names, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]string, error) {
+		return m.ListDatabaseNames(ctx, filter,
+			options.ListDatabases().SetAuthorizedDatabases(false)) //nolint:wrapcheck
 	}, DefaultRetryInterval, DefaultMaxRetries)
 
 	return names, err //nolint:wrapcheck

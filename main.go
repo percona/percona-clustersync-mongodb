@@ -34,6 +34,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/metrics"
 	"github.com/percona/percona-clustersync-mongodb/pcsm"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
 	"github.com/percona/percona-clustersync-mongodb/util"
@@ -158,9 +159,6 @@ func newRootCmd() *cobra.Command {
 		fmt.Sprintf("Compressors for the target MongoDB client (comma-separated: zstd,zlib,snappy; default: %s)",
 			strings.Join(config.DefaultClientCompressors(), ",")))
 
-	rootCmd.Flags().Bool("start", false, "")
-	rootCmd.Flags().MarkHidden("start") //nolint:errcheck
-
 	rootCmd.Flags().Bool("reset-state", false, "")
 	rootCmd.Flags().MarkHidden("reset-state") //nolint:errcheck
 
@@ -228,6 +226,15 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 				PauseOnInitialSync: pauseOnInitialSync,
 				IncludeNamespaces:  includeNamespaces,
 				ExcludeNamespaces:  excludeNamespaces,
+			}
+
+			if cmd.Flags().Changed("ns-collision-resolution") {
+				v, _ := cmd.Flags().GetString("ns-collision-resolution")
+				_, err := catalog.ParseCollisionResolution(v)
+				if err != nil {
+					return errors.Wrap(err, "ns-collision-resolution")
+				}
+				startOptions.NSCollisionResolution = v
 			}
 
 			if cmd.Flags().Changed("target-write-concern") || cfg.TargetWriteConcern != "majority" {
@@ -319,6 +326,9 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 		"Namespaces to include in the replication (e.g. db1.collection1,db2.collection2)")
 	cmd.Flags().StringSlice("exclude-namespaces", nil,
 		"Namespaces to exclude from the replication (e.g. db3.collection3,db4.*)")
+	cmd.Flags().String("ns-collision-resolution", string(catalog.CollisionFail),
+		"What to do when a target database the run is about to write into already exists: "+
+			"fail, dropDbs (drop the database) or dropColls (drop each collection before creating it)")
 
 	cmd.Flags().Int("clone-num-parallel-collections", 0,
 		"Number of collections to clone in parallel (0 = auto)")
@@ -630,23 +640,7 @@ func runServer(cfg *config.Config) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Auto-start (--start) is deferred to promotion: replication may only
-	// begin while ACTIVE. Resolved before the server exists so the option is
-	// in place before the first promotion is consumed.
-	var (
-		autoStart *pcsm.StartOptions
-		err       error
-	)
-	if cfg.Start {
-		autoStart, err = resolveStartOptions(cfg, startRequest{
-			PauseOnInitialSync: cfg.PauseOnInitialSync,
-		})
-		if err != nil {
-			return err
-		}
-	}
-
-	srv, err := createServer(ctx, cfg, autoStart)
+	srv, err := createServer(ctx, cfg)
 	if err != nil {
 		return errors.Wrap(err, "new server")
 	}
@@ -720,10 +714,6 @@ type server struct {
 	// term. Ownership below it is advanced through the lease instead of acted
 	// on.
 	minTerm ha.Term
-	// autoStartOpts, when non-nil, holds the StartOptions to apply on promotion
-	// (the deferred effect of the --start flag). Set at construction, never
-	// changed.
-	autoStartOpts *pcsm.StartOptions
 }
 
 // createServer creates a new server with the given options.
@@ -732,7 +722,7 @@ type server struct {
 // known, so an unreachable source or incompatible version fails at boot rather
 // than on the failover path, and promotion stays low-latency. A STANDBY's idle
 // source connection carries only driver monitoring traffic.
-func createServer(ctx context.Context, cfg *config.Config, autoStart *pcsm.StartOptions) (*server, error) {
+func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 	lg := log.Ctx(ctx)
 
 	source, err := mdb.Connect(ctx, cfg.Source, cfg)
@@ -873,7 +863,6 @@ func createServer(ctx context.Context, cfg *config.Config, autoStart *pcsm.Start
 		targetIsMongos: tgtHello.IsMongos(),
 		membership:     membership,
 		promRegistry:   promRegistry,
-		autoStartOpts:  autoStart,
 	}
 
 	// Settle ownership before the HTTP server serves any request; see
@@ -996,6 +985,7 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res.PauseOnInitialSync = status.PauseOnInitialSync
+	res.NSCollisionResolution = status.NSCollisionResolution
 	res.EventsRead = status.Repl.EventsRead
 	res.EventsApplied = status.Repl.EventsApplied
 	res.LagTimeSeconds = status.TotalLagTimeSeconds
@@ -1099,6 +1089,11 @@ func resolveStartOptions(cfg *config.Config, params startRequest) (*pcsm.StartOp
 	options.PauseOnInitialSync = params.PauseOnInitialSync
 	options.IncludeNamespaces = params.IncludeNamespaces
 	options.ExcludeNamespaces = params.ExcludeNamespaces
+
+	options.NSCollisionResolution, err = catalog.ParseCollisionResolution(params.NSCollisionResolution)
+	if err != nil {
+		return nil, errors.Wrap(err, "nsCollisionResolution")
+	}
 
 	if params.TargetWriteConcern != nil {
 		_, err = config.ParseTargetWriteConcern(*params.TargetWriteConcern)
@@ -1594,6 +1589,9 @@ type startRequest struct {
 	IncludeNamespaces []string `json:"includeNamespaces,omitempty"`
 	// ExcludeNamespaces are the namespaces to exclude from the replication.
 	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`
+	// NSCollisionResolution is what the run does on a namespace collision:
+	// fail (also when omitted), dropDbs or dropColls.
+	NSCollisionResolution string `json:"nsCollisionResolution,omitempty"`
 
 	// Clone tuning options (pointer types to distinguish "not set" from zero value)
 	// CloneNumParallelCollections is the number of collections to clone in parallel.
@@ -1669,6 +1667,8 @@ type statusResponse struct {
 	// PauseOnInitialSync indicates whether the run pauses once the initial
 	// sync completes.
 	PauseOnInitialSync bool `json:"pauseOnInitialSync,omitempty"`
+	// NSCollisionResolution is the run's namespace collision resolution.
+	NSCollisionResolution catalog.CollisionResolution `json:"nsCollisionResolution,omitempty"`
 
 	// Ok indicates if the operation was successful.
 	Ok bool `json:"ok"`

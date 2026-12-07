@@ -33,10 +33,10 @@ type drainingReplicator struct {
 	failOnPause     bool
 }
 
-func (r *drainingReplicator) Resume(ctx context.Context) error {
+func (r *drainingReplicator) Resume(ctx context.Context, cloneFinishTS bson.Timestamp) error {
 	r.resumed.Store(true)
 
-	return r.mockReplicator.Resume(ctx)
+	return r.mockReplicator.Resume(ctx, cloneFinishTS)
 }
 
 func (r *drainingReplicator) Pause(context.Context) error {

@@ -38,7 +38,7 @@ func TestRepl_Recover_clampsReportedFrontierToCheckpointForInterruptedRun(t *tes
 		r := NewRepl(
 			client,
 			client,
-			catalog.NewCatalog(client, client, sourceVersion),
+			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections),
 			sel.AllowAllFilter,
 			&Options{NumWorkers: 1},
 			sourceVersion,

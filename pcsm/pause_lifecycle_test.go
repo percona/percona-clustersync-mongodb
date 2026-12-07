@@ -35,7 +35,7 @@ func runningDrainPipeline(t *testing.T, cln Cloner) (*PCSM, *drainingReplicator,
 	close(r.releaseTail)
 	p := &PCSM{
 		lifecycleCtx: t.Context(), state: StatePaused, clone: cln, repl: r,
-		catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}),
+		catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
 		onStateChanged: func(State) {},
 	}
 	if c, ok := cln.(interface{ attachRepl(r *drainingReplicator) }); ok {

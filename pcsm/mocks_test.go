@@ -17,6 +17,7 @@ type mockCloner struct {
 	doneCh           chan struct{}
 	status           clone.Status
 	checkpoint       *clone.Checkpoint
+	startErr         error
 	recoverErr       error
 	resetErrorCalled bool
 
@@ -38,6 +39,10 @@ func signalCalled(ch chan struct{}) {
 }
 
 func (m *mockCloner) Start(ctx context.Context) error {
+	if m.startErr != nil {
+		return m.startErr
+	}
+
 	m.mu.Lock()
 	m.startCtx = ctx
 	m.mu.Unlock()
@@ -82,7 +87,7 @@ type mockReplicator struct {
 	startCalled chan struct{}   // signaled (non-blocking) on each Start/Resume
 }
 
-func (m *mockReplicator) Start(ctx context.Context, _ bson.Timestamp) error {
+func (m *mockReplicator) Start(ctx context.Context, _, _ bson.Timestamp) error {
 	m.mu.Lock()
 	m.startCtx = ctx
 	m.mu.Unlock()
@@ -110,7 +115,7 @@ func (m *mockReplicator) Pause(context.Context) error {
 	return m.pauseErr
 }
 
-func (m *mockReplicator) Resume(ctx context.Context) error {
+func (m *mockReplicator) Resume(ctx context.Context, _ bson.Timestamp) error {
 	m.mu.Lock()
 	m.startCtx = ctx
 	m.mu.Unlock()

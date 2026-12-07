@@ -244,7 +244,8 @@ Common options:
 | `PCSM_RECOVERY_CHECKPOINT_INTERVAL` | `--recovery-checkpoint-interval` | Hidden server option |
 
 Nonpositive checkpoint intervals use 15s. Only explicitly bound configuration
-keys have environment support; namespace filters and `resume --from-failure`
+keys have environment support; namespace filters, `start --ns-collision-resolution`
+and `resume --from-failure`
 are read directly from flags. The complete bindings are in
 [`config/config.go`](config/config.go), and flag declarations and defaults are
 in [`main.go`](main.go).
@@ -401,6 +402,7 @@ If Poetry reports `bad interpreter` after a Python change, use
 | Workflow | Scope |
 | --- | --- |
 | [`go.yml`](.github/workflows/go.yml) | Race unit tests, formatter suggestions, lint, and integration on MongoDB 6.0/7.0/8.0 |
+| [`python.yml`](.github/workflows/python.yml) | Python lint/format checks and demo-writer subprocess tests on Linux and Windows without MongoDB fixtures |
 | [`e2etests.yml`](.github/workflows/e2etests.yml) | Same-major and lower-to-higher RS/sharded E2E, plus the 8.0 unequal-shard and FCV startup cases |
 | [`ci.yml`](.github/workflows/ci.yml) | External `Percona-QA/psmdb-testing` suite on PSMDB 6.0/7.0/8.0/8.3, split into five pytest partitions |
 
@@ -411,7 +413,7 @@ For scope comparable to `e2etests.yml`:
 
 - RS jobs select `test_collections`, `test_documents`, `test_indexes`,
   `test_selective`, `test_transactions`, `test_pipeline_updates`,
-  `test_idle_index_build`, and `test_target_outage`.
+  `test_idle_index_build`, `test_target_outage`, and `test_ns_collision`.
 - Normal sharded jobs discover broadly and deselect
   `tests/test_documents.py::test_clone_auto_segment_size_not_byte_count`.
 - The 8.0 three-source/two-target-shard case runs only

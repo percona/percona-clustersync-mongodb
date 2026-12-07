@@ -109,7 +109,7 @@ func TestRepl_Start_stopsOnHistoryLost(t *testing.T) {
 				require.NoError(t, err)
 				require.False(t, startAt.IsZero())
 				r := NewRepl(source, target,
-					catalog.NewCatalog(source, target, sourceVersion),
+					catalog.NewCatalog(source, target, sourceVersion, catalog.CollisionDropCollections),
 					sel.AllowAllFilter, &Options{NumWorkers: 1}, sourceVersion, false, false)
 				runCtx, cancelRun := context.WithCancel(ctx)
 				started := false
@@ -146,7 +146,7 @@ func TestRepl_Start_stopsOnHistoryLost(t *testing.T) {
 				}).Err())
 
 				// When: drive the real stream opener, reader, retry loop and terminal status.
-				require.NoError(t, r.Start(runCtx, startAt))
+				require.NoError(t, r.Start(runCtx, startAt, bson.Timestamp{}))
 				started = true
 				require.NoError(t, util.CtxWithTimeout(ctx, 30*time.Second, func(guardCtx context.Context) error {
 					select {

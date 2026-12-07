@@ -1,7 +1,7 @@
 Source: percona-clustersync-mongodb
 Section: utils
 Priority: optional
-Maintainer: Percona LLC
+Maintainer: Percona Development Team <opensource-dev@percona.com>
 Build-Depends: debhelper-compat (= 13)
 Version: %{version}
 Homepage: https://percona.com

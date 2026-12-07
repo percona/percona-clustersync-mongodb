@@ -1,8 +1,10 @@
 package repl //nolint
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -14,7 +16,10 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-var errCursorClosedByMongos = errors.New("cursor closed by mongos")
+var (
+	errCursorClosedByMongos = errors.New("cursor closed by mongos")
+	errDropIndex            = errors.New("drop index failed")
+)
 
 func TestFindNamespaceByUUIDFallsBackToEventNamespaceOnUUIDMiss(t *testing.T) {
 	t.Parallel()
@@ -67,6 +72,7 @@ type mockCatalog struct {
 	collectionUUIDExists bool
 
 	dropCollectionCalled bool
+	dropCollectionCalls  int
 	dropCollectionDB     string
 	dropCollectionColl   string
 	dropCollectionErr    error
@@ -83,6 +89,21 @@ type mockCatalog struct {
 	uuidMapCalls int
 
 	shardCollectionCalled bool
+
+	droppedIndexes []string
+	dropIndexErrs  map[string]error
+
+	// resolution defaults to dropColls, which checks no target database.
+	resolution     catalog.CollisionResolution
+	recorded       map[string]struct{}
+	useDatabaseErr error
+	sourceDropErr  error
+	sourceDrops    []sourceDropFacts
+}
+
+type sourceDropFacts struct {
+	db                          string
+	selected, afterClone, stale bool
 }
 
 type mockPool struct {
@@ -114,6 +135,7 @@ func (m *mockCatalog) CollectionExists(_, _ string) bool {
 
 func (m *mockCatalog) DropCollection(_ context.Context, db, coll string) error {
 	m.dropCollectionCalled = true
+	m.dropCollectionCalls++
 	m.dropCollectionDB = db
 	m.dropCollectionColl = coll
 
@@ -161,12 +183,44 @@ func (m *mockCatalog) CollectionUUID(_, _ string) (*bson.Binary, bool) {
 	return m.collectionUUIDResult, m.collectionUUIDExists
 }
 
-func (m *mockCatalog) DropDatabase(_ context.Context, _ string) error {
+func (m *mockCatalog) CollisionResolution() catalog.CollisionResolution {
+	return cmp.Or(m.resolution, catalog.CollisionDropCollections)
+}
+
+func (m *mockCatalog) RecordedDatabases() map[string]struct{} {
+	return maps.Clone(m.recorded)
+}
+
+func (m *mockCatalog) UseDatabase(_ context.Context, db string) error {
+	if m.useDatabaseErr != nil {
+		return m.useDatabaseErr
+	}
+
+	if m.recorded == nil {
+		m.recorded = make(map[string]struct{})
+	}
+
+	m.recorded[db] = struct{}{}
+
 	return nil
 }
 
-func (m *mockCatalog) DropIndex(_ context.Context, _, _, _ string) error {
-	return nil
+func (m *mockCatalog) IsDatabaseRecorded(db string) bool {
+	_, ok := m.recorded[db]
+
+	return ok
+}
+
+func (m *mockCatalog) ApplySourceDropDatabase(_ context.Context, db string, selected, afterClone, stale bool) error {
+	m.sourceDrops = append(m.sourceDrops, sourceDropFacts{db, selected, afterClone, stale})
+
+	return m.sourceDropErr
+}
+
+func (m *mockCatalog) DropIndex(_ context.Context, _, _, index string) error {
+	m.droppedIndexes = append(m.droppedIndexes, index)
+
+	return m.dropIndexErrs[index]
 }
 
 func (m *mockCatalog) Rename(_ context.Context, _, _, _, _ string) error {
@@ -539,6 +593,83 @@ func TestApplyDropDDLChange(t *testing.T) {
 				assert.Equal(t, ns.Database, cat.dropCollectionDB)
 				assert.Equal(t, ns.Collection, cat.dropCollectionColl)
 			}
+		})
+	}
+}
+
+func TestApplyDropIndexesDDLChange(t *testing.T) {
+	t.Parallel()
+
+	ns := catalog.Namespace{Database: "testdb", Collection: "testcoll"}
+
+	tests := []struct {
+		name        string
+		indexes     []string
+		errs        map[string]error
+		wantErr     error
+		wantDropped []string
+	}{
+		{
+			name:    "drops every index",
+			indexes: []string{"a_1", "b_1"},
+		},
+		{
+			name:        "failure before a successful drop is returned",
+			indexes:     []string{"a_1", "b_1"},
+			errs:        map[string]error{"a_1": errDropIndex},
+			wantErr:     errDropIndex,
+			wantDropped: []string{"a_1"},
+		},
+		{
+			name:        "failure of the last drop is returned",
+			indexes:     []string{"a_1", "b_1"},
+			errs:        map[string]error{"b_1": errDropIndex},
+			wantErr:     errDropIndex,
+			wantDropped: []string{"a_1", "b_1"},
+		},
+		{
+			name:    "index not found is skipped",
+			indexes: []string{"a_1"},
+			errs:    map[string]error{"a_1": mongo.CommandError{Code: 27, Name: "IndexNotFound"}},
+		},
+		{
+			name:    "namespace not found is skipped",
+			indexes: []string{"a_1"},
+			errs:    map[string]error{"a_1": mongo.CommandError{Code: 26, Name: "NamespaceNotFound"}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var event DropIndexesEvent
+			for _, name := range tt.indexes {
+				event.OperationDescription.Indexes = append(event.OperationDescription.Indexes,
+					struct {
+						Name string `bson:"name"`
+					}{Name: name})
+			}
+
+			cat := &mockCatalog{dropIndexErrs: tt.errs}
+			r := &Repl{catalog: cat}
+
+			change := &ChangeEvent{
+				OperationType: DropIndexes,
+				Namespace:     ns,
+				Event:         event,
+			}
+
+			err := r.applyDDLChange(t.Context(), change)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Equal(t, tt.wantDropped, cat.droppedIndexes)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.indexes, cat.droppedIndexes)
 		})
 	}
 }

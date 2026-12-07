@@ -55,7 +55,7 @@ func TestCheckpoint(t *testing.T) {
 		p := &PCSM{
 			state:          StatePaused,
 			onStateChanged: func(State) {},
-			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}),
+			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
 			clone:          &mockCloner{doneCh: make(chan struct{})},
 			repl:           &mockReplicator{doneCh: make(chan struct{})},
 		}
@@ -83,7 +83,7 @@ func TestCheckpoint(t *testing.T) {
 				}}
 				p := &PCSM{
 					state: StatePausing, repl: r, clone: finishedLifecycleCloner(),
-					catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}),
+					catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
 					onStateChanged: func(State) {},
 				}
 				data, err := p.Checkpoint(t.Context())
@@ -113,11 +113,13 @@ func TestCheckpoint(t *testing.T) {
 		p := &PCSM{
 			state:          StatePaused,
 			onStateChanged: func(State) {},
-			nsInclude:      []string{"db1.*", "db2.coll"},
-			nsExclude:      []string{"db1.excluded"},
-			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}),
-			clone:          &mockCloner{doneCh: make(chan struct{})},
-			repl:           &mockReplicator{doneCh: make(chan struct{})},
+			settings: runSettings{
+				nsInclude: []string{"db1.*", "db2.coll"},
+				nsExclude: []string{"db1.excluded"},
+			},
+			catalog: catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
+			clone:   &mockCloner{doneCh: make(chan struct{})},
+			repl:    &mockReplicator{doneCh: make(chan struct{})},
 		}
 
 		data, err := p.Checkpoint(context.Background())
@@ -138,7 +140,7 @@ func TestCheckpoint(t *testing.T) {
 			state:          StateFailed,
 			onStateChanged: func(State) {},
 			err:            errors.New("test error"),
-			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}),
+			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
 			clone:          &mockCloner{doneCh: make(chan struct{})},
 			repl:           &mockReplicator{doneCh: make(chan struct{})},
 		}
@@ -164,7 +166,7 @@ func TestCheckpoint(t *testing.T) {
 		p := &PCSM{
 			state:          StatePaused,
 			onStateChanged: func(State) {},
-			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}),
+			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
 			clone:          &mockCloner{doneCh: make(chan struct{}), checkpoint: cloneCP},
 			repl:           &mockReplicator{doneCh: make(chan struct{})},
 		}
@@ -192,7 +194,7 @@ func TestCheckpoint(t *testing.T) {
 		p := &PCSM{
 			state:          StatePaused,
 			onStateChanged: func(State) {},
-			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}),
+			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
 			clone:          &mockCloner{doneCh: make(chan struct{})},
 			repl:           &mockReplicator{doneCh: make(chan struct{}), checkpoint: replCP},
 		}
@@ -269,7 +271,7 @@ func TestRecover_QuiescentPipeline(t *testing.T) {
 			doneCh := make(chan struct{})
 			close(doneCh)
 
-			oldCatalog := catalog.NewCatalog(nil, nil, mdb.ServerVersion{})
+			oldCatalog := catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail)
 			p := &PCSM{
 				state:          tt.state,
 				onStateChanged: func(State) {},
@@ -278,8 +280,7 @@ func TestRecover_QuiescentPipeline(t *testing.T) {
 				repl:           &mockReplicator{doneCh: doneCh, pauseTime: time.Unix(1, 0)},
 				finalizeStatus: &FinalizeStatus{Completed: true},
 				err:            errors.New("stale pipeline error"),
-				nsInclude:      []string{"old.*"},
-				nsExclude:      []string{"old.excluded"},
+				settings:       runSettings{nsInclude: []string{"old.*"}, nsExclude: []string{"old.excluded"}},
 			}
 
 			cp := checkpoint{
@@ -297,8 +298,8 @@ func TestRecover_QuiescentPipeline(t *testing.T) {
 			assert.NotSame(t, oldCatalog, p.catalog)
 			assert.IsType(t, &clone.Clone{}, p.clone)
 			assert.IsType(t, &repl.Repl{}, p.repl)
-			assert.Equal(t, cp.NSInclude, p.nsInclude)
-			assert.Equal(t, cp.NSExclude, p.nsExclude)
+			assert.Equal(t, cp.NSInclude, p.settings.nsInclude)
+			assert.Equal(t, cp.NSExclude, p.settings.nsExclude)
 			assert.Nil(t, p.finalizeStatus)
 			require.NoError(t, p.err)
 		})
@@ -377,8 +378,8 @@ func TestRecover(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, State(StatePaused), p.state)
-		assert.Equal(t, []string{"db1.*"}, p.nsInclude)
-		assert.Equal(t, []string{"db1.excluded"}, p.nsExclude)
+		assert.Equal(t, []string{"db1.*"}, p.settings.nsInclude)
+		assert.Equal(t, []string{"db1.excluded"}, p.settings.nsExclude)
 		assert.NotNil(t, p.catalog)
 		assert.NotNil(t, p.clone)
 		assert.NotNil(t, p.repl)
@@ -452,7 +453,7 @@ func TestRecover(t *testing.T) {
 		keys, err := bson.Marshal(bson.D{{"email", 1}})
 		require.NoError(t, err)
 
-		cat := catalog.NewCatalog(nil, nil, mdb.ServerVersion{})
+		cat := catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail)
 		cat.AddFailedIndexes(context.Background(), "mydb", "users",
 			[]*mdb.IndexSpecification{{Name: "email_idx", KeysDocument: keys}})
 
@@ -490,7 +491,7 @@ func TestRecover(t *testing.T) {
 		keys, err := bson.Marshal(bson.D{{"email", 1}})
 		require.NoError(t, err)
 
-		cat := catalog.NewCatalog(nil, nil, mdb.ServerVersion{})
+		cat := catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail)
 		cat.AddFailedIndexes(context.Background(), "mydb", "users",
 			[]*mdb.IndexSpecification{{Name: "email_idx", KeysDocument: keys}})
 

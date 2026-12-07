@@ -115,7 +115,7 @@ def test_create_view(t: Testing, phase: Runner.Phase):
     t.source["db_1"]["coll_1"].insert_many([{"i": i} for i in range(-3, 3)])
     t.target["db_1"]["coll_1"].insert_many([{"i": i} for i in range(-3, 3)])
 
-    with t.run(phase):
+    with t.run(phase, options={"ns_collision_resolution": "dropColls"}):
         t.source["db_1"].create_collection(
             "view_1",
             viewOn="coll_1",
@@ -276,8 +276,8 @@ def test_drop_database(t: Testing, phase: Runner.Phase):
         # clone started after view has been dropped
         assert t.target["db_1"].list_collection_names() == []
     else:
-        # view was dropped after the clone had started
-        assert t.target["db_1"].list_collection_names() == ["system.views"]
+        # The post-clone database drop removes system.views too.
+        assert t.target["db_1"].list_collection_names() == []
 
 
 @pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
