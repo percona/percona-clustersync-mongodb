@@ -348,6 +348,14 @@ target database the run has no record of is handled as
 selected drop still drops its collections. After a release, another source
 database of the run can use the target database.
 
+Under `dropColls` releasing a target database drops nothing by itself. A
+source `dropDatabase` the filter selects as a whole has dropped every
+collection and view in it before the release. One the filter selects only in
+part drops nothing, so the target database can still hold a view, or a
+collection the run doesn't track. The next source database meets them as any
+other content of a `dropColls` target database: a name it creates is dropped
+first, the rest stays.
+
 ### Privileges
 
 The target user's roles are listed in
