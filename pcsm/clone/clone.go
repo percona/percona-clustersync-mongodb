@@ -561,6 +561,14 @@ func (c *Clone) cloneTask(
 			if errors.Is(err, mdb.ErrNotFound) { // dropped
 				lg.Warnf("Collection %s not found", ns.Namespace)
 
+				// The copy returned with every insert batch of it: none can
+				// recreate the collection after its drop, without the catalog
+				// entry catch-up matches the source drop by.
+				err = c.forgetDroppedCollection(ctx, ns.Namespace, ns.UUID)
+				if err != nil {
+					return errors.Wrap(err, ns.String())
+				}
+
 				break
 			}
 
@@ -790,9 +798,10 @@ func (c *Clone) doCollectionClone(
 	// are rolled back by the caller.
 	var fatal error
 
-	// A collection that vanished under this name before its copy began
-	// (renamed or dropped) is the task's own outcome, not the attempt's: the
-	// caller resolves it by UUID while the other collections keep copying.
+	// A collection that vanished under this name, renamed before its copy
+	// began or dropped at any point, is the task's own outcome, not the
+	// attempt's: the caller resolves it by UUID while the other collections
+	// keep copying.
 	var notFound error
 
 	for progressUpdate := range progressUpdateCh {
@@ -806,11 +815,7 @@ func (c *Clone) doCollectionClone(
 			case mdb.IsCollectionDropped(err):
 				lg.Warnf("Collection %q has been dropped during clone: %s", ns, err)
 
-				dropErr := c.forgetDroppedCollection(ctx, ns, spec.UUID)
-				if dropErr != nil {
-					fatal = errors.Wrap(dropErr, ns.Collection)
-					abort(fatal)
-				}
+				notFound = errors.Wrap(NamespaceNotFoundError{ns.Database, ns.Collection}, ns.Collection)
 
 			case mdb.IsCollectionRenamed(err):
 				lg.Warnf("Collection %q has been renamed during clone: %s", ns, err)
