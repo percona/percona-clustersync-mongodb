@@ -122,7 +122,7 @@ func TestIsCollisionError(t *testing.T) {
 
 // databaseWrites is one send that writes into each of source databases dbs:
 // every database gets the check before the run's first write into it
-// ([Catalog.UseDatabase]).
+// ([Catalog.UseDatabases]).
 func databaseWrites(dbs ...string) []Namespace {
 	nss := make([]Namespace, len(dbs))
 	for i, db := range dbs {
@@ -155,7 +155,7 @@ func TestCatalogCheckpointRecordsWithoutCollections(t *testing.T) {
 
 	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	require.Nil(t, collisionCheckpoint(t, cat))
-	require.NoError(t, cat.UseDatabase(t.Context(), "shop"))
+	require.NoError(t, cat.UseDatabases(t.Context(), "shop"))
 	cp := collisionCheckpoint(t, cat)
 	require.NotNil(t, cp)
 	assert.Empty(t, cp.Catalog)
@@ -164,7 +164,7 @@ func TestCatalogCheckpointRecordsWithoutCollections(t *testing.T) {
 	restored := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFailDatabases, sel.Resolver{})
 	require.NoError(t, restored.Recover(cp))
 	assert.Equal(t, map[string]struct{}{"shop": {}}, restored.RecordedDatabases())
-	require.NoError(t, restored.UseDatabase(t.Context(), "shop"), "recorded path must need no client")
+	require.NoError(t, restored.UseDatabases(t.Context(), "shop"), "recorded path must need no client")
 	assert.Equal(t, cp, collisionCheckpoint(t, restored))
 }
 
@@ -172,7 +172,7 @@ func TestCatalogRecordSurvivesLastCollectionRemoval(t *testing.T) {
 	t.Parallel()
 
 	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
-	require.NoError(t, cat.UseDatabase(t.Context(), "shop"))
+	require.NoError(t, cat.UseDatabases(t.Context(), "shop"))
 	cat.lock.Lock()
 	cat.addCollectionToCatalog(t.Context(), "shop", "last", false)
 	cat.deleteCollectionFromCatalog(t.Context(), "shop", "last")
@@ -186,7 +186,7 @@ func TestPrepareDatabasesDiscardsEarlierRecords(t *testing.T) {
 	t.Parallel()
 
 	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
-	require.NoError(t, cat.UseDatabase(t.Context(), "earlier"))
+	require.NoError(t, cat.UseDatabases(t.Context(), "earlier"))
 	require.NoError(t, cat.PrepareDatabases(t.Context(), []string{"current"}))
 	assert.Equal(t, map[string]struct{}{"current": {}}, cat.RecordedDatabases())
 }
@@ -233,9 +233,9 @@ func TestUseDatabaseRecordsTargetForSource(t *testing.T) {
 	// A chain resolves one hop: a uses b, b uses c.
 	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections,
 		mappedResolver(t, map[string]string{"a": "b", "b": "c"}))
-	require.NoError(t, cat.UseDatabase(t.Context(), "a"))
-	require.NoError(t, cat.UseDatabase(t.Context(), "b"))
-	require.NoError(t, cat.UseDatabase(t.Context(), "unmapped"))
+	require.NoError(t, cat.UseDatabases(t.Context(), "a"))
+	require.NoError(t, cat.UseDatabases(t.Context(), "b"))
+	require.NoError(t, cat.UseDatabases(t.Context(), "unmapped"))
 
 	assert.Equal(t, map[string]string{"b": "a", "c": "b", "unmapped": "unmapped"},
 		collisionCheckpoint(t, cat).TargetDatabases)
@@ -287,7 +287,7 @@ func TestUseDatabaseRecoveredRecordNeedsNothing(t *testing.T) {
 			})
 			require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{"b": "a"}}))
 
-			require.NoError(t, cat.UseDatabase(t.Context(), "a"))
+			require.NoError(t, cat.UseDatabases(t.Context(), "a"))
 
 			assert.Empty(t, sent.all())
 			assert.Zero(t, saves)
@@ -313,10 +313,10 @@ func TestMappingCollisionOnAcquisition(t *testing.T) {
 		recorded bool
 		acquire  func(t *testing.T, cat *Catalog) error
 	}{
-		{"UseDatabase against the record", true, func(t *testing.T, cat *Catalog) error {
+		{"UseDatabases against the record", true, func(t *testing.T, cat *Catalog) error {
 			t.Helper()
 
-			return cat.UseDatabase(t.Context(), "b")
+			return cat.UseDatabases(t.Context(), "b")
 		}},
 		{"gated send against the record", true, func(t *testing.T, cat *Catalog) error {
 			t.Helper()

@@ -68,11 +68,11 @@ type targetDatabaseRecords interface {
 	CollisionResolution() catalog.CollisionResolution
 	RecordedDatabases() map[string]struct{}
 	IsDatabaseRecorded(db string) bool
-	// CheckMappingCollision returns the mapping collision among dbs, which
-	// one operation uses together, or with the record. It reads the record
-	// only.
-	CheckMappingCollision(dbs ...string) error
-	UseDatabase(ctx context.Context, db string) error
+	// UseDatabases is the check before the first use of dbs, every database
+	// one event uses, passed together: a mapping collision among them or
+	// with the record is returned before any is checked, then each one the
+	// catalog has no record of is checked and recorded, in order.
+	UseDatabases(ctx context.Context, dbs ...string) error
 	ApplySourceDropDatabase(ctx context.Context, db string, selected, afterClone, stale bool) error
 }
 
@@ -1429,22 +1429,14 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		return false
 	}
 
-	// Two databases of one event that resolve to one target database, or one
-	// that another source database owns, fail the run before the first is
-	// checked: the check of one database can drop it under dropDbs.
-	err = r.catalog.CheckMappingCollision(dbs...)
-	if err != nil {
-		r.setFailed(err, "Check target database")
-
-		return false
-	}
-
 	// Check every target database first: a first use saves its record, and
-	// no save may run while the event is being sent.
-	for _, db := range dbs {
-		if _, ok := r.recordedAt[db]; !ok && !r.gateDatabase(ctx, db, change.ClusterTime, string(change.OperationType)) {
-			return false
-		}
+	// no save may run while the event is being sent. The catalog takes them
+	// together, the recorded ones included: two databases of one event that
+	// resolve to one target database, or one that another source database
+	// owns, fail the run before the first is checked, which under dropDbs
+	// can drop it.
+	if !r.gateDatabases(ctx, change.ClusterTime, string(change.OperationType), dbs...) {
+		return false
 	}
 
 	if gen == generationUnknown {
@@ -1687,11 +1679,15 @@ func (r *Repl) syncDDLRecords(change *ChangeEvent) {
 }
 
 // useDatabase runs the target database check before the first DML event of
-// source database db, which the run has no record for. Under dropColls it
-// only records the database. Under the other resolutions it can list or drop
-// target databases, so it runs behind a worker barrier like a DDL. It returns
-// false when the run must stop; the event is then neither routed nor passed
-// by the checkpoint.
+// source database db, which the run has no record for. Under failDbs and
+// dropDbs the check lists the target database, and dropDbs drops an occupied
+// one; under failColls and dropColls it only records the database. It runs
+// behind a worker barrier, like a DDL, when ChecksFirstUse is true for the
+// resolution: failDbs, dropDbs and failColls. Under failColls it is true
+// although the database admission itself only records in memory; the later
+// collection claim reads the target under its own barrier. It returns false
+// when the run must stop; the event is then neither routed nor passed by the
+// checkpoint.
 func (r *Repl) useDatabase(ctx context.Context, db string, ts bson.Timestamp) bool {
 	if r.catalog.CollisionResolution().ChecksFirstUse() {
 		defer r.pool.ReleaseBarrier()
@@ -1710,7 +1706,7 @@ func (r *Repl) useDatabase(ctx context.Context, db string, ts bson.Timestamp) bo
 		}
 	}
 
-	return r.gateDatabase(ctx, db, ts, "")
+	return r.gateDatabases(ctx, ts, "", db)
 }
 
 // claimCollection makes ns the run's before the first write into it under
@@ -1754,17 +1750,29 @@ func (r *Repl) claimCollection(ctx context.Context, ns catalog.Namespace) bool {
 	return true
 }
 
-// gateDatabase runs the catalog's check before the first use of target
-// database db. The caller holds the barrier where one is needed. A failure is
-// wrapped with op, the DDL event's type, when set.
-func (r *Repl) gateDatabase(ctx context.Context, db string, ts bson.Timestamp, op string) bool {
+// gateDatabases runs the catalog's check before the first use of source
+// databases dbs, every database one event uses: the catalog classifies them
+// together for a mapping collision before it checks any, and checks only the
+// ones it has no record of. The caller holds the barrier where one is needed.
+// A failure fails the run: a mapping collision with the catalog's text, any
+// other one wrapped with op, the DDL event's type, when set. Under a canceled
+// context no failure is reported, a mapping collision included.
+func (r *Repl) gateDatabases(ctx context.Context, ts bson.Timestamp, op string, dbs ...string) bool {
 	// A check that failed on a transient target error, such as a primary
 	// stepping down, is retried like a DDL; a collision is final.
 	err := mdb.RetryWithBackoff(ctx, func() error {
-		return r.catalog.UseDatabase(ctx, db)
+		return r.catalog.UseDatabases(ctx, dbs...)
 	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
+
+	// A failed check keeps the databases recorded before the failing one.
+	for _, db := range dbs {
+		r.syncRecordedDatabase(db, ts)
+	}
+
 	if err != nil {
-		if op != "" {
+		// A mapping collision, told by its type, is of all dbs: never wrapped.
+		var mapping catalog.MappingCollisionError
+		if op != "" && !errors.As(err, &mapping) {
 			err = errors.Wrap(err, op)
 		}
 
@@ -1774,8 +1782,6 @@ func (r *Repl) gateDatabase(ctx context.Context, db string, ts bson.Timestamp, o
 
 		return false
 	}
-
-	r.syncRecordedDatabase(db, ts)
 
 	return true
 }

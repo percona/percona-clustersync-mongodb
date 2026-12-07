@@ -130,7 +130,7 @@ func TestUseDatabaseMappingCollision(t *testing.T) {
 				mappedResolver(t, map[string]string{a: b}))
 			require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{b: a}}))
 
-			err := cat.UseDatabase(t.Context(), b)
+			err := cat.UseDatabases(t.Context(), b)
 
 			assertMappingCollision(t, err, a, b, b)
 			assert.Empty(t, collisionCommandNames(t, target.monitor.take()))
@@ -162,7 +162,7 @@ func TestOccupiedTargetUnderMapping(t *testing.T) {
 				if prepare {
 					err = cat.PrepareDatabases(t.Context(), []string{a})
 				} else {
-					err = cat.UseDatabase(t.Context(), a)
+					err = cat.UseDatabases(t.Context(), a)
 				}
 
 				commands := target.monitor.take()
@@ -233,7 +233,7 @@ func TestOneOccupiedDatabaseUnderMapping(t *testing.T) {
 					if prepare {
 						err = cat.PrepareDatabases(t.Context(), []string{a})
 					} else {
-						err = cat.UseDatabase(t.Context(), a)
+						err = cat.UseDatabases(t.Context(), a)
 					}
 
 					commands := target.monitor.take()
@@ -503,7 +503,7 @@ func TestUseDatabaseFailedSaveForgetsMappedRecord(t *testing.T) {
 		return saveErr
 	})
 
-	err := cat.UseDatabase(t.Context(), a)
+	err := cat.UseDatabases(t.Context(), a)
 
 	require.ErrorIs(t, err, errWriterGone)
 	assert.True(t, IsTargetDatabaseError(err))
@@ -512,7 +512,7 @@ func TestUseDatabaseFailedSaveForgetsMappedRecord(t *testing.T) {
 	assert.False(t, cat.IsDatabaseRecorded(a))
 
 	saveErr = nil
-	require.NoError(t, cat.UseDatabase(t.Context(), a))
+	require.NoError(t, cat.UseDatabases(t.Context(), a))
 
 	assert.Equal(t, 2, saves)
 	assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases)

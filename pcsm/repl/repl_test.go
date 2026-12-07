@@ -237,11 +237,19 @@ type mockCatalog struct {
 	sourceDropErr  error
 	sourceDrops    []sourceDropFacts
 
-	// useDatabaseCalls counts the gate calls, failed ones included.
+	// useDatabaseErrFor, when set, limits useDatabaseErr to that database.
+	useDatabaseErrFor string
+	// onUseDatabases, when set, runs in every gate call before it answers.
+	onUseDatabases func()
+
+	// useDatabaseCalls counts the database checks, failed ones included: one
+	// for each database of a gate call the mock has no record of. A gate
+	// call that meets a mapping collision checks none.
 	useDatabaseCalls int
 
-	// mappingChecks holds the databases of each mapping-collision check;
-	// mappingCollisionErr is its answer.
+	// mappingChecks holds the databases of each gate call, which are
+	// classified together for a mapping collision first;
+	// mappingCollisionErr is that classification's answer.
 	mappingChecks       [][]string
 	mappingCollisionErr error
 
@@ -342,18 +350,36 @@ func (m *mockCatalog) RecordedDatabases() map[string]struct{} {
 	return maps.Clone(m.recorded)
 }
 
-func (m *mockCatalog) UseDatabase(_ context.Context, db string) error {
-	m.useDatabaseCalls++
+// UseDatabases models the catalog's joint first use: the mapping collision of
+// dbs first, then a check for each database it has no record of, in order.
+func (m *mockCatalog) UseDatabases(_ context.Context, dbs ...string) error {
+	m.mappingChecks = append(m.mappingChecks, slices.Clone(dbs))
 
-	if m.useDatabaseErr != nil {
-		return m.useDatabaseErr
+	if m.onUseDatabases != nil {
+		m.onUseDatabases()
 	}
 
-	if m.recorded == nil {
-		m.recorded = make(map[string]struct{})
+	if m.mappingCollisionErr != nil {
+		return m.mappingCollisionErr
 	}
 
-	m.recorded[db] = struct{}{}
+	for _, db := range dbs {
+		if _, ok := m.recorded[db]; ok {
+			continue
+		}
+
+		m.useDatabaseCalls++
+
+		if m.useDatabaseErr != nil && (m.useDatabaseErrFor == "" || m.useDatabaseErrFor == db) {
+			return m.useDatabaseErr
+		}
+
+		if m.recorded == nil {
+			m.recorded = make(map[string]struct{})
+		}
+
+		m.recorded[db] = struct{}{}
+	}
 
 	return nil
 }
@@ -362,12 +388,6 @@ func (m *mockCatalog) IsDatabaseRecorded(db string) bool {
 	_, ok := m.recorded[db]
 
 	return ok
-}
-
-func (m *mockCatalog) CheckMappingCollision(dbs ...string) error {
-	m.mappingChecks = append(m.mappingChecks, slices.Clone(dbs))
-
-	return m.mappingCollisionErr
 }
 
 func (m *mockCatalog) ApplySourceDropDatabase(_ context.Context, db string, selected, afterClone, stale bool) error {

@@ -15,7 +15,7 @@ import (
 // A policy takes a source database as the pair it resolves to: it reads,
 // drops and records the pair's target database and keys catalog entries by
 // its source database. It never decides a mapping collision: its callers do
-// before they call it (see [Catalog.PrepareDatabases], [Catalog.admit] and
+// before they call it (see [Catalog.PrepareDatabases], [Catalog.admitDatabases] and
 // [Catalog.ApplySourceDropDatabase]), so the target database of a pair it
 // gets is never recorded for another source database.
 type collisionPolicy interface {
@@ -56,26 +56,25 @@ func policyFor(r CollisionResolution) collisionPolicy {
 	return unknownPolicy{resolution: r}
 }
 
-// Admit lets the run act on source namespace ns, or returns the error that
-// stops it, a *TargetDatabaseError that is never treated as skippable.
-func (c *Catalog) Admit(ctx context.Context, ns Namespace) error {
-	_, err := c.admit(ctx, ns)
-
-	return err
-}
-
 // admit admits every source namespace one target command acts on and returns
 // the pair of each, in their order: the command addresses the target database
-// each namespace's database resolves to. Their databases are resolved once
-// and classified together first: a mapping collision between them, or with
-// the record, is returned before the policy lists, drops or records anything
-// for any of them.
+// each namespace's database resolves to (see [Catalog.admitDatabases]).
 func (c *Catalog) admit(ctx context.Context, nss ...Namespace) ([]databasePair, error) {
 	dbs := make([]string, len(nss))
 	for i, ns := range nss {
 		dbs[i] = ns.Database
 	}
 
+	return c.admitDatabases(ctx, dbs)
+}
+
+// admitDatabases admits every source database one operation uses and returns
+// the pair of each, in their order. The databases are resolved once and
+// classified together first: a mapping collision between them, or with the
+// record, is returned before the policy lists, drops or records anything for
+// any of them. Then the policy admits each in order, and the first failure
+// ends it: the ones admitted before it stay admitted.
+func (c *Catalog) admitDatabases(ctx context.Context, dbs []string) ([]databasePair, error) {
 	pairs := c.pairs(dbs)
 
 	err := c.mappingCollision(pairs)
@@ -91,15 +90,6 @@ func (c *Catalog) admit(ctx context.Context, nss ...Namespace) ([]databasePair, 
 	}
 
 	return pairs, nil
-}
-
-// CheckMappingCollision returns the mapping collision among source databases
-// dbs, which one operation uses together, or with the record, as a
-// *TargetDatabaseError, or nil. A caller that checks or records the databases
-// one at a time asks it first: the check of one database can drop it under
-// [CollisionDropDatabases] before the next is found to collide.
-func (c *Catalog) CheckMappingCollision(dbs ...string) error {
-	return c.mappingCollision(c.pairs(dbs))
 }
 
 // mappingCollision returns the mapping collision among pairs or with the

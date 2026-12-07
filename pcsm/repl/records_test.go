@@ -123,7 +123,7 @@ func TestRecordedDatabasesCrossDatabaseRename(t *testing.T) {
 				emptyListing("archive"), bson.D{{"ok", 1}})
 			r.recordedAt = tt.existing
 			for db := range tt.existing {
-				require.NoError(t, cat.UseDatabase(t.Context(), db))
+				require.NoError(t, cat.UseDatabases(t.Context(), db))
 			}
 			raw, err := bson.Marshal(bson.D{
 				{"operationType", Rename},

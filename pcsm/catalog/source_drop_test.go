@@ -194,7 +194,7 @@ func TestApplySourceDropDatabaseReleasesEmptyHiddenRecord(t *testing.T) {
 	t.Parallel()
 
 	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
-	require.NoError(t, cat.UseDatabase(t.Context(), "shop"))
+	require.NoError(t, cat.UseDatabases(t.Context(), "shop"))
 
 	require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "shop", false, true, false))
 
@@ -321,7 +321,7 @@ func TestApplySourceDropDatabaseDropCollsMappedRelease(t *testing.T) {
 		assert.True(t, cat.IsDatabaseRecorded("a"))
 		assert.True(t, cat.CollectionExists("a", "orders"))
 
-		err := cat.UseDatabase(t.Context(), "b")
+		err := cat.UseDatabases(t.Context(), "b")
 		require.EqualError(t, err,
 			`mapping collision: source databases "a" and "b" both resolve to target database "b"`)
 		assert.True(t, IsTargetDatabaseError(err))
@@ -363,7 +363,7 @@ func TestApplySourceDropDatabaseRedeliveredAfterReuse(t *testing.T) {
 				require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "a", false, true, false))
 				require.Nil(t, collisionCheckpoint(t, cat))
 
-				require.NoError(t, cat.UseDatabase(t.Context(), "b"))
+				require.NoError(t, cat.UseDatabases(t.Context(), "b"))
 				require.Equal(t, map[string]string{"b": "b"}, collisionCheckpoint(t, cat).TargetDatabases)
 				require.Equal(t, want, sent.all())
 

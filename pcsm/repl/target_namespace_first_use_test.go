@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
+	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
@@ -115,6 +116,7 @@ func TestApplyDDL_RefusesNamespaceTooLongBeforeFirstUse(t *testing.T) {
 				applied := r.applyDDL(t.Context(), change)
 				status := r.Status()
 
+				assert.Empty(t, cat.mappingChecks, "the gate must not be called")
 				assert.Zero(t, cat.useDatabaseCalls, "the database check must not run")
 				require.False(t, applied, "the event passed the dispatcher")
 				require.ErrorContains(t, status.Err, "is 256 bytes long, the limit is 255")
@@ -228,6 +230,8 @@ func TestApplyDDL_NamespaceThatFitsIsSavedAndSent(t *testing.T) {
 			assert.Equal(t, eventTS, status.CheckpointOpTime)
 			assert.Equal(t, 2, saves, "saved as pending, then as applied")
 			assert.Equal(t, 1, tt.sent(cat))
+			assert.Zero(t, cat.useDatabaseCalls, "a database in use is not checked again")
+			assert.Equal(t, map[string]bson.Timestamp{"a": {}}, r.recordedAt, "its stamp is unchanged")
 		})
 	}
 }
@@ -235,22 +239,47 @@ func TestApplyDDL_NamespaceThatFitsIsSavedAndSent(t *testing.T) {
 // Every database of one event is checked for a mapping collision in one call,
 // the recorded ones included, before the first is checked for occupancy:
 // under dropDbs that check drops it. A collision fails the run with nothing
-// checked, read, saved or sent.
+// checked, read, saved or sent, and the recorded database keeps its stamp.
+// The collision is the one a catalog holding the same record returns: the
+// recorded database owns the target, the other one claims it.
 func TestApplyDDL_ChecksEveryDatabaseForMappingCollisionFirst(t *testing.T) {
 	t.Parallel()
 
 	resolver, err := sel.NewResolver(nil, nil, map[string]string{"a": "b"})
 	require.NoError(t, err)
 
-	collision := &catalog.TargetDatabaseError{
-		Err: catalog.MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
-	}
+	for _, tt := range []struct {
+		recorded        []string
+		owner, claimant string
+	}{
+		{nil, "a", "b"},
+		{[]string{"a"}, "a", "b"},
+		{[]string{"b"}, "b", "a"},
+	} {
+		recorded := tt.recorded
 
-	for _, recorded := range [][]string{nil, {"a"}, {"b"}} {
 		t.Run(fmt.Sprintf("recorded %v", recorded), func(t *testing.T) {
 			t.Parallel()
 
-			cat := &mockCatalog{resolution: catalog.CollisionDropDatabases, mappingCollisionErr: collision}
+			// No client: the catalog decides the collision from its record.
+			owners := map[string]string{}
+			for _, db := range recorded {
+				owners[resolver.Target(db)] = db
+			}
+
+			reference := catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionDropDatabases, resolver)
+			require.NoError(t, reference.Recover(&catalog.Checkpoint{TargetDatabases: owners}))
+
+			collision := reference.UseDatabases(t.Context(), "a", "b")
+			var mapping catalog.MappingCollisionError
+			require.ErrorAs(t, collision, &mapping)
+			require.Equal(t, catalog.MappingCollisionError{Owner: tt.owner, Claimant: tt.claimant, Target: "b"}, mapping)
+
+			cat := &mockCatalog{
+				resolution: catalog.CollisionDropDatabases, mappingCollisionErr: collision,
+				recorded: map[string]struct{}{},
+			}
+			stamps := map[string]bson.Timestamp{}
 			pool := makeTestPoolLiveWithParent(t, t.Context(), []bulkWriter{&mockBulkWriter{}},
 				func() bulkWriter { return &mockBulkWriter{} })
 			before := bson.Timestamp{T: 10}
@@ -263,7 +292,9 @@ func TestApplyDDL_ChecksEveryDatabaseForMappingCollisionFirst(t *testing.T) {
 			defer close(r.doneCh)
 
 			for _, db := range recorded {
-				r.recordedAt[db] = bson.Timestamp{}
+				cat.recorded[db] = struct{}{}
+				stamps[db] = bson.Timestamp{T: 5}
+				r.recordedAt[db] = bson.Timestamp{T: 5}
 			}
 
 			saves := 0
@@ -289,12 +320,15 @@ func TestApplyDDL_ChecksEveryDatabaseForMappingCollisionFirst(t *testing.T) {
 
 			require.False(t, applied)
 			require.ErrorIs(t, status.Err, collision)
+			require.EqualError(t, status.Err, collision.Error(), "a mapping collision does not name the operation")
 			assert.Equal(t, [][]string{{"a", "b"}}, cat.mappingChecks)
 			assert.Zero(t, cat.useDatabaseCalls, "a database was checked")
 			assert.Zero(t, saves, "the event was saved")
 			assert.Zero(t, cat.stateReads, "the target was read for the pending save")
 			assert.Zero(t, cat.renameCalls)
 			assert.Equal(t, before, status.CheckpointOpTime)
+			assert.Equal(t, stamps, r.recordedAt, "a recorded database keeps its stamp, no other gets one")
+			assert.Len(t, cat.recorded, len(recorded), "a database was recorded")
 		})
 	}
 }

@@ -165,23 +165,49 @@ func (c *Catalog) PrepareDatabases(ctx context.Context, dbs []string) error {
 	return c.policy.prepare(ctx, c, pairs)
 }
 
-// UseDatabase is the check before the run's first write for source database
-// db during replication, into the target database db resolves to. A target
-// database recorded for db needs nothing. One recorded for another source
-// database is a mapping collision and fails with a [MappingCollisionError]
-// under every collision resolution, before any target command. Otherwise,
-// under [CollisionDropCollections] the target database is recorded; under the
-// other resolutions it is recorded when the target does not list it, and an
-// occupied one fails the run ([CollisionFailDatabases]) or is dropped first
-// ([CollisionDropDatabases]). The record is committed before it returns, and
-// under the other resolutions saved too (see [Catalog.SetRecordSaver]).
-func (c *Catalog) UseDatabase(ctx context.Context, db string) error {
-	return c.Admit(ctx, Namespace{Database: db})
+// UseDatabases is the check before replication's first use of source
+// databases dbs: every database one operation uses, passed together. Each is
+// resolved once to the target database it is replicated into.
+//
+// The databases are classified together first. Two of them that resolve to
+// one target database, or one whose target database is recorded for another
+// source database, are a mapping collision: it fails with a
+// [MappingCollisionError] under every collision resolution, before anything
+// is listed, dropped, recorded or saved for any of them.
+//
+// Then each database is admitted, in the order of dbs. One whose target
+// database is already recorded for it needs nothing: no listing, drop, record
+// or save. For any other:
+//
+//   - [CollisionFailDatabases] lists the target database. An occupied one
+//     fails with a [NamespaceCollisionError], with nothing recorded. An
+//     absent one is recorded, and the record saved before the next database
+//     (see [Catalog.SetRecordSaver]).
+//   - [CollisionDropDatabases] does the same, but drops an occupied target
+//     database before recording it and saving the record. An occupied
+//     database PCSM never drops (admin, config, local, its own) fails as
+//     under [CollisionFailDatabases].
+//   - [CollisionFailCollections] only checks and updates the database record
+//     in memory: nothing is listed, dropped or saved. Collections are claimed
+//     separately, by the create that makes each one
+//     ([Catalog.ClaimCollection] and the create commands).
+//   - [CollisionDropCollections] only records the database, in memory:
+//     nothing is listed, dropped or saved.
+//
+// The classification is joint, the acquisition is not transactional: the
+// first failure ends the call, and a database admitted before it stays
+// recorded, and saved where the resolution saves. A failed save removes the
+// record it was for. Every error is a *TargetDatabaseError.
+func (c *Catalog) UseDatabases(ctx context.Context, dbs ...string) error {
+	_, err := c.admitDatabases(ctx, dbs)
+
+	return err
 }
 
 // SetRecordSaver installs save, which saves a checkpoint of the run. Under
-// [CollisionFailDatabases] and [CollisionDropDatabases], [Catalog.UseDatabase]
-// calls it after recording a target database and before returning, so the
+// [CollisionFailDatabases] and [CollisionDropDatabases], [Catalog.UseDatabases]
+// calls it after recording a target database, before it checks the next one
+// or returns, so the
 // run's first write into the database follows a checkpoint that holds the
 // record. A run restored after that write, by a crash, a restart or a
 // failover, then knows the database as its own instead of meeting it as

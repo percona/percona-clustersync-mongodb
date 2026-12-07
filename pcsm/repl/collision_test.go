@@ -233,6 +233,174 @@ func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
 	}
 }
 
+// A failed check of an event's databases keeps its text: a mapping collision
+// is the catalog's own under DDL and DML, any other failure of a DDL event
+// names the operation. The databases the catalog recorded before the failing
+// one get the event's stamp, the failing one none; older stamps stay.
+func TestGateDatabases_FailureTextAndStamps(t *testing.T) {
+	t.Parallel()
+
+	mapping := &catalog.TargetDatabaseError{
+		Err: catalog.MappingCollisionError{Owner: "first", Claimant: "second", Target: "second"},
+	}
+	occupied := &catalog.TargetDatabaseError{Err: catalog.NamespaceCollisionError{Databases: []string{"second"}}}
+	eventTS := bson.Timestamp{T: 20}
+	older := map[string]bson.Timestamp{"other": {T: 5}}
+
+	for _, tt := range []struct {
+		name       string
+		op         string
+		mappingErr error
+		checkErr   error
+		wantErr    string
+		wantChecks int
+		wantStamps map[string]bson.Timestamp
+	}{
+		{
+			name: "DDL, mapping collision", op: "rename", mappingErr: mapping,
+			wantErr:    `mapping collision: source databases "first" and "second" both resolve to target database "second"`,
+			wantStamps: older,
+		},
+		{
+			name: "DDL, second database occupied", op: "rename", checkErr: occupied,
+			wantErr:    `rename: namespace collision: target database "second" already exists`,
+			wantChecks: 2,
+			wantStamps: map[string]bson.Timestamp{"other": {T: 5}, "first": eventTS},
+		},
+		{
+			name: "DML, mapping collision", mappingErr: mapping,
+			wantErr:    `mapping collision: source databases "first" and "second" both resolve to target database "second"`,
+			wantStamps: older,
+		},
+		{
+			name: "DML, second database occupied", checkErr: occupied,
+			wantErr:    `namespace collision: target database "second" already exists`,
+			wantChecks: 2,
+			wantStamps: map[string]bson.Timestamp{"other": {T: 5}, "first": eventTS},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cat := &mockCatalog{
+				resolution:          catalog.CollisionFailDatabases,
+				recorded:            map[string]struct{}{"other": {}},
+				mappingCollisionErr: tt.mappingErr,
+				useDatabaseErr:      tt.checkErr,
+				useDatabaseErrFor:   "second",
+			}
+			r := &Repl{
+				catalog: cat,
+				pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
+				recordedAt: maps.Clone(older),
+			}
+			defer close(r.doneCh)
+
+			require.False(t, r.gateDatabases(t.Context(), eventTS, tt.op, "other", "first", "second"))
+
+			require.EqualError(t, r.Status().Err, tt.wantErr)
+			assert.Equal(t, [][]string{{"other", "first", "second"}}, cat.mappingChecks, "one call, not retried")
+			assert.Equal(t, tt.wantChecks, cat.useDatabaseCalls, "a recorded database is not checked")
+			assert.Equal(t, tt.wantStamps, r.recordedAt)
+		})
+	}
+}
+
+// A run canceled while its gate is deciding reports nothing from it, a mapping
+// collision included: the event is neither saved as pending nor passed by the
+// checkpoint. Without the cancellation the same collision fails the run with
+// the catalog's text.
+func TestGateDatabases_CanceledRunReportsNoMappingCollision(t *testing.T) {
+	t.Parallel()
+
+	resolver, err := sel.NewResolver(nil, nil, map[string]string{"a": "b"})
+	require.NoError(t, err)
+
+	const message = `mapping collision: source databases "a" and "b" both resolve to target database "b"`
+
+	for _, path := range []string{"ddl", "dml"} {
+		for _, canceled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/canceled=%t", path, canceled), func(t *testing.T) {
+				t.Parallel()
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+
+				cat := &mockCatalog{
+					resolution: catalog.CollisionDropDatabases,
+					mappingCollisionErr: &catalog.TargetDatabaseError{
+						Err: catalog.MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
+					},
+				}
+				if canceled {
+					// The run ends right before the catalog answers.
+					cat.onUseDatabases = cancel
+				}
+
+				pool := makeTestPoolLiveWithParent(t, ctx, []bulkWriter{&mockBulkWriter{}},
+					func() bulkWriter { return &mockBulkWriter{} })
+				before := bson.Timestamp{T: 10}
+				eventTS := bson.Timestamp{T: 20}
+				r := &Repl{
+					catalog: cat, pool: pool, resolver: resolver,
+					checkpointOpTime: before, lastReplicatedOpTime: before,
+					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
+					recordedAt: make(map[string]bson.Timestamp),
+				}
+				defer close(r.doneCh)
+
+				saves := 0
+				r.SetCheckpointSaver(func(context.Context) error {
+					saves++
+
+					return nil
+				})
+
+				wantGate := [][]string{{"b"}}
+
+				if path == "dml" {
+					require.False(t, r.useDatabase(ctx, "b", eventTS))
+				} else {
+					wantGate = [][]string{{"a", "b"}}
+
+					raw, err := bson.Marshal(bson.D{
+						{Key: "clusterTime", Value: eventTS},
+						{Key: "operationType", Value: Rename},
+						{Key: "ns", Value: bson.D{{Key: "db", Value: "a"}, {Key: "coll", Value: "c"}}},
+						{Key: "operationDescription", Value: bson.D{
+							{Key: "to", Value: bson.D{{Key: "db", Value: "b"}, {Key: "coll", Value: "c"}}},
+						}},
+					})
+					require.NoError(t, err)
+
+					change := &ChangeEvent{RawData: raw}
+					require.NoError(t, parseEventHeader(raw, &change.EventHeader))
+					require.False(t, r.applyDDL(ctx, change))
+				}
+
+				status := r.Status()
+
+				if canceled {
+					require.Error(t, ctx.Err())
+					require.NoError(t, status.Err, "a canceled run reports nothing from the gate")
+				} else {
+					require.EqualError(t, status.Err, message)
+				}
+
+				assert.Equal(t, wantGate, cat.mappingChecks, "the gate is called once")
+				assert.Zero(t, cat.useDatabaseCalls, "a database was checked")
+				assert.Zero(t, saves, "the event was saved")
+				assert.Nil(t, r.pending, "the event was kept as pending")
+				assert.Zero(t, cat.stateReads, "the target was read for the pending save")
+				assert.Zero(t, cat.renameCalls)
+				assert.Equal(t, before, status.CheckpointOpTime)
+				assert.Zero(t, status.EventsApplied)
+				assert.Empty(t, r.recordedAt)
+			})
+		}
+	}
+}
+
 func TestCollision_RedeliveredDropDatabaseKeepsNewerGeneration(t *testing.T) {
 	t.Parallel()
 

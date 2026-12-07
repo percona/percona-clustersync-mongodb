@@ -211,6 +211,7 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 				require.ErrorContains(t, status.Err, tt.wantErr)
 				assert.Equal(t, before, status.CheckpointOpTime)
 				assert.Zero(t, status.EventsApplied)
+				assert.Empty(t, cat.mappingChecks, "the gate must not be called")
 				assert.Zero(t, cat.useDatabaseCalls, "the database check must not run")
 				assert.Zero(t, cat.dropCollectionCalls)
 				assert.False(t, cat.createCollectionCalled)
