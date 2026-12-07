@@ -1185,8 +1185,8 @@ func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedT
 	}
 
 	if gen == generationSkipped {
-		log.New("repl").With(log.NS(change.Namespace.Database, change.Namespace.Collection),
-			log.OpTime(change.ClusterTime.T, change.ClusterTime.I)).
+		log.New("repl").With(eventNSAttrs(r.resolver, change.Namespace)...).
+			With(log.OpTime(change.ClusterTime.T, change.ClusterTime.I)).
 			Trace("event of a collection gone before the clone inventory skipped")
 
 		if r.poolIdle(*lastRoutedTS) {
@@ -1734,8 +1734,12 @@ func (r *Repl) claimCollection(ctx context.Context, ns catalog.Namespace) bool {
 		return false
 	}
 
+	// The catalog logs the claim through the context's logger and names no
+	// namespace itself; the dispatcher's names none either.
+	claimCtx := log.Ctx(ctx).With(eventNSAttrs(r.resolver, ns)...).WithContext(ctx)
+
 	err = mdb.RetryWithBackoff(ctx, func() error {
-		return r.catalog.ClaimCollection(ctx, ns, true)
+		return r.catalog.ClaimCollection(claimCtx, ns, true)
 	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
 	if err != nil {
 		if ctx.Err() == nil {

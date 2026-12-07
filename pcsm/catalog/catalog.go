@@ -559,7 +559,7 @@ func (c *Catalog) doCreateCollection(
 		}
 	}
 
-	c.nsLogger(ctx, db, coll).Debugf("Created collection %s.%s", db, coll)
+	log.Ctx(ctx).Debugf("Created collection %s.%s", db, coll)
 
 	c.lock.Lock()
 	c.addCollectionToCatalog(ctx, db, coll, opts.Capped != nil && *opts.Capped)
@@ -593,7 +593,7 @@ func (c *Catalog) doCreateView(
 			return err
 		}
 
-		c.nsLogger(ctx, db, view).Debugf("Created view %s.%s", db, view)
+		log.Ctx(ctx).Debugf("Created view %s.%s", db, view)
 
 		return nil
 	}
@@ -609,7 +609,7 @@ func (c *Catalog) doCreateView(
 		return err
 	}
 
-	c.nsLogger(ctx, db, view).Debugf("Created view %s.%s", db, view)
+	log.Ctx(ctx).Debugf("Created view %s.%s", db, view)
 
 	return nil
 }
@@ -625,7 +625,7 @@ func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
 			return err
 		}
 
-		c.nsLogger(ctx, db, coll).Debugf("Dropped collection %s.%s", db, coll)
+		log.Ctx(ctx).Debugf("Dropped collection %s.%s", db, coll)
 
 		return nil
 	}
@@ -641,7 +641,7 @@ func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
 		return err
 	}
 
-	c.nsLogger(ctx, db, coll).Debugf("Dropped collection %s.%s", db, coll)
+	log.Ctx(ctx).Debugf("Dropped collection %s.%s", db, coll)
 
 	c.lock.Lock()
 	c.deleteCollectionFromCatalog(ctx, db, coll)
@@ -707,7 +707,7 @@ func (c *Catalog) CreateIndexes(
 	indexes []*mdb.IndexSpecification,
 ) error {
 	p := c.pair(db)
-	lg := p.withTargetNS(log.Ctx(ctx), coll)
+	lg := log.Ctx(ctx)
 
 	if len(indexes) == 0 {
 		lg.Error(nil, "No indexes to create")
@@ -1152,7 +1152,7 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 // run's (see collisionPolicy.overwritesOnRename); otherwise an existing
 // destination is a namespace collision.
 func (c *Catalog) Rename(ctx context.Context, db, coll, toDB, toColl string) error {
-	lg := c.nsLogger(ctx, db, coll)
+	lg := log.Ctx(ctx)
 
 	from := Namespace{Database: db, Collection: coll}
 	to := Namespace{Database: toDB, Collection: toColl}
@@ -1248,7 +1248,7 @@ func (c *Catalog) ReconcileRename(ctx context.Context, db, coll, targetDB, targe
 
 // DropIndex drops an index in the target MongoDB.
 func (c *Catalog) DropIndex(ctx context.Context, db, coll, index string) error {
-	lg := c.nsLogger(ctx, db, coll)
+	lg := log.Ctx(ctx)
 
 	var err error
 	if c.ownsCollections() {
@@ -1604,7 +1604,7 @@ func (c *Catalog) doModifyIndexOption(
 	//nolint:forbidigo // Finalize operates on existing catalog entries without acquiring records.
 	err := mdb.RunWithRetry(ctx, modify, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if mdb.IsNamespaceNotFound(err) {
-		p.withTargetNS(log.Ctx(ctx), coll).Warn(err.Error())
+		c.nsLogger(ctx, db, coll).With(log.NS(db, coll)).Warn(err.Error())
 
 		return nil
 	}
@@ -1633,7 +1633,7 @@ func (c *Catalog) dropAndRecreateIndex(
 	indexName string,
 ) error {
 	p := c.pair(db)
-	lg := p.withTargetNS(log.Ctx(ctx), coll)
+	lg := c.nsLogger(ctx, db, coll).With(log.NS(db, coll))
 
 	// The catalog is keyed by the source database.
 	spec := c.getIndexFromCatalog(db, coll, indexName)
@@ -1934,7 +1934,7 @@ func (c *Catalog) ShardCollection(
 		return err
 	}
 
-	c.nsLogger(ctx, db, coll).Debugf("Sharded collection %s.%s", db, coll)
+	log.Ctx(ctx).Debugf("Sharded collection %s.%s", db, coll)
 
 	c.lock.Lock()
 	databaseEntry := c.Databases[db]
@@ -2008,7 +2008,10 @@ func (p databasePair) targetIndexSpec(spec *mdb.IndexSpecification, coll string)
 
 // nsLogger returns the context's logger for an operation on collection coll
 // of source database db. It names the target namespace as targetNs when db
-// has another name on the target.
+// has another name on the target. Only a path that starts inside the catalog
+// with a bare logger, finalize, uses it, with ns: an entry point replication
+// or the clone calls logs through the context's logger, which its caller
+// scoped to the namespace once.
 func (c *Catalog) nsLogger(ctx context.Context, db, coll string) log.Logger {
 	return c.pair(db).withTargetNS(log.Ctx(ctx), coll)
 }

@@ -64,7 +64,7 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 		p := c.pair(db)
 		target := c.targetHandle(p)
 		targetNS := p.targetNamespace(coll)
-		lg := p.withTargetNS(lg, coll)
+		lg := p.withTargetNS(lg.With(log.NS(db, coll)), coll)
 
 		originalType := index.unsuccessfulType()
 		selectedSpec := index.IndexSpecification
@@ -206,7 +206,7 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 		// checkpoint callers may hold the catalog read lock while marshaling.
 		// MongoDB I/O above remains outside this write lock.
 		c.lock.Lock()
-		c.addIndexesToCatalog(ctx, db, coll, []indexCatalogEntry{{IndexSpecification: selectedSpec}})
+		c.addIndexesToCatalog(lg.WithContext(ctx), db, coll, []indexCatalogEntry{{IndexSpecification: selectedSpec}})
 		c.lock.Unlock()
 	}
 

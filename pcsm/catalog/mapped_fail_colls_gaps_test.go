@@ -178,3 +178,66 @@ func TestCatalogLogLineNamesTargetNamespaceOnce(t *testing.T) {
 	assert.Contains(t, line, `"ns":"a.orders"`)
 	assert.Contains(t, line, `"targetNs":"b.orders"`)
 }
+
+// Finalize starts inside the catalog with a bare logger: its lines, the one
+// of a helper it calls included, set ns and targetNs together, once each.
+func TestFinalizeLogLineNamesTheNamespaceOnce(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name     string
+		mapping  map[string]string
+		targetNs string
+	}{
+		{name: "mapped", mapping: map[string]string{"a": "b"}, targetNs: "b.orders"},
+		{name: "unmapped"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			// The collMod of the TTL finds no collection: the helper warns.
+			cat, sent := newMockTargetCatalog(t, CollisionDropCollections, mappedResolver(t, tt.mapping),
+				bson.D{{"ok", 0}, {"code", 26}, {"codeName", "NamespaceNotFound"}, {"errmsg", "ns does not exist"}})
+			ttl := int64(60)
+			key, err := bson.Marshal(bson.D{{"ttl", 1}})
+			require.NoError(t, err)
+			cat.Databases["a"] = databaseCatalog{Collections: map[string]collectionCatalog{"orders": {
+				Indexes: []indexCatalogEntry{{IndexSpecification: &mdb.IndexSpecification{
+					Name: "ttl_1", KeysDocument: key, ExpireAfterSeconds: &ttl,
+				}}},
+			}}}
+
+			var output bytes.Buffer
+			ctx := zerolog.New(&output).WithContext(t.Context())
+
+			report, err := cat.Finalize(ctx)
+			require.NoError(t, err)
+			require.Empty(t, report)
+			require.Equal(t, []string{"collMod"}, sent.names())
+
+			var lines []string
+
+			for line := range strings.Lines(output.String()) {
+				if strings.Contains(line, "ttl_1") || strings.Contains(line, "ns does not exist") {
+					lines = append(lines, line)
+				}
+			}
+
+			require.Len(t, lines, 2, output.String())
+
+			for _, line := range lines {
+				assert.Equal(t, 1, strings.Count(line, `"ns":"a.orders"`), line)
+				assert.Equal(t, 1, strings.Count(line, `"ns"`), line)
+
+				if tt.targetNs == "" {
+					assert.NotContains(t, line, `"targetNs"`)
+
+					continue
+				}
+
+				assert.Equal(t, 1, strings.Count(line, `"targetNs":"`+tt.targetNs+`"`), line)
+				assert.Equal(t, 1, strings.Count(line, `"targetNs"`), line)
+			}
+		})
+	}
+}

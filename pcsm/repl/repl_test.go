@@ -14,6 +14,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
+	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
@@ -407,7 +408,13 @@ func (m *mockCatalog) CollectionRecorded(_, _ string) bool { return false }
 
 func (m *mockCatalog) CollectionAddedAt(_, _ string) bson.Timestamp { return m.addedAt }
 
-func (m *mockCatalog) ClaimCollection(context.Context, catalog.Namespace, bool) error { return nil }
+// ClaimCollection logs a line through the context's logger, as the catalog
+// does when it creates the collection.
+func (m *mockCatalog) ClaimCollection(ctx context.Context, ns catalog.Namespace, _ bool) error {
+	log.Ctx(ctx).Infof("Created collection %q for its first write", ns)
+
+	return nil
+}
 
 func (m *mockCatalog) ModifyIndex(_ context.Context, _, _ string, _ *catalog.ModifyIndexOption) error {
 	return nil

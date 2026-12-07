@@ -737,7 +737,7 @@ func NewSegmenter(
 		docCount = stats.Size / stats.AvgObjSize
 	}
 	expectedSegments := max(1, (docCount+segmentSize-1)/segmentSize)
-	log.Ctx(ctx).With(log.NS(ns.Database, ns.Collection)).Infof(
+	log.Ctx(ctx).Infof(
 		"Segmenter for %s.%s: %s (%d docs), segmentation: %s, segment size: %d docs, segments: ~%d",
 		ns.Database, ns.Collection,
 		humanize.Bytes(uint64(stats.Size)), //nolint:gosec
@@ -1072,7 +1072,7 @@ func NewCappedSegmenter(
 	if docCount == 0 {
 		docCount = stats.Size / stats.AvgObjSize
 	}
-	log.Ctx(ctx).With(log.NS(ns.Database, ns.Collection)).Infof(
+	log.Ctx(ctx).Infof(
 		"Capped segmenter for %s.%s: %s (%d docs), copy sequentially, single segment covering entire collection",
 		ns.Database, ns.Collection,
 		humanize.Bytes(uint64(stats.Size)), //nolint:gosec

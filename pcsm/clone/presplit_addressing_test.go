@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -20,6 +21,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/drivertest"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/xoptions"
 
+	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/sel"
@@ -170,8 +172,11 @@ func TestPresplit_TargetCommandsNameResolvedDatabase(t *testing.T) {
 			}
 			ns := catalog.Namespace{Database: "src", Collection: "c"}
 
+			// presplit logs through the clone task's logger, which names the
+			// task's namespace.
 			var logged bytes.Buffer
-			ctx := zerolog.New(&logged).WithContext(t.Context())
+			base := zerolog.New(&logged).WithContext(t.Context())
+			ctx := log.Ctx(base).With(nsAttrs(resolver, ns)...).WithContext(base)
 
 			require.NoError(t, presplit(ctx, source, target, resolver, ns, shInfo, newShardSizes()))
 
@@ -184,14 +189,17 @@ func TestPresplit_TargetCommandsNameResolvedDatabase(t *testing.T) {
 			}, targetSent.all())
 			assert.Equal(t, []wireCommand{{DB: "admin", Name: "listShards"}}, sourceSent.all())
 
-			// The line presplit logs keeps the source namespace as ns.
+			// The line presplit logs keeps the source namespace as ns, and
+			// names each namespace once.
 			var entry map[string]any
 			require.NoError(t, json.Unmarshal(logged.Bytes(), &entry))
 			assert.Equal(t, "src.c", entry["ns"])
+			assert.Equal(t, 1, strings.Count(logged.String(), `"ns"`), logged.String())
 			if tt.mapping == nil {
 				assert.NotContains(t, entry, "targetNs")
 			} else {
 				assert.Equal(t, tt.wantTarget, entry["targetNs"])
+				assert.Equal(t, 1, strings.Count(logged.String(), `"targetNs"`), logged.String())
 			}
 		})
 	}

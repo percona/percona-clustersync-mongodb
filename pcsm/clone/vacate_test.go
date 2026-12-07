@@ -1,15 +1,19 @@
 package clone //nolint:testpackage // Drives the unexported vacate of another task's copy.
 
 import (
+	"bytes"
 	"context"
 	"maps"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
+	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
@@ -47,15 +51,19 @@ func (*vacateCatalog) CollisionResolution() catalog.CollisionResolution {
 	return catalog.CollisionDropDatabases
 }
 
-func (v *vacateCatalog) DropCollection(_ context.Context, db, coll string) error {
+// DropCollection and Rename log through the context's logger, as the catalog's
+// entry points do.
+func (v *vacateCatalog) DropCollection(ctx context.Context, db, coll string) error {
+	log.Ctx(ctx).Infof("catalog drop %s.%s", db, coll)
 	v.dropped = append(v.dropped, db+"."+coll)
 	delete(v.uuids, db+"."+coll)
 
 	return nil
 }
 
-func (v *vacateCatalog) Rename(_ context.Context, db, coll, toDB, toColl string) error {
+func (v *vacateCatalog) Rename(ctx context.Context, db, coll, toDB, toColl string) error {
 	from, to := db+"."+coll, toDB+"."+toColl
+	log.Ctx(ctx).Infof("catalog rename %s -> %s", from, to)
 	v.renamed = append(v.renamed, from+" -> "+to)
 	v.uuids[to] = v.uuids[from]
 	v.sharded[to] = v.sharded[from]
@@ -92,10 +100,7 @@ func TestVacate_ChecksTheTargetNamespaceOfTheMove(t *testing.T) {
 	resolver, err := sel.NewResolver(nil, nil, map[string]string{"a": strings.Repeat("t", 30)})
 	require.NoError(t, err)
 
-	uuid := func(b byte) *bson.Binary {
-		return &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: bytes16(b)}
-	}
-	task, moved, inTheWay := uuid(1), uuid(2), uuid(3)
+	task, moved, inTheWay := testUUID(1), testUUID(2), testUUID(3)
 	shardedOnly := strings.Repeat("c", 210) // 241 bytes on the target
 	overBoth := strings.Repeat("c", 225)    // 256 bytes on the target
 
@@ -175,9 +180,128 @@ func TestVacate_ChecksTheTargetNamespaceOfTheMove(t *testing.T) {
 	}
 }
 
-func bytes16(b byte) []byte {
+// captureProcessLog sends the process logger, which log.New scopes, to the
+// returned buffer until the test ends. The test must not run in parallel.
+func captureProcessLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+
+	var output bytes.Buffer
+
+	base := zerolog.New(&output)
+	previous, previousLevel := zerolog.DefaultContextLogger, zerolog.GlobalLevel()
+	zerolog.DefaultContextLogger = &base
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	t.Cleanup(func() {
+		zerolog.DefaultContextLogger = previous
+		zerolog.SetGlobalLevel(previousLevel)
+	})
+
+	return &output
+}
+
+// The source lookup of a hop logs its retries under that hop's copy too. The
+// second hop's lookup fails with an error PCSM retries and the driver
+// doesn't; the deadline ends the backoff.
+//
+//nolint:paralleltest // swaps the process logger
+func TestVacate_LookupRetryLogsItsHop(t *testing.T) {
+	output := captureProcessLog(t)
+
+	resolver, err := sel.NewResolver(nil, nil, map[string]string{"a": "b"})
+	require.NoError(t, err)
+
+	task, moved, inTheWay := testUUID(1), testUUID(2), testUUID(3)
+	source, _ := newWireMockClient(t, mockCollectionNamed("d", moved), bson.D{
+		{"ok", 0}, {"code", 117}, {"codeName", "ConflictingOperationInProgress"}, {"errmsg", "conflicting"},
+	})
+	cat := &vacateCatalog{
+		uuids:   map[string]*bson.Binary{"a.c": moved, "a.d": inTheWay},
+		sharded: map[string]bool{},
+	}
+	c := NewClone(source, nil, cat, resolver, &Options{}, false)
+
+	taskNS := catalog.Namespace{Database: "a", Collection: "c"}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	ctx = log.New("clone").With(nsAttrs(resolver, taskNS)...).WithContext(ctx)
+
+	require.Error(t, c.vacateForeignCopy(ctx, taskNS, task))
+	assert.Empty(t, cat.dropped)
+	assert.Empty(t, cat.renamed)
+
+	var retries []string
+
+	for line := range strings.Lines(output.String()) {
+		if strings.Contains(line, "Transient error") {
+			retries = append(retries, line)
+		}
+	}
+
+	require.Len(t, retries, 1, output.String())
+	assert.Contains(t, retries[0], `"ns":"a.d","targetNs":"b.d"`)
+	assert.Equal(t, 1, strings.Count(retries[0], `"ns"`), retries[0])
+	assert.Equal(t, 1, strings.Count(retries[0], `"targetNs"`), retries[0])
+}
+
+func testUUID(b byte) *bson.Binary {
 	data := make([]byte, 16)
 	data[15] = b
 
-	return data
+	return &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: data}
+}
+
+// Each hop of a vacate chain logs, and has the catalog log, under the copy it
+// acts on, scoped from the clone's logger: never under the task's collection
+// or the previous hop's. Task a.c clears a.c, whose copy belongs under a.d,
+// where a copy of a collection the source dropped is in the way. The lines
+// are read raw: a decoded map hides a repeated key.
+//
+//nolint:paralleltest // swaps the process logger
+func TestVacate_EachHopLogsItsOwnNamespace(t *testing.T) {
+	output := captureProcessLog(t)
+
+	resolver, err := sel.NewResolver(nil, nil, map[string]string{"a": "b"})
+	require.NoError(t, err)
+
+	task, moved, inTheWay := testUUID(1), testUUID(2), testUUID(3)
+	source, _ := newWireMockClient(t, mockCollectionNamed("d", moved), mockCollectionNamed("", nil))
+	cat := &vacateCatalog{
+		uuids:   map[string]*bson.Binary{"a.c": moved, "a.d": inTheWay},
+		sharded: map[string]bool{},
+	}
+	c := NewClone(source, nil, cat, resolver, &Options{}, false)
+
+	// The task's own logger names its collection.
+	taskNS := catalog.Namespace{Database: "a", Collection: "c"}
+	ctx := log.New("clone").With(nsAttrs(resolver, taskNS)...).WithContext(t.Context())
+
+	require.NoError(t, c.vacateForeignCopy(ctx, taskNS, task))
+	require.Equal(t, []string{"a.d"}, cat.dropped)
+	require.Equal(t, []string{"a.c -> a.d"}, cat.renamed)
+
+	want := map[string]string{
+		`removed from \"a.d\"`:             `"ns":"a.d","targetNs":"b.d"`,
+		"catalog drop a.d":                 `"ns":"a.d","targetNs":"b.d"`,
+		`follows its source collection to`: `"ns":"a.c","targetNs":"b.c"`,
+		"catalog rename a.c -> a.d":        `"ns":"a.c","targetNs":"b.c"`,
+	}
+	found := map[string]bool{}
+
+	for line := range strings.Lines(output.String()) {
+		for message, fields := range want {
+			if !strings.Contains(line, message) {
+				continue
+			}
+
+			found[message] = true
+
+			assert.Contains(t, line, fields)
+			assert.Equal(t, 1, strings.Count(line, `"ns"`), line)
+			assert.Equal(t, 1, strings.Count(line, `"targetNs"`), line)
+		}
+	}
+
+	for message := range want {
+		assert.True(t, found[message], "no line %q in:\n%s", message, output.String())
+	}
 }

@@ -171,7 +171,7 @@ func presplitRangedEven(
 		return err
 	}
 
-	log.Ctx(ctx).With(nsAttrs(resolver, ns)...).Infof(
+	log.Ctx(ctx).Infof(
 		"Pre-split ranged collection %s: mirrored %d chunks across %d shards (%d moves)",
 		ns.String(), len(shInfo.Chunks), len(tgtShards), moves,
 	)
@@ -211,7 +211,7 @@ func presplitRangedUneven(
 
 	targetShardSizes.record(ns.String(), chunkSizes, assignment)
 
-	log.Ctx(ctx).With(nsAttrs(resolver, ns)...).Infof(
+	log.Ctx(ctx).Infof(
 		"Pre-split ranged collection %s: size-weighted %d chunks across %d shards (%d moves)",
 		ns.String(), len(shInfo.Chunks), len(tgtShards), moves,
 	)
