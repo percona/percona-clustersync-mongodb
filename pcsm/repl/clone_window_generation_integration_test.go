@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -271,6 +272,19 @@ type cloneWindowShape struct {
 	// inventory is what the clone's listCollections on db must return, by
 	// generation of db.a.
 	inventory map[string]string
+	// other, when set, also seeds db.d with documents before the anchor: a
+	// second collection the window's renames can meet.
+	other bool
+}
+
+//nolint:gochecknoglobals // fixed document set shared by the scenario table
+var cloneWindowOtherIDs = []string{"d_0", "d_1", "d_2"}
+
+func cloneWindowRenameColl(ctx context.Context, src *mongo.Client, db, from, to string) error {
+	return errors.Wrapf(src.Database("admin").RunCommand(ctx, bson.D{
+		{Key: "renameCollection", Value: db + "." + from},
+		{Key: "to", Value: db + "." + to},
+	}).Err(), "rename %s to %s", from, to)
 }
 
 func cloneWindowShapes() []cloneWindowShape {
@@ -415,6 +429,50 @@ func cloneWindowShapes() []cloneWindowShape {
 			inventory: map[string]string{"a": cloneWindowU1, "v": cloneWindowView},
 		},
 		{
+			// a(u1) to b, b to c, then d to b: the clone copies c(u1) and
+			// b(d). Each rename precedes the copy of the collection it moves,
+			// so none of them is replayed over the clone's copies.
+			name:  "rename_chain_onto_another_collection_before_inventory",
+			point: cloneWindowBeforeInventory,
+			other: true,
+			window: func(ctx context.Context, src *mongo.Client, db string) error {
+				for _, step := range [][2]string{{"a", "b"}, {"b", "c"}, {"d", "b"}} {
+					err := cloneWindowRenameColl(ctx, src, db, step[0], step[1])
+					if err != nil {
+						return err
+					}
+				}
+
+				return nil
+			},
+			windowOp: func(db string) bson.D {
+				return bson.D{{Key: "op", Value: "c"}, {Key: "o.renameCollection", Value: db + ".a"}}
+			},
+			inventory: map[string]string{"c": cloneWindowU1, "b": cloneWindowNow},
+		},
+		{
+			// a(u1) to b and back, then d to b: the first rename meets the
+			// name the clone copied a under, its destination holds d, copied
+			// after it.
+			name:  "rename_away_and_back_then_another_onto_the_name",
+			point: cloneWindowBeforeInventory,
+			other: true,
+			window: func(ctx context.Context, src *mongo.Client, db string) error {
+				for _, step := range [][2]string{{"a", "b"}, {"b", "a"}, {"d", "b"}} {
+					err := cloneWindowRenameColl(ctx, src, db, step[0], step[1])
+					if err != nil {
+						return err
+					}
+				}
+
+				return nil
+			},
+			windowOp: func(db string) bson.D {
+				return bson.D{{Key: "op", Value: "c"}, {Key: "o.renameCollection", Value: db + ".a"}}
+			},
+			inventory: map[string]string{"a": cloneWindowU1, "b": cloneWindowNow},
+		},
+		{
 			name:  "control_no_rename_before_inventory",
 			point: cloneWindowBeforeInventory,
 			window: func(ctx context.Context, src *mongo.Client, db string) error {
@@ -476,6 +534,10 @@ func TestCloneThenRepl_GenerationChangeInCloneWindow(t *testing.T) {
 					require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
 					_, err := source.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs(cloneWindowU1IDs))
 					require.NoError(t, err)
+					if shape.other {
+						_, err = source.Database(db).Collection("d").InsertMany(ctx, cloneWindowDocs(cloneWindowOtherIDs))
+						require.NoError(t, err)
+					}
 					uuids := map[string]string{cloneWindowU1: cloneWindowUUID(ctx, t, source, db, "a")}
 
 					hook := &cloneWindowHook{
@@ -639,6 +701,82 @@ func TestCloneThenRepl_UnknownGenerationAfterCloneWindow(t *testing.T) {
 				f.pause(ctx)
 				f.has(ctx, target, db, "b", "late", true)
 				f.has(ctx, target, db, "b", "x_0", false)
+			})
+		}
+
+		return nil
+	}))
+}
+
+// TestCloneThenRepl_RenameOntoCopiedSibling copies b before a, then, as the
+// clone starts on a, the source renames b to e and a to b. The task copying a
+// follows it to b, where its sibling's copy of the old b sits: that copy must
+// follow its own collection to e instead of being dropped, and catch-up must
+// leave the target equal to the source.
+//
+//nolint:paralleltest // One source/target container pair shared by serial subtests.
+func TestCloneThenRepl_RenameOntoCopiedSibling(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 4*time.Minute, func(ctx context.Context) error {
+		sourceURI := newReplTestReplicaSet(ctx, t)
+		source := connectReplTestClient(ctx, t, sourceURI, nil)
+		targetURI := newReplTestReplicaSet(ctx, t)
+		ver, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+
+		sequence := 0
+		for _, resolution := range []catalog.CollisionResolution{
+			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+		} {
+			t.Run(string(resolution), func(t *testing.T) {
+				sequence++
+				db := fmt.Sprintf("copied_sibling_%d", sequence)
+				target := connectReplTestClient(ctx, t, targetURI, nil)
+				f := &collisionFixture{
+					t: t, source: source, target: target,
+					cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
+					db: db, control: db + "_control", commands: &collisionCommands{},
+				}
+				require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
+				_, err := source.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs(cloneWindowU1IDs))
+				require.NoError(t, err)
+				big := make([]any, 0, 50)
+				for i := range 50 {
+					big = append(big, bson.D{{Key: "_id", Value: fmt.Sprintf("b_%d", i)}, {Key: "pad", Value: strings.Repeat("x", 4096)}})
+				}
+				_, err = source.Database(db).Collection("b").InsertMany(ctx, big)
+				require.NoError(t, err)
+
+				hook := &cloneWindowHook{
+					db: db, point: cloneWindowBeforeCopy, done: make(chan error, 1),
+					inject: func() error {
+						err := cloneWindowRenameColl(ctx, source, db, "b", "e")
+						if err != nil {
+							return err
+						}
+
+						return cloneWindowRenameColl(ctx, source, db, "a", "b")
+					},
+				}
+				cloneSource := connectReplTestClient(ctx, t, sourceURI, hook.monitor())
+				c := clone.NewClone(cloneSource, target, f.cat,
+					runScope(resolution, []string{db + ".*", f.control + ".marker"}), &clone.Options{Parallelism: 1}, false)
+
+				hook.armed.Store(true)
+				require.NoError(t, c.Start(ctx))
+				awaitSignal(ctx, t, c.Done(), "clone did not finish")
+				hook.armed.Store(false)
+				require.NoError(t, <-hook.done, "renames on the source")
+				status := c.Status()
+				require.NoError(t, status.Err)
+
+				f.start(ctx, status.StartTS, status.FinishTS, db+".*")
+				f.marker(ctx, "caught_up")
+				f.pause(ctx)
+
+				assert.Equal(t, cloneWindowState(ctx, t, source, db), cloneWindowState(ctx, t, target, db),
+					"target after clone and catch-up")
+				require.NoError(t, f.r.Status().Err)
 			})
 		}
 

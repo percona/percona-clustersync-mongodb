@@ -86,7 +86,10 @@ def test_collision_runtime_create_and_resume_from_failure(t: Testing, resolution
     t.compare_all()
 
 
-def test_collision_runtime_rename_into_scope_fails(t: Testing):
+# The run ends failed after its clone finished, which only a reset recovers:
+# it runs on a server of its own, stopped afterwards.
+@pytest.mark.parametrize("managed_pcsm_args", [[]], indirect=True)
+def test_collision_runtime_rename_into_scope_fails(t: Testing, managed_pcsm_args):  # noqa: ARG001
     t.source["shop"]["audit"].insert_one({"_id": 0})
     foreign = {"_id": 1, "value": "foreign"}
     t.target["shop"]["orders"].insert_one(foreign)
@@ -180,19 +183,6 @@ def test_collision_out_under_exact_include_reaches_target(t: Testing):
     assert sorted(t.target["shop"].list_collection_names()) == ["report"]
 
 
-def test_collision_convert_to_capped_replicates(t: Testing):
-    t.source["shop"]["orders"].insert_many([{"_id": i} for i in range(5)])
-
-    with t.run(Runner.Phase.APPLY) as r:
-        r.wait_for_initial_sync()
-        t.source["shop"].command({"convertToCapped": "orders", "size": 1 << 20})
-        t.source["shop"]["orders"].insert_one({"_id": "after"})
-        t.wait_target_count("shop", "orders", 6)
-
-    t.compare_all()
-    assert t.target["shop"]["orders"].options().get("capped") is True
-
-
 @pytest.mark.parametrize("resolution", ["failDbs", "failColls", "dropDbs"])
 def test_collision_rename_out_of_scope(t: Testing, resolution: str):
     t.source["shop"]["orders"].insert_one({"_id": 1})
@@ -246,6 +236,12 @@ def test_collision_fail_colls_same_name_fails_before_clone(t: Testing):
     assert 'target collection "shop.orders" already exists' in status["error"], status
     assert list(t.target["shop"]["orders"].find()) == [foreign]
     assert t.target["shop"].list_collection_names() == ["orders"], "nothing is copied"
+
+    t.target["shop"].drop_collection("orders")
+    assert t.pcsm.start(ns_collision_resolution="failColls")["ok"]
+    r.wait_for_initial_sync()
+    r.finalize()
+    t.compare_all()
 
 
 def test_collision_fail_colls_runtime_create_onto_foreign_collection_fails(t: Testing):

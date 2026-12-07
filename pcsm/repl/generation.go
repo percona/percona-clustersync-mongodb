@@ -63,8 +63,12 @@ func (r *Repl) inCloneWindow(change *ChangeEvent) bool {
 // replayed by name. Inside the clone window:
 //   - a create whose UUID the catalog holds under any name was copied by the
 //     clone and is skipped;
-//   - an event of a known UUID acts on the catalog's current name for it, so
-//     a rename the clone already reflects renames nothing;
+//   - an event of a known UUID at or before the cluster time the clone
+//     captured right before copying that collection is reflected by the copy
+//     and is skipped;
+//   - a later event of a known UUID acts on the catalog's current name for
+//     it; a rename onto the name it already has, or onto a name holding
+//     another collection the clone copied after the rename, renames nothing;
 //   - an event of an unknown UUID belongs to a collection gone before the
 //     inventory and is skipped.
 //
@@ -89,21 +93,22 @@ func (r *Repl) matchDDLGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) 
 		return generationActs
 
 	case known:
-		if !inside || current.Database == change.Namespace.Database &&
-			current.Collection == change.Namespace.Collection {
+		if !inside {
 			return generationActs
 		}
 
-		source := change.Namespace
-		change.SourceNamespace = &source
-		change.Namespace = catalog.Namespace{Database: current.Database, Collection: current.Collection}
+		if !change.ClusterTime.After(r.catalog.CollectionAddedAt(current.Database, current.Collection)) {
+			return generationSkipped // the clone's copy was taken after the event
+		}
 
-		if change.OperationType == Rename {
-			event := change.Event.(RenameEvent) //nolint:forcetypeassert // DDL parsing supplied the rename body.
-			if event.OperationDescription.To.Database == current.Database &&
-				event.OperationDescription.To.Collection == current.Collection {
-				return generationSkipped
-			}
+		if current.Database != change.Namespace.Database || current.Collection != change.Namespace.Collection {
+			source := change.Namespace
+			change.SourceNamespace = &source
+			change.Namespace = catalog.Namespace{Database: current.Database, Collection: current.Collection}
+		}
+
+		if change.OperationType == Rename && r.renameSuperseded(change, current) {
+			return generationSkipped
 		}
 
 		return generationActs
@@ -122,6 +127,25 @@ func (r *Repl) matchDDLGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) 
 	}
 
 	return generationUnknown
+}
+
+// renameSuperseded reports a clone-window rename the target must not apply:
+// its destination is already the collection's name, or holds another
+// collection the clone copied after the rename, which the rename on the source
+// therefore never replaced.
+func (r *Repl) renameSuperseded(change *ChangeEvent, current catalog.Namespace) bool {
+	to := change.Event.(RenameEvent).OperationDescription.To //nolint:forcetypeassert // DDL parsing supplied it
+
+	if to.Database == current.Database && to.Collection == current.Collection {
+		return true
+	}
+
+	occupant, ok := r.catalog.CollectionUUID(to.Database, to.Collection)
+	if !ok || occupant == nil || uuidEqual(occupant, change.CollectionUUID) {
+		return false
+	}
+
+	return !change.ClusterTime.After(r.catalog.CollectionAddedAt(to.Database, to.Collection))
 }
 
 func unknownGeneration(change *ChangeEvent) error {

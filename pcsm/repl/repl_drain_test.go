@@ -38,7 +38,7 @@ func TestStopRun_StatusAndCheckpointDuringFinalDrain(t *testing.T) {
 		event := makeInsertEventWithTS("final", bson.Timestamp{T: 20})
 		pool.Route(event.change, event.ns)
 
-		go r.stopRun(t.Context(), pool, nil, bson.Timestamp{})
+		go r.stopRun(t.Context(), pool, handledEvent{})
 		gate.awaitParked(t)
 
 		type snapshot struct {
@@ -100,7 +100,7 @@ func TestStopRun_FinalBarrierFailure(t *testing.T) {
 			event := makeInsertEventWithTS("failed", bson.Timestamp{T: 20})
 			pool.Route(event.change, event.ns)
 
-			r.stopRun(t.Context(), pool, nil, bson.Timestamp{})
+			r.stopRun(t.Context(), pool, handledEvent{})
 
 			select {
 			case <-r.Done():
@@ -157,7 +157,7 @@ func TestStopRun_CancellationPreservesRecordedWriterFailure(t *testing.T) {
 			}
 			cancel()
 
-			r.stopRun(ctx, pool, nil, bson.Timestamp{})
+			r.stopRun(ctx, pool, handledEvent{})
 
 			if failed {
 				require.ErrorIs(t, r.Status().Err, writeErr)
@@ -199,7 +199,7 @@ func TestStopRun_WriteReturningAfterCancellationIsAbandoned(t *testing.T) {
 	event := makeInsertEventWithTS("failed", bson.Timestamp{T: 20})
 	pool.Route(event.change, event.ns)
 
-	r.stopRun(ctx, pool, nil, bson.Timestamp{})
+	r.stopRun(ctx, pool, handledEvent{})
 
 	require.NoError(t, r.Status().Err)
 	assert.Equal(t, event.change.ClusterTime, r.Checkpoint().CheckpointOpTime)
@@ -258,7 +258,7 @@ func TestStopRun_OverflowAfterWriterAbandonmentIsNotFailure(t *testing.T) {
 	awaitWorkerExit(t, pool.workers[0])
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 
-	r.stopRun(ctx, pool, nil, bson.Timestamp{})
+	r.stopRun(ctx, pool, handledEvent{})
 
 	require.NoError(t, r.Status().Err)
 	assert.Equal(t, first.change.ClusterTime, r.Checkpoint().CheckpointOpTime)

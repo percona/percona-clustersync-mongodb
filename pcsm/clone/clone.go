@@ -35,6 +35,7 @@ type Catalog interface {
 	PrepareDatabases(ctx context.Context, dbs []string) error
 	CheckCollections(ctx context.Context, nss []catalog.Namespace) error
 	CollisionResolution() catalog.CollisionResolution
+	Rename(ctx context.Context, db, coll, targetDB, targetColl string) error
 }
 
 // Options configures the clone behavior.
@@ -590,9 +591,16 @@ func (c *Clone) cloneTask(
 				prevNS.Namespace, ns.Namespace)
 		}
 
-		err = c.catalog.DropCollection(ctx, prevNS.Database, prevNS.Collection)
-		if err != nil {
-			return errors.Wrapf(err, "drop collection %q", prevNS.Namespace)
+		// Only the task's own copy is dropped: a task that never created one
+		// under the previous name must not drop what another task copied
+		// there.
+		if c.ownsCopy(prevNS.Namespace, ns.UUID) {
+			err = c.catalog.DropCollection(ctx, prevNS.Database, prevNS.Collection)
+			if err != nil {
+				return errors.Wrapf(err, "drop collection %q", prevNS.Namespace)
+			}
+
+			lg.Infof("Previous collection %s was dropped", prevNS.Namespace)
 		}
 
 		// The copy under the previous name is gone from the target, and so are
@@ -600,8 +608,6 @@ func (c *Clone) cloneTask(
 		c.targetShardSizes.release(prevNS.String())
 		c.copiedSize.Add(^(n - 1))
 		copied -= n
-
-		lg.Infof("Previous collection %s was dropped", prevNS.Namespace)
 
 		if leaves {
 			c.commitTask(ctx, ns, copied)
@@ -800,7 +806,7 @@ func (c *Clone) doCollectionClone(
 			case mdb.IsCollectionDropped(err):
 				lg.Warnf("Collection %q has been dropped during clone: %s", ns, err)
 
-				dropErr := c.forgetDroppedCollection(ctx, ns)
+				dropErr := c.forgetDroppedCollection(ctx, ns, spec.UUID)
 				if dropErr != nil {
 					fatal = errors.Wrap(dropErr, ns.Collection)
 					abort(fatal)
@@ -889,16 +895,18 @@ func (c *Clone) doCollectionClone(
 // a collection dropped on the source while it was being copied. A failed drop
 // fails the clone: a collision there is a write the run may not make, and a
 // copy left behind would be met as occupied.
-func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespace) error {
+func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespace, uuid *bson.Binary) error {
 	copyLogger := log.Ctx(ctx)
 	lg := copyLogger.With(log.NS(ns.Database, ns.Collection))
 
-	err := c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
-	if err != nil {
-		return errors.Wrapf(err, "drop collection %q", ns)
-	}
+	if c.ownsCopy(ns, uuid) {
+		err := c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
+		if err != nil {
+			return errors.Wrapf(err, "drop collection %q", ns)
+		}
 
-	lg.Infof("Collection %q has been dropped on target", ns)
+		lg.Infof("Collection %q has been dropped on target", ns)
+	}
 
 	// update estimated size
 	c.lock.Lock()
@@ -1077,6 +1085,11 @@ func (c *Clone) createCollection(
 		return errors.Wrap(err, "unmarshal options")
 	}
 
+	err = c.vacateForeignCopy(ctx, ns, spec.UUID)
+	if err != nil {
+		return err
+	}
+
 	err = c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
 	if err != nil {
 		return errors.Wrap(err, "ensure no collection before create")
@@ -1163,4 +1176,45 @@ func (c *Clone) createIndexes(ctx context.Context, ns catalog.Namespace) error {
 	}
 
 	return nil
+}
+
+// ownsCopy reports whether the target copy under ns is the one a task copied
+// from the source collection with uuid. A view, which has no UUID, is its
+// task's own.
+func (c *Clone) ownsCopy(ns catalog.Namespace, uuid *bson.Binary) bool {
+	copied, ok := c.catalog.CollectionUUID(ns.Database, ns.Collection)
+	if !ok {
+		return false
+	}
+
+	return uuid == nil || copied == nil || bytes.Equal(copied.Data, uuid.Data)
+}
+
+// vacateForeignCopy clears ns of another task's copy before a task copies the
+// source collection with uuid there: a collection renamed onto a name whose
+// earlier collection a sibling already copied. The sibling's copy follows its
+// source collection to the name it has now, or goes when that collection is
+// gone; catch-up then finds the rename reflected.
+func (c *Clone) vacateForeignCopy(ctx context.Context, ns catalog.Namespace, uuid *bson.Binary) error {
+	other, ok := c.catalog.CollectionUUID(ns.Database, ns.Collection)
+	if !ok || other == nil || uuid == nil || bytes.Equal(other.Data, uuid.Data) {
+		return nil
+	}
+
+	name, err := mdb.GetCollectionNameByUUID(ctx, c.source, ns.Database, *other)
+	if errors.Is(err, mdb.ErrNotFound) {
+		log.Ctx(ctx).Infof("Copy of a collection dropped on the source is removed from %q", ns)
+
+		return errors.Wrapf(c.catalog.DropCollection(ctx, ns.Database, ns.Collection),
+			"drop copy of a dropped collection under %q", ns)
+	}
+
+	if err != nil {
+		return errors.Wrapf(err, "find the collection copied under %q", ns)
+	}
+
+	log.Ctx(ctx).Infof("Copy under %q follows its source collection to %q", ns, name)
+
+	return errors.Wrapf(c.catalog.Rename(ctx, ns.Database, ns.Collection, ns.Database, name),
+		"move the copy under %q to %q", ns, name)
 }

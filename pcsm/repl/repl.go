@@ -29,11 +29,18 @@ import (
 type Catalog interface {
 	catalog.BaseCatalog
 	targetDatabaseRecords
+	targetCollections
 	collectionModifier
 
 	UUIDMap() catalog.UUIDMap
 	DropIndex(ctx context.Context, db, coll, index string) error
 	Rename(ctx context.Context, db, coll, targetDB, targetColl string) error
+}
+
+// targetCollections reads target collections and the catalog's records of
+// them: the evidence a replayed DDL event and a clone-window event are judged
+// by, and failColls claims.
+type targetCollections interface {
 	// TargetNamespaceStates reads what the target lists under the names
 	// colls of database db, in one listing. An absent name maps to the zero
 	// state.
@@ -41,6 +48,9 @@ type Catalog interface {
 	// ReconcileRename moves the catalog entry of a rename the target already
 	// reflects, without sending anything.
 	ReconcileRename(ctx context.Context, db, coll, targetDB, targetColl string) error
+	// CollectionAddedAt returns the source cluster time the clone captured
+	// right before copying db.coll, zero for one replication created.
+	CollectionAddedAt(db, coll string) bson.Timestamp
 	// CollectionRecorded reports whether a failColls run created db.coll.
 	CollectionRecorded(db, coll string) bool
 	// ClaimCollection makes ns the run's before a first write into it under
@@ -171,6 +181,8 @@ type Repl struct {
 	// them.
 	lastHandled   bson.Raw
 	lastHandledTS bson.Timestamp
+	// lastHandledInvalidate marks lastHandled as an invalidate's token.
+	lastHandledInvalidate bool
 	// uuidMap is the dispatcher's map of the catalog's source UUIDs, renewed
 	// after every DDL event. Only the dispatcher goroutine touches it.
 	uuidMap catalog.UUIDMap
@@ -184,6 +196,9 @@ type Repl struct {
 	// floor strictly passes resumeTokenTS.
 	resumeToken   bson.Raw
 	resumeTokenTS bson.Timestamp
+	// resumeTokenInvalidate marks resumeToken as an invalidate's token, which
+	// the server accepts only through startAfter.
+	resumeTokenInvalidate bool
 	// pending is the DDL event saved before it was sent and not yet saved
 	// as applied. It directly follows resumeToken in the stream.
 	pending *PendingDDL
@@ -323,6 +338,8 @@ type Checkpoint struct {
 	// ResumeToken, when present, is where replication resumes (startAfter)
 	// instead of CheckpointOpTime.
 	ResumeToken bson.Raw `bson:"resumeToken,omitempty"`
+	// ResumeTokenInvalidate marks ResumeToken as an invalidate's token.
+	ResumeTokenInvalidate bool `bson:"resumeTokenInvalidate,omitempty"`
 	// PendingDDL is the DDL event right after ResumeToken, saved before it
 	// was sent and not known to be applied.
 	PendingDDL         *PendingDDL `bson:"pendingDDL,omitempty"`
@@ -366,15 +383,16 @@ func (r *Repl) Checkpoint() *Checkpoint {
 	}
 
 	cp := &Checkpoint{
-		StartTime:            r.startTime,
-		PauseTime:            r.pauseTime,
-		EventsRead:           applied,
-		EventsApplied:        applied,
-		LastReplicatedOpTime: r.lastReplicatedOpTime,
-		CheckpointOpTime:     r.checkpointOpTime,
-		ResumeToken:          r.resumeToken,
-		PendingDDL:           r.pending,
-		UseClientBulkWrite:   !r.useCollectionBulk,
+		StartTime:             r.startTime,
+		PauseTime:             r.pauseTime,
+		EventsRead:            applied,
+		EventsApplied:         applied,
+		LastReplicatedOpTime:  r.lastReplicatedOpTime,
+		CheckpointOpTime:      r.checkpointOpTime,
+		ResumeToken:           r.resumeToken,
+		ResumeTokenInvalidate: r.resumeTokenInvalidate,
+		PendingDDL:            r.pending,
+		UseClientBulkWrite:    !r.useCollectionBulk,
 	}
 
 	if r.err != nil {
@@ -429,6 +447,7 @@ func (r *Repl) Recover(ctx context.Context, cp *Checkpoint) error {
 
 		r.resumeToken = cloneRaw(cp.ResumeToken)
 		r.resumeTokenTS = tokenTS
+		r.resumeTokenInvalidate = cp.ResumeTokenInvalidate
 	}
 
 	r.pending = cp.PendingDDL
@@ -524,6 +543,7 @@ func (r *Repl) Start(ctx context.Context, startAt, cloneFinishTS bson.Timestamp)
 	r.checkpointOpTime = startAt
 	r.resumeToken = nil
 	r.resumeTokenTS = bson.Timestamp{}
+	r.resumeTokenInvalidate = false
 	r.pending = nil
 	r.cloneFinishTS = cloneFinishTS
 	// Scope the movePrimary-invalidate expectation to this run; clear any stale
@@ -630,7 +650,9 @@ func (r *Repl) Resume(ctx context.Context, cloneFinishTS bson.Timestamp) error {
 		ctx, r.options, r.source, r.target, r.useCollectionBulk, r.useSimpleCollation,
 	)
 
-	start := streamStart{at: r.checkpointOpTime, token: cloneRaw(r.resumeToken)}
+	start := streamStart{
+		at: r.checkpointOpTime, token: cloneRaw(r.resumeToken), invalidated: r.resumeTokenInvalidate,
+	}
 	go r.run(ctx, start, r.pending)
 
 	lg := log.New("repl").With(log.OpTime(r.checkpointOpTime.T, r.checkpointOpTime.I))
@@ -643,11 +665,21 @@ func (r *Repl) Resume(ctx context.Context, cloneFinishTS bson.Timestamp) error {
 	return nil
 }
 
+// handledEvent is the token, cluster time and kind of the last event the
+// dispatcher handled.
+type handledEvent struct {
+	token      bson.Raw
+	ts         bson.Timestamp
+	invalidate bool
+}
+
 // streamStart is where a run opens its change stream: right after token when
-// one is set, otherwise at cluster time at, inclusively.
+// one is set, otherwise at cluster time at, inclusively. invalidated marks
+// token as an invalidate's.
 type streamStart struct {
-	at    bson.Timestamp
-	token bson.Raw
+	at          bson.Timestamp
+	token       bson.Raw
+	invalidated bool
 }
 
 func (s streamStart) options() *options.ChangeStreamOptionsBuilder {
@@ -708,7 +740,7 @@ func (r *Repl) watchWithRetry(
 	start streamStart,
 	changeCh chan<- *ChangeEvent,
 ) error {
-	pos := &readPosition{start: start}
+	pos := &readPosition{start: start, invalidated: start.token != nil && start.invalidated}
 
 	return mdb.RetryWithBackoff( //nolint:wrapcheck
 		ctx, func() error {
@@ -941,7 +973,7 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 		// Join the watch so no change-stream read or setFailed outlives Done.
 		<-watchDone
 
-		r.stopRun(ctx, pool, r.lastHandled, r.lastHandledTS)
+		r.stopRun(ctx, pool, handledEvent{r.lastHandled, r.lastHandledTS, r.lastHandledInvalidate})
 	}()
 
 	changeEventCh := make(chan *ChangeEvent, r.options.EventQueueSize)
@@ -981,6 +1013,7 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 
 	r.lastHandled = start.token
 	r.lastHandledTS = bson.Timestamp{}
+	r.lastHandledInvalidate = start.token != nil && start.invalidated
 	if start.token != nil {
 		r.lastHandledTS, _ = mdb.ResumeTokenTimestamp(start.token)
 	}
@@ -1049,6 +1082,20 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 			continue
 		}
 
+		// An invalidate names no namespace: it is handled before the scope
+		// is asked, and acknowledged only after the workers drained.
+		if change.OperationType == Invalidate {
+			err := r.handleInvalidate(ctx, change, r.pool)
+			if err != nil {
+				return
+			}
+
+			lastRoutedTS = bson.Timestamp{}
+			r.markHandled(change)
+
+			continue
+		}
+
 		handled, ok := r.selects(change)
 		if !ok {
 			return
@@ -1074,14 +1121,6 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 			if !r.dispatchDML(ctx, change, &lastRoutedTS) {
 				return
 			}
-
-		case Invalidate:
-			err := r.handleInvalidate(ctx, change, r.pool)
-			if err != nil {
-				return
-			}
-
-			lastRoutedTS = bson.Timestamp{}
 
 		default:
 			if !r.applyDDL(ctx, change) {
@@ -1194,6 +1233,7 @@ func (r *Repl) markHandled(change *ChangeEvent) {
 
 	r.lastHandled = change.ID
 	r.lastHandledTS = change.ClusterTime
+	r.lastHandledInvalidate = change.OperationType == Invalidate
 }
 
 // stopRun settles the run after its watch and progress tracker have joined.
@@ -1203,7 +1243,7 @@ func (r *Repl) markHandled(change *ChangeEvent) {
 // A pause that drained every handled event saves the token of the last one,
 // lastHandled, so the resumed stream continues right after it: a timestamp
 // would redeliver the events sharing its cluster time.
-func (r *Repl) stopRun(ctx context.Context, pool *workerPool, lastHandled bson.Raw, lastHandledTS bson.Timestamp) {
+func (r *Repl) stopRun(ctx context.Context, pool *workerPool, last handledEvent) {
 	err := pool.Stop(ctx)
 
 	r.lock.Lock()
@@ -1217,10 +1257,11 @@ func (r *Repl) stopRun(ctx context.Context, pool *workerPool, lastHandled bson.R
 		log.New("repl").Error(err, "Stop change replication")
 	}
 
-	if r.err == nil && ctx.Err() == nil && r.pending == nil && len(lastHandled) != 0 &&
-		!lastHandledTS.Before(r.resumeTokenTS) {
-		r.resumeToken = cloneRaw(lastHandled)
-		r.resumeTokenTS = lastHandledTS
+	if r.err == nil && ctx.Err() == nil && r.pending == nil && len(last.token) != 0 &&
+		!last.ts.Before(r.resumeTokenTS) {
+		r.resumeToken = cloneRaw(last.token)
+		r.resumeTokenTS = last.ts
+		r.resumeTokenInvalidate = last.invalidate
 	}
 
 	r.expectMovePrimaryInvalidate = false
@@ -1322,7 +1363,7 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		return r.applyUnknownGeneration(ctx, change)
 	}
 
-	if replay == nil && !r.savePendingDDL(ctx, change) {
+	if replay == nil && !r.savePendingDDL(ctx, change) || ctx.Err() != nil {
 		return false
 	}
 
@@ -1352,6 +1393,7 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 	r.held = false
 	r.resumeToken = cloneRaw(change.ID)
 	r.resumeTokenTS = change.ClusterTime
+	r.resumeTokenInvalidate = false
 	r.advanceCheckpoint(change.ClusterTime)
 	r.eventsApplied++
 	r.lock.Unlock()
@@ -1388,6 +1430,7 @@ func (r *Repl) savePendingDDL(ctx context.Context, change *ChangeEvent) bool {
 	// the floor: the event is again the first one delivered.
 	r.resumeToken = cloneRaw(r.lastHandled)
 	r.resumeTokenTS = r.lastHandledTS
+	r.resumeTokenInvalidate = r.lastHandledInvalidate
 	r.lock.Unlock()
 
 	err = r.saveCheckpoint(ctx)
@@ -1399,7 +1442,8 @@ func (r *Repl) savePendingDDL(ctx context.Context, change *ChangeEvent) bool {
 		return false
 	}
 
-	return true
+	// A save acknowledged after the run was canceled sends nothing either.
+	return ctx.Err() == nil
 }
 
 // applyUnknownGeneration handles a target-writing DDL event of a source UUID
@@ -1731,6 +1775,7 @@ func (r *Repl) advanceCheckpoint(ts bson.Timestamp) {
 	if r.resumeToken != nil && r.pending == nil && r.checkpointOpTime.After(r.resumeTokenTS) {
 		r.resumeToken = nil
 		r.resumeTokenTS = bson.Timestamp{}
+		r.resumeTokenInvalidate = false
 	}
 
 	r.advanceReportedOpTime(ts)
@@ -1813,11 +1858,16 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent, replay *
 			return nil
 		}
 
-		err = r.catalog.DropCollection(ctx, db, coll)
-		if err != nil {
-			err = errors.Wrap(err, "drop before create")
+		// failColls never drops before a create: a name it did not create
+		// must be absent, and one it did that the target still holds is the
+		// create already reflected.
+		if r.catalog.CollisionResolution() != catalog.CollisionFailCollections {
+			err = r.catalog.DropCollection(ctx, db, coll)
+			if err != nil {
+				err = errors.Wrap(err, "drop before create")
 
-			break
+				break
+			}
 		}
 
 		err = r.catalog.CreateCollection(ctx, db, coll, &event.OperationDescription)

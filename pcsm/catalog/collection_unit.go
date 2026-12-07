@@ -95,6 +95,17 @@ func (c *Catalog) deleteCollectionRecord(ns Namespace) {
 	delete(c.targetColls, recordKey(ns))
 }
 
+// guardFailed makes the error of a guarded command final: an unsupported guard
+// or an unexpected outcome must never be taken for success or skipped. A
+// transient cause stays retryable, since mdb.IsTransient sees through it.
+func guardFailed(err error) error {
+	if err == nil || IsTargetDatabaseError(err) {
+		return err
+	}
+
+	return &TargetDatabaseError{Err: err}
+}
+
 // collectionCollision is the error of a write into an occupied target
 // collection or view.
 func collectionCollision(ns Namespace) error {
@@ -203,7 +214,7 @@ func (c *Catalog) createOwned(ctx context.Context, ns Namespace, options bson.D)
 			return false, collectionCollision(ns)
 		}
 
-		return false, err //nolint:wrapcheck // the port wraps it
+		return false, guardFailed(err)
 	}
 
 	return true, c.recordCreated(ctx, ns)
@@ -349,12 +360,12 @@ func (c *Catalog) sendOwnedDrop(ctx context.Context, ns Namespace, rec Collectio
 			return collectionCollision(ns)
 		}
 
-		return c.port.dropCollection(ctx, ns, nil) //nolint:wrapcheck // the port wraps it
+		return guardFailed(c.port.dropCollection(ctx, ns, nil))
 	}
 
 	err := c.port.dropCollection(ctx, ns, rec.UUID)
 	if err == nil || !mdb.IsCollectionUUIDMismatch(err) {
-		return err //nolint:wrapcheck // the port wraps it
+		return guardFailed(err)
 	}
 
 	state, err := c.listNamespace(ctx, ns)
@@ -450,7 +461,7 @@ func (c *Catalog) renameWithinDatabase(
 			return collectionCollision(to)
 		}
 	default:
-		return err //nolint:wrapcheck // the port wraps it
+		return guardFailed(err)
 	}
 
 	c.setCollectionRecord(to, fromRec)
@@ -493,7 +504,7 @@ func (c *Catalog) renameAcrossDatabases(
 			return collectionCollision(to)
 		}
 
-		return err //nolint:wrapcheck // the port wraps it
+		return guardFailed(err)
 	}
 
 	return c.recordCreated(ctx, to)
@@ -509,11 +520,14 @@ func (c *Catalog) dropOwnedIndex(ctx context.Context, ns Namespace, index string
 	}
 
 	err = c.port.dropIndex(ctx, ns, index, rec.UUID)
-	if mdb.IsCollectionUUIDMismatch(err) {
+	switch {
+	case err == nil, mdb.IsIndexNotFound(err):
+		return nil
+	case mdb.IsCollectionUUIDMismatch(err):
 		return collectionCollision(ns)
+	default:
+		return guardFailed(err)
 	}
-
-	return err //nolint:wrapcheck // the port wraps it
 }
 
 // refreshViewRecord records the definition the target holds for the run's own

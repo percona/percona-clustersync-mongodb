@@ -5,6 +5,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/log"
+	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
@@ -99,6 +100,10 @@ func (r *Repl) applyRename(ctx context.Context, change *ChangeEvent, replay *Pen
 		change.Namespace.Collection,
 		event.OperationDescription.To.Database,
 		event.OperationDescription.To.Collection)
+	if mdb.IsNamespaceNotFound(err) {
+		return true, r.renameSourceMissing(ctx, change)
+	}
+
 	if err != nil {
 		return false, err //nolint:wrapcheck // classified by applyDDLChange
 	}
@@ -106,4 +111,52 @@ func (r *Repl) applyRename(ctx context.Context, change *ChangeEvent, replay *Pen
 	lg.Infof("Collection %q has been renamed to %q", change.Namespace, event.OperationDescription.To)
 
 	return true, nil
+}
+
+// renameSourceMissing settles a rename whose old name the target no longer
+// lists when it is sent, against the target state saved with the pending
+// event: an attempt whose reply was lost may have applied it. Applied, the
+// catalog and records follow it; not there before either, nothing is renamed,
+// as before; anything else stops the run.
+func (r *Repl) renameSourceMissing(ctx context.Context, change *ChangeEvent) error {
+	r.lock.Lock()
+	pending := r.pending
+	r.lock.Unlock()
+
+	if pending == nil || len(pending.Pre) != 2 { //nolint:mnd
+		log.Ctx(ctx).Warnf("rename of %q: no collection under the old name on the target; skipped",
+			change.Namespace)
+
+		return nil
+	}
+
+	outcome, err := r.judgeRename(ctx, pending)
+	if err != nil {
+		return errors.Wrap(err, string(change.OperationType))
+	}
+
+	if outcome == renameNotStarted {
+		if pending.Pre[0].State.Exists {
+			return errors.Wrapf(ErrAmbiguousRename, "%s: the old name is listed but the rename did not find it",
+				pending)
+		}
+
+		log.Ctx(ctx).Warnf("rename of %q: no collection under the old name on the target; skipped",
+			change.Namespace)
+
+		return nil
+	}
+
+	event := change.Event.(RenameEvent) //nolint:forcetypeassert // DDL parsing supplied the rename body.
+
+	err = r.catalog.ReconcileRename(ctx, change.Namespace.Database, change.Namespace.Collection,
+		event.OperationDescription.To.Database, event.OperationDescription.To.Collection)
+	if err != nil {
+		return errors.Wrap(err, string(change.OperationType))
+	}
+
+	log.Ctx(ctx).Infof("Rename of %q to %q was applied by an earlier attempt", change.Namespace,
+		event.OperationDescription.To)
+
+	return nil
 }

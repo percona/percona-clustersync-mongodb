@@ -128,6 +128,8 @@ type mockCatalog struct {
 	droppedIndexes []string
 	dropIndexErrs  map[string]error
 
+	addedAt bson.Timestamp
+
 	// resolution defaults to dropColls, which checks no target database.
 	resolution     catalog.CollisionResolution
 	recorded       map[string]struct{}
@@ -271,6 +273,8 @@ func (m *mockCatalog) TargetNamespaceStates(
 func (m *mockCatalog) ReconcileRename(_ context.Context, _, _, _, _ string) error { return nil }
 
 func (m *mockCatalog) CollectionRecorded(_, _ string) bool { return false }
+
+func (m *mockCatalog) CollectionAddedAt(_, _ string) bson.Timestamp { return m.addedAt }
 
 func (m *mockCatalog) ClaimCollection(context.Context, catalog.Namespace, bool) error { return nil }
 

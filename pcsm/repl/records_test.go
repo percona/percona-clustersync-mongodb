@@ -115,7 +115,8 @@ func TestRecordedDatabasesCrossDatabaseRename(t *testing.T) {
 			t.Parallel()
 
 			// The rename's saved target state lists both names first.
-			r, cat := newRecordTestRepl(t, emptyListing("shop"), emptyListing("archive"), bson.D{{"ok", 1}})
+			r, cat := newRecordTestRepl(t, emptyListing("shop"), bson.D{{"ok", 1}, {"isWritablePrimary", true}},
+				emptyListing("archive"), bson.D{{"ok", 1}})
 			r.recordedAt = tt.existing
 			for db := range tt.existing {
 				require.NoError(t, cat.UseDatabase(t.Context(), db))

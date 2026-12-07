@@ -18,7 +18,7 @@ import (
 func TestFailColls_ServerContract(t *testing.T) {
 	t.Parallel()
 
-	client, _ := collisionClient(t, targetMongoURI)
+	client, monitor := collisionClient(t, targetMongoURI)
 	db := collisionDatabase(t, client)
 	other := collisionDatabase(t, client)
 	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFailCollections)
@@ -85,6 +85,16 @@ func TestFailColls_ServerContract(t *testing.T) {
 	require.NoError(t, cat.ModifyView(ctx, db, "v", "foreign", bson.A{}))
 	refreshed, _ := cat.collectionRecord(ns(db, "v"))
 	assert.False(t, view.View.Equal(refreshed.View), "a collMod refreshes the recorded definition")
+
+	// A restore from before the collMod's own save holds the old definition
+	// while the target already has the new one: the replayed collMod is
+	// reflected and sends nothing.
+	cat.setCollectionRecord(ns(db, "v"), view)
+	monitor.take()
+	require.NoError(t, cat.ModifyView(ctx, db, "v", "foreign", bson.A{}))
+	assert.NotContains(t, collisionCommandNames(t, monitor.take()), "collMod")
+	reflected, _ := cat.collectionRecord(ns(db, "v"))
+	assert.True(t, refreshed.View.Equal(reflected.View), "the record follows the reflected collMod")
 	require.NoError(t, cat.DropCollection(ctx, db, "v"))
 
 	// The guarded drop of the run's own collection.

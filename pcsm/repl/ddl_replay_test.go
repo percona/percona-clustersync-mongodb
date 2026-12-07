@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
@@ -52,6 +53,7 @@ type ddlCatalog struct {
 	renames    int
 	reconciled int
 	onRename   func()
+	renameErr  error
 }
 
 func (c *ddlCatalog) TargetNamespaceStates(
@@ -74,7 +76,7 @@ func (c *ddlCatalog) Rename(context.Context, string, string, string, string) err
 		c.onRename()
 	}
 
-	return nil
+	return c.renameErr
 }
 
 func (c *ddlCatalog) ReconcileRename(context.Context, string, string, string, string) error {
@@ -420,6 +422,18 @@ func TestReadPosition_ReopensAfterLastQueuedEvent(t *testing.T) {
 		"a run restored from a token starts right after it")
 }
 
+func TestRecover_KeepsInvalidateTokenKind(t *testing.T) {
+	t.Parallel()
+
+	token := testToken(bson.Timestamp{T: 40}, 1)
+	r := &Repl{
+		doneCh: make(chan struct{}), startTime: time.Now(), pauseTime: time.Now(),
+		resumeToken: token, resumeTokenTS: bson.Timestamp{T: 40}, resumeTokenInvalidate: true,
+	}
+	cp := r.Checkpoint()
+	require.True(t, cp.ResumeTokenInvalidate, "a run resuming after an invalidate must reopen with startAfter")
+}
+
 func TestStopRun_SavesPauseTokenAfterCleanDrain(t *testing.T) {
 	t.Parallel()
 
@@ -430,7 +444,7 @@ func TestStopRun_SavesPauseTokenAfterCleanDrain(t *testing.T) {
 		t.Parallel()
 
 		r := &Repl{doneCh: make(chan struct{}), startTime: time.Now()}
-		r.stopRun(t.Context(), makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), last, lastTS)
+		r.stopRun(t.Context(), makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), handledEvent{token: last, ts: lastTS})
 		assert.Equal(t, last, r.Checkpoint().ResumeToken)
 	})
 
@@ -440,7 +454,7 @@ func TestStopRun_SavesPauseTokenAfterCleanDrain(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		r := &Repl{doneCh: make(chan struct{}), startTime: time.Now()}
-		r.stopRun(ctx, makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), last, lastTS)
+		r.stopRun(ctx, makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), handledEvent{token: last, ts: lastTS})
 		assert.Nil(t, r.Checkpoint().ResumeToken, "an abandoned drain proves nothing applied")
 	})
 
@@ -448,7 +462,7 @@ func TestStopRun_SavesPauseTokenAfterCleanDrain(t *testing.T) {
 		t.Parallel()
 
 		r := &Repl{doneCh: make(chan struct{}), startTime: time.Now(), err: errors.New("boom")}
-		r.stopRun(t.Context(), makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), last, lastTS)
+		r.stopRun(t.Context(), makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), handledEvent{token: last, ts: lastTS})
 		assert.Nil(t, r.Checkpoint().ResumeToken)
 	})
 }
@@ -580,4 +594,81 @@ func TestDispatchDML_FailCollsClaimsBeforeTheFirstWrite(t *testing.T) {
 			assert.Equal(t, change.ClusterTime, lastRouted)
 		})
 	}
+}
+
+// A rename the server applied but whose reply was lost is retried and finds
+// its old name gone; the saved target state tells the outcome.
+func TestApplyDDL_RenameSourceMissingOnFirstDelivery(t *testing.T) {
+	t.Parallel()
+
+	notFound := mongo.CommandError{Code: 26, Name: "NamespaceNotFound", Message: "source collection does not exist"}
+	ddlTS := bson.Timestamp{T: 20}
+	for _, tt := range []struct {
+		name       string
+		before     map[string]mdb.NamespaceState
+		after      map[string]mdb.NamespaceState
+		reconciled bool
+		ambiguous  bool
+	}{
+		{
+			name:       "applied, reply lost",
+			before:     map[string]mdb.NamespaceState{"shop.a": present(1)},
+			after:      map[string]mdb.NamespaceState{"shop.b": present(1)},
+			reconciled: true,
+		},
+		{name: "never on the target", before: nil, after: nil},
+		{
+			name:      "vanished",
+			before:    map[string]mdb.NamespaceState{"shop.a": present(1)},
+			after:     nil,
+			ambiguous: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cat := &ddlCatalog{mockCatalog: &mockCatalog{}, states: tt.before, renameErr: notFound}
+			cat.onRename = func() { cat.states = tt.after }
+			r := newDDLTestRepl(t, cat)
+
+			ok := r.applyDDL(t.Context(), renameChange(t, ddlTS, testToken(ddlTS, 1), "shop", "b"))
+			if tt.ambiguous {
+				require.False(t, ok)
+				require.ErrorIs(t, r.Status().Err, ErrAmbiguousRename)
+
+				return
+			}
+
+			require.True(t, ok)
+			require.NoError(t, r.Status().Err)
+			assert.Equal(t, tt.reconciled, cat.reconciled == 1, "the catalog follows an applied rename")
+		})
+	}
+}
+
+func TestMatchDDLGeneration_CloneCopiedAfterTheEvent(t *testing.T) {
+	t.Parallel()
+
+	u1 := testUUID(1)
+	uuidMap := catalog.UUIDMap{hex.EncodeToString(u1.Data): {Database: "shop", Collection: "c"}}
+	r := &Repl{
+		catalog:       &mockCatalog{addedAt: bson.Timestamp{T: 30}},
+		cloneFinishTS: bson.Timestamp{T: 50},
+	}
+	rename := func(ts uint32, to string) *ChangeEvent {
+		return &ChangeEvent{
+			OperationType: Rename, ClusterTime: bson.Timestamp{T: ts}, CollectionUUID: u1,
+			Namespace: catalog.Namespace{Database: "shop", Collection: "a"},
+			Event: RenameEvent{OperationDescription: renameOpDesc{
+				To: catalog.Namespace{Database: "shop", Collection: to},
+			}},
+		}
+	}
+
+	assert.Equal(t, generationSkipped, r.matchDDLGeneration(uuidMap, rename(20, "b")),
+		"a rename before the copy is reflected by it")
+	assert.Equal(t, generationSkipped, r.matchDDLGeneration(uuidMap, rename(30, "b")),
+		"so is one at the cluster time the clone captured")
+	assert.Equal(t, generationActs, r.matchDDLGeneration(uuidMap, rename(40, "b")),
+		"a rename after the copy acts on the copy's name")
 }

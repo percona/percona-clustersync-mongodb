@@ -31,6 +31,8 @@ const (
 	writeConcernOption   = "writeConcern"
 	createCommand        = "create"
 	collectionUUIDOption = "collectionUUID"
+	pipelineOption       = "pipeline"
+	inOperator           = "$in"
 	// SystemPrefix is the prefix for system collections.
 	SystemPrefix = "system."
 	// TimeseriesPrefix is the prefix for timeseries buckets.
@@ -206,7 +208,7 @@ func NewCatalog(
 		sourceVer:   sourceVer,
 		resolution:  resolution,
 		policy:      policyFor(resolution),
-		port:        mongoTarget{client: target},
+		port:        newMongoTarget(target),
 		Databases:   make(map[string]databaseCatalog),
 		targetDBs:   make(map[string]string),
 		targetColls: make(map[string]CollectionRecord),
@@ -378,7 +380,7 @@ func (c *Catalog) doCreateView(
 		{createCommand, view},
 		{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 		{"viewOn", opts.ViewOn},
-		{"pipeline", opts.Pipeline},
+		{pipelineOption, opts.Pipeline},
 	}
 
 	if opts.Collation != nil {
@@ -755,21 +757,60 @@ func (c *Catalog) ModifyView(ctx context.Context, db, view, viewOn string, pipel
 		{"collMod", view},
 		{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 		{"viewOn", viewOn},
-		{"pipeline", pipeline},
+		{pipelineOption, pipeline},
 	}
 
 	ns := Namespace{Database: db, Collection: view}
-
-	err := c.runModify(ctx, ns, func(ctx context.Context) error {
+	send := func(ctx context.Context) error {
 		err := c.target.Database(db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "modify view %s.%s", db, view)
-	})
-	if err != nil || !c.ownsCollections() {
+	}
+
+	if !c.ownsCollections() {
+		return c.runModify(ctx, ns, send)
+	}
+
+	// A replayed collMod may already be on the target: the view then holds
+	// the definition this collMod makes, which is the run's too.
+	reflected, err := c.viewReflects(ctx, ns, viewOn, pipeline)
+	if err != nil || reflected {
+		if err == nil {
+			err = c.refreshViewRecord(ctx, ns)
+		}
+
+		return err
+	}
+
+	err = c.runModify(ctx, ns, send)
+	if err != nil {
 		return err
 	}
 
 	return c.refreshViewRecord(ctx, ns)
+}
+
+// viewReflects reports whether the run's own view ns already holds the
+// definition a collMod to viewOn and pipeline makes.
+func (c *Catalog) viewReflects(ctx context.Context, ns Namespace, viewOn string, pipeline any) (bool, error) {
+	rec, ok := c.collectionRecord(ns)
+	if !ok || rec.View == nil {
+		return false, nil
+	}
+
+	state, err := c.listNamespace(ctx, ns)
+	if err != nil || !state.View || state.Definition == nil || state.Definition.ViewOn != viewOn {
+		return false, err
+	}
+
+	wrapped, err := bson.Marshal(bson.D{{pipelineOption, pipeline}})
+	if err != nil {
+		return false, errors.Wrap(err, "marshal view pipeline")
+	}
+
+	want := bson.Raw(wrapped).Lookup(pipelineOption).Value
+
+	return string(want) == string(state.Definition.Pipeline), nil
 }
 
 // ModifyChangeStreamPreAndPostImages modifies the changeStreamPreAndPostImages option for a collection.
@@ -850,7 +891,11 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 		return nil
 	}
 
-	// update in-place by ptr
+	// The spec is shared with the catalog entry: edit it under the lock a
+	// checkpoint reads it with.
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
 	if mods.PrepareUnique != nil {
 		index.PrepareUnique = mods.PrepareUnique
 	}
@@ -918,12 +963,9 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl str
 				"rename %s.%s", db, coll)}
 		}
 
-		if mdb.IsNamespaceNotFound(err) {
-			lg.Errorf(err, "")
-
-			return nil
-		}
-
+		// NamespaceNotFound is returned as is: the old name absent can be the
+		// rename itself, applied by an attempt whose reply was lost, which
+		// only the caller's saved target state tells apart.
 		return err
 	}
 
@@ -940,7 +982,7 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl str
 func (c *Catalog) TargetNamespaceStates(
 	ctx context.Context, db string, colls ...string,
 ) (map[string]mdb.NamespaceState, error) {
-	return mdb.GetNamespaceStates(ctx, c.target, db, colls...) //nolint:wrapcheck
+	return c.port.listCollections(ctx, db, colls) //nolint:wrapcheck
 }
 
 // ReconcileRename moves the catalog entry of db.coll to targetDB.targetColl
@@ -1037,6 +1079,15 @@ func (c *Catalog) CollectionExists(db, coll string) bool {
 	_, ok = dbEntry.Collections[coll]
 
 	return ok
+}
+
+// CollectionAddedAt returns the source cluster time the clone captured right
+// before it copied db.coll; zero for a collection replication created.
+func (c *Catalog) CollectionAddedAt(db, coll string) bson.Timestamp {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+
+	return c.Databases[db].Collections[coll].AddedAt
 }
 
 // CollectionUUID returns collection UUID from catalog when collection entry exists.
@@ -1341,11 +1392,15 @@ func (c *Catalog) dropAndRecreateIndex(
 	}
 
 	err := c.port.dropIndex(ctx, Namespace{Database: db, Collection: coll}, indexName, guard)
-	if err != nil {
-		if mdb.IsCollectionUUIDMismatch(err) {
-			return collectionCollision(Namespace{Database: db, Collection: coll})
-		}
-
+	switch {
+	case err == nil:
+	case mdb.IsCollectionUUIDMismatch(err):
+		return collectionCollision(Namespace{Database: db, Collection: coll})
+	case guard != nil:
+		// A guarded drop that fails otherwise is final, never an index
+		// outcome: the guard may be unsupported.
+		return guardFailed(errors.Wrapf(err, "drop index %s.%s.%s before recreate", db, coll, indexName))
+	default:
 		return errors.Wrapf(err, "drop index %s.%s.%s before recreate", db, coll, indexName)
 	}
 

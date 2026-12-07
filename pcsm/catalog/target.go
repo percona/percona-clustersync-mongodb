@@ -2,6 +2,8 @@ package catalog
 
 import (
 	"context"
+	"strings"
+	"sync"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -46,6 +48,39 @@ type targetPort interface {
 // mongoTarget is the [targetPort] of a target cluster client.
 type mongoTarget struct {
 	client *mongo.Client
+	// mongos is learned once: whether the target is a sharded cluster, whose
+	// listing alone is not authoritative.
+	mongos *mongosProbe
+}
+
+type mongosProbe struct {
+	mu    sync.Mutex
+	known bool
+	is    bool
+}
+
+func newMongoTarget(client *mongo.Client) mongoTarget {
+	return mongoTarget{client: client, mongos: &mongosProbe{}}
+}
+
+// isMongos reports whether the target is a sharded cluster. A failed probe is
+// retried on the next listing.
+func (t mongoTarget) isMongos(ctx context.Context) (bool, error) {
+	t.mongos.mu.Lock()
+	defer t.mongos.mu.Unlock()
+
+	if t.mongos.known {
+		return t.mongos.is, nil
+	}
+
+	hello, err := mdb.SayHello(ctx, t.client)
+	if err != nil {
+		return false, errors.Wrap(err, "hello")
+	}
+
+	t.mongos.known, t.mongos.is = true, hello.IsMongos()
+
+	return t.mongos.is, nil
 }
 
 func (t mongoTarget) listDatabases(ctx context.Context, names []string) (map[string]bool, error) {
@@ -56,7 +91,7 @@ func (t mongoTarget) listDatabases(ctx context.Context, names []string) (map[str
 
 	//nolint:forbidigo // Admission I/O: listing the target databases is how a database is admitted.
 	listed, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) ([]string, error) {
-		return t.client.ListDatabaseNames(ctx, bson.D{{"name", bson.D{{"$in", in}}}}, //nolint:wrapcheck
+		return t.client.ListDatabaseNames(ctx, bson.D{{"name", bson.D{{inOperator, in}}}}, //nolint:wrapcheck
 			options.ListDatabases().SetAuthorizedDatabases(false))
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
@@ -71,10 +106,56 @@ func (t mongoTarget) listDatabases(ctx context.Context, names []string) (map[str
 	return found, nil
 }
 
+// listCollections lists colls of db. Through mongos the listing is the
+// database primary shard's, which does not hold a collection moved to another
+// shard (moveCollection, 8.0) or one whose data is all elsewhere: the sharding
+// catalog's entries are merged in, so a tracked collection is never read as
+// absent.
 func (t mongoTarget) listCollections(
 	ctx context.Context, db string, colls []string,
 ) (map[string]mdb.NamespaceState, error) {
-	return mdb.GetNamespaceStates(ctx, t.client, db, colls...) //nolint:wrapcheck
+	states, err := mdb.GetNamespaceStates(ctx, t.client, db, colls...)
+	if err != nil {
+		return nil, err //nolint:wrapcheck
+	}
+
+	mongos, err := t.isMongos(ctx)
+	if err != nil || !mongos {
+		return states, err
+	}
+
+	ids := make(bson.A, 0, len(colls))
+	for _, coll := range colls {
+		ids = append(ids, db+"."+coll)
+	}
+
+	cur, err := t.client.Database("config").Collection("collections").Find(ctx, bson.D{
+		{"_id", bson.D{{inOperator, ids}}},
+		{"dropped", bson.D{{"$ne", true}}},
+	})
+	if err != nil {
+		return nil, errors.Wrap(err, "read config.collections")
+	}
+
+	var tracked []struct {
+		ID   string       `bson:"_id"`
+		UUID *bson.Binary `bson:"uuid"`
+	}
+
+	err = cur.All(ctx, &tracked)
+	if err != nil {
+		return nil, errors.Wrap(err, "read config.collections")
+	}
+
+	for _, entry := range tracked {
+		coll := strings.TrimPrefix(entry.ID, db+".")
+		state := states[coll]
+		if !state.Exists {
+			states[coll] = mdb.NamespaceState{Exists: true, UUID: entry.UUID}
+		}
+	}
+
+	return states, nil
 }
 
 // dropDatabase sends dropDatabase as a command, so the server's error is
@@ -184,7 +265,7 @@ func (t mongoTarget) renameFeasible(ctx context.Context, from, to Namespace) err
 	}
 
 	cur, err := config.Collection("databases").Find(ctx,
-		bson.D{{"_id", bson.D{{"$in", bson.A{from.Database, to.Database}}}}})
+		bson.D{{"_id", bson.D{{inOperator, bson.A{from.Database, to.Database}}}}})
 	if err != nil {
 		return errors.Wrap(err, "read config.databases")
 	}

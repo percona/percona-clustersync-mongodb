@@ -823,9 +823,20 @@ func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 		return cloneStatus, false
 	}
 
-	// Persist the completed clone before replication starts, so a restore in
-	// the next tenure never takes it for an interrupted one.
-	p.notifyStateChanged(StateRunning)
+	// Persist the completed clone and its records before replication starts,
+	// and wait for the acknowledgment: a restore must never take the clone for
+	// an interrupted one, nor replay catch-up against an earlier catalog.
+	err = p.saveCheckpoint(ctx)
+	switch {
+	case errors.Is(err, errNoCheckpointWriter):
+		p.notifyStateChanged(StateRunning)
+	case err != nil:
+		if ctx.Err() == nil {
+			p.setFailed(errors.Wrap(err, "save finished clone"))
+		}
+
+		return cloneStatus, false
+	}
 
 	return cloneStatus, true
 }
