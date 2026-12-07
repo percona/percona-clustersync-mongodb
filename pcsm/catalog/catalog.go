@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -418,11 +419,18 @@ func (c *Catalog) DropDatabase(ctx context.Context, db string) error {
 		})
 	}
 
+	err = eg.Wait()
+	if err != nil {
+		// The entries stay: a retry or a replay must still know the
+		// collections that were not dropped.
+		return err //nolint:wrapcheck // The send closure wraps the command error.
+	}
+
 	lg.Debugf("Dropped database %s", db)
 
 	c.deleteDatabaseFromCatalog(ctx, db)
 
-	return eg.Wait() //nolint:wrapcheck
+	return nil
 }
 
 // CreateIndexes creates indexes in the target MongoDB.
@@ -1331,28 +1339,25 @@ func (c *Catalog) removeIndexFromCatalog(ctx context.Context, db, coll, index st
 		return
 	}
 
-	indexes := collectionEntry.Indexes
-
-	if len(indexes) == 1 && indexes[0].Name == index {
-		collectionEntry.Indexes = nil
-
-		lg.Debugf("Indexes removed from catalog %s.%s", db, coll)
+	i := slices.IndexFunc(collectionEntry.Indexes, func(entry indexCatalogEntry) bool {
+		return entry.Name == index
+	})
+	if i < 0 {
+		lg.Warnf("remove index: index %q not found in namespace %q", index, db+"."+coll)
 
 		return
 	}
 
-	for i := range indexes {
-		if indexes[i].Name == index {
-			copy(indexes[i:], indexes[i+1:])
-			collectionEntry.Indexes = indexes[:len(indexes)-2]
-
-			lg.Debugf("Indexes removed from catalog %s.%s", db, coll)
-
-			return
-		}
+	indexes := slices.Delete(collectionEntry.Indexes, i, i+1)
+	if len(indexes) == 0 {
+		indexes = nil
 	}
 
-	lg.Warnf("remove index: index %q not found in namespace %q", index, db+"."+coll)
+	collectionEntry.Indexes = indexes
+	databaseEntry.Collections[coll] = collectionEntry
+	c.Databases[db] = databaseEntry
+
+	lg.Debugf("Index %q removed from catalog %s.%s", index, db, coll)
 }
 
 // addCollectionToCatalog adds a collection to the catalog.
