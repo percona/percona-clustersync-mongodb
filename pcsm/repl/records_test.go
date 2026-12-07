@@ -43,7 +43,7 @@ func newRecordTestRepl(t *testing.T, responses ...bson.D) (*Repl, *snapshotCount
 		Catalog: catalog.NewCatalog(nil, client, mdb.ServerVersion{}, catalog.CollisionDropCollections),
 	}
 	r := &Repl{
-		catalog: cat, nsFilter: sel.AllowAllFilter, recordedAt: make(map[string]bson.Timestamp),
+		catalog: cat, scope: sel.AllowAll(), recordedAt: make(map[string]bson.Timestamp),
 		pool: makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
 	}
 

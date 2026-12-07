@@ -257,7 +257,7 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 // The clone saves one after it starts, before its first copy write.
 // The clone and repl resolve auto tuning in place, so each gets its own copy.
 func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *repl.Repl) {
-	nsFilter := sel.MakeFilter(s.nsInclude, s.nsExclude)
+	scope := sel.NewScope(s.nsInclude, s.nsExclude)
 
 	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, s.nsCollisionResolution)
 	cat.SetRecordSaver(p.saveCheckpoint)
@@ -267,10 +267,10 @@ func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *r
 	replOptions := s.repl
 	replOptions.WriteConcern = s.writeConcern
 
-	cln := clone.NewClone(p.source, p.target, cat, nsFilter, &cloneOptions, p.targetIsSharded)
+	cln := clone.NewClone(p.source, p.target, cat, scope, &cloneOptions, p.targetIsSharded)
 	cln.SetStartSaver(p.saveCheckpoint)
 	rpl := repl.NewRepl(
-		p.source, p.target, cat, nsFilter, &replOptions,
+		p.source, p.target, cat, scope, &replOptions,
 		p.sourceVer, p.sourceIsSharded, p.targetIsSharded,
 	)
 	rpl.SetCheckpointSaver(p.saveCheckpoint)

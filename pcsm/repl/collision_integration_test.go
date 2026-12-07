@@ -210,7 +210,7 @@ func (f *collisionFixture) start(ctx context.Context, start, finish bson.Timesta
 	if len(include) != 0 {
 		include = append(include, f.control+".marker")
 	}
-	f.r = NewRepl(f.source, f.target, f.cat, sel.MakeFilter(include, nil), &Options{}, f.ver, false, false)
+	f.r = NewRepl(f.source, f.target, f.cat, sel.NewScope(include, nil), &Options{}, f.ver, false, false)
 	runCtx, cancel := context.WithCancel(ctx)
 	r := f.r
 	f.t.Cleanup(func() {
@@ -349,7 +349,7 @@ func (f *collisionFixture) restore(
 	cat := catalog.NewCatalog(f.source, f.target, f.ver, f.cat.CollisionResolution())
 	require.NoError(f.t, cat.Recover(catCP))
 	include = append(include, f.control+".marker")
-	r := NewRepl(f.source, f.target, cat, sel.MakeFilter(include, nil), &Options{}, f.ver, false, false)
+	r := NewRepl(f.source, f.target, cat, sel.NewScope(include, nil), &Options{}, f.ver, false, false)
 	require.NoError(f.t, r.Recover(ctx, replCP))
 	f.cat, f.r = cat, r
 	runCtx, cancel := context.WithCancel(ctx)
@@ -624,9 +624,9 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 			f := newCase(t, resolution)
 			// A bare database include selects the database event but hides
 			// its collection events in the existing filter.
-			filter := sel.MakeFilter([]string{f.db, f.control + ".marker"}, nil)
-			require.True(t, filter(f.db, ""))
-			require.False(t, filter(f.db, "excluded"))
+			scope := sel.NewScope([]string{f.db, f.control + ".marker"}, nil)
+			require.True(t, scope.DatabaseSelected(f.db))
+			require.False(t, scope.Selected(f.db, "excluded"))
 			f.insert(ctx, f.source, f.db, "excluded", "source")
 			f.insert(ctx, f.target, f.db, "sentinel", "foreign")
 			start := f.anchor(ctx)

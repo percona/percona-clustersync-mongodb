@@ -483,7 +483,7 @@ func TestCloneThenRepl_GenerationChangeInCloneWindow(t *testing.T) {
 					}
 					cloneSource := connectReplTestClient(ctx, t, sourceURI, hook.monitor())
 					c := clone.NewClone(cloneSource, target, f.cat,
-						sel.MakeFilter([]string{db + ".*", f.control + ".marker"}, nil), &clone.Options{}, false)
+						sel.NewScope([]string{db + ".*", f.control + ".marker"}, nil), &clone.Options{}, false)
 
 					// When: the window writes land at the injection point and
 					// the clone finishes.
@@ -606,7 +606,7 @@ func TestCloneThenRepl_UnknownGenerationAfterCloneWindow(t *testing.T) {
 				include := []string{db + ".a", db + ".b"}
 
 				c := clone.NewClone(source, target, f.cat,
-					sel.MakeFilter(append(slices.Clone(include), f.control+".marker"), nil), &clone.Options{}, false)
+					sel.NewScope(append(slices.Clone(include), f.control+".marker"), nil), &clone.Options{}, false)
 				require.NoError(t, c.Start(ctx))
 				awaitSignal(ctx, t, c.Done(), "clone did not finish")
 				status := c.Status()

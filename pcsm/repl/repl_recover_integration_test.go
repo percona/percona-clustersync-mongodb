@@ -42,7 +42,7 @@ func TestRepl_Recover_keepsReportedFrontierForInterruptedRun(t *testing.T) {
 			client,
 			client,
 			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections),
-			sel.AllowAllFilter,
+			sel.AllowAll(),
 			&Options{NumWorkers: 1},
 			sourceVersion,
 			false,
@@ -72,7 +72,7 @@ func TestRepl_Recover_keepsReportedFrontierForInterruptedRun(t *testing.T) {
 
 		trailing := NewRepl(client, client,
 			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections),
-			sel.AllowAllFilter, &Options{NumWorkers: 1}, sourceVersion, false, false)
+			sel.AllowAll(), &Options{NumWorkers: 1}, sourceVersion, false, false)
 		require.NoError(t, trailing.Recover(setupCtx, &Checkpoint{
 			StartTime:            startTime,
 			LastReplicatedOpTime: bson.Timestamp{T: 50, I: 1},

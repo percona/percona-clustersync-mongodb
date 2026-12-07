@@ -106,7 +106,7 @@ func newDDLTestRepl(t *testing.T, cat Catalog) *Repl {
 	t.Helper()
 
 	return &Repl{
-		catalog: cat, nsFilter: sel.AllowAllFilter,
+		catalog: cat, scope: sel.AllowAll(),
 		pool:       makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
 		recordedAt: map[string]bson.Timestamp{"shop": {}, "archive": {}},
 		startTime:  time.Now(), pauseCh: make(chan struct{}), doneCh: make(chan struct{}),

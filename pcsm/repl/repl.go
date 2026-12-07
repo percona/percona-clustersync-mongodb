@@ -146,8 +146,8 @@ type Repl struct {
 
 	sourceVer mdb.ServerVersion
 
-	nsFilter sel.NSFilter // Namespace filter
-	catalog  Catalog      // Catalog for managing collections and indexes
+	scope   *sel.Scope // namespace resolution
+	catalog Catalog    // Catalog for managing collections and indexes
 
 	options *Options // Replication options
 
@@ -245,7 +245,7 @@ func (s *Status) IsPaused() bool {
 func NewRepl(
 	source, target *mongo.Client,
 	cat Catalog,
-	nsFilter sel.NSFilter,
+	scope *sel.Scope,
 	opts *Options,
 	sourceVer mdb.ServerVersion,
 	sourceIsSharded bool,
@@ -268,7 +268,7 @@ func NewRepl(
 		source:          source,
 		target:          target,
 		sourceVer:       sourceVer,
-		nsFilter:        nsFilter,
+		scope:           scope,
 		catalog:         cat,
 		options:         opts,
 		pauseCh:         make(chan struct{}),
@@ -1045,9 +1045,12 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 		}
 
 		// A source dropDatabase of a database the run uses is handled even when
-		// the filter hides it: the filter is asked with an empty collection
-		// name, which a collection-level include does not select.
-		handled := r.nsFilter(change.Namespace.Database, change.Namespace.Collection)
+		// the scope does not select the database: a collection-level include
+		// selects none.
+		handled := r.scope.Selected(change.Namespace.Database, change.Namespace.Collection)
+		if change.OperationType == DropDatabase {
+			handled = r.scope.DatabaseSelected(change.Namespace.Database)
+		}
 		if !handled && change.OperationType == DropDatabase {
 			_, handled = r.recordedAt[change.Namespace.Database]
 		}
@@ -1899,7 +1902,7 @@ func (r *Repl) applyDropDatabase(ctx context.Context, change *ChangeEvent) error
 	// newer writes, and the ones below the advanced floor are not replayed.
 	usedAt := r.recordedAt[db]
 	stale := usedAt.After(change.ClusterTime)
-	selected := r.nsFilter(db, "")
+	selected := r.scope.DatabaseSelected(db)
 	afterClone := change.ClusterTime.After(r.cloneFinishTS)
 
 	//nolint:wrapcheck // wrapped by applyDDLChange

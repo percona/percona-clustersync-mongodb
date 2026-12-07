@@ -110,7 +110,7 @@ func TestRepl_Start_stopsOnHistoryLost(t *testing.T) {
 				require.False(t, startAt.IsZero())
 				r := NewRepl(source, target,
 					catalog.NewCatalog(source, target, sourceVersion, catalog.CollisionDropCollections),
-					sel.AllowAllFilter, &Options{NumWorkers: 1}, sourceVersion, false, false)
+					sel.AllowAll(), &Options{NumWorkers: 1}, sourceVersion, false, false)
 				runCtx, cancelRun := context.WithCancel(ctx)
 				started := false
 				t.Cleanup(func() {

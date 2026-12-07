@@ -62,11 +62,11 @@ type Options struct {
 
 // Clone handles the cloning of data from a source MongoDB to a target MongoDB.
 type Clone struct {
-	source   *mongo.Client // Source MongoDB client
-	target   *mongo.Client // Target MongoDB client
-	catalog  Catalog       // Catalog for managing collections and indexes
-	nsFilter sel.NSFilter  // Namespace filter
-	options  *Options      // Clone options
+	source  *mongo.Client // Source MongoDB client
+	target  *mongo.Client // Target MongoDB client
+	catalog Catalog       // Catalog for managing collections and indexes
+	scope   *sel.Scope    // namespace resolution
+	options *Options      // Clone options
 
 	targetIsSharded bool
 
@@ -128,7 +128,7 @@ func (s *Status) IsFinished() bool {
 func NewClone(
 	source, target *mongo.Client,
 	cat Catalog,
-	nsFilter sel.NSFilter,
+	scope *sel.Scope,
 	opts *Options,
 	targetIsSharded bool,
 ) *Clone {
@@ -141,7 +141,7 @@ func NewClone(
 		source:           source,
 		target:           target,
 		catalog:          cat,
-		nsFilter:         nsFilter,
+		scope:            scope,
 		options:          opts,
 		doneCh:           make(chan struct{}),
 		targetIsSharded:  targetIsSharded,
@@ -909,7 +909,7 @@ func (c *Clone) collectSizeMap(ctx context.Context) error {
 					continue
 				}
 
-				if !c.nsFilter(db, spec.Name) {
+				if !c.scope.Selected(db, spec.Name) {
 					lg.With(log.NS(db, spec.Name)).Infof("Namespace %q excluded", db+"."+spec.Name)
 
 					continue

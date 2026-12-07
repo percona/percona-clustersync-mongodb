@@ -94,7 +94,7 @@ func TestCloneStart_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
 	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases)
-	c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{db + ".*"}, nil), &clone.Options{}, false)
+	c := clone.NewClone(source, target, cat, sel.NewScope([]string{db + ".*"}, nil), &clone.Options{}, false)
 
 	commands.reset()
 	err = c.Start(ctx)
@@ -158,7 +158,7 @@ func TestCloneStart_SavesStartedCloneBeforeFirstWrite(t *testing.T) {
 			sourceVer, err := mdb.Version(ctx, source)
 			require.NoError(t, err)
 			cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases)
-			c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{db + ".*"}, nil), &clone.Options{}, false)
+			c := clone.NewClone(source, target, cat, sel.NewScope([]string{db + ".*"}, nil), &clone.Options{}, false)
 
 			var saved *clone.Checkpoint
 			var sentBeforeSave []string
@@ -223,7 +223,7 @@ func TestCloneStart_ChecksOnlyInventoryDatabases(t *testing.T) {
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
 	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases)
-	c := clone.NewClone(source, target, cat, sel.MakeFilter([]string{selected + ".*"}, nil), &clone.Options{}, false)
+	c := clone.NewClone(source, target, cat, sel.NewScope([]string{selected + ".*"}, nil), &clone.Options{}, false)
 
 	require.NoError(t, c.Start(ctx))
 	assert.Equal(t, map[string]struct{}{selected: {}}, cat.RecordedDatabases())
@@ -257,7 +257,7 @@ func TestCloneStart_RestoredRecordsFollowTheNewInventory(t *testing.T) {
 		TargetDatabases: map[string]string{kept: kept, gone: gone},
 	}))
 	c := clone.NewClone(source, target, cat,
-		sel.MakeFilter([]string{kept + ".*", gone + ".*"}, nil), &clone.Options{}, false)
+		sel.NewScope([]string{kept + ".*", gone + ".*"}, nil), &clone.Options{}, false)
 
 	require.NoError(t, c.Start(ctx))
 	awaitClone(ctx, t, c.Done(), "clone did not finish")
