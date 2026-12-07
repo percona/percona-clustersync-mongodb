@@ -60,8 +60,10 @@ func TestShutdownSignalReleasesHAState(t *testing.T) {
 			// The source and target are standalones: the server starts as
 			// ACTIVE without a run, which needs no replica set.
 			var output bytes.Buffer
+			// The TTL outlasts the exit wait, so only a release expires the lease.
 			cmd := exec.CommandContext(ctx, binaryPath,
-				"--source", source, "--target", target, "--port", strconv.Itoa(port))
+				"--source", source, "--target", target, "--port", strconv.Itoa(port),
+				"--ha-lease-ttl", "60s")
 			cmd.Stdout = &output
 			cmd.Stderr = &output
 			require.NoError(t, cmd.Start())
