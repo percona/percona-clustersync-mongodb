@@ -69,6 +69,9 @@ func TestPauseHTTPReportsDrainingUntilTargetWriteCompletes(t *testing.T) {
 		epoch, endEpoch := context.WithCancel(ctx)
 		defer endEpoch()
 		pipeline := pcsm.New(epoch, source, target, sourceVer, false, false)
+		// No tenure writer here: acknowledge the run's saves without
+		// persisting them, as the transition saver left unset does.
+		pipeline.SetCheckpointSaver(func(context.Context) error { return nil })
 		t.Cleanup(func() {
 			gate.releaseAll()
 			require.NoError(t, util.CtxWithTimeout(context.Background(), 5*time.Second, func(stopCtx context.Context) error {

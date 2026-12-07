@@ -227,6 +227,14 @@ func (m *mockCatalog) Rename(_ context.Context, _, _, _, _ string) error {
 	return nil
 }
 
+func (m *mockCatalog) TargetNamespaceStates(
+	_ context.Context, _ string, _ ...string,
+) (map[string]mdb.NamespaceState, error) {
+	return map[string]mdb.NamespaceState{}, nil
+}
+
+func (m *mockCatalog) ReconcileRename(_ context.Context, _, _, _, _ string) {}
+
 func (m *mockCatalog) ModifyIndex(_ context.Context, _, _ string, _ *catalog.ModifyIndexOption) error {
 	return nil
 }
@@ -507,7 +515,7 @@ func TestApplyCreateDDLChange(t *testing.T) {
 				Event:          tt.createEvent,
 			}
 
-			err := r.applyDDLChange(context.Background(), change)
+			err := r.applyDDLChange(context.Background(), change, nil)
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.expectDrop, cat.dropCollectionCalled)
@@ -585,7 +593,7 @@ func TestApplyDropDDLChange(t *testing.T) {
 				Event:          DropEvent{},
 			}
 
-			err := r.applyDDLChange(context.Background(), change)
+			err := r.applyDDLChange(context.Background(), change, nil)
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.expectDrop, cat.dropCollectionCalled)
@@ -660,7 +668,7 @@ func TestApplyDropIndexesDDLChange(t *testing.T) {
 				Event:         event,
 			}
 
-			err := r.applyDDLChange(t.Context(), change)
+			err := r.applyDDLChange(t.Context(), change, nil)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				assert.Equal(t, tt.wantDropped, cat.droppedIndexes)
@@ -684,6 +692,13 @@ func TestIsChangeStreamUnrecoverable(t *testing.T) {
 	}{
 		{"ChangeStreamHistoryLost", mongo.CommandError{Code: 0, Name: "ChangeStreamHistoryLost"}, true},
 		{"CappedPositionLost", mongo.CommandError{Code: 0, Name: "CappedPositionLost"}, true},
+		{"ChangeStreamFatalError", mongo.CommandError{Code: 280, Name: "ChangeStreamFatalError"}, true},
+		{"InvalidResumeToken", mongo.CommandError{Code: 260, Name: "InvalidResumeToken"}, true},
+		{
+			"InvalidResumeToken on an invalidate",
+			reopenAfterInvalidateError{msg: "resumeAfter from an invalidate"},
+			false,
+		},
 		{"ShutdownInProgress", mongo.CommandError{Code: 91, Name: "ShutdownInProgress"}, false},
 		{"generic error", errors.New("something broke"), false}, //nolint:err113
 		{"context canceled", context.Canceled, false},
@@ -968,7 +983,7 @@ func TestApplyDDLChange_ShardCollection_SkipsOnRSTarget(t *testing.T) {
 				},
 			}
 
-			err := r.applyDDLChange(t.Context(), change)
+			err := r.applyDDLChange(t.Context(), change, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantCalled, cat.shardCollectionCalled)
 		})

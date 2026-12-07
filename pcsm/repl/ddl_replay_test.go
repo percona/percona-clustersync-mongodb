@@ -1,0 +1,452 @@
+package repl //nolint:testpackage // Exercises the DDL replay protocol's internals.
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/percona/percona-clustersync-mongodb/errors"
+	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/sel"
+)
+
+// testToken builds a resume token whose KeyString starts with ts, followed by
+// tag so that tokens of one cluster time differ.
+func testToken(ts bson.Timestamp, tag byte) bson.Raw {
+	key := make([]byte, 10) //nolint:mnd
+	key[0] = 0x82
+	binary.BigEndian.PutUint32(key[1:5], ts.T)
+	binary.BigEndian.PutUint32(key[5:9], ts.I)
+	key[9] = tag
+
+	raw, err := bson.Marshal(bson.D{{Key: "_data", Value: hex.EncodeToString(key)}})
+	if err != nil {
+		panic(err)
+	}
+
+	return raw
+}
+
+func testUUID(b byte) *bson.Binary {
+	return &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte{b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b}}
+}
+
+func present(uuid byte) mdb.NamespaceState {
+	return mdb.NamespaceState{Exists: true, UUID: testUUID(uuid)}
+}
+
+// ddlCatalog scripts target listings and records the DDL sends.
+type ddlCatalog struct {
+	*mockCatalog
+
+	states     map[string]mdb.NamespaceState
+	listings   int
+	renames    int
+	reconciled int
+	onRename   func()
+}
+
+func (c *ddlCatalog) TargetNamespaceStates(
+	_ context.Context, db string, colls ...string,
+) (map[string]mdb.NamespaceState, error) {
+	c.listings++
+	states := make(map[string]mdb.NamespaceState, len(colls))
+	for _, coll := range colls {
+		if s, ok := c.states[db+"."+coll]; ok {
+			states[coll] = s
+		}
+	}
+
+	return states, nil
+}
+
+func (c *ddlCatalog) Rename(context.Context, string, string, string, string) error {
+	c.renames++
+	if c.onRename != nil {
+		c.onRename()
+	}
+
+	return nil
+}
+
+func (c *ddlCatalog) ReconcileRename(context.Context, string, string, string, string) {
+	c.reconciled++
+}
+
+// renameChange builds the source event of a rename of shop.a.
+func renameChange(t *testing.T, ts bson.Timestamp, id bson.Raw, toDB, to string) *ChangeEvent {
+	t.Helper()
+
+	raw, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: id},
+		{Key: "operationType", Value: Rename},
+		{Key: "clusterTime", Value: ts},
+		{Key: "ns", Value: bson.D{{Key: "db", Value: "shop"}, {Key: "coll", Value: "a"}}},
+		{Key: "operationDescription", Value: bson.D{
+			{Key: "to", Value: bson.D{{Key: "db", Value: toDB}, {Key: "coll", Value: to}}},
+		}},
+	})
+	require.NoError(t, err)
+
+	change := &ChangeEvent{RawData: raw}
+	require.NoError(t, parseEventHeader(raw, &change.EventHeader))
+
+	return change
+}
+
+func newDDLTestRepl(t *testing.T, cat Catalog) *Repl {
+	t.Helper()
+
+	return &Repl{
+		catalog: cat, nsFilter: sel.AllowAllFilter,
+		pool:       makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
+		recordedAt: map[string]bson.Timestamp{"shop": {}, "archive": {}},
+		startTime:  time.Now(), pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
+	}
+}
+
+func TestApplyDDL_SavesAroundTargetWritingDDL(t *testing.T) {
+	t.Parallel()
+
+	predTS, ddlTS := bson.Timestamp{T: 20, I: 1}, bson.Timestamp{T: 20, I: 2}
+	predecessor, own := testToken(predTS, 1), testToken(ddlTS, 2)
+	cat := &ddlCatalog{
+		mockCatalog: &mockCatalog{},
+		states:      map[string]mdb.NamespaceState{"shop.a": present(1)},
+	}
+	r := newDDLTestRepl(t, cat)
+	r.lastHandled, r.lastHandledTS = predecessor, predTS
+	r.checkpointOpTime = bson.Timestamp{T: 10}
+
+	var saves []*Checkpoint
+	var heldAtSend bool
+	r.SetCheckpointSaver(func(context.Context) error {
+		assert.False(t, r.SnapshotHeld(), "a save never runs while the event is being sent")
+		saves = append(saves, r.Checkpoint())
+
+		return nil
+	})
+	cat.onRename = func() {
+		heldAtSend = r.SnapshotHeld()
+		require.Len(t, saves, 1, "the rename is sent only after its pending save")
+	}
+
+	require.True(t, r.applyDDL(t.Context(), renameChange(t, ddlTS, own, "shop", "b")))
+
+	require.Equal(t, 1, cat.renames)
+	assert.True(t, heldAtSend, "no snapshot may be taken while the rename is sent")
+	require.Len(t, saves, 2)
+
+	pre := saves[0]
+	require.NotNil(t, pre.PendingDDL)
+	assert.Equal(t, Rename, pre.PendingDDL.Op)
+	assert.Equal(t, ddlTS, pre.PendingDDL.ClusterTime)
+	assert.Equal(t, []TargetNamespace{
+		{DB: "shop", Coll: "a", State: present(1)},
+		{DB: "shop", Coll: "b"},
+	}, pre.PendingDDL.Pre)
+	assert.Equal(t, predecessor, pre.ResumeToken, "the pending save resumes right before the event")
+	assert.Equal(t, 1, cat.listings, "both names of a same-database rename share one listing")
+
+	post := saves[1]
+	assert.Nil(t, post.PendingDDL)
+	assert.Equal(t, own, post.ResumeToken, "the applied save resumes right after the event")
+	assert.Equal(t, ddlTS, post.CheckpointOpTime)
+	assert.False(t, r.SnapshotHeld())
+}
+
+func TestApplyDDL_UnacknowledgedSaveSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	for name, saveErr := range map[string]error{
+		"unconfirmed": errors.New("checkpoint outcome could not be confirmed"),
+		"fenced":      errors.New("not active"),
+		"no writer":   errors.New("no checkpoint writer"),
+		"canceled":    context.Canceled,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cat := &ddlCatalog{mockCatalog: &mockCatalog{}}
+			r := newDDLTestRepl(t, cat)
+			floor := bson.Timestamp{T: 10}
+			r.checkpointOpTime = floor
+			r.SetCheckpointSaver(func(context.Context) error {
+				if errors.Is(saveErr, context.Canceled) {
+					cancel()
+				}
+
+				return saveErr
+			})
+
+			ddlTS := bson.Timestamp{T: 20}
+			change := renameChange(t, ddlTS, testToken(ddlTS, 1), "shop", "b")
+			require.False(t, r.applyDDL(ctx, change))
+
+			assert.Zero(t, cat.renames, "nothing is sent without an acknowledged save")
+			assert.False(t, r.SnapshotHeld())
+			status := r.Status()
+			assert.Equal(t, floor, status.CheckpointOpTime)
+			if errors.Is(saveErr, context.Canceled) {
+				assert.NoError(t, status.Err, "a canceled run is not failed")
+			} else {
+				assert.ErrorIs(t, status.Err, saveErr)
+			}
+		})
+	}
+}
+
+func TestApplyDDL_DDLSendingNothingIsNotSaved(t *testing.T) {
+	t.Parallel()
+
+	cat := &ddlCatalog{mockCatalog: &mockCatalog{}}
+	r := newDDLTestRepl(t, cat)
+	saves := 0
+	r.SetCheckpointSaver(func(context.Context) error {
+		saves++
+
+		return nil
+	})
+
+	raw, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: testToken(bson.Timestamp{T: 20}, 1)},
+		{Key: "operationType", Value: Modify},
+		{Key: "clusterTime", Value: bson.Timestamp{T: 20}},
+		{Key: "ns", Value: bson.D{{Key: "db", Value: "shop"}, {Key: "coll", Value: "a"}}},
+		{Key: "operationDescription", Value: bson.D{
+			{Key: "index", Value: bson.D{{Key: "name", Value: "x_1"}, {Key: "hidden", Value: true}}},
+		}},
+	})
+	require.NoError(t, err)
+	change := &ChangeEvent{RawData: raw}
+	require.NoError(t, parseEventHeader(raw, &change.EventHeader))
+
+	require.True(t, r.applyDDL(t.Context(), change))
+	assert.Zero(t, saves, "a collMod that only changes the catalog is not checkpointed")
+	assert.Nil(t, r.Checkpoint().ResumeToken)
+}
+
+func TestApplyDDL_ReplayedRename(t *testing.T) {
+	t.Parallel()
+
+	ddlTS := bson.Timestamp{T: 20}
+	sameDB := []TargetNamespace{{DB: "shop", Coll: "a", State: present(1)}, {DB: "shop", Coll: "b"}}
+	crossDB := []TargetNamespace{{DB: "shop", Coll: "a", State: present(1)}, {DB: "archive", Coll: "b"}}
+	for _, tt := range []struct {
+		name      string
+		toDB      string
+		pre       []TargetNamespace
+		now       map[string]mdb.NamespaceState
+		sent      bool
+		ambiguous bool
+	}{
+		{
+			name: "not started", toDB: "shop", pre: sameDB,
+			now: map[string]mdb.NamespaceState{"shop.a": present(1)}, sent: true,
+		},
+		{name: "applied", toDB: "shop", pre: sameDB, now: map[string]mdb.NamespaceState{"shop.b": present(1)}},
+		{name: "neither present", toDB: "shop", pre: sameDB, now: nil, ambiguous: true},
+		{
+			name: "destination taken by another collection", toDB: "shop", pre: sameDB,
+			now: map[string]mdb.NamespaceState{"shop.b": present(9)}, ambiguous: true,
+		},
+		{
+			name: "cross-database not started", toDB: "archive", pre: crossDB,
+			now: map[string]mdb.NamespaceState{"shop.a": present(1)}, sent: true,
+		},
+		{
+			name: "cross-database applied", toDB: "archive", pre: crossDB,
+			now: map[string]mdb.NamespaceState{"archive.b": present(2)},
+		},
+		{
+			name: "cross-database partial", toDB: "archive", pre: crossDB,
+			now: map[string]mdb.NamespaceState{"shop.a": present(1), "archive.b": present(2)}, ambiguous: true,
+		},
+		{name: "cross-database neither present", toDB: "archive", pre: crossDB, now: nil, ambiguous: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cat := &ddlCatalog{mockCatalog: &mockCatalog{}, states: tt.now}
+			r := newDDLTestRepl(t, cat)
+			r.pending = &PendingDDL{
+				Op: Rename, ClusterTime: ddlTS, DB: "shop", Coll: "a", ToDB: tt.toDB, ToColl: "b", Pre: tt.pre,
+			}
+			saves := 0
+			r.SetCheckpointSaver(func(context.Context) error {
+				saves++
+
+				return nil
+			})
+
+			ok := r.applyDDL(t.Context(), renameChange(t, ddlTS, testToken(ddlTS, 1), tt.toDB, "b"))
+			if tt.ambiguous {
+				require.False(t, ok)
+				require.ErrorIs(t, r.Status().Err, ErrAmbiguousRename)
+				assert.Zero(t, cat.renames)
+				assert.NotNil(t, r.Checkpoint().PendingDDL, "the event stays pending")
+
+				return
+			}
+
+			require.True(t, ok)
+			assert.Equal(t, 1, saves, "a replayed event is already saved as pending; only its applied save follows")
+			assert.Nil(t, r.Checkpoint().PendingDDL)
+			if tt.sent {
+				assert.Equal(t, 1, cat.renames)
+				assert.Zero(t, cat.reconciled)
+			} else {
+				assert.Zero(t, cat.renames, "a reflected rename sends nothing")
+				assert.Equal(t, 1, cat.reconciled, "the catalog follows the reflected rename")
+			}
+		})
+	}
+}
+
+func TestApplyDDL_PendingEventMustComeFirst(t *testing.T) {
+	t.Parallel()
+
+	cat := &ddlCatalog{mockCatalog: &mockCatalog{}}
+	r := newDDLTestRepl(t, cat)
+	r.pending = &PendingDDL{
+		Op: Rename, ClusterTime: bson.Timestamp{T: 20}, DB: "shop", Coll: "a", ToDB: "shop", ToColl: "b",
+	}
+
+	other := renameChange(t, bson.Timestamp{T: 20}, testToken(bson.Timestamp{T: 20}, 1), "shop", "c")
+	require.False(t, r.applyDDL(t.Context(), other))
+	require.ErrorContains(t, r.Status().Err, "was not redelivered first")
+	assert.Zero(t, cat.renames)
+}
+
+func TestAdvanceCheckpoint_RetiresTokenOnlyPastIt(t *testing.T) {
+	t.Parallel()
+
+	tokenTS := bson.Timestamp{T: 20, I: 3}
+	r := &Repl{resumeToken: testToken(tokenTS, 1), resumeTokenTS: tokenTS}
+
+	r.advanceCheckpoint(tokenTS)
+	require.NotNil(t, r.resumeToken, "events sharing the token's cluster time may follow it")
+
+	r.pending = &PendingDDL{}
+	r.advanceCheckpoint(bson.Timestamp{T: 30})
+	require.NotNil(t, r.resumeToken, "a pending event keeps the token right before it")
+
+	r.pending = nil
+	r.advanceCheckpoint(bson.Timestamp{T: 30, I: 1})
+	require.Nil(t, r.resumeToken, "a floor strictly past the token retires it")
+	require.Equal(t, bson.Timestamp{T: 30, I: 1}, r.checkpointOpTime)
+}
+
+func TestWorkerPool_ForgetDrainedUnpinsIdleWorkers(t *testing.T) {
+	t.Parallel()
+
+	pool := makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}, &mockBulkWriter{}})
+	ns := catalog.Namespace{Database: "shop", Collection: "a"}
+	route := func(ts bson.Timestamp, key int) {
+		change := makeChangeEvent(bson.D{{Key: "_id", Value: key}}, ns)
+		change.OperationType = Insert
+		change.ClusterTime = ts
+		pool.Route(change, ns)
+	}
+
+	// Route to both workers, drain them at a barrier.
+	keys := map[int]int{}
+	for key := 0; len(keys) < 2; key++ {
+		raw, err := bson.Marshal(bson.D{{Key: "documentKey", Value: bson.D{{Key: "_id", Value: key}}}})
+		require.NoError(t, err)
+		w := hashDocumentKey(bson.Raw(raw).Lookup("documentKey").Value, 2) //nolint:mnd
+		if _, ok := keys[w]; !ok {
+			keys[w] = key
+			route(bson.Timestamp{T: 10 + uint32(w)}, key) //nolint:gosec
+		}
+	}
+	require.NoError(t, pool.Barrier())
+	pool.ForgetDrained()
+	pool.ReleaseBarrier()
+	require.True(t, pool.Checkpoint().IsZero(), "drained workers impose no constraint")
+
+	// Only worker 1 gets events after the barrier; idle worker 0 must not pin.
+	route(bson.Timestamp{T: 50}, keys[1])
+	require.Eventually(t, pool.Idle, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, bson.Timestamp{T: 50}, pool.Checkpoint())
+}
+
+func buildStreamOptions(t *testing.T, b *options.ChangeStreamOptionsBuilder) *options.ChangeStreamOptions {
+	t.Helper()
+
+	opts := &options.ChangeStreamOptions{}
+	for _, set := range b.List() {
+		require.NoError(t, set(opts))
+	}
+
+	return opts
+}
+
+func TestReadPosition_ReopensAfterLastQueuedEvent(t *testing.T) {
+	t.Parallel()
+
+	start := streamStart{at: bson.Timestamp{T: 5}}
+	pos := &readPosition{start: start}
+	require.Equal(t, &start.at, buildStreamOptions(t, pos.options()).StartAtOperationTime,
+		"nothing queued: reopen where the run started")
+
+	first := testToken(bson.Timestamp{T: 6}, 1)
+	pos.queued(&ChangeEvent{ID: first, OperationType: Insert})
+	opts := buildStreamOptions(t, pos.options())
+	require.Equal(t, first, opts.StartAfter, "reopen right behind the last queued event")
+	require.Nil(t, opts.StartAtOperationTime, "never reopen from a cluster time once an event is queued")
+	require.False(t, pos.invalidated)
+
+	invalidate := testToken(bson.Timestamp{T: 7}, 1)
+	pos.queued(&ChangeEvent{ID: invalidate, OperationType: Invalidate})
+	require.Equal(t, invalidate, buildStreamOptions(t, pos.options()).StartAfter)
+	require.True(t, pos.invalidated)
+
+	restored := testToken(bson.Timestamp{T: 4}, 1)
+	require.Equal(t, restored,
+		buildStreamOptions(t, (&readPosition{start: streamStart{token: restored}}).options()).StartAfter,
+		"a run restored from a token starts right after it")
+}
+
+func TestStopRun_SavesPauseTokenAfterCleanDrain(t *testing.T) {
+	t.Parallel()
+
+	lastTS := bson.Timestamp{T: 40, I: 2}
+	last := testToken(lastTS, 1)
+
+	t.Run("drained pause", func(t *testing.T) {
+		t.Parallel()
+
+		r := &Repl{doneCh: make(chan struct{}), startTime: time.Now()}
+		r.stopRun(t.Context(), makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), last, lastTS)
+		assert.Equal(t, last, r.Checkpoint().ResumeToken)
+	})
+
+	t.Run("canceled run", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		r := &Repl{doneCh: make(chan struct{}), startTime: time.Now()}
+		r.stopRun(ctx, makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), last, lastTS)
+		assert.Nil(t, r.Checkpoint().ResumeToken, "an abandoned drain proves nothing applied")
+	})
+
+	t.Run("failed run", func(t *testing.T) {
+		t.Parallel()
+
+		r := &Repl{doneCh: make(chan struct{}), startTime: time.Now(), err: errors.New("boom")}
+		r.stopRun(t.Context(), makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), last, lastTS)
+		assert.Nil(t, r.Checkpoint().ResumeToken)
+	})
+}

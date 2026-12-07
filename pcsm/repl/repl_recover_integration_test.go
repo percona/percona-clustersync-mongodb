@@ -17,8 +17,11 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
+// A restore does not undo what reached the target: an interrupted run keeps
+// its reported frontier, which never trails the resume floor.
+//
 //nolint:paralleltest // MongoDB testcontainers are serialized to avoid Docker resource contention.
-func TestRepl_Recover_clampsReportedFrontierToCheckpointForInterruptedRun(t *testing.T) {
+func TestRepl_Recover_keepsReportedFrontierForInterruptedRun(t *testing.T) {
 	runReplIntegrationTest(t, func(setupCtx context.Context) {
 		// Given
 		mongoURI := newReplTestReplicaSet(setupCtx, t)
@@ -64,7 +67,18 @@ func TestRepl_Recover_clampsReportedFrontierToCheckpointForInterruptedRun(t *tes
 		// Then
 		require.True(t, status.IsPaused())
 		require.Equal(t, cp.CheckpointOpTime, status.CheckpointOpTime)
-		require.Equal(t, cp.CheckpointOpTime, status.LastReplicatedOpTime,
-			"recovered reported frontier overtook applied checkpoint before replay caught up")
+		require.Equal(t, cp.LastReplicatedOpTime, status.LastReplicatedOpTime,
+			"a restore must not move reported progress back to the resume floor")
+
+		trailing := NewRepl(client, client,
+			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections),
+			sel.AllowAllFilter, &Options{NumWorkers: 1}, sourceVersion, false, false)
+		require.NoError(t, trailing.Recover(setupCtx, &Checkpoint{
+			StartTime:            startTime,
+			LastReplicatedOpTime: bson.Timestamp{T: 50, I: 1},
+			CheckpointOpTime:     checkpointOpTime,
+		}))
+		require.Equal(t, checkpointOpTime, trailing.Status().LastReplicatedOpTime,
+			"reported progress never trails the resume floor")
 	})
 }

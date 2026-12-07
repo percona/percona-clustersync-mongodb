@@ -160,7 +160,8 @@ func TestRecoverInstallsRecordSaver(t *testing.T) {
 	require.True(t, saver.IsValid())
 	require.False(t, saver.IsNil(), "the restored catalog has no record saver")
 
-	require.NoError(t, p.saveCheckpoint(t.Context()), "without a writer nothing is saved")
+	require.ErrorIs(t, p.saveCheckpoint(t.Context()), errNoCheckpointWriter,
+		"without a writer nothing is saved and nothing may wait on the save")
 
 	errWriter := errors.New("writer verdict")
 	saves := 0

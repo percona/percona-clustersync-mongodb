@@ -75,6 +75,9 @@ type Replicator interface {
 	Checkpoint() *repl.Checkpoint
 	Recover(ctx context.Context, cp *repl.Checkpoint) error
 	ResetError()
+	// SnapshotHeld reports a DDL event being sent, during which no snapshot
+	// of the run may be taken.
+	SnapshotHeld() bool
 }
 
 // Status represents the status of the PCSM.
@@ -270,21 +273,27 @@ func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *r
 		p.source, p.target, cat, nsFilter, &replOptions,
 		p.sourceVer, p.sourceIsSharded, p.targetIsSharded,
 	)
+	rpl.SetCheckpointSaver(p.saveCheckpoint)
 
 	return cat, cln, rpl
 }
 
+// errNoCheckpointWriter is returned by a save requested without a tenure's
+// writer: nothing was saved, so nothing that waits for the save may be sent.
+var errNoCheckpointWriter = errors.New("no checkpoint writer")
+
 // saveCheckpoint has the tenure's writer save the run's snapshot as of the
 // write and returns once the writer acknowledges it. The writer captures the
 // snapshot, so one built here cannot overwrite a newer state, such as a pause
-// accepted meanwhile. Without a writer it saves nothing.
+// accepted meanwhile. Without a writer it fails: a caller acts only on an
+// acknowledged save.
 func (p *PCSM) saveCheckpoint(ctx context.Context) error {
 	p.lock.Lock()
 	save := p.saveCurrent
 	p.lock.Unlock()
 
 	if save == nil {
-		return nil
+		return errNoCheckpointWriter
 	}
 
 	return save(ctx)
@@ -300,6 +309,13 @@ func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
 	// prevent catalog changes during checkpoint
 	p.catalog.LockWrite()
 	defer p.catalog.UnlockWrite()
+
+	// While a DDL event is being sent the catalog can already reflect it and
+	// the replication checkpoint still has it pending: no snapshot then. A
+	// periodic write skips it; the event's own save follows.
+	if p.repl.SnapshotHeld() {
+		return nil, nil
+	}
 
 	cp := p.settings.checkpoint(state, p.pauseOnInitialSync)
 	cp.Catalog = p.catalog.Checkpoint()

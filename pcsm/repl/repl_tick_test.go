@@ -112,7 +112,7 @@ func TestDrainChangeStream_ReturnsOnCancelWhileQueueFull(t *testing.T) {
 	go func() {
 		done <- (&Repl{}).drainChangeStream(ctx, cur, changeCh, func(context.Context) (bson.Timestamp, error) {
 			return bson.Timestamp{}, nil
-		})
+		}, nil)
 	}()
 
 	// The second TryNext follows the first send into the one-slot queue.
@@ -186,7 +186,7 @@ func TestDrainChangeStream_TicksFollowScannedFrontier(t *testing.T) {
 		noteDrains = append(noteDrains, cur.drain+1)
 
 		return bson.Timestamp{T: 1000, I: 1}, nil
-	})
+	}, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, []int{1, 0, 1}, ticksPerDrain, "only empty drains emit ticks")
 	assert.Equal(t, []int{1, 3}, noteDrains, "only empty drains stimulate the oplog")

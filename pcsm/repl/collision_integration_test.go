@@ -79,6 +79,77 @@ type collisionFixture struct {
 	ver            mdb.ServerVersion
 	db, control    string
 	commands       *collisionCommands
+	// snapshots, when set, receives every checkpoint the run saves.
+	snapshots *snapshotLog
+}
+
+// savedRun is one checkpoint as the run's writer would persist it while the
+// run is running: PauseTime stays zero, so Recover takes the interrupted-run
+// path.
+type savedRun struct {
+	cat  *catalog.Checkpoint
+	repl *Checkpoint
+}
+
+// snapshotLog records the checkpoints a run saves, in save order.
+type snapshotLog struct {
+	mu    sync.Mutex
+	saves []savedRun
+}
+
+func (l *snapshotLog) saver(t *testing.T, cat *catalog.Catalog, r *Repl) func(context.Context) error {
+	t.Helper()
+
+	return func(context.Context) error {
+		cat.LockWrite()
+		data, err := bson.Marshal(cat.Checkpoint())
+		cat.UnlockWrite()
+		if err != nil {
+			return err //nolint:wrapcheck
+		}
+		var catCP catalog.Checkpoint
+		err = bson.Unmarshal(data, &catCP)
+		if err != nil {
+			return err //nolint:wrapcheck
+		}
+		replCP := r.Checkpoint()
+		replCP.PauseTime = time.Time{}
+		data, err = bson.Marshal(replCP)
+		if err != nil {
+			return err //nolint:wrapcheck
+		}
+		var saved Checkpoint
+		err = bson.Unmarshal(data, &saved)
+		if err != nil {
+			return err //nolint:wrapcheck
+		}
+
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.saves = append(l.saves, savedRun{cat: &catCP, repl: &saved})
+
+		return nil
+	}
+}
+
+// last returns the newest save that satisfies keep.
+func (l *snapshotLog) last(keep func(savedRun) bool) (savedRun, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := len(l.saves) - 1; i >= 0; i-- {
+		if keep(l.saves[i]) {
+			return l.saves[i], true
+		}
+	}
+
+	return savedRun{}, false
+}
+
+func (f *collisionFixture) installSaver() {
+	f.t.Helper()
+	if f.snapshots != nil {
+		f.r.SetCheckpointSaver(f.snapshots.saver(f.t, f.cat, f.r))
+	}
 }
 
 func (f *collisionFixture) anchor(ctx context.Context) bson.Timestamp {
@@ -132,6 +203,7 @@ func (f *collisionFixture) start(ctx context.Context, start, finish bson.Timesta
 		awaitSignal(ctx, f.t, r.Done(), "replication cleanup did not finish")
 	})
 	f.commands.reset()
+	f.installSaver()
 	require.NoError(f.t, f.r.Start(runCtx, start, finish))
 }
 
@@ -264,6 +336,7 @@ func (f *collisionFixture) restore(
 		awaitSignal(ctx, f.t, r.Done(), "restored replication did not stop")
 	})
 	f.commands.reset()
+	f.installSaver()
 	require.NoError(f.t, r.Resume(runCtx, bson.Timestamp{}))
 }
 
@@ -420,10 +493,10 @@ func testCollisionHiddenDrops(ctx context.Context, t *testing.T, newCase collisi
 				f.recorded(kept)
 				if resolution == catalog.CollisionDropCollections {
 					require.Zero(t, f.commands.count(f.db, "dropDatabase"))
-					require.Zero(t, f.commands.count(f.db, "listCollections"))
 					require.Zero(t, f.commands.count("", "listDatabases"))
 					if renamed {
-						require.Empty(t, f.commands.names(f.db))
+						// The rename's saved target state is its only listing.
+						require.Equal(t, []string{"listCollections"}, f.commands.names(f.db))
 					} else {
 						require.Equal(t, []string{"drop"}, f.commands.names(f.db))
 					}
@@ -680,7 +753,10 @@ func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionF
 		f.start(ctx, start, bson.Timestamp{})
 		// This scenario uses no namespace filter.
 		f.failed(ctx)
-		require.ErrorContains(t, f.r.Status().Err, "drop before create")
+		// The temporary collection's create checks its database before it
+		// sends anything.
+		require.ErrorContains(t, f.r.Status().Err, "create: namespace collision")
+		require.Zero(t, f.commands.count(f.db, "create"))
 		f.has(ctx, f.target, f.db, "orders", "foreign", true)
 		require.Zero(t, f.commands.count(f.db, "drop"))
 		require.Zero(t, f.commands.count(f.db, "dropDatabase"))

@@ -61,6 +61,19 @@ func IsCappedPositionLost(err error) bool {
 	return isMongoCommandError(err, "CappedPositionLost")
 }
 
+// IsChangeStreamFatal reports ChangeStreamFatalError (280): the server cannot
+// continue or resume the stream, for example from a resume token of another
+// deployment.
+func IsChangeStreamFatal(err error) bool {
+	return isMongoCommandError(err, "ChangeStreamFatalError")
+}
+
+// IsInvalidResumeToken reports InvalidResumeToken (260): the server rejects the
+// token the stream was asked to resume from.
+func IsInvalidResumeToken(err error) bool {
+	return isMongoCommandError(err, "InvalidResumeToken")
+}
+
 // IsDatabaseDropPending checks if an error is caused by a database drop pending state.
 // MongoDB returns this error (code 357) when an operation targets a database
 // that is in the process of being dropped.

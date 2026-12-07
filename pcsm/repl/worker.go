@@ -589,6 +589,27 @@ func (p *workerPool) Barrier() error {
 	return firstErr
 }
 
+// ForgetDrained drops the routing history of every worker that has committed
+// all events routed to it. Call it only after a successful Barrier, before
+// ReleaseBarrier: the barrier proved those events applied, so such a worker
+// imposes no constraint on Checkpoint until it is routed again. Without this
+// an idle worker keeps its last commit, older than everything routed after
+// the barrier, and pins the resume floor below the barrier's event.
+func (p *workerPool) ForgetDrained() {
+	p.routeMu.Lock()
+	defer p.routeMu.Unlock()
+
+	for _, w := range p.workers {
+		if w.eventsCommitted.Load() != w.eventsRouted.Load() {
+			continue
+		}
+
+		w.firstRoutedTS.Store(nil)
+		w.lastRoutedTS.Store(nil)
+		w.lastCommittedTS.Store(nil)
+	}
+}
+
 // ReleaseBarrier signals all workers to resume processing.
 // Dead workers are skipped to avoid blocking on their resumeCh.
 func (p *workerPool) ReleaseBarrier() {

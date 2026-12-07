@@ -831,6 +831,21 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, targetDB, targetColl str
 	return nil
 }
 
+// TargetNamespaceStates reads what the target lists under the names colls of
+// database db, in one listing that is complete or fails. An absent name maps
+// to the zero state.
+func (c *Catalog) TargetNamespaceStates(
+	ctx context.Context, db string, colls ...string,
+) (map[string]mdb.NamespaceState, error) {
+	return mdb.GetNamespaceStates(ctx, c.target, db, colls...) //nolint:wrapcheck
+}
+
+// ReconcileRename moves the catalog entry of db.coll to targetDB.targetColl
+// for a rename the target already reflects. It sends nothing.
+func (c *Catalog) ReconcileRename(ctx context.Context, db, coll, targetDB, targetColl string) {
+	c.renameCollectionInCatalog(ctx, db, coll, targetDB, targetColl)
+}
+
 // DropIndex drops an index in the target MongoDB.
 func (c *Catalog) DropIndex(ctx context.Context, db, coll, index string) error {
 	lg := log.Ctx(ctx)

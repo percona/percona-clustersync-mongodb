@@ -47,6 +47,7 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 					catalog: cat, pool: pool, nsFilter: sel.AllowAllFilter,
 					checkpointOpTime: before, lastReplicatedOpTime: before,
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
+					recordedAt: make(map[string]bson.Timestamp),
 				}
 				op := Create
 				switch path {
@@ -145,7 +146,7 @@ func TestCollision_RedeliveredDropDatabaseKeepsNewerGeneration(t *testing.T) {
 				OperationType: DropDatabase, Namespace: catalog.Namespace{Database: "shop"},
 				ClusterTime: bson.Timestamp{T: 20},
 			}
-			require.NoError(t, r.applyDDLChange(t.Context(), drop))
+			require.NoError(t, r.applyDDLChange(t.Context(), drop, nil))
 			require.Equal(t, []sourceDropFacts{tt.want}, cat.sourceDrops)
 		})
 	}

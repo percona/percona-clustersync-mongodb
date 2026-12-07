@@ -114,7 +114,8 @@ func TestRecordedDatabasesCrossDatabaseRename(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			r, cat := newRecordTestRepl(t, bson.D{{"ok", 1}})
+			// The rename's saved target state lists both names first.
+			r, cat := newRecordTestRepl(t, emptyListing("shop"), emptyListing("archive"), bson.D{{"ok", 1}})
 			r.recordedAt = tt.existing
 			for db := range tt.existing {
 				require.NoError(t, cat.UseDatabase(t.Context(), db))
@@ -136,5 +137,12 @@ func TestRecordedDatabasesCrossDatabaseRename(t *testing.T) {
 			assert.True(t, cat.IsDatabaseRecorded("archive"))
 			assert.Zero(t, cat.snapshots, "DDL must query only the affected names")
 		})
+	}
+}
+
+func emptyListing(db string) bson.D {
+	return bson.D{
+		{"ok", 1},
+		{"cursor", bson.D{{"id", int64(0)}, {"ns", db + ".$cmd.listCollections"}, {"firstBatch", bson.A{}}}},
 	}
 }
