@@ -68,9 +68,8 @@ func (r *Repl) inCloneWindow(change *ChangeEvent) bool {
 //     captured right before copying that collection is reflected by the copy
 //     and is skipped;
 //   - a later event of a known UUID acts on the catalog's current name for
-//     it; a rename onto the name it already has renames nothing, and one
-//     onto a name holding another collection the clone copied after the
-//     rename drops the renamed collection's copy instead;
+//     it; a rename onto the name it already has, or onto a name holding
+//     another collection the clone copied after the rename, renames nothing;
 //   - an event of an unknown UUID belongs to a collection gone before the
 //     inventory and is skipped.
 //
@@ -109,20 +108,8 @@ func (r *Repl) matchDDLGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) 
 			change.Namespace = catalog.Namespace{Database: current.Database, Collection: current.Collection}
 		}
 
-		if change.OperationType == Rename {
-			switch r.renameSupersession(change, current) {
-			case renameOntoItself:
-				return generationSkipped
-			case renameOntoLaterCopy:
-				// The renamed collection left the destination on the source
-				// before the clone copied it there, by a drop or a rename
-				// that replaced it; a replaced one leaves no drop event. Its
-				// copy under the old name goes, as the rename takes it away.
-				change.OperationType = Drop
-
-				return generationActs
-			case renameNotSuperseded:
-			}
+		if change.OperationType == Rename && r.renameSuperseded(change, current) {
+			return generationSkipped
 		}
 
 		return generationActs
@@ -159,37 +146,23 @@ func (r *Repl) createSuperseded(change *ChangeEvent) bool {
 	)
 }
 
-// renameSupersession is how a clone-window rename relates to what the clone
-// copied.
-type renameSupersession int
-
-const (
-	renameNotSuperseded renameSupersession = iota
-	// renameOntoItself: the destination is already the collection's name.
-	renameOntoItself
-	// renameOntoLaterCopy: the destination holds another collection the clone
-	// copied after the rename, which the rename on the source therefore
-	// never replaced.
-	renameOntoLaterCopy
-)
-
-func (r *Repl) renameSupersession(change *ChangeEvent, current catalog.Namespace) renameSupersession {
+// renameSuperseded reports a clone-window rename the target must not apply:
+// its destination is already the collection's name, or holds another
+// collection the clone copied after the rename, which the rename on the source
+// therefore never replaced.
+func (r *Repl) renameSuperseded(change *ChangeEvent, current catalog.Namespace) bool {
 	to := change.Event.(RenameEvent).OperationDescription.To //nolint:forcetypeassert // DDL parsing supplied it
 
 	if to.Database == current.Database && to.Collection == current.Collection {
-		return renameOntoItself
+		return true
 	}
 
 	occupant, ok := r.catalog.CollectionUUID(to.Database, to.Collection)
 	if !ok || occupant == nil || uuidEqual(occupant, change.CollectionUUID) {
-		return renameNotSuperseded
+		return false
 	}
 
-	if change.ClusterTime.After(r.catalog.CollectionAddedAt(to.Database, to.Collection)) {
-		return renameNotSuperseded
-	}
-
-	return renameOntoLaterCopy
+	return !change.ClusterTime.After(r.catalog.CollectionAddedAt(to.Database, to.Collection))
 }
 
 func unknownGeneration(change *ChangeEvent) error {

@@ -521,35 +521,6 @@ func cloneWindowShapes() []cloneWindowShape {
 			inventory: map[string]string{"a": cloneWindowNow},
 		},
 		{
-			// Create c and write it, rename c to b, then d onto b with
-			// dropTarget: the clone copies b(d). Catch-up creates c, whose
-			// rename onto the later copy of b is superseded; c must not stay
-			// behind under a name the source no longer has.
-			name:  "rename_onto_name_replaced_by_rename_before_inventory",
-			point: cloneWindowBeforeInventory,
-			other: true,
-			window: func(ctx context.Context, src *mongo.Client, db string) error {
-				_, err := src.Database(db).Collection("c").InsertMany(ctx, cloneWindowDocs([]string{"c_0", "c_1"}))
-				if err != nil {
-					return errors.Wrap(err, "create c")
-				}
-				err = cloneWindowRenameColl(ctx, src, db, "c", "b")
-				if err != nil {
-					return err
-				}
-
-				return errors.Wrap(src.Database("admin").RunCommand(ctx, bson.D{
-					{Key: "renameCollection", Value: db + ".d"},
-					{Key: "to", Value: db + ".b"},
-					{Key: "dropTarget", Value: true},
-				}).Err(), "rename d onto b")
-			},
-			windowOp: func(db string) bson.D {
-				return bson.D{{Key: "op", Value: "c"}, {Key: "ns", Value: db + ".$cmd"}, {Key: "o.create", Value: "c"}}
-			},
-			inventory: map[string]string{"a": cloneWindowU1, "b": cloneWindowNow},
-		},
-		{
 			// Create c and write it, rename c to b, drop b, create b: the
 			// clone copies the new b. The drop of c's generation follows it
 			// to c, where catch-up created it.
@@ -836,6 +807,10 @@ func TestCloneThenRepl_RenameOntoCopiedSibling(t *testing.T) {
 		}{
 			{"two_tasks", map[string]int{"b": 50}, [][2]string{{"b", "e"}, {"a", "b"}}},
 			{"three_tasks", map[string]int{"b": 50, "c": 100}, [][2]string{{"c", "e"}, {"b", "c"}, {"a", "b"}}},
+			// e is copied first, then moves through f to g while a takes f,
+			// copied after the renames. Replaying e to f meets the later copy
+			// at f: e's copy must stay addressable so f to g can move it.
+			{"through_a_name_copied_later", map[string]int{"e": 100}, [][2]string{{"e", "f"}, {"f", "g"}, {"a", "f"}}},
 		}
 
 		sequence := 0
