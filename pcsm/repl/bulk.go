@@ -458,7 +458,7 @@ func (cbw *collectionBulkWrite) Do(ctx context.Context, m *mongo.Client) (int, e
 	for ns, ops := range cbw.writes {
 		namespace, err := catalog.ParseNamespace(ns)
 		if err != nil {
-			return 0, errors.Wrapf(err, "parse namespace %q", namespace)
+			return 0, errors.Wrapf(err, "parse namespace %q", ns)
 		}
 
 		grp.Go(func() error {
