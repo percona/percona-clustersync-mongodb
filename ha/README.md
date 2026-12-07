@@ -23,7 +23,7 @@ The lease term is a monotonic fencing token stored on the checkpoint document, a
 - **Epoch.** Every ACTIVE tenure builds a fresh `pcsm.PCSM`, restores it, and owns one epoch context. Pipeline executions, the checkpoint loop and the state-change checkpoint derive from it.
 - **Request admission.** Lifecycle requests are admitted after restore. A request that reaches a tenure still restoring waits within its own context. Otherwise the request gets 409 `not_active`. With no checkpoint, the pipeline stays idle until an explicit `/start`.
 - **Ending a tenure.** Any ownership loss (lease lost, lease deadline passed, ownership reported at another term) or the checkpoint writer ending cancels the epoch, joins its executions and discards the pipeline. It's never resumed. The next tenure restores from the checkpoint, the same path a restarted process takes, so an interrupted clone restores as failed and needs a new `/start`.
-- **What a restore keeps.** The checkpoint carries the run's write concern, namespace filters, [collision resolution](../pcsm/README.md#namespace-collisions), the record of the target databases the run uses, `pauseOnInitialSync` and clone and replication tuning as requested. Tuning left on auto resolves on the instance that restores the run, such as replication workers from its CPU count, so run every instance on same-spec hosts.
+- **What a restore keeps.** The checkpoint carries the run's write concern, namespace filters, [namespace mapping](../pcsm/README.md#namespace-mapping), [collision resolution](../pcsm/README.md#namespace-collisions), the record of the target databases the run uses, `pauseOnInitialSync` and clone and replication tuning as requested. Tuning left on auto resolves on the instance that restores the run, such as replication workers from its CPU count, so run every instance on same-spec hosts.
 - **`minTerm`.** No two tenures of one process write under the same term. A tenure opens only at or above `minTerm`, which sits above every term this process already ran. Ownership reported below it is raised through the owner-only `AdvanceTerm`, and the tenure opens on the next report.
 - **Containment only.** Cancellation isn't server-side fencing. A command already on the wire when the tenure ends may still apply. That includes a target `dropDatabase` sent by a [release](../pcsm/README.md#source-dropdatabase-and-release): it can land after the successor replayed the drop and rebuilt the database. This is accepted.
 
@@ -44,6 +44,12 @@ Treat every reset as a stopped-system procedure.
 | `pcsm reset members`  | Hidden. Clear HA member state only                  |
 
 Reset commands bypass HTTP and connect straight to the target.
+
+### PCSM version changes
+
+Non-disruptive upgrades aren't supported. A migration runs on one PCSM version on every instance, from `/start` until it's finalized: rolling upgrades, instances on different versions, and upgrades or downgrades during a migration aren't supported. Change the version between migrations, with every instance stopped.
+
+An older version can ignore the settings it doesn't know in a run's checkpoint, such as a [namespace mapping](../pcsm/README.md#namespace-mapping), restore the run without them and replicate as if they were never set.
 
 ### 0.9 to 0.10
 

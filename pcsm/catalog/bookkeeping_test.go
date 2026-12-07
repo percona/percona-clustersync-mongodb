@@ -12,6 +12,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/xoptions"
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 func newWireMockCatalog(t *testing.T, responses ...bson.D) *Catalog {
@@ -24,7 +25,7 @@ func newWireMockCatalog(t *testing.T, responses ...bson.D) *Catalog {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, client.Disconnect(t.Context())) })
 
-	return NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropCollections)
+	return NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 }
 
 func listingOf(db string, names ...string) bson.D {
@@ -84,7 +85,7 @@ func TestDropDatabase_KeepsEntriesUntilEveryDropSucceeded(t *testing.T) {
 		)
 		withIndexes(t, c, "shop", "orders")
 
-		require.Error(t, c.DropDatabase(t.Context(), "shop"))
+		require.Error(t, c.dropDatabaseCollections(t.Context(), c.pair("shop")))
 		assert.True(t, c.CollectionExists("shop", "orders"), "a failed drop must not lose the catalog entry")
 	})
 
@@ -94,7 +95,7 @@ func TestDropDatabase_KeepsEntriesUntilEveryDropSucceeded(t *testing.T) {
 		c := newWireMockCatalog(t, listingOf("shop", "orders"), bson.D{{"ok", 1}})
 		withIndexes(t, c, "shop", "orders")
 
-		require.NoError(t, c.DropDatabase(t.Context(), "shop"))
+		require.NoError(t, c.dropDatabaseCollections(t.Context(), c.pair("shop")))
 		assert.False(t, c.CollectionExists("shop", "orders"))
 	})
 }

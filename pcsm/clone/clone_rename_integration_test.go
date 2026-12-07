@@ -142,8 +142,9 @@ func TestClone_RenameBeforeCopyFollowsNewName(t *testing.T) {
 
 		sourceVer, err := mdb.Version(ctx, source)
 		require.NoError(t, err)
-		c := clone.NewClone(source, target, catalog.NewCatalog(source, target, sourceVer, catalog.CollisionDropCollections),
-			sel.NewScope([]string{dbName + ".*"}, nil), &clone.Options{Parallelism: 1}, false)
+		c := clone.NewClone(source, target,
+			catalog.NewCatalog(source, target, sourceVer, catalog.CollisionDropCollections, sel.Resolver{}),
+			includeResolver(t, dbName+".*"), &clone.Options{Parallelism: 1}, false)
 
 		// When: src is renamed between its creation on the target and its copy.
 		require.NoError(t, c.Start(ctx))
@@ -168,6 +169,67 @@ func TestClone_RenameBeforeCopyFollowsNewName(t *testing.T) {
 		require.ElementsMatch(t, []string{"renamed", "other"}, names)
 		require.Equal(t, int64(200), countDocs(ctx, t, tgtDB.Collection("renamed")))
 		require.Equal(t, int64(50), countDocs(ctx, t, tgtDB.Collection("other")))
+
+		return nil
+	}))
+}
+
+// TestClone_MappedRenameTooLongFailsBeforeCopying pins that a collection the
+// source renames during the clone is checked under its new name: a mapping
+// can make the new name too long for the target, which the inventory check
+// never saw. The clone fails on it before it drops the copy under the old
+// name or creates one under the new name.
+//
+//nolint:paralleltest // drives the shared containers and renames with a command monitor
+func TestClone_MappedRenameTooLongFailsBeforeCopying(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 2*time.Minute, func(ctx context.Context) error {
+		dbName := "pcsm403_" + bson.NewObjectID().Hex()              // 32 bytes
+		dstName := "pcsm403_long_target_" + bson.NewObjectID().Hex() // 44 bytes
+		long := strings.Repeat("r", 215)                             // 248 bytes on the source, 260 on the target
+
+		renamer := connect(t, sourceURI)
+		defer func() { _ = renamer.Disconnect(ctx) }()
+		defer func() { _ = renamer.Database(dbName).Drop(ctx) }()
+
+		hook := &sourceRenameHook{
+			db: dbName, from: "src", to: long,
+			renamer: renamer,
+			renamed: make(chan error, 1),
+		}
+		source := connectWithMonitor(t, sourceURI, hook.monitor())
+		defer func() { _ = source.Disconnect(ctx) }()
+
+		target := connect(t, targetURI)
+		defer func() { _ = target.Disconnect(ctx) }()
+		defer func() { _ = target.Database(dstName).Drop(ctx) }()
+
+		seedPadded(ctx, t, renamer.Database(dbName).Collection("src"), 200, 1024)
+
+		resolver, err := sel.NewResolver([]string{dbName + ".*"}, nil, map[string]string{dbName: dstName})
+		require.NoError(t, err)
+		sourceVer, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+		c := clone.NewClone(source, target,
+			catalog.NewCatalog(source, target, sourceVer, catalog.CollisionDropCollections, resolver),
+			resolver, &clone.Options{Parallelism: 1}, false)
+
+		require.NoError(t, c.Start(ctx))
+		awaitClone(ctx, t, c.Done(), "clone did not finish")
+
+		select {
+		case err := <-hook.renamed:
+			require.NoError(t, err, "rename on the source")
+		default:
+			require.FailNow(t, "the segmenter's $collStats on src was never issued")
+		}
+
+		status := c.Status()
+		require.ErrorContains(t, status.Err, "check target namespaces")
+		require.ErrorContains(t, status.Err, "is 260 bytes long, the limit is 255")
+
+		names, err := target.Database(dstName).ListCollectionNames(ctx, bson.D{})
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{"src"}, names, "the copy under the old name stays, none is made under the new")
 
 		return nil
 	}))
@@ -210,8 +272,9 @@ func TestClone_RenameOutOfScopeDuringClone(t *testing.T) {
 				sourceVer, err := mdb.Version(ctx, source)
 				require.NoError(t, err)
 				scope := sel.NewScope([]string{dbName + ".src", dbName + ".other"}, nil)
-				c := clone.NewClone(source, target, catalog.NewCatalog(source, target, sourceVer, resolution),
-					scope, &clone.Options{Parallelism: 1}, false)
+				c := clone.NewClone(source, target,
+					catalog.NewCatalog(source, target, sourceVer, resolution, sel.Resolver{}),
+					sel.Unmapped(scope), &clone.Options{Parallelism: 1}, false)
 
 				require.NoError(t, c.Start(ctx))
 				awaitClone(ctx, t, c.Done(), "clone did not finish")

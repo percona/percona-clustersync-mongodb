@@ -15,11 +15,13 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/metrics"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 // routedEvent bundles a change event with its pre-resolved namespace.
 // Namespace is resolved in the dispatcher using uuidMap before routing to worker.
 // This includes enriched fields like Sharded and ShardKey from the catalog.
+// It is always the source namespace: the bulk writer resolves the target.
 type routedEvent struct {
 	change *ChangeEvent
 	ns     catalog.Namespace
@@ -93,11 +95,13 @@ type worker struct {
 	eventsApplied atomic.Int64
 }
 
-// newWorker creates a new replication worker.
+// newWorker creates a new replication worker. Its bulk writers resolve the
+// target database of every operation with resolver.
 func newWorker(
 	id int,
 	opts *Options,
 	source, target *mongo.Client,
+	resolver sel.Resolver,
 	useCollectionBulk bool,
 	useSimpleCollation bool,
 	errC chan<- error,
@@ -119,14 +123,14 @@ func newWorker(
 
 	if useCollectionBulk {
 		w.newBulkWriter = func() bulkWriter {
-			bw := newCollectionBulkWriter(bulkOpsSize, useSimpleCollation, source)
+			bw := newCollectionBulkWriter(bulkOpsSize, useSimpleCollation, source, resolver)
 			bw.writeConcern = opts.WriteConcern
 
 			return bw
 		}
 	} else {
 		w.newBulkWriter = func() bulkWriter {
-			bw := newClientBulkWriter(bulkOpsSize, useSimpleCollation, source)
+			bw := newClientBulkWriter(bulkOpsSize, useSimpleCollation, source, resolver)
 			bw.writeConcern = opts.WriteConcern
 
 			return bw
@@ -485,6 +489,7 @@ func newWorkerPool(
 	ctx context.Context,
 	opts *Options,
 	source, target *mongo.Client,
+	resolver sel.Resolver,
 	useCollectionBulk bool,
 	useSimpleCollation bool,
 ) *workerPool {
@@ -502,7 +507,7 @@ func newWorkerPool(
 
 	// Create and start workers
 	for i := range numWorkers {
-		w := newWorker(i, opts, source, target, useCollectionBulk, useSimpleCollation, p.errCh)
+		w := newWorker(i, opts, source, target, resolver, useCollectionBulk, useSimpleCollation, p.errCh)
 		w.tickerOffset = time.Duration(i) * opts.WorkerFlushInterval / time.Duration(numWorkers)
 		p.workers[i] = w
 

@@ -46,3 +46,5 @@ Score 10; distinct configuration boundary. Owns defaults, env/flag binding, size
 Read [target write concern](../pcsm/README.md#target-data-write-concern) before
 changing its parsing or recovery defaults. Human configuration entry points live
 in [CONTRIBUTING.md](../CONTRIBUTING.md#runtime-configuration).
+
+- `start --namespace-mapping` is a command flag read in `main.go`, not config: no `PCSM_*` binding.

@@ -1,6 +1,7 @@
 # pylint: disable=missing-docstring,redefined-outer-name
 import contextlib
 import hashlib
+import re
 import time
 from collections.abc import Callable
 
@@ -26,29 +27,52 @@ class Testing:
             self.source, self.target, self.pcsm, phase, options or {}, wait_timeout=wait_timeout
         )
 
-    def compare_all(self, sort=None):
-        """Compare all databases and collections between source and target MongoDB."""
-        source_dbs = set(list_databases(self.source))
-        target_dbs = set(list_databases(self.target))
-        assert source_dbs == target_dbs, f"{source_dbs} != {target_dbs}"
+    def compare_all(
+        self,
+        sort=None,
+        db_map: dict[str, str] | None = None,
+        decoys: set[str] | None = None,
+    ):
+        """Compare all databases and collections between source and target MongoDB.
 
-        for db in source_dbs:
+        db_map is the run's namespace mapping (source database -> target database): each
+        source database is compared with the target database it resolves to. decoys are
+        target-only databases the run must leave alone: the target must hold exactly the
+        resolved databases plus the decoys. A decoy is not compared here; assert its
+        contents with database_contents.
+        """
+        resolved_dbs = resolve_databases(list_databases(self.source), db_map)
+        expected_dbs = expected_target_databases(resolved_dbs, decoys)
+        target_dbs = set(list_databases(self.target))
+        assert expected_dbs == target_dbs, f"{expected_dbs} != {target_dbs}"
+
+        for target_db, db in resolved_dbs.items():
             source_colls = set(list_collections(self.source, db))
-            target_colls = set(list_collections(self.target, db))
+            target_colls = set(list_collections(self.target, target_db))
             assert source_colls == target_colls, f"{db} :: {source_colls} != {target_colls}"
 
             for coll in source_colls:
-                compare_namespace(self.source, self.target, db, coll, sort)
+                compare_namespace(self.source, self.target, db, coll, sort, target_db)
 
-    def compare_all_sharded(self, sort=None):
-        """Compare all databases and collections between source and target MongoDB."""
-        source_dbs = set(list_databases(self.source))
+    def compare_all_sharded(
+        self,
+        sort=None,
+        db_map: dict[str, str] | None = None,
+        decoys: set[str] | None = None,
+    ):
+        """Compare all databases and collections between source and target MongoDB.
+
+        db_map and decoys are as in compare_all. The target's config.collections entry is
+        read by the resolved namespace.
+        """
+        resolved_dbs = resolve_databases(list_databases(self.source), db_map)
+        expected_dbs = expected_target_databases(resolved_dbs, decoys)
         target_dbs = set(list_databases(self.target))
-        assert source_dbs == target_dbs, f"{source_dbs} != {target_dbs}"
+        assert expected_dbs == target_dbs, f"{expected_dbs} != {target_dbs}"
 
-        for db in source_dbs:
+        for target_db, db in resolved_dbs.items():
             source_colls = set(list_collections(self.source, db))
-            target_colls = set(list_collections(self.target, db))
+            target_colls = set(list_collections(self.target, target_db))
             assert source_colls == target_colls, f"{db} :: {source_colls} != {target_colls}"
 
             for coll in source_colls:
@@ -57,7 +81,7 @@ class Testing:
                     {"_id": f"{db}.{coll}"}
                 )
                 target_config = self.target["config"]["collections"].find_one(
-                    {"_id": f"{db}.{coll}"}
+                    {"_id": f"{target_db}.{coll}"}
                 )
 
                 source_sharded = source_config is not None and source_config.get("key") is not None
@@ -76,7 +100,7 @@ class Testing:
                     tgt_unique = target_config.get("unique", False)
                     assert src_unique == tgt_unique, f"{db}.{coll}: unique mismatch"
 
-                compare_namespace(self.source, self.target, db, coll, sort)
+                compare_namespace(self.source, self.target, db, coll, sort, target_db)
 
     def wait_target_count(self, db: str, coll: str, expected: int, timeout: int = 30):
         for _ in range(timeout * 2):
@@ -141,21 +165,100 @@ def list_all_namespaces(client: MongoClient):
             yield f"{db}.{coll}"
 
 
-def compare_namespace(source: MongoClient, target: MongoClient, db: str, coll: str, sort=None):
-    """Compare the given namespace between source and target MongoDB."""
-    ns = f"{db}.{coll}"
+def resolve_databases(source_dbs, db_map: dict[str, str] | None = None) -> dict[str, str]:
+    """Return {target database: source database} for the given source databases.
+
+    db_map is the run's namespace mapping (source database -> target database). A source
+    database missing from it keeps its name, so without a map every database pairs with
+    itself. Two source databases must not resolve to one target database.
+    """
+    db_map = db_map or {}
+    resolved: dict[str, str] = {}
+    for db in source_dbs:
+        target_db = db_map.get(db, db)
+        assert target_db not in resolved, (
+            f"source databases {resolved.get(target_db)} and {db} both resolve to {target_db}"
+        )
+        resolved[target_db] = db
+
+    return resolved
+
+
+def expected_target_databases(
+    resolved_dbs: dict[str, str], decoys: set[str] | None = None
+) -> set[str]:
+    """Return the databases the target must hold: the resolved ones plus the declared decoys.
+
+    A decoy is a target-only database the run must leave alone, so it cannot also be a
+    database the run replicates into.
+    """
+    decoys = set(decoys or ())
+    overlap = decoys & set(resolved_dbs)
+    assert not overlap, f"decoy databases {overlap} are also replicated into"
+
+    return set(resolved_dbs) | decoys
+
+
+def database_contents(client: MongoClient, db: str):
+    """Return everything the database holds, to assert that a run left it unchanged.
+
+    Every collection is listed, system ones included, with its type, options, UUID,
+    indexes and documents. The UUID changes when a collection is dropped and recreated.
+    """
+    contents = {}
+    for info in client[db].list_collections():
+        coll = client[db][info["name"]]
+        is_view = info["type"] == "view"
+        contents[info["name"]] = {
+            "type": info["type"],
+            "options": info["options"],
+            "uuid": info.get("info", {}).get("uuid"),
+            "indexes": None if is_view else coll.index_information(),
+            "documents": list(coll.find(sort=[("_id", ASCENDING)])),
+        }
+
+    return contents
+
+
+def sharded_namespaces(client: MongoClient, db: str) -> set[str]:
+    """Return the namespaces of the database that have a config.collections entry."""
+    return {
+        entry["_id"]
+        for entry in client["config"]["collections"].find(
+            {"_id": {"$regex": f"^{re.escape(db)}\\."}}
+        )
+    }
+
+
+def compare_namespace(
+    source: MongoClient,
+    target: MongoClient,
+    db: str,
+    coll: str,
+    sort=None,
+    target_db: str | None = None,
+):
+    """Compare the given source namespace with the same collection on the target MongoDB.
+
+    target_db is the target database a mapped source database resolves to; by default the
+    target database has the source database's name.
+    """
+    if target_db is None:
+        target_db = db
+
+    ns = f"{db}.{coll}" if target_db == db else f"{db}.{coll} (target {target_db}.{coll})"
 
     source_options = source[db][coll].options()
-    target_options = target[db][coll].options()
+    target_options = target[target_db][coll].options()
     assert source_options == target_options, f"{ns}: {source_options=} != {target_options=}"
 
     if "viewOn" not in source_options:
         source_indexes = source[db][coll].index_information()
-        target_indexes = target[db][coll].index_information()
+        target_indexes = target[target_db][coll].index_information()
         assert source_indexes == target_indexes, f"{ns}: {source_indexes=} != {target_indexes=}"
 
     source_count, source_hash = _coll_content(source[db][coll], sort)
-    target_count, target_hash = _coll_content(target[db][coll], sort)
+    target_count, target_hash = _coll_content(target[target_db][coll], sort)
     assert source_count == target_count, f"{ns}: {source_count=} != {target_count=}"
     assert source_hash == target_hash, f"{ns}: {source_hash=} != {target_hash=}"
 

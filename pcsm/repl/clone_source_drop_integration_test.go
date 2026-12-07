@@ -20,6 +20,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
@@ -201,14 +202,14 @@ func TestCloneThenRepl_SourceDropDuringCopy(t *testing.T) {
 				target := connectReplTestClient(ctx, t, targetURI, hooks.targetMonitor())
 				f := &collisionFixture{
 					t: t, source: source, target: target,
-					cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
+					cat: catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{}), ver: ver,
 					db: db, control: db + "_control", commands: &collisionCommands{},
 				}
 				require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
 
 				cloneSource := connectReplTestClient(ctx, t, sourceURI, hooks.sourceMonitor())
 				c := clone.NewClone(cloneSource, target, f.cat,
-					runScope(resolution, []string{db + ".*", f.control + ".marker"}),
+					sel.Unmapped(runScope(resolution, []string{db + ".*", f.control + ".marker"})),
 					&clone.Options{Parallelism: 1, ReadWorkers: 1, InsertWorkers: 2}, false)
 				require.NoError(t, c.Start(ctx))
 				awaitSignal(ctx, t, c.Done(), "clone did not finish")
@@ -311,14 +312,14 @@ func TestCloneThenRepl_ReplacementDroppedDuringCopy(t *testing.T) {
 				target := connectReplTestClient(ctx, t, targetURI, nil)
 				f := &collisionFixture{
 					t: t, source: source, target: target,
-					cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
+					cat: catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{}), ver: ver,
 					db: db, control: db + "_control", commands: &collisionCommands{},
 				}
 				require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
 
 				cloneSource := connectReplTestClient(ctx, t, sourceURI, mon)
 				c := clone.NewClone(cloneSource, target, f.cat,
-					runScope(resolution, []string{db + ".*", f.control + ".marker"}),
+					sel.Unmapped(runScope(resolution, []string{db + ".*", f.control + ".marker"})),
 					&clone.Options{Parallelism: 1, ReadWorkers: 1}, false)
 				require.NoError(t, c.Start(ctx))
 				awaitSignal(ctx, t, c.Done(), "clone did not finish")

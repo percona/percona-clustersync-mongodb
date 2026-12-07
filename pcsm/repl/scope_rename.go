@@ -31,7 +31,7 @@ func (r *Repl) renameKind(change *ChangeEvent) sel.RenameKind {
 	from := change.eventNamespace()
 	to := event.OperationDescription.To
 
-	return r.scope.Rename(from.Database, from.Collection, to.Database, to.Collection)
+	return r.resolver.Scope().Rename(from.Database, from.Collection, to.Database, to.Collection)
 }
 
 // leavesScope reports a rename that, under a failing resolution, only drops

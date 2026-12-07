@@ -7,6 +7,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 const (
@@ -79,7 +80,7 @@ func TestCatalog_CollectionUUID(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFailDatabases)
+			cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFailDatabases, sel.Resolver{})
 			cat.Databases = tt.databases
 
 			uuid, ok := cat.CollectionUUID(tt.db, tt.coll)

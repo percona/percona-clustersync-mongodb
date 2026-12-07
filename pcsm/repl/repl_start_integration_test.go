@@ -66,8 +66,8 @@ func TestRepl_Start_exposesStartAtImmediately(t *testing.T) {
 		r := NewRepl(
 			client,
 			client,
-			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections),
-			sel.AllowAll(),
+			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections, sel.Resolver{}),
+			sel.Resolver{},
 			&Options{NumWorkers: 1},
 			sourceVersion,
 			false,

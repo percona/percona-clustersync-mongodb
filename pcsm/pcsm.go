@@ -30,7 +30,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
-	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 // State represents the state of the PCSM.
@@ -98,6 +97,9 @@ type Status struct {
 	PauseOnInitialSync bool
 	// NSCollisionResolution is the run's namespace collision resolution.
 	NSCollisionResolution catalog.CollisionResolution
+	// NamespaceMapping is the run's namespace mapping, source database to
+	// target database. It is a copy, nil when the run has no mapping.
+	NamespaceMapping map[string]string
 
 	// Repl is the status of the replication process.
 	Repl repl.Status
@@ -227,6 +229,12 @@ type checkpoint struct {
 	TargetWriteConcern string   `bson:"targetWriteConcern,omitempty"`
 	NSInclude          []string `bson:"nsInclude,omitempty"`
 	NSExclude          []string `bson:"nsExclude,omitempty"`
+	// NSMapping is the run's namespace mapping, a document of source database
+	// to target database, absent when the run has none. Only
+	// runSettings.checkpoint writes it. It is kept raw so that
+	// checkpoint.settings can tell an absent field from one that is not a
+	// document of strings.
+	NSMapping bson.RawValue `bson:"nsMapping,omitempty"`
 	// NSCollisionResolution is stored by every run, the default included.
 	NSCollisionResolution catalog.CollisionResolution `bson:"nsCollisionResolution"`
 	// Options is absent in a checkpoint written before it was persisted.
@@ -257,17 +265,7 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 // The clone saves one after it starts, before its first copy write.
 // The clone and repl resolve auto tuning in place, so each gets its own copy.
 func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *repl.Repl) {
-	var scopeOptions []sel.ScopeOption
-	if s.nsCollisionResolution.Fails() {
-		// A server temporary collection is in scope when its database has a
-		// selected collection: $out into a selected collection under an exact
-		// include renames it inside the scope instead of into it.
-		scopeOptions = append(scopeOptions, sel.WithServerTemporaryCollections())
-	}
-
-	scope := sel.NewScope(s.nsInclude, s.nsExclude, scopeOptions...)
-
-	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, s.nsCollisionResolution)
+	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, s.nsCollisionResolution, s.resolver)
 	cat.SetRecordSaver(p.saveCheckpoint)
 
 	cloneOptions := s.clone
@@ -275,10 +273,10 @@ func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *r
 	replOptions := s.repl
 	replOptions.WriteConcern = s.writeConcern
 
-	cln := clone.NewClone(p.source, p.target, cat, scope, &cloneOptions, p.targetIsSharded)
+	cln := clone.NewClone(p.source, p.target, cat, s.resolver, &cloneOptions, p.targetIsSharded)
 	cln.SetStartSaver(p.saveCheckpoint)
 	rpl := repl.NewRepl(
-		p.source, p.target, cat, scope, &replOptions,
+		p.source, p.target, cat, s.resolver, &replOptions,
 		p.sourceVer, p.sourceIsSharded, p.targetIsSharded,
 	)
 	rpl.SetCheckpointSaver(p.saveCheckpoint)
@@ -372,9 +370,9 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 
 	var cp checkpoint
 
-	err = bson.Unmarshal(data, &cp)
+	err = unmarshalCheckpoint(data, &cp)
 	if err != nil {
-		return errors.Wrap(err, "unmarshal")
+		return err
 	}
 
 	if cp.State == StateIdle {
@@ -500,6 +498,7 @@ func (p *PCSM) Status(ctx context.Context) *Status {
 		FinalizeStatus:        copyFinalizeStatus(p.finalizeStatus),
 		PauseOnInitialSync:    p.pauseOnInitialSync,
 		NSCollisionResolution: p.settings.nsCollisionResolution,
+		NamespaceMapping:      p.settings.resolver.Mapping(),
 	}
 
 	switch {
@@ -584,6 +583,10 @@ type StartOptions struct {
 	// NSCollisionResolution is what the run does on a namespace collision;
 	// empty means [catalog.CollisionFailDatabases].
 	NSCollisionResolution catalog.CollisionResolution
+	// NamespaceMapping maps a source database to the target database it is
+	// replicated into; a database without an entry keeps its name. It is
+	// checked when the run starts and cannot change during the run.
+	NamespaceMapping map[string]string
 
 	// Clone contains clone tuning options.
 	Clone clone.Options

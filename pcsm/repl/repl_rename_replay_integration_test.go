@@ -15,6 +15,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 const renameReplayPreDocs = 5
@@ -113,7 +114,7 @@ func TestRepl_ReplayRenameAfterRestore_KeepsDestinationData(t *testing.T) {
 						target := connectReplTestClient(ctx, t, targetURI, commands.monitor())
 						f := &collisionFixture{
 							t: t, source: source, target: target,
-							cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
+							cat: catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{}), ver: ver,
 							db: db, control: db + "_control", commands: commands,
 							snapshots: &snapshotLog{},
 						}

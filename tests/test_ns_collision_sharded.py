@@ -1,6 +1,7 @@
 """Collision and database release behavior specific to mongos."""
 
 import pytest
+import testing
 from testing import Testing
 
 from pcsm import PCSM, Runner
@@ -85,6 +86,93 @@ def test_collision_system_views_only_sharded_target_fails_start(t: Testing):
     r.wait_for_initial_sync()
     r.finalize()
     t.compare_all()
+
+
+def test_mapping_collision_at_start_leaves_sharded_target_empty(t: Testing):
+    """A mapping collision found by the clone's inventory sends nothing to the target: no
+    database, no primary shard assignment and no sharded collection."""
+    for db in ("shop", "store"):
+        t.source.admin.command("shardCollection", f"{db}.orders", key={"_id": 1})
+        t.source[db]["orders"].insert_one({"_id": 1, "value": db})
+        # An earlier test's empty database keeps its config.databases entry and isn't listed.
+        t.target.drop_database(db)
+        assert t.target["config"]["databases"].find_one({"_id": db}) is None
+    r = t.run(
+        Runner.Phase.MANUAL,
+        wait_timeout=30,
+        options={"namespace_mapping": {"shop": "store"}},
+    )
+
+    r.start()
+    r.wait_for_state(PCSM.State.FAILED)
+    _, status = t.pcsm.raw_status()
+    assert status["state"] == PCSM.State.FAILED, status
+    assert "mapping collision" in status["error"], status
+    assert "shop" in status["error"] and "store" in status["error"], status
+    assert status["namespaceMapping"] == {"shop": "store"}, status
+    assert list(testing.list_databases(t.target)) == []
+    for db in ("shop", "store"):
+        assert t.target["config"]["databases"].find_one({"_id": db}) is None
+        assert testing.sharded_namespaces(t.target, db) == set()
+
+    # The clone never started, so a new start that separates the two source databases is
+    # accepted.
+    separated = {"shop": "store", "store": "depot"}
+    assert t.pcsm.start(namespace_mapping=separated)["ok"]
+    r.wait_for_initial_sync()
+    r.finalize()
+    t.compare_all_sharded(db_map=separated)
+    assert testing.sharded_namespaces(t.target, "shop") == set()
+
+
+# The run ends failed for good: it cannot be resumed and a new start is refused. It runs on
+# its own server, so the session server never sees it.
+@pytest.mark.parametrize("managed_pcsm_args", [[]], indirect=True, ids=["own-server"])
+def test_mapping_collision_during_replication_keeps_sharded_owner_collection(
+    t: Testing,
+    managed_pcsm_args,
+):
+    """A shardCollection for a second source database resolving to a used target database
+    fails the run and leaves the first one's sharded collection as it is."""
+    owner = {"_id": 1, "value": "shop"}
+    t.source.admin.command("shardCollection", "shop.orders", key={"_id": 1})
+    t.source["shop"]["orders"].insert_one(owner)
+    r = t.run(
+        Runner.Phase.MANUAL,
+        wait_timeout=30,
+        options={"namespace_mapping": {"shop": "store"}},
+    )
+    r.start()
+    r.wait_for_initial_sync()
+    assert list(t.target["store"]["orders"].find()) == [owner]
+    owned = testing.database_contents(t.target, "store")
+    owned_config = t.target["config"]["collections"].find_one({"_id": "store.orders"})
+    assert owned_config is not None and owned_config["key"] == {"_id": 1}, owned_config
+
+    # A different shard key and a document with the owner's _id: applying either to the
+    # target's store.orders would change it.
+    t.source.admin.command("shardCollection", "store.orders", key={"_id": "hashed"})
+    t.source["store"]["orders"].insert_one({"_id": 1, "value": "store"})
+
+    def assert_failed_with_owner_collection_intact():
+        r.wait_for_state(PCSM.State.FAILED)
+        _, status = t.pcsm.raw_status()
+        assert status["state"] == PCSM.State.FAILED, status
+        assert "mapping collision" in status["error"], status
+        assert "shop" in status["error"] and "store" in status["error"], status
+        assert set(testing.list_databases(t.target)) == {"store"}
+        assert testing.database_contents(t.target, "store") == owned
+        config = t.target["config"]["collections"].find_one({"_id": "store.orders"})
+        assert config is not None, "store.orders is no longer sharded on the target"
+        assert config["uuid"] == owned_config["uuid"], config
+        assert config["key"] == {"_id": 1}, config
+        assert testing.sharded_namespaces(t.target, "shop") == set()
+
+    assert_failed_with_owner_collection_intact()
+
+    # Resuming replays the same event and fails the same way.
+    assert t.pcsm.resume(from_failure=True)["ok"]
+    assert_failed_with_owner_collection_intact()
 
 
 # moveCollection is a resharding operation: five minutes at least by default.

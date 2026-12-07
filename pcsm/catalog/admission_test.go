@@ -18,6 +18,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 // memoryTarget is the in-memory [targetPort]: it scripts what the target
@@ -264,7 +265,7 @@ func (t *memoryTarget) drops() []string {
 }
 
 func newPortCatalog(r CollisionResolution, port *memoryTarget) *Catalog {
-	c := NewCatalog(nil, nil, mdb.ServerVersion{}, r)
+	c := NewCatalog(nil, nil, mdb.ServerVersion{}, r, sel.Resolver{})
 	c.port = port
 
 	return c
@@ -309,7 +310,7 @@ func TestAdmit_PolicyByIntent(t *testing.T) {
 				}
 				c := newPortCatalog(tt.resolution, port)
 				if tt.state == "recorded" {
-					c.recordDatabases("shop")
+					require.NoError(t, c.recordPairs(c.pair("shop")))
 				}
 				saves := 0
 				c.SetRecordSaver(func(context.Context) error {
@@ -468,11 +469,11 @@ func TestRename_ReplacesDestinationOnlyWhenTheRunsOwn(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, client.Disconnect(t.Context())) })
 
-			c := NewCatalog(nil, client, mdb.ServerVersion{}, tt.resolution)
+			c := NewCatalog(nil, client, mdb.ServerVersion{}, tt.resolution, sel.Resolver{})
 			c.port = newMemoryTarget()
-			c.recordDatabases("shop")
+			require.NoError(t, c.recordPairs(c.pair("shop")))
 			if tt.destRecorded {
-				c.recordDatabases("archive")
+				require.NoError(t, c.recordPairs(c.pair("archive")))
 			}
 
 			err = c.Rename(t.Context(), "shop", "orders", "archive", "orders")

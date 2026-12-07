@@ -11,6 +11,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 func mustMarshal(t *testing.T, v any) bson.Raw {
@@ -66,7 +67,7 @@ func TestDropAndRecreateIndex(t *testing.T) {
 	}).Err()
 	require.NoError(t, err)
 
-	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	seedIndex(t, cat, db, coll, spec)
 
 	t.Run("drops and recreates index from catalog spec", func(t *testing.T) {
@@ -127,7 +128,7 @@ func TestDoModifyIndexOption(t *testing.T) {
 	}).Err()
 	require.NoError(t, err)
 
-	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	seedIndex(t, cat, db, coll, spec)
 
 	t.Run("modifies expireAfterSeconds via collMod", func(t *testing.T) {

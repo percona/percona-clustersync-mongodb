@@ -217,6 +217,12 @@ type mockCatalog struct {
 
 	shardCollectionCalled bool
 
+	renameCalls int
+
+	// held is the catalog's collections by "db.coll", each with whether it
+	// is sharded on the target.
+	held map[string]bool
+
 	droppedIndexes []string
 	dropIndexErrs  map[string]error
 
@@ -228,6 +234,9 @@ type mockCatalog struct {
 	useDatabaseErr error
 	sourceDropErr  error
 	sourceDrops    []sourceDropFacts
+
+	// useDatabaseCalls counts the gate calls, failed ones included.
+	useDatabaseCalls int
 }
 
 type sourceDropFacts struct {
@@ -321,6 +330,8 @@ func (m *mockCatalog) RecordedDatabases() map[string]struct{} {
 }
 
 func (m *mockCatalog) UseDatabase(_ context.Context, db string) error {
+	m.useDatabaseCalls++
+
 	if m.useDatabaseErr != nil {
 		return m.useDatabaseErr
 	}
@@ -352,7 +363,15 @@ func (m *mockCatalog) DropIndex(_ context.Context, _, _, index string) error {
 	return m.dropIndexErrs[index]
 }
 
+func (m *mockCatalog) CollectionSharded(db, coll string) (bool, bool) {
+	sharded, ok := m.held[db+"."+coll]
+
+	return sharded, ok
+}
+
 func (m *mockCatalog) Rename(_ context.Context, _, _, _, _ string) error {
+	m.renameCalls++
+
 	return nil
 }
 

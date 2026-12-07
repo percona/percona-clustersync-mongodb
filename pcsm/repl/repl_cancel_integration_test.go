@@ -158,8 +158,9 @@ func TestRepl_CancelSuspendsAtFloorAndResumeReplays(t *testing.T) {
 
 		sourceVersion, err := mdb.Version(ctx, source)
 		require.NoError(t, err)
-		r := NewRepl(source, target, catalog.NewCatalog(source, target, sourceVersion, catalog.CollisionDropCollections),
-			sel.AllowAll(), &Options{NumWorkers: 1}, sourceVersion, false, false)
+		r := NewRepl(source, target,
+			catalog.NewCatalog(source, target, sourceVersion, catalog.CollisionDropCollections, sel.Resolver{}),
+			sel.Resolver{}, &Options{NumWorkers: 1}, sourceVersion, false, false)
 
 		startAt, err := mdb.AdvanceClusterTime(ctx, source)
 		require.NoError(t, err)

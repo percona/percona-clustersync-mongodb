@@ -17,6 +17,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 // TestCopyCountsProcessedDocuments checks the document count a copy reports
@@ -105,7 +106,7 @@ func TestCopyCountsProcessedDocuments(t *testing.T) {
 			spec, err := mdb.GetCollectionSpec(ctx, source, ns.Database, ns.Collection)
 			require.NoError(t, err)
 
-			cm := clone.NewCopyManager(ctx, source, target,
+			cm := clone.NewCopyManager(ctx, source, target, sel.Resolver{},
 				clone.CopyManagerOptions{NumReadWorkers: 1, NumInsertWorkers: 1})
 			defer cm.Close()
 

@@ -56,8 +56,8 @@ func TestCloneTargetWriteConcernCommands(t *testing.T) {
 				require.NoError(t, err)
 				version, err := mdb.Version(ctx, source)
 				require.NoError(t, err)
-				cat := catalog.NewCatalog(source, target, version, catalog.CollisionDropCollections)
-				cln := clone.NewClone(source, target, cat, sel.NewScope([]string{db + ".*"}, nil),
+				cat := catalog.NewCatalog(source, target, version, catalog.CollisionDropCollections, sel.Resolver{})
+				cln := clone.NewClone(source, target, cat, includeResolver(t, db+".*"),
 					&clone.Options{WriteConcern: tt.wc, ReadWorkers: 1, InsertWorkers: 1}, false)
 				require.NoError(t, cln.Start(ctx))
 				select {

@@ -12,6 +12,7 @@ Percona ClusterSync for MongoDB includes the following **Features**:
 - Real-time change replication via [MongoDB Change Streams](https://www.mongodb.com/docs/manual/changeStreams/)
 - Support for both replica sets and sharded clusters
 - Namespace filtering (include/exclude databases and collections)
+- [Namespace mapping](pcsm/README.md#namespace-mapping) (`--namespace-mapping`: replicate a source database under another target database name)
 - Automatic index management on target cluster
 - CLI tool as well as HTTP API
 
@@ -23,6 +24,10 @@ You can install Percona ClusterSync for MongoDB in the following ways:
 - build from source code
 
 Find the installation instructions in the [official documentation](https://docs.percona.com/percona-clustersync-for-mongodb/installation.html).
+
+## Upgrades
+
+Non-disruptive upgrades aren't supported: change the PCSM version between migrations, never during one. See [PCSM version changes](ha/README.md#pcsm-version-changes).
 
 ## API
 

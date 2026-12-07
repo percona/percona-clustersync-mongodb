@@ -192,6 +192,15 @@ curl -fsS -X POST http://localhost:2242/start \
 curl -fsS http://localhost:2242/status | jq .
 ```
 
+To replicate a source database under another target database name, start with
+a [namespace mapping](pcsm/README.md#namespace-mapping) instead:
+
+```sh
+curl -fsS -X POST http://localhost:2242/start \
+  -H 'Content-Type: application/json' \
+  -d '{"namespaceMapping":{"db1":"db1_copy"}}' | jq -e '.ok'
+```
+
 Wait for `initialSync.completed: true`, then request a pause:
 
 ```sh
@@ -244,8 +253,8 @@ Common options:
 | `PCSM_RECOVERY_CHECKPOINT_INTERVAL` | `--recovery-checkpoint-interval` | Hidden server option |
 
 Nonpositive checkpoint intervals use 15s. Only explicitly bound configuration
-keys have environment support; namespace filters, `start --ns-collision-resolution`
-and `resume --from-failure`
+keys have environment support; namespace filters, `start --namespace-mapping`,
+`start --ns-collision-resolution` and `resume --from-failure`
 are read directly from flags. The complete bindings are in
 [`config/config.go`](config/config.go), and flag declarations and defaults are
 in [`main.go`](main.go).

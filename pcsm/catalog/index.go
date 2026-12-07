@@ -32,11 +32,15 @@ const (
 // UnsuccessfulIndex describes an index that did not complete cleanly during replication
 // and was not recovered during finalize.
 type UnsuccessfulIndex struct {
+	// Namespace is the source namespace of the index.
 	Namespace string
-	Name      string
-	Keys      bson.Raw
-	Type      IndexUnsuccessfulType
-	Reason    string
+	// TargetNamespace is the namespace of the index on the target. It is set
+	// only when the source database has another name on the target.
+	TargetNamespace string
+	Name            string
+	Keys            bson.Raw
+	Type            IndexUnsuccessfulType
+	Reason          string
 }
 
 // finalizeUnsuccessfulIndexes finalizes indexes that were unsuccessful during
@@ -52,8 +56,15 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 
 	var report []UnsuccessfulIndex
 
-	for _, target := range targets {
-		db, coll, index := target.ns.Database, target.ns.Collection, target.index
+	for _, entry := range targets {
+		db, coll, index := entry.ns.Database, entry.ns.Collection, entry.index
+
+		// db keys the catalog and names the source database every probe
+		// below reads. Only the recreate addresses the target database.
+		p := c.pair(db)
+		target := c.targetHandle(p)
+		targetNS := p.targetNamespace(coll)
+		lg := p.withTargetNS(lg, coll)
 
 		originalType := index.unsuccessfulType()
 		selectedSpec := index.IndexSpecification
@@ -66,11 +77,12 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 				lg.Warnf("Index %s on %s.%s was not recreated during finalize: %s",
 					index.Name, db, coll, err)
 				report = append(report, UnsuccessfulIndex{
-					Namespace: db + "." + coll,
-					Name:      index.Name,
-					Keys:      index.KeysDocument,
-					Type:      originalType,
-					Reason:    err.Error(),
+					Namespace:       db + "." + coll,
+					TargetNamespace: targetNS,
+					Name:            index.Name,
+					Keys:            index.KeysDocument,
+					Type:            originalType,
+					Reason:          err.Error(),
 				})
 
 				continue
@@ -79,11 +91,12 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 				lg.Warnf("Index %s on %s.%s was not recreated during finalize: %s",
 					index.Name, db, coll, finalizeReasonSourceIndexBuilding)
 				report = append(report, UnsuccessfulIndex{
-					Namespace: db + "." + coll,
-					Name:      index.Name,
-					Keys:      index.KeysDocument,
-					Type:      IndexIncomplete,
-					Reason:    finalizeReasonSourceIndexBuilding,
+					Namespace:       db + "." + coll,
+					TargetNamespace: targetNS,
+					Name:            index.Name,
+					Keys:            index.KeysDocument,
+					Type:            IndexIncomplete,
+					Reason:          finalizeReasonSourceIndexBuilding,
 				})
 
 				continue
@@ -94,11 +107,12 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 				lg.Warnf("Index %s on %s.%s was not recreated during finalize: %s",
 					index.Name, db, coll, err)
 				report = append(report, UnsuccessfulIndex{
-					Namespace: db + "." + coll,
-					Name:      index.Name,
-					Keys:      index.KeysDocument,
-					Type:      originalType,
-					Reason:    err.Error(),
+					Namespace:       db + "." + coll,
+					TargetNamespace: targetNS,
+					Name:            index.Name,
+					Keys:            index.KeysDocument,
+					Type:            originalType,
+					Reason:          err.Error(),
 				})
 
 				continue
@@ -107,11 +121,12 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 				lg.Warnf("Index %s on %s.%s was not recreated during finalize: %s",
 					index.Name, db, coll, finalizeReasonSourceIndexInconsistent)
 				report = append(report, UnsuccessfulIndex{
-					Namespace: db + "." + coll,
-					Name:      index.Name,
-					Keys:      index.KeysDocument,
-					Type:      IndexInconsistent,
-					Reason:    finalizeReasonSourceIndexInconsistent,
+					Namespace:       db + "." + coll,
+					TargetNamespace: targetNS,
+					Name:            index.Name,
+					Keys:            index.KeysDocument,
+					Type:            IndexInconsistent,
+					Reason:          finalizeReasonSourceIndexInconsistent,
 				})
 
 				continue
@@ -123,11 +138,12 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 				lg.Warnf("Index %s on %s.%s was not recreated during finalize: %s",
 					index.Name, db, coll, err)
 				report = append(report, UnsuccessfulIndex{
-					Namespace: db + "." + coll,
-					Name:      index.Name,
-					Keys:      index.KeysDocument,
-					Type:      originalType,
-					Reason:    err.Error(),
+					Namespace:       db + "." + coll,
+					TargetNamespace: targetNS,
+					Name:            index.Name,
+					Keys:            index.KeysDocument,
+					Type:            originalType,
+					Reason:          err.Error(),
 				})
 
 				continue
@@ -138,11 +154,12 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 				lg.Warnf("Index %s on %s.%s was not recreated during finalize: %s",
 					index.Name, db, coll, finalizeReasonNoLongerPresent)
 				report = append(report, UnsuccessfulIndex{
-					Namespace: db + "." + coll,
-					Name:      index.Name,
-					Keys:      index.KeysDocument,
-					Type:      originalType,
-					Reason:    finalizeReasonNoLongerPresent,
+					Namespace:       db + "." + coll,
+					TargetNamespace: targetNS,
+					Name:            index.Name,
+					Keys:            index.KeysDocument,
+					Type:            originalType,
+					Reason:          finalizeReasonNoLongerPresent,
 				})
 
 				continue
@@ -155,25 +172,29 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 				index.Name, db, coll)
 		}
 
-		//nolint:forbidigo // Finalize retries existing catalog indexes without acquiring records.
-		err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-			err := c.target.Database(db).RunCommand(ctx, bson.D{
+		recreate := func(ctx context.Context) error {
+			// The catalog keeps selectedSpec as it is; see targetIndexSpec.
+			err := target.RunCommand(ctx, bson.D{
 				{"createIndexes", coll},
 				{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-				{"indexes", bson.A{selectedSpec}},
+				{"indexes", bson.A{p.targetIndexSpec(selectedSpec, coll)}},
 			}).Err()
 
 			return errors.Wrapf(err, "recreate index %s.%s.%s", db, coll, index.Name)
-		}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+		}
+
+		//nolint:forbidigo // Finalize retries existing catalog indexes without acquiring records.
+		err := mdb.RunWithRetry(ctx, recreate, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 		if err != nil {
 			lg.Warnf("Failed to recreate unsuccessful index %s on %s.%s: %v",
 				index.Name, db, coll, err)
 			report = append(report, UnsuccessfulIndex{
-				Namespace: db + "." + coll,
-				Name:      index.Name,
-				Keys:      selectedSpec.KeysDocument,
-				Type:      originalType,
-				Reason:    err.Error(),
+				Namespace:       db + "." + coll,
+				TargetNamespace: targetNS,
+				Name:            index.Name,
+				Keys:            selectedSpec.KeysDocument,
+				Type:            originalType,
+				Reason:          err.Error(),
 			})
 
 			continue

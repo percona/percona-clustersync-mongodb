@@ -13,6 +13,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
@@ -35,7 +36,7 @@ func runningDrainPipeline(t *testing.T, cln Cloner) (*PCSM, *drainingReplicator,
 	close(r.releaseTail)
 	p := &PCSM{
 		lifecycleCtx: t.Context(), state: StatePaused, clone: cln, repl: r,
-		catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases),
+		catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
 		onStateChanged: func(State) {},
 	}
 	if c, ok := cln.(interface{ attachRepl(r *drainingReplicator) }); ok {

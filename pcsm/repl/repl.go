@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,8 +34,9 @@ type Catalog interface {
 	collectionModifier
 
 	UUIDMap() catalog.UUIDMap
+	CollectionSharded(db, coll string) (bool, bool)
 	DropIndex(ctx context.Context, db, coll, index string) error
-	Rename(ctx context.Context, db, coll, targetDB, targetColl string) error
+	Rename(ctx context.Context, db, coll, toDB, toColl string) error
 }
 
 // targetCollections reads target collections and the catalog's records of
@@ -60,7 +62,9 @@ type targetCollections interface {
 
 // targetDatabaseRecords is the catalog's record of the target databases the
 // run uses, with the collision check before a first use and the release after
-// a source dropDatabase.
+// a source dropDatabase. Every database passed to it or returned by it is a
+// source database: the catalog resolves the target database and keeps the
+// record of which source database it is used for.
 type targetDatabaseRecords interface {
 	CollisionResolution() catalog.CollisionResolution
 	RecordedDatabases() map[string]struct{}
@@ -161,8 +165,8 @@ type Repl struct {
 
 	sourceVer mdb.ServerVersion
 
-	scope   *sel.Scope // namespace resolution
-	catalog Catalog    // Catalog for managing collections and indexes
+	resolver sel.Resolver // Namespace resolver
+	catalog  Catalog      // Catalog for managing collections and indexes
 
 	options *Options // Replication options
 
@@ -171,10 +175,11 @@ type Repl struct {
 	// cloneFinishTS ends the clone window: a source event after it is newer
 	// than everything the clone copied.
 	cloneFinishTS bson.Timestamp
-	// recordedAt is the dispatcher's view of the recorded target databases,
-	// each with the cluster time of the event that first used it in this run
-	// (zero when recorded before the run started). Only the dispatcher
-	// goroutine touches it.
+	// recordedAt is the dispatcher's view of the source databases the run
+	// uses a target database for, keyed by source database, each with the
+	// cluster time of the event that first used it in this run (zero when
+	// recorded before the run started). Only the dispatcher goroutine touches
+	// it.
 	recordedAt map[string]bson.Timestamp
 	// lastHandled is the _id of the last event the dispatcher handled, and
 	// lastHandledTS its cluster time. Only the dispatcher goroutine touches
@@ -268,7 +273,7 @@ func (s *Status) IsPaused() bool {
 func NewRepl(
 	source, target *mongo.Client,
 	cat Catalog,
-	scope *sel.Scope,
+	resolver sel.Resolver,
 	opts *Options,
 	sourceVer mdb.ServerVersion,
 	sourceIsSharded bool,
@@ -291,7 +296,7 @@ func NewRepl(
 		source:          source,
 		target:          target,
 		sourceVer:       sourceVer,
-		scope:           scope,
+		resolver:        resolver,
 		catalog:         cat,
 		options:         opts,
 		pauseCh:         make(chan struct{}),
@@ -542,7 +547,7 @@ func (r *Repl) Start(ctx context.Context, startAt, cloneFinishTS bson.Timestamp)
 	// and in-flight bulks instead of draining them. An operator pause cancels
 	// only the change-stream watch (see run), so it still drains.
 	r.pool = newWorkerPool(
-		ctx, r.options, r.source, r.target, r.useCollectionBulk, r.useSimpleCollation,
+		ctx, r.options, r.source, r.target, r.resolver, r.useCollectionBulk, r.useSimpleCollation,
 	)
 
 	r.lastReplicatedOpTime = startAt
@@ -653,7 +658,7 @@ func (r *Repl) Resume(ctx context.Context, cloneFinishTS bson.Timestamp) error {
 	r.pauseTime = time.Time{}
 	r.doneCh = make(chan struct{})
 	r.pool = newWorkerPool(
-		ctx, r.options, r.source, r.target, r.useCollectionBulk, r.useSimpleCollation,
+		ctx, r.options, r.source, r.target, r.resolver, r.useCollectionBulk, r.useSimpleCollation,
 	)
 
 	start := streamStart{
@@ -814,8 +819,10 @@ const (
 	poolProgressInterval = 500 * time.Millisecond
 )
 
+// isNonTransient reports whether a retry loop must give up on err. A
+// collision is final by its type, whatever the databases its text names.
 func isNonTransient(err error) bool {
-	return !mdb.IsTransient(err)
+	return catalog.IsCollisionError(err) || !mdb.IsTransient(err)
 }
 
 type changeCursor interface {
@@ -1031,6 +1038,7 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 	}()
 
 	r.uuidMap = r.catalog.UUIDMap()
+	// The catalog returns source databases, the key of recordedAt.
 	r.recordedAt = make(map[string]bson.Timestamp)
 	for db := range r.catalog.RecordedDatabases() {
 		r.recordedAt[db] = bson.Timestamp{}
@@ -1080,10 +1088,7 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 		}
 
 		if r.shouldSkipReplay(change) {
-			lg.With(
-				log.NS(change.Namespace.Database, change.Namespace.Collection),
-				log.OpTime(change.ClusterTime.T, change.ClusterTime.I),
-			).Trace("replayed event skipped")
+			r.traceReplaySkipped(lg, change)
 
 			continue
 		}
@@ -1160,8 +1165,8 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 	}
 }
 
-// dispatchDML routes a DML event to the workers under the target namespace of
-// its source generation, after the target database check of its first use.
+// dispatchDML routes a DML event to the workers under the namespace of its
+// source generation, after the target database check of its first use.
 // It returns false when the run must stop.
 func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedTS *bson.Timestamp) bool {
 	ns, gen := r.matchDMLGeneration(r.uuidMap, change)
@@ -1193,6 +1198,16 @@ func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedT
 		return true
 	}
 
+	// A namespace the target can't hold under the mapping fails the run
+	// before the database check, which under dropDbs drops an occupied target
+	// database.
+	err := r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
+	if err != nil {
+		r.setFailed(err, "Check target namespace")
+
+		return false
+	}
+
 	if _, ok := r.recordedAt[ns.Database]; !ok {
 		if !r.useDatabase(ctx, ns.Database, change.ClusterTime) {
 			return false
@@ -1222,7 +1237,7 @@ func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedT
 // not select the database: a collection-level include selects none.
 func (r *Repl) selects(change *ChangeEvent) (bool, bool) {
 	if change.OperationType == DropDatabase {
-		if r.scope.DatabaseSelected(change.Namespace.Database) {
+		if r.resolver.Scope().DatabaseSelected(change.Namespace.Database) {
 			return true, true
 		}
 
@@ -1231,7 +1246,7 @@ func (r *Repl) selects(change *ChangeEvent) (bool, bool) {
 		return recorded, true
 	}
 
-	if r.scope.Selected(change.Namespace.Database, change.Namespace.Collection) {
+	if r.resolver.Scope().Selected(change.Namespace.Database, change.Namespace.Collection) {
 		return true, true
 	}
 
@@ -1390,7 +1405,7 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 	}
 
 	if gen == generationSkipped {
-		loggerForEvent(change).Debug("Event already reflected by the clone or of a collection gone " +
+		r.loggerForEvent(change).Debug("Event already reflected by the clone or of a collection gone " +
 			"before its inventory; skipped")
 
 		return r.applyUnsavedDDL(ctx, change, false)
@@ -1399,6 +1414,16 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 	dbs, sends := r.ddlTargetDatabases(change)
 	if !sends {
 		return r.applyUnsavedDDL(ctx, change, true)
+	}
+
+	// A namespace the target can't hold under the mapping fails the run
+	// before any target command for it, the database check included: under
+	// dropDbs that check drops an occupied target database.
+	err = r.checkTargetNamespaces(change)
+	if err != nil {
+		r.setFailed(err, "Check target namespace")
+
+		return false
 	}
 
 	// Check every target database first: a first use saves its record, and
@@ -1545,7 +1570,7 @@ func (r *Repl) applyUnknownGeneration(ctx context.Context, change *ChangeEvent) 
 		}
 
 		if !states[change.Namespace.Collection].Exists {
-			loggerForEvent(change).Debug("Drop of a collection the run never saw, absent on the target; skipped")
+			r.loggerForEvent(change).Debug("Drop of a collection the run never saw, absent on the target; skipped")
 
 			return r.applyUnsavedDDL(ctx, change, false)
 		}
@@ -1586,6 +1611,79 @@ func (r *Repl) applyUnsavedDDL(ctx context.Context, change *ChangeEvent, apply b
 	return true
 }
 
+// checkTargetNamespaces refuses a parsed DDL event that would create a
+// namespace the target can't hold under the namespace mapping, before
+// applyDDLChange sends a target command, the database check included: under
+// dropDbs that check drops an occupied target database. A mapped database can
+// make a namespace longer on the target than on the source (see
+// [sel.Resolver.CheckTargetNamespace]).
+//
+// Only the events applyDDLChange turns into a new target namespace are
+// checked:
+//
+//   - a create it doesn't skip as time-series;
+//   - an index build with an index other than _id, which creates its
+//     collection when the target lacks it;
+//   - the destination of a rename of a collection the catalog holds, at the
+//     sharded limit when the run sharded that collection on a sharded target.
+//     A rename of a collection the target doesn't hold creates nothing;
+//   - a shardCollection on a sharded target.
+//
+// Another event addresses a namespace that exists on the target, or that
+// applyDDLChange skips or finds missing, as before. Every replay of a refused
+// event fails the same way, like a mapping collision.
+func (r *Repl) checkTargetNamespaces(change *ChangeEvent) error {
+	ns := change.Namespace
+
+	//nolint:wrapcheck // The resolver's error names both namespaces.
+	switch change.OperationType { //nolint:exhaustive // The others create no target namespace.
+	case Create:
+		if change.Event.(CreateEvent).IsTimeseries() { //nolint:forcetypeassert // Parsed as a create.
+			return nil
+		}
+
+		return r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
+
+	case CreateIndexes:
+		indexes := change.Event.(CreateIndexesEvent).OperationDescription.Indexes //nolint:forcetypeassert
+		if !slices.ContainsFunc(indexes, func(index *mdb.IndexSpecification) bool {
+			return index.Name != catalog.IDIndex
+		}) {
+			return nil // the catalog sends nothing
+		}
+
+		return r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
+
+	case Rename:
+		// Under a failing resolution a rename out of scope only drops the
+		// run's copy: it creates nothing at its destination.
+		if r.leavesScope(change) {
+			return nil
+		}
+
+		sharded, held := r.catalog.CollectionSharded(ns.Database, ns.Collection)
+		if !held {
+			return nil
+		}
+
+		limit := sel.MaxNamespaceBytes
+		if r.targetIsSharded && sharded {
+			limit = sel.MaxShardedNamespaceBytes
+		}
+
+		to := change.Event.(RenameEvent).OperationDescription.To //nolint:forcetypeassert // Parsed as a rename.
+
+		return r.resolver.CheckTargetNamespace(to.Database, to.Collection, limit)
+
+	case ShardCollection:
+		if r.targetIsSharded {
+			return r.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxShardedNamespaceBytes)
+		}
+	}
+
+	return nil
+}
+
 // syncDDLRecords reconciles the dispatcher's record stamps of the databases
 // change touched.
 func (r *Repl) syncDDLRecords(change *ChangeEvent) {
@@ -1596,11 +1694,12 @@ func (r *Repl) syncDDLRecords(change *ChangeEvent) {
 	}
 }
 
-// useDatabase runs the target database check before the first DML event into
-// db, a database the run has no record of. Under dropColls it only records the
-// database. Under the other resolutions it can list or drop target databases,
-// so it runs behind a worker barrier like a DDL. It returns false when the run
-// must stop; the event is then neither routed nor passed by the checkpoint.
+// useDatabase runs the target database check before the first DML event of
+// source database db, which the run has no record for. Under dropColls it
+// only records the database. Under the other resolutions it can list or drop
+// target databases, so it runs behind a worker barrier like a DDL. It returns
+// false when the run must stop; the event is then neither routed nor passed
+// by the checkpoint.
 func (r *Repl) useDatabase(ctx context.Context, db string, ts bson.Timestamp) bool {
 	if r.catalog.CollisionResolution().ChecksFirstUse() {
 		defer r.pool.ReleaseBarrier()
@@ -1744,19 +1843,14 @@ func (r *Repl) handleInvalidate(ctx context.Context, change *ChangeEvent, bc bar
 		r.acceptInvalidateToken(change)
 		r.lock.Unlock()
 
-		log.New("repl:invalidate").With(
-			log.OpTime(change.ClusterTime.T, change.ClusterTime.I),
-			log.NS(change.Namespace.Database, change.Namespace.Collection),
-		).Warn("expected movePrimary invalidate; will reconnect with startAfter the invalidate token")
+		r.invalidateLogger(change).
+			Warn("expected movePrimary invalidate; will reconnect with startAfter the invalidate token")
 
 		return nil
 	}
 
 	invalidateErr := errors.New("change stream invalidated unexpectedly")
-	log.New("repl:invalidate").With(
-		log.OpTime(change.ClusterTime.T, change.ClusterTime.I),
-		log.NS(change.Namespace.Database, change.Namespace.Collection),
-	).Error(invalidateErr, "unexpected change stream invalidate; failing closed")
+	r.invalidateLogger(change).Error(invalidateErr, "unexpected change stream invalidate; failing closed")
 	r.setFailed(invalidateErr, "Invalidate event")
 
 	return invalidateErr
@@ -1906,7 +2000,7 @@ func uuidEqual(a, b *bson.Binary) bool {
 //
 //nolint:gocyclo // flat DDL dispatch switch
 func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent, replay *PendingDDL) error {
-	lg := loggerForEvent(change)
+	lg := r.loggerForEvent(change)
 	ctx = lg.WithContext(ctx)
 
 	var err error
@@ -2087,9 +2181,12 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent, replay *
 }
 
 // applyDropDatabase replays a source dropDatabase. It reaches here when the
-// namespace filter selects it or the run uses the target database.
+// namespace filter selects it or the run uses a target database for the
+// dropped source database.
 //
-// The catalog decides its effect from the event facts and its database record.
+// The catalog decides its effect from the event facts and its database
+// record: it does nothing when the target database the dropped source
+// database resolves to is recorded for another source database.
 func (r *Repl) applyDropDatabase(ctx context.Context, change *ChangeEvent) error {
 	db := change.Namespace.Database
 	// A reconnect redelivers events from the resume floor on, after events
@@ -2098,7 +2195,7 @@ func (r *Repl) applyDropDatabase(ctx context.Context, change *ChangeEvent) error
 	// newer writes, and the ones below the advanced floor are not replayed.
 	usedAt := r.recordedAt[db]
 	stale := usedAt.After(change.ClusterTime)
-	selected := r.scope.DatabaseSelected(db)
+	selected := r.resolver.Scope().DatabaseSelected(db)
 	afterClone := change.ClusterTime.After(r.cloneFinishTS)
 
 	//nolint:wrapcheck // wrapped by applyDDLChange
@@ -2183,10 +2280,38 @@ func (r *Repl) doModify(ctx context.Context, ns catalog.Namespace, event *Modify
 	return nil
 }
 
-func loggerForEvent(change *ChangeEvent) log.Logger {
+// loggerForEvent returns the logger of a change event's replay.
+func (r *Repl) loggerForEvent(change *ChangeEvent) log.Logger {
 	return log.New("repl").With(
 		log.OpTime(change.ClusterTime.T, change.ClusterTime.I),
 		log.Op(string(change.OperationType)),
-		log.NS(change.Namespace.Database, change.Namespace.Collection),
-	)
+	).With(eventNSAttrs(r.resolver, change.Namespace)...)
+}
+
+// traceReplaySkipped logs a redelivered event the dispatcher skips.
+func (r *Repl) traceReplaySkipped(lg log.Logger, change *ChangeEvent) {
+	attrs := append(eventNSAttrs(r.resolver, change.Namespace),
+		log.OpTime(change.ClusterTime.T, change.ClusterTime.I))
+
+	lg.With(attrs...).Trace("replayed event skipped")
+}
+
+// invalidateLogger returns the logger of a change-stream invalidate.
+func (r *Repl) invalidateLogger(change *ChangeEvent) log.Logger {
+	return log.New("repl:invalidate").
+		With(log.OpTime(change.ClusterTime.T, change.ClusterTime.I)).
+		With(eventNSAttrs(r.resolver, change.Namespace)...)
+}
+
+// eventNSAttrs returns the namespace log attributes of a change event: ns,
+// the event's source namespace, and targetNs when the event's database has
+// another name on the target.
+func eventNSAttrs(resolver sel.Resolver, ns catalog.Namespace) []log.AttrFn {
+	attrs := []log.AttrFn{log.NS(ns.Database, ns.Collection)}
+
+	if target := resolver.Target(ns.Database); target != ns.Database {
+		attrs = append(attrs, log.TargetNS(target, ns.Collection))
+	}
+
+	return attrs
 }
