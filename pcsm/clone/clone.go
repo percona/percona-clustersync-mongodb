@@ -36,6 +36,9 @@ type Catalog interface {
 	CheckCollections(ctx context.Context, nss []catalog.Namespace) error
 	CollisionResolution() catalog.CollisionResolution
 	Rename(ctx context.Context, db, coll, targetDB, targetColl string) error
+	// CollectionSharded reports whether the run sharded collection db.coll
+	// on the target, and whether the catalog holds it.
+	CollectionSharded(db, coll string) (sharded, held bool)
 }
 
 // Options configures the clone behavior.
@@ -1352,6 +1355,20 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 
 		return errors.Wrapf(c.catalog.DropCollection(ctx, ns.Database, ns.Collection),
 			"drop copy under %q", ns)
+	}
+
+	// The copy moves to dest, which the target must hold under the mapping.
+	// The limit is the copy's own, as for a replicated rename: the source can
+	// have renamed dest again, and then reads as unsharded. The check comes
+	// before the recursion, which drops or moves another copy.
+	limit := sel.MaxNamespaceBytes
+	if sharded, held := c.catalog.CollectionSharded(ns.Database, ns.Collection); c.targetIsSharded && held && sharded {
+		limit = sel.MaxShardedNamespaceBytes
+	}
+
+	err = c.resolver.CheckTargetNamespace(dest.Database, dest.Collection, limit)
+	if err != nil {
+		return errors.Wrap(err, "check target namespaces")
 	}
 
 	release, ok := c.claims.tryClaim(dest)
