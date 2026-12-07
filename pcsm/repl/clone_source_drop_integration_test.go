@@ -95,9 +95,14 @@ func (h *sourceDropHooks) sourceMonitor() *event.CommandMonitor {
 			h.mu.Unlock()
 
 			// The monitor reports the driver's internal error type, which
-			// mdb.IsCollectionDropped does not unwrap.
-			if isGetMore && e.Failure != nil && strings.Contains(e.Failure.Error(), "QueryPlanKilled") &&
-				strings.Contains(e.Failure.Error(), "collection dropped") {
+			// mdb.IsCollectionDropped does not unwrap; these are its messages.
+			// Another reply fails the clone itself, which the test reports.
+			msg := ""
+			if e.Failure != nil {
+				msg = e.Failure.Error()
+			}
+			if isGetMore && strings.Contains(msg, "QueryPlanKilled") &&
+				(strings.Contains(msg, "collection dropped") || strings.Contains(msg, "index '_id_' dropped")) {
 				h.metDropOnce.Do(func() { close(h.readerMetDrop) })
 			}
 		},
@@ -106,7 +111,9 @@ func (h *sourceDropHooks) sourceMonitor() *event.CommandMonitor {
 
 // targetMonitor holds the first insert into a: the source drops a, then the
 // insert waits until the reader has met the drop and either the clone dropped
-// the target copy or 2s passed without it doing so.
+// the target copy or 5s passed without it doing so. Nothing marks a drop that
+// rightly never comes, so the wait is bounded; a premature drop followed the
+// reader's error by milliseconds.
 func (h *sourceDropHooks) targetMonitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
 		Started: func(_ context.Context, e *event.CommandStartedEvent) {
@@ -132,7 +139,7 @@ func (h *sourceDropHooks) targetMonitor() *event.CommandMonitor {
 				select {
 				case <-h.targetDropped:
 					h.dropWhileHeld.Store(true)
-				case <-time.After(2 * time.Second):
+				case <-time.After(5 * time.Second):
 				}
 
 				h.done <- err
@@ -214,7 +221,7 @@ func TestCloneThenRepl_SourceDropDuringCopy(t *testing.T) {
 				}
 				status := c.Status()
 				require.NoError(t, status.Err)
-				t.Logf("target copy dropped while an insert of it was in flight: %v", hooks.dropWhileHeld.Load())
+				assert.False(t, hooks.dropWhileHeld.Load(), "the target copy was dropped while an insert of it was in flight")
 
 				f.start(ctx, status.StartTS, status.FinishTS, db+".*")
 				f.marker(ctx, "caught_up")

@@ -546,6 +546,23 @@ func (c *Clone) cloneTask(
 		n, err := c.doCollectionClone(ctx, copyManager, abortTask, ns)
 		copied += n
 
+		if errors.Is(err, errDroppedDuringCopy) {
+			// The copy returned with every insert batch of it: none can
+			// recreate the collection after this drop, without the catalog
+			// entry catch-up matches the source drop by. Its bytes and
+			// placement charge go with it, as a renamed collection's do.
+			err = c.forgetDroppedCollection(ctx, ns.Namespace, ns.UUID)
+			if err != nil {
+				return errors.Wrap(err, ns.String())
+			}
+
+			c.targetShardSizes.release(ns.String())
+			c.copiedSize.Add(^(n - 1))
+			copied -= n
+
+			break
+		}
+
 		if err != nil && !errors.As(err, &NamespaceNotFoundError{}) {
 			return errors.Wrap(err, ns.String())
 		}
@@ -560,14 +577,6 @@ func (c *Clone) cloneTask(
 		if err != nil {
 			if errors.Is(err, mdb.ErrNotFound) { // dropped
 				lg.Warnf("Collection %s not found", ns.Namespace)
-
-				// The copy returned with every insert batch of it: none can
-				// recreate the collection after its drop, without the catalog
-				// entry catch-up matches the source drop by.
-				err = c.forgetDroppedCollection(ctx, ns.Namespace, ns.UUID)
-				if err != nil {
-					return errors.Wrap(err, ns.String())
-				}
 
 				break
 			}
@@ -798,10 +807,10 @@ func (c *Clone) doCollectionClone(
 	// are rolled back by the caller.
 	var fatal error
 
-	// A collection that vanished under this name, renamed before its copy
-	// began or dropped at any point, is the task's own outcome, not the
-	// attempt's: the caller resolves it by UUID while the other collections
-	// keep copying.
+	// A collection that vanished under this name before its copy began
+	// (renamed or dropped), or was dropped during it, is the task's own
+	// outcome, not the attempt's: the caller resolves it while the other
+	// collections keep copying.
 	var notFound error
 
 	for progressUpdate := range progressUpdateCh {
@@ -815,7 +824,7 @@ func (c *Clone) doCollectionClone(
 			case mdb.IsCollectionDropped(err):
 				lg.Warnf("Collection %q has been dropped during clone: %s", ns, err)
 
-				notFound = errors.Wrap(NamespaceNotFoundError{ns.Database, ns.Collection}, ns.Collection)
+				notFound = errors.Wrap(errDroppedDuringCopy, ns.Collection)
 
 			case mdb.IsCollectionRenamed(err):
 				lg.Warnf("Collection %q has been renamed during clone: %s", ns, err)
@@ -895,6 +904,13 @@ func (c *Clone) doCollectionClone(
 
 	return totalCopiedSizeBytes, nil
 }
+
+// errDroppedDuringCopy is a copy that met its source collection's drop. The
+// task removes the copy once the copy returned, never before: an insert batch
+// still in flight would recreate the collection. Only the copy's own reader
+// proves the drop: a source UUID gone by the time the task looks it up can be
+// a movePrimary, which leaves the copy current.
+var errDroppedDuringCopy = errors.New("collection dropped during its copy")
 
 // forgetDroppedCollection drops from the target, and from the size estimate,
 // a collection dropped on the source while it was being copied. A failed drop
