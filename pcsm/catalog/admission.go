@@ -9,53 +9,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/log"
 )
 
-// Intent is what a target command does to the namespace it names.
-type Intent int
-
-const (
-	// IntentCreate creates the namespace when it is absent.
-	IntentCreate Intent = iota + 1
-	// IntentWrite writes into the collection the run has under the name, or
-	// creates its indexes or shards it: an absent name is created first.
-	IntentWrite
-	// IntentModify changes the options or indexes of the collection or view
-	// the run has under the name; an absent name needs nothing.
-	IntentModify
-	// IntentDrop drops the namespace.
-	IntentDrop
-	// IntentRenameFrom renames the namespace away.
-	IntentRenameFrom
-	// IntentRenameTo renames another collection onto the name.
-	IntentRenameTo
-)
-
-func (i Intent) String() string {
-	switch i {
-	case IntentCreate:
-		return "create if absent"
-	case IntentWrite:
-		return "write"
-	case IntentModify:
-		return "modify"
-	case IntentDrop:
-		return "drop"
-	case IntentRenameFrom:
-		return "rename from"
-	case IntentRenameTo:
-		return "rename to"
-	}
-
-	return "unknown intent"
-}
-
-// admission is one source namespace a target command acts on, with what it
-// does. The command addresses the target database the namespace's database
-// resolves to.
-type admission struct {
-	intent Intent
-	ns     Namespace
-}
-
 // collisionPolicy is what one collision resolution does to the target before
 // the run acts on it. Every resolution implements every case.
 //
@@ -69,9 +22,9 @@ type collisionPolicy interface {
 	// prepare judges the target databases of pairs, which the clone is about
 	// to copy into, and records them. Earlier records are already discarded.
 	prepare(ctx context.Context, c *Catalog, pairs []databasePair) error
-	// admit lets the run act with intent on the target database of p, or
-	// returns the *TargetDatabaseError that stops it.
-	admit(ctx context.Context, c *Catalog, intent Intent, p databasePair) error
+	// admit lets the run act on the target database of p, or returns the
+	// *TargetDatabaseError that stops it.
+	admit(ctx context.Context, c *Catalog, p databasePair) error
 	// sourceDropDatabase applies a source dropDatabase of the source
 	// database of p that is not older than the database's current use.
 	sourceDropDatabase(ctx context.Context, c *Catalog, p databasePair, selected, afterClone bool) error
@@ -103,24 +56,24 @@ func policyFor(r CollisionResolution) collisionPolicy {
 	return unknownPolicy{resolution: r}
 }
 
-// Admit lets the run act on source namespace ns with intent, or returns the
-// error that stops it, a *TargetDatabaseError that is never treated as
-// skippable.
-func (c *Catalog) Admit(ctx context.Context, intent Intent, ns Namespace) error {
-	_, err := c.admit(ctx, admission{intent, ns})
+// Admit lets the run act on source namespace ns, or returns the error that
+// stops it, a *TargetDatabaseError that is never treated as skippable.
+func (c *Catalog) Admit(ctx context.Context, ns Namespace) error {
+	_, err := c.admit(ctx, ns)
 
 	return err
 }
 
 // admit admits every source namespace one target command acts on and returns
-// the pair of each, in their order. Their databases are resolved once and
-// classified together first: a mapping collision between them, or with the
-// record, is returned before the policy lists, drops or records anything for
-// any of them.
-func (c *Catalog) admit(ctx context.Context, admissions ...admission) ([]databasePair, error) {
-	dbs := make([]string, len(admissions))
-	for i, a := range admissions {
-		dbs[i] = a.ns.Database
+// the pair of each, in their order: the command addresses the target database
+// each namespace's database resolves to. Their databases are resolved once
+// and classified together first: a mapping collision between them, or with
+// the record, is returned before the policy lists, drops or records anything
+// for any of them.
+func (c *Catalog) admit(ctx context.Context, nss ...Namespace) ([]databasePair, error) {
+	dbs := make([]string, len(nss))
+	for i, ns := range nss {
+		dbs[i] = ns.Database
 	}
 
 	pairs := c.pairs(dbs)
@@ -130,8 +83,8 @@ func (c *Catalog) admit(ctx context.Context, admissions ...admission) ([]databas
 		return nil, err
 	}
 
-	for i, a := range admissions {
-		err := c.policy.admit(ctx, c, a.intent, pairs[i])
+	for _, pair := range pairs {
+		err := c.policy.admit(ctx, c, pair)
 		if err != nil {
 			return nil, err
 		}
@@ -167,16 +120,16 @@ func (c *Catalog) mappingCollision(pairs []databasePair) error {
 // runAdmitted admits every source namespace a target command acts on, once,
 // then sends the command with retries.
 //
-// send receives the target database of each admission, in their order: the
-// databases a send addresses are the ones this call admitted. send never
-// names a target database itself; a command sent to admin takes the names
-// for its payload from these handles.
+// send receives the target database of each namespace of nss, in their
+// order: the databases a send addresses are the ones this call admitted. send
+// never names a target database itself; a command sent to admin takes the
+// names for its payload from these handles.
 func (c *Catalog) runAdmitted(
 	ctx context.Context,
-	admissions []admission,
+	nss []Namespace,
 	send func(ctx context.Context, targets []*mongo.Database) error,
 ) error {
-	pairs, err := c.admit(ctx, admissions...)
+	pairs, err := c.admit(ctx, nss...)
 	if err != nil {
 		return err
 	}
@@ -239,7 +192,7 @@ func (p databaseUnitPolicy) prepare(ctx context.Context, c *Catalog, pairs []dat
 	return c.recordPairs(pairs...)
 }
 
-func (p databaseUnitPolicy) admit(ctx context.Context, c *Catalog, _ Intent, pair databasePair) error {
+func (p databaseUnitPolicy) admit(ctx context.Context, c *Catalog, pair databasePair) error {
 	if c.isPairRecorded(pair) {
 		return nil
 	}
@@ -306,21 +259,25 @@ func (p databaseUnitPolicy) overwritesOnRename(c *Catalog, to Namespace) bool {
 	return p.dropOccupied || c.IsDatabaseRecorded(to.Database)
 }
 
-// dropCollectionsPolicy checks nothing: each collection is dropped right
-// before the run creates it, as PCSM did before collision resolutions.
-type dropCollectionsPolicy struct{}
+// recordOnlyPolicy is the prepare and admit of a resolution that judges no
+// target database: it reads and drops nothing and only records the pair.
+type recordOnlyPolicy struct{}
 
-func (dropCollectionsPolicy) prepare(_ context.Context, c *Catalog, pairs []databasePair) error {
+func (recordOnlyPolicy) prepare(_ context.Context, c *Catalog, pairs []databasePair) error {
 	return c.recordPairs(pairs...)
 }
 
-func (dropCollectionsPolicy) admit(_ context.Context, c *Catalog, _ Intent, pair databasePair) error {
+func (recordOnlyPolicy) admit(_ context.Context, c *Catalog, pair databasePair) error {
 	if c.isPairRecorded(pair) {
 		return nil
 	}
 
 	return c.recordPairs(pair)
 }
+
+// dropCollectionsPolicy checks nothing: each collection is dropped right
+// before the run creates it, as PCSM did before collision resolutions.
+type dropCollectionsPolicy struct{ recordOnlyPolicy }
 
 func (dropCollectionsPolicy) sourceDropDatabase(
 	ctx context.Context, c *Catalog, pair databasePair, selected, afterClone bool,
@@ -359,7 +316,7 @@ func (p unknownPolicy) err() error {
 
 func (p unknownPolicy) prepare(context.Context, *Catalog, []databasePair) error { return p.err() }
 
-func (p unknownPolicy) admit(context.Context, *Catalog, Intent, databasePair) error { return p.err() }
+func (p unknownPolicy) admit(context.Context, *Catalog, databasePair) error { return p.err() }
 
 func (p unknownPolicy) sourceDropDatabase(context.Context, *Catalog, databasePair, bool, bool) error {
 	return p.err()

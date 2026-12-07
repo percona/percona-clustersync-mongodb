@@ -176,7 +176,7 @@ func (c *Catalog) PrepareDatabases(ctx context.Context, dbs []string) error {
 // ([CollisionDropDatabases]). The record is committed before it returns, and
 // under the other resolutions saved too (see [Catalog.SetRecordSaver]).
 func (c *Catalog) UseDatabase(ctx context.Context, db string) error {
-	return c.Admit(ctx, IntentWrite, Namespace{Database: db})
+	return c.Admit(ctx, Namespace{Database: db})
 }
 
 // SetRecordSaver installs save, which saves a checkpoint of the run. Under

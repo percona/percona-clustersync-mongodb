@@ -123,13 +123,13 @@ func TestIsCollisionError(t *testing.T) {
 // databaseWrites is one send that writes into each of source databases dbs:
 // every database gets the check before the run's first write into it
 // ([Catalog.UseDatabase]).
-func databaseWrites(dbs ...string) []admission {
-	admissions := make([]admission, len(dbs))
+func databaseWrites(dbs ...string) []Namespace {
+	nss := make([]Namespace, len(dbs))
 	for i, db := range dbs {
-		admissions[i] = admission{IntentWrite, Namespace{Database: db}}
+		nss[i] = Namespace{Database: db}
 	}
 
-	return admissions
+	return nss
 }
 
 func collisionCheckpoint(t *testing.T, cat *Catalog) *Checkpoint {

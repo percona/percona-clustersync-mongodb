@@ -271,11 +271,7 @@ func newPortCatalog(r CollisionResolution, port *memoryTarget) *Catalog {
 	return c
 }
 
-func allIntents() []Intent {
-	return []Intent{IntentCreate, IntentWrite, IntentDrop, IntentRenameFrom, IntentRenameTo}
-}
-
-func TestAdmit_PolicyByIntent(t *testing.T) {
+func TestAdmit_PolicyByTargetState(t *testing.T) {
 	t.Parallel()
 
 	type outcome struct {
@@ -300,42 +296,40 @@ func TestAdmit_PolicyByIntent(t *testing.T) {
 		{CollisionDropCollections, "occupied", outcome{recorded: true}},
 		{CollisionDropCollections, "recorded", outcome{recorded: true}},
 	} {
-		for _, intent := range allIntents() {
-			t.Run(fmt.Sprintf("%s/%s/%s", tt.resolution, tt.state, intent), func(t *testing.T) {
-				t.Parallel()
+		t.Run(fmt.Sprintf("%s/%s", tt.resolution, tt.state), func(t *testing.T) {
+			t.Parallel()
 
-				port := newMemoryTarget()
-				if tt.state != "absent" {
-					port = newMemoryTarget("shop")
-				}
-				c := newPortCatalog(tt.resolution, port)
-				if tt.state == "recorded" {
-					require.NoError(t, c.recordPairs(c.pair("shop")))
-				}
-				saves := 0
-				c.SetRecordSaver(func(context.Context) error {
-					saves++
+			port := newMemoryTarget()
+			if tt.state != "absent" {
+				port = newMemoryTarget("shop")
+			}
+			c := newPortCatalog(tt.resolution, port)
+			if tt.state == "recorded" {
+				require.NoError(t, c.recordPairs(c.pair("shop")))
+			}
+			saves := 0
+			c.SetRecordSaver(func(context.Context) error {
+				saves++
 
-					return nil
-				})
-
-				err := c.Admit(t.Context(), intent, Namespace{Database: "shop", Collection: "orders"})
-				if tt.want.collision {
-					require.True(t, IsTargetDatabaseError(err))
-					var collision NamespaceCollisionError
-					require.ErrorAs(t, err, &collision)
-					assert.Equal(t, []string{"shop"}, collision.Databases)
-				} else {
-					require.NoError(t, err)
-				}
-				assert.Equal(t, tt.want.drops, port.drops())
-				assert.Equal(t, tt.want.recorded, c.IsDatabaseRecorded("shop"))
-				assert.Equal(t, tt.want.saved, saves == 1, "the record is saved before the first write")
-				if tt.state == "recorded" || tt.resolution == CollisionDropCollections {
-					assert.Empty(t, port.sent, "nothing to read from the target")
-				}
+				return nil
 			})
-		}
+
+			err := c.Admit(t.Context(), Namespace{Database: "shop", Collection: "orders"})
+			if tt.want.collision {
+				require.True(t, IsTargetDatabaseError(err))
+				var collision NamespaceCollisionError
+				require.ErrorAs(t, err, &collision)
+				assert.Equal(t, []string{"shop"}, collision.Databases)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.want.drops, port.drops())
+			assert.Equal(t, tt.want.recorded, c.IsDatabaseRecorded("shop"))
+			assert.Equal(t, tt.want.saved, saves == 1, "the record is saved before the first write")
+			if tt.state == "recorded" || tt.resolution == CollisionDropCollections {
+				assert.Empty(t, port.sent, "nothing to read from the target")
+			}
+		})
 	}
 }
 
@@ -368,7 +362,7 @@ func TestAdmit_FailuresAreNeverSkippable(t *testing.T) {
 			c := newPortCatalog(tt.resolution, port)
 			c.SetRecordSaver(func(context.Context) error { return tt.saveErr })
 
-			err := c.Admit(t.Context(), IntentWrite, Namespace{Database: "shop", Collection: "orders"})
+			err := c.Admit(t.Context(), Namespace{Database: "shop", Collection: "orders"})
 			require.True(t, IsTargetDatabaseError(err), "every admission failure is final: %v", err)
 			require.ErrorIs(t, err, tt.cause)
 			assert.False(t, c.IsDatabaseRecorded("shop"), "a failed admission leaves no record to act on")
@@ -382,11 +376,9 @@ func TestAdmit_UnknownResolutionAdmitsNothing(t *testing.T) {
 	port := newMemoryTarget("shop")
 	c := newPortCatalog("dropAll", port)
 
-	for _, intent := range allIntents() {
-		err := c.Admit(t.Context(), intent, Namespace{Database: "shop", Collection: "orders"})
-		require.True(t, IsTargetDatabaseError(err))
-		require.ErrorContains(t, err, `unknown namespace collision resolution "dropAll"`)
-	}
+	err := c.Admit(t.Context(), Namespace{Database: "shop", Collection: "orders"})
+	require.True(t, IsTargetDatabaseError(err))
+	require.ErrorContains(t, err, `unknown namespace collision resolution "dropAll"`)
 
 	require.Error(t, c.PrepareDatabases(t.Context(), []string{"shop"}))
 	require.Error(t, c.ApplySourceDropDatabase(t.Context(), "shop", true, true, false))

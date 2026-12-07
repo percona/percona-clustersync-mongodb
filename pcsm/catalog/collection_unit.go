@@ -66,19 +66,7 @@ func isReplay(ctx context.Context) bool {
 // views it created, never a database. The database record only maps the
 // target database to its source database; collection admission is done by
 // the commands themselves (see the *Owned methods).
-type collectionUnitPolicy struct{}
-
-func (collectionUnitPolicy) prepare(_ context.Context, c *Catalog, pairs []databasePair) error {
-	return c.recordPairs(pairs...)
-}
-
-func (collectionUnitPolicy) admit(_ context.Context, c *Catalog, _ Intent, pair databasePair) error {
-	if c.isPairRecorded(pair) {
-		return nil
-	}
-
-	return c.recordPairs(pair)
-}
+type collectionUnitPolicy struct{ recordOnlyPolicy }
 
 func (collectionUnitPolicy) sourceDropDatabase(
 	ctx context.Context, c *Catalog, pair databasePair, selected, afterClone bool,
@@ -259,7 +247,7 @@ func (c *Catalog) occupiedUnlessOwned(ctx context.Context, ns Namespace) (Collec
 // as a replayed create finds it. The new collection or view is recorded; the
 // caller saves the record before the first write into it.
 func (c *Catalog) createOwned(ctx context.Context, ns Namespace, options bson.D) (bool, error) {
-	_, err := c.admit(ctx, admission{IntentCreate, ns})
+	_, err := c.admit(ctx, ns)
 	if err != nil {
 		return false, err
 	}
@@ -403,7 +391,7 @@ func (c *Catalog) saveCollectionRecord(ctx context.Context, ns Namespace) error 
 // collection, a recorded view whose definition the target still holds, or an
 // absent name, which is no change (false). An occupied name is a collision.
 func (c *Catalog) requireOwned(ctx context.Context, ns Namespace) (CollectionRecord, bool, error) {
-	_, err := c.admit(ctx, admission{IntentModify, ns})
+	_, err := c.admit(ctx, ns)
 	if err != nil {
 		return CollectionRecord{}, false, err
 	}
@@ -438,7 +426,7 @@ func (c *Catalog) requireOwned(ctx context.Context, ns Namespace) (CollectionRec
 // absent name and an owned one already gone need nothing; an unrecorded
 // occupied name, or a recorded one holding something else, is a collision.
 func (c *Catalog) dropOwned(ctx context.Context, ns Namespace) error {
-	_, err := c.admit(ctx, admission{IntentDrop, ns})
+	_, err := c.admit(ctx, ns)
 	if err != nil {
 		return err
 	}
@@ -512,9 +500,10 @@ func (c *Catalog) sendOwnedDrop(ctx context.Context, ns Namespace, rec Collectio
 // destination's record is the old name's UUID within a database and the UUID
 // read back across databases.
 func (c *Catalog) renameOwned(ctx context.Context, from, to Namespace) error {
-	// Both names are admitted together: a mapping collision between their
-	// databases is returned before anything is read for either.
-	pairs, err := c.admit(ctx, admission{IntentRenameFrom, from}, admission{IntentRenameTo, to})
+	// Both names are admitted together, the old one first: a mapping
+	// collision between their databases is returned before anything is read
+	// for either.
+	pairs, err := c.admit(ctx, from, to)
 	if err != nil {
 		return err
 	}

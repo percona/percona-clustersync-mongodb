@@ -553,7 +553,7 @@ func (c *Catalog) doCreateCollection(
 			return errors.Wrapf(err, "create collection %s.%s", db, coll)
 		}
 
-		err := c.runAdmitted(ctx, []admission{{IntentCreate, ns}}, create)
+		err := c.runAdmitted(ctx, []Namespace{ns}, create)
 		if err != nil && (IsTargetDatabaseError(err) || !mdb.IsNamespaceExists(err)) {
 			return err
 		}
@@ -604,7 +604,7 @@ func (c *Catalog) doCreateView(
 		return errors.Wrapf(err, "create view %s.%s", db, view)
 	}
 
-	err := c.runAdmitted(ctx, []admission{{IntentCreate, ns}}, create)
+	err := c.runAdmitted(ctx, []Namespace{ns}, create)
 	if err != nil && (IsTargetDatabaseError(err) || !mdb.IsNamespaceExists(err)) {
 		return err
 	}
@@ -636,7 +636,7 @@ func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
 		return errors.Wrapf(err, "drop collection %s.%s", db, coll)
 	}
 
-	err := c.runAdmitted(ctx, []admission{{IntentDrop, ns}}, drop)
+	err := c.runAdmitted(ctx, []Namespace{ns}, drop)
 	if err != nil {
 		return err
 	}
@@ -774,9 +774,11 @@ func (c *Catalog) CreateIndexes(
 		return nil
 	}
 
+	ns := Namespace{Database: db, Collection: coll}
+
 	// createIndexes creates a collection implicitly: a failColls run makes
 	// the name its own first.
-	err := c.ClaimCollection(ctx, Namespace{Database: db, Collection: coll}, false)
+	err := c.ClaimCollection(ctx, ns, false)
 	if err != nil {
 		return err
 	}
@@ -789,7 +791,7 @@ func (c *Catalog) CreateIndexes(
 		// The catalog keeps index as the source returned it; see targetIndexSpec.
 		sent := p.targetIndexSpec(index, coll)
 
-		err := c.runAdmitted(ctx, writes(db, coll), func(ctx context.Context, targets []*mongo.Database) error {
+		err := c.runAdmitted(ctx, []Namespace{ns}, func(ctx context.Context, targets []*mongo.Database) error {
 			err := targets[0].RunCommand(ctx, bson.D{
 				{"createIndexes", coll},
 				{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
@@ -1186,7 +1188,8 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, toDB, toColl string) err
 		return errors.Wrapf(err, "rename collection %s.%s to %s.%s", db, coll, toDB, toColl)
 	}
 
-	err := c.runAdmitted(ctx, []admission{{IntentRenameFrom, from}, {IntentRenameTo, to}}, send)
+	// targets[0] is the old name's target database, targets[1] the new name's.
+	err := c.runAdmitted(ctx, []Namespace{from, to}, send)
 	if err != nil {
 		if IsTargetDatabaseError(err) {
 			return err
@@ -1250,11 +1253,13 @@ func (c *Catalog) ReconcileRename(ctx context.Context, db, coll, targetDB, targe
 func (c *Catalog) DropIndex(ctx context.Context, db, coll, index string) error {
 	lg := log.Ctx(ctx)
 
+	ns := Namespace{Database: db, Collection: coll}
+
 	var err error
 	if c.ownsCollections() {
-		err = c.dropOwnedIndex(ctx, Namespace{Database: db, Collection: coll}, index)
+		err = c.dropOwnedIndex(ctx, ns, index)
 	} else {
-		err = c.runAdmitted(ctx, writes(db, coll), func(ctx context.Context, targets []*mongo.Database) error {
+		err = c.runAdmitted(ctx, []Namespace{ns}, func(ctx context.Context, targets []*mongo.Database) error {
 			err := targets[0].Collection(coll).Indexes().DropOne(ctx, index)
 
 			return errors.Wrapf(err, "drop index %s.%s.%s", db, coll, index)
@@ -1902,14 +1907,16 @@ func (c *Catalog) ShardCollection(
 	shardKey bson.D,
 	unique bool,
 ) error {
+	ns := Namespace{Database: db, Collection: coll}
+
 	// shardCollection creates an absent collection: a failColls run makes the
 	// name its own first.
-	err := c.ClaimCollection(ctx, Namespace{Database: db, Collection: coll}, false)
+	err := c.ClaimCollection(ctx, ns, false)
 	if err != nil {
 		return err
 	}
 
-	err = c.runAdmitted(ctx, writes(db, coll), func(ctx context.Context, targets []*mongo.Database) error {
+	err = c.runAdmitted(ctx, []Namespace{ns}, func(ctx context.Context, targets []*mongo.Database) error {
 		cmd := bson.D{
 			{Key: "shardCollection", Value: targets[0].Name() + "." + coll},
 			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
@@ -2016,11 +2023,6 @@ func (c *Catalog) nsLogger(ctx context.Context, db, coll string) log.Logger {
 	return c.pair(db).withTargetNS(log.Ctx(ctx), coll)
 }
 
-// writes admits a command that writes into source namespace db.coll.
-func writes(db, coll string) []admission {
-	return []admission{{IntentWrite, Namespace{Database: db, Collection: coll}}}
-}
-
 // runModify sends a collMod of source namespace ns to its target database.
 // Under failColls ns must be the run's own collection or view, the view's
 // recorded definition still on the target; an absent name needs nothing, a
@@ -2031,7 +2033,7 @@ func (c *Catalog) runModify(
 	send func(ctx context.Context, target *mongo.Database) error,
 ) error {
 	if !c.ownsCollections() {
-		return c.runAdmitted(ctx, []admission{{IntentModify, ns}},
+		return c.runAdmitted(ctx, []Namespace{ns},
 			func(ctx context.Context, targets []*mongo.Database) error { return send(ctx, targets[0]) })
 	}
 
