@@ -237,6 +237,12 @@ type mockCatalog struct {
 
 	// useDatabaseCalls counts the gate calls, failed ones included.
 	useDatabaseCalls int
+
+	// stateReads counts the reads of target namespace states, which the
+	// pending save of a rename makes; modifyValidationCalls the collMod sends
+	// of a validation change.
+	stateReads            int
+	modifyValidationCalls int
 }
 
 type sourceDropFacts struct {
@@ -378,6 +384,8 @@ func (m *mockCatalog) Rename(_ context.Context, _, _, _, _ string) error {
 func (m *mockCatalog) TargetNamespaceStates(
 	_ context.Context, _ string, _ ...string,
 ) (map[string]mdb.NamespaceState, error) {
+	m.stateReads++
+
 	return map[string]mdb.NamespaceState{}, nil
 }
 
@@ -409,6 +417,8 @@ func (m *mockCatalog) ModifyValidation(
 	_ context.Context, _, _ string,
 	_ *bson.Raw, _, _ *string,
 ) error {
+	m.modifyValidationCalls++
+
 	return nil
 }
 
