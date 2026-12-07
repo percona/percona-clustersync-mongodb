@@ -393,7 +393,7 @@ func (c *Catalog) saveCollectionRecord(ctx context.Context, ns Namespace) error 
 	if err != nil {
 		c.deleteCollectionRecord(ns)
 
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "save record of target collection %q", ns)}
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "save record of target collection %q", c.targetNS(ns))}
 	}
 
 	return nil
@@ -738,6 +738,15 @@ func (c *Catalog) dropOwnedDatabase(ctx context.Context, p databasePair, release
 	c.lock.Lock()
 	delete(c.Databases, p.source)
 	delete(c.targetDBs, p.target)
+
+	// A note of a create whose read-back failed is the run's word for a name
+	// in this target database: the next source database to use it meets
+	// whatever is there as any other writer's.
+	for key := range c.unreadCreates {
+		if strings.HasPrefix(key, p.target+".") {
+			delete(c.unreadCreates, key)
+		}
+	}
 	c.lock.Unlock()
 
 	log.Ctx(ctx).Infof("Collections of target database %q created by the run dropped and released", p.target)

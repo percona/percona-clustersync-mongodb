@@ -15,6 +15,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/ha"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
 // A run started with a namespace mapping keeps it for as long as it lives: on
@@ -23,9 +24,24 @@ import (
 // run as running or as paused. Each time, a document inserted into the source
 // afterwards arrives in the resolved target database. The target holds a
 // database with the source database's name too: a pipeline that lost the
-// mapping would write there.
+// mapping would write there. Under failColls the record of the collection is
+// saved, and restored, under its target namespace.
 func TestMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T) {
 	t.Parallel()
+
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+	} {
+		t.Run(string(resolution), func(t *testing.T) {
+			t.Parallel()
+
+			testMappedRunKeepsMappingAcrossPauseAndRestore(t, resolution)
+		})
+	}
+}
+
+func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution catalog.CollisionResolution) {
+	t.Helper()
 
 	_, source := checkpointFaultMongo(t)
 	_, target := checkpointFaultMongo(t)
@@ -123,6 +139,23 @@ func TestMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T) {
 			require.Equal(c, srcDB, stored)
 			require.False(c, data.Lookup("catalog", "catalog", srcDB, "collections", coll).IsZero())
 			require.True(c, data.Lookup("catalog", "catalog", dstDB).IsZero())
+
+			record := data.Lookup("catalog", "targetCollections", dstDB+"."+coll)
+			if resolution == catalog.CollisionFailCollections {
+				doc, ok := record.DocumentOK()
+				require.True(c, ok, "no record of %s.%s under its target namespace", dstDB, coll)
+				subtype, uuid, ok := doc.Lookup("uuid").BinaryOK()
+				require.True(c, ok, "the record of %s.%s holds no UUID", dstDB, coll)
+				require.Equal(c, bson.TypeBinaryUUID, subtype)
+				specs, err := mapped.Database().ListCollectionSpecifications(ctx, bson.D{{"name", coll}})
+				require.NoError(c, err)
+				require.Len(c, specs, 1)
+				require.Equal(c, specs[0].UUID.Data, uuid, "the record does not hold the target collection's UUID")
+				require.True(c, data.Lookup("catalog", "targetCollections", srcDB+"."+coll).IsZero(),
+					"a record under the source namespace")
+			} else {
+				require.True(c, record.IsZero())
+			}
 		}, arrival, tick)
 	}
 	// takeOver opens a tenure at term on a new server, which restores a new
@@ -143,8 +176,9 @@ func TestMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T) {
 	// Given a mapped run that finished its clone and replicates.
 	first, started := takeOver(1)
 	require.NoError(t, started.pipeline.Start(pcsm.WithEpoch(ctx, started.ctx), &pcsm.StartOptions{
-		IncludeNamespaces: []string{srcDB + ".*"},
-		NamespaceMapping:  mapping,
+		IncludeNamespaces:     []string{srcDB + ".*"},
+		NamespaceMapping:      mapping,
+		NSCollisionResolution: resolution,
 	}))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		status := started.pipeline.Status(ctx)

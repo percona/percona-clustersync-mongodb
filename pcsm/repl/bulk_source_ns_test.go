@@ -46,10 +46,21 @@ type wireCommand struct {
 // whose filter names no database. No database has this name.
 const everyDatabase = "*"
 
-// wireCommands records every command a client sends.
+// wireGuard is the guard a command carried: the collectionUUID it must find
+// under its name and, for a rename, its dropTarget. A failColls command
+// guards a name the run recorded with them.
+type wireGuard struct {
+	Command    wireCommand
+	UUID       *bson.Binary
+	DropTarget bson.RawValue
+}
+
+// wireCommands records every command a client sends, and separately the
+// guards of those that carry one.
 type wireCommands struct {
-	lock sync.Mutex
-	sent []wireCommand
+	lock   sync.Mutex
+	sent   []wireCommand
+	guards []wireGuard
 }
 
 func (w *wireCommands) started(_ context.Context, e *event.CommandStartedEvent) {
@@ -71,10 +82,22 @@ func (w *wireCommands) started(_ context.Context, e *event.CommandStartedEvent) 
 		}
 	}
 
+	guard := wireGuard{Command: cmd}
+	if subtype, data, ok := e.Command.Lookup("collectionUUID").BinaryOK(); ok {
+		guard.UUID = &bson.Binary{Subtype: subtype, Data: slices.Clone(data)}
+	}
+	dropTarget := e.Command.Lookup("dropTarget")
+	if dropTarget.Type != 0 {
+		guard.DropTarget = bson.RawValue{Type: dropTarget.Type, Value: slices.Clone(dropTarget.Value)}
+	}
+
 	w.lock.Lock()
 	defer w.lock.Unlock()
 
 	w.sent = append(w.sent, cmd)
+	if guard.UUID != nil || guard.DropTarget.Type != 0 {
+		w.guards = append(w.guards, guard)
+	}
 }
 
 func (w *wireCommands) all() []wireCommand {

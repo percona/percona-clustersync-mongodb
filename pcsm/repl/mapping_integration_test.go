@@ -643,7 +643,8 @@ func statesOf(db string) wireCommand {
 type mappedFactory func(*testing.T, catalog.CollisionResolution) *mappedFixture
 
 var mappedResolutions = []catalog.CollisionResolution{ //nolint:gochecknoglobals // Read-only test table.
-	catalog.CollisionFailDatabases, catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+	catalog.CollisionFailDatabases, catalog.CollisionDropDatabases, catalog.CollisionFailCollections,
+	catalog.CollisionDropCollections,
 }
 
 // withMappedClusters runs cases on one source and one target replica set.
@@ -731,19 +732,27 @@ func testMappedDDLReplay(ctx context.Context, t *testing.T, newCase mappedFactor
 				f.insert(ctx, f.source, f.a, "c", "one")
 				require.NoError(t, source.CreateCollection(ctx, "keep"))
 			})
-			require.Equal(t, []wireCommand{
-				dropOf(f.b, "c"), createOf(f.b, "c"), dropOf(f.b, "keep"), createOf(f.b, "keep"),
-			}, schemaCommands(sent))
+			// failColls creates a name only when it is absent and never drops
+			// one first: "The run owns only the collections and views it
+			// creates" (pcsm/README.md, `failColls`).
+			if resolution == catalog.CollisionFailCollections {
+				require.Equal(t, []wireCommand{createOf(f.b, "c"), createOf(f.b, "keep")}, schemaCommands(sent))
+			} else {
+				require.Equal(t, []wireCommand{
+					dropOf(f.b, "c"), createOf(f.b, "c"), dropOf(f.b, "keep"), createOf(f.b, "keep"),
+				}, schemaCommands(sent))
+			}
 			f.requireWrite(sent, f.b+".c")
 			require.Equal(t, map[string][]bson.M{"c": {{"_id": "one"}}, "keep": {}}, f.data(ctx, f.b))
 			f.owner(f.a)
 
 			// This probe is expected. The create of a.c is the run's first
 			// use of source database a, and the run has no record of target
-			// database b: under fail and dropDbs the check asks the target
+			// database b: under failDbs and dropDbs the check asks the target
 			// once whether it holds b, before the first command into it.
-			// Under dropColls the check asks nothing.
-			if resolution == catalog.CollisionDropCollections {
+			// Under dropColls the check asks nothing, and under failColls,
+			// which owns no database, it lists the collection names instead.
+			if !resolution.ChecksFirstUse() || resolution == catalog.CollisionFailCollections {
 				require.Empty(t, probing(sent, f.b))
 			} else {
 				require.Equal(t, []wireCommand{probeOf(f.b)}, probing(sent, f.b))
@@ -799,15 +808,23 @@ func testMappedDDLReplay(ctx context.Context, t *testing.T, newCase mappedFactor
 			// After the clone window: the source emits the drop of keep, then
 			// the dropDatabase.
 			sent = step("database_dropped", func() { require.NoError(t, source.Drop(ctx)) })
-			if resolution == catalog.CollisionDropCollections {
+			switch resolution { //nolint:exhaustive // failDbs and dropDbs share the default.
+			case catalog.CollisionDropCollections:
 				require.ElementsMatch(t, []wireCommand{dropOf(f.b, "keep"), dropOf(f.b, "sentinel")},
 					schemaCommands(sent))
-			} else {
+				require.Empty(t, f.data(ctx, f.b))
+			case catalog.CollisionFailCollections:
+				// "Guarded drops of the run's own collections and views in it;
+				// releases them" (pcsm/README.md, "Source `dropDatabase` and
+				// release"): the foreign sentinel stays.
+				require.Equal(t, []wireCommand{dropOf(f.b, "keep")}, schemaCommands(sent))
+				require.Equal(t, map[string][]bson.M{"sentinel": {{"_id": "foreign"}}}, f.data(ctx, f.b))
+			default:
 				require.Equal(t, []wireCommand{dropOf(f.b, "keep"), {Name: "dropDatabase", Database: f.b}},
 					schemaCommands(sent))
+				require.Empty(t, f.data(ctx, f.b))
 			}
 
-			require.Empty(t, f.data(ctx, f.b))
 			f.owner("")
 		})
 	}

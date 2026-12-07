@@ -115,7 +115,7 @@ func mappedResolver(t *testing.T, mapping map[string]string) sel.Resolver {
 }
 
 var allResolutions = []CollisionResolution{ //nolint:gochecknoglobals // Shared by table tests.
-	CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections,
+	CollisionFailDatabases, CollisionDropDatabases, CollisionFailCollections, CollisionDropCollections,
 }
 
 func TestApplySourceDropDatabase(t *testing.T) {
@@ -345,7 +345,10 @@ func TestApplySourceDropDatabaseRedeliveredAfterReuse(t *testing.T) {
 					responses []bson.D
 					want      []sentCommand
 				)
-				if resolution != CollisionDropCollections {
+				// failColls and dropColls send nothing here: failColls drops only
+				// the run's own collections, of which there are none, and "No
+				// `dropDatabase` is ever sent" (pcsm/README.md, `failColls`).
+				if resolution == CollisionFailDatabases || resolution == CollisionDropDatabases {
 					responses = []bson.D{
 						{{"ok", 1}},
 						{{"ok", 1}, {"databases", bson.A{}}},

@@ -244,7 +244,10 @@ func TestOneOccupiedDatabaseUnderMapping(t *testing.T) {
 					recorded, survives := true, true
 
 					switch {
-					case resolution == CollisionDropCollections:
+					case resolution == CollisionDropCollections || resolution == CollisionFailCollections:
+						// Neither judges a database: failColls "owns only the
+						// collections and views it creates, never a database"
+						// (pcsm/README.md, `failColls`).
 						require.NoError(t, err)
 						assert.Empty(t, names)
 					case occupied == onlySourceNamed:
@@ -398,7 +401,7 @@ func TestPrepareDatabasesMappingChain(t *testing.T) {
 			require.NoError(t, cat.PrepareDatabases(t.Context(), []string{a, b}))
 
 			commands := target.monitor.take()
-			if resolution == CollisionDropCollections {
+			if resolution == CollisionDropCollections || resolution == CollisionFailCollections {
 				assert.Empty(t, collisionCommandNames(t, commands))
 			} else {
 				require.Equal(t, []string{"listDatabases"}, collisionCommandNames(t, commands))
@@ -443,8 +446,10 @@ func TestPrepareDatabasesDiscardsEarlierMappedRecord(t *testing.T) {
 					require.NotErrorAs(t, err, &mapping)
 				}
 
+				collectionUnit := resolution == CollisionDropCollections || resolution == CollisionFailCollections
+
 				switch {
-				case resolution == CollisionDropCollections:
+				case collectionUnit:
 					require.NoError(t, err)
 					assert.Empty(t, names)
 				case !occupied:
@@ -469,7 +474,7 @@ func TestPrepareDatabasesDiscardsEarlierMappedRecord(t *testing.T) {
 
 				assert.Equal(t, map[string]string{b: b}, collisionCheckpoint(t, cat).TargetDatabases)
 				assert.Equal(t, map[string]struct{}{b: {}}, cat.RecordedDatabases())
-				if occupied && resolution == CollisionDropCollections {
+				if occupied && collectionUnit {
 					target.assertSentinel(t, b)
 				}
 			})

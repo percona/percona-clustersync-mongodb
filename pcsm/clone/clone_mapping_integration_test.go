@@ -24,7 +24,8 @@ var targetWriteCommands = []string{ //nolint:gochecknoglobals // Shared by the m
 }
 
 var collisionResolutions = []catalog.CollisionResolution{ //nolint:gochecknoglobals // Shared by the mapping tests.
-	catalog.CollisionFailDatabases, catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+	catalog.CollisionFailDatabases, catalog.CollisionDropDatabases, catalog.CollisionFailCollections,
+	catalog.CollisionDropCollections,
 }
 
 func allDocuments(ctx context.Context, t *testing.T, coll *mongo.Collection) []bson.M {

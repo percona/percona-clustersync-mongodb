@@ -159,60 +159,64 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 			wantErr:       "is 256 bytes long, the limit is 255",
 		},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
+		for _, resolution := range []catalog.CollisionResolution{
+			catalog.CollisionFailDatabases, catalog.CollisionDropDatabases, catalog.CollisionFailCollections,
+		} {
+			t.Run(tt.name+"/"+string(resolution), func(t *testing.T) {
+				t.Parallel()
 
-			cat := &mockCatalog{resolution: catalog.CollisionDropDatabases}
-			cat.held = tt.held
-			pool := makeTestPoolLiveWithParent(t, t.Context(), []bulkWriter{&mockBulkWriter{}},
-				func() bulkWriter { return &mockBulkWriter{} })
-			before := bson.Timestamp{T: 10}
-			eventTS := bson.Timestamp{T: 20}
-			r := &Repl{
-				catalog: cat, pool: pool, resolver: resolver, targetIsSharded: tt.targetSharded,
-				checkpointOpTime: before, lastReplicatedOpTime: before,
-				pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-				recordedAt: map[string]bson.Timestamp{},
-			}
+				cat := &mockCatalog{resolution: resolution}
+				cat.held = tt.held
+				pool := makeTestPoolLiveWithParent(t, t.Context(), []bulkWriter{&mockBulkWriter{}},
+					func() bulkWriter { return &mockBulkWriter{} })
+				before := bson.Timestamp{T: 10}
+				eventTS := bson.Timestamp{T: 20}
+				r := &Repl{
+					catalog: cat, pool: pool, resolver: resolver, targetIsSharded: tt.targetSharded,
+					checkpointOpTime: before, lastReplicatedOpTime: before,
+					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
+					recordedAt: map[string]bson.Timestamp{},
+				}
 
-			raw, err := bson.Marshal(append(bson.D{{"clusterTime", eventTS}}, tt.event...))
-			require.NoError(t, err)
-			change := &ChangeEvent{RawData: raw}
-			require.NoError(t, parseEventHeader(raw, &change.EventHeader))
-
-			applied := r.applyDDL(t.Context(), change)
-
-			status := r.Status()
-			if tt.wantErr == "" {
-				require.True(t, applied, "%v", status.Err)
-				require.NoError(t, status.Err)
-				require.Equal(t, eventTS, status.CheckpointOpTime)
-
-				// A later event still replays.
-				later := bson.Timestamp{T: 30}
-				raw, err := bson.Marshal(bson.D{
-					{"clusterTime", later}, {"operationType", Create}, {"ns", ns("a", "later")},
-				})
+				raw, err := bson.Marshal(append(bson.D{{"clusterTime", eventTS}}, tt.event...))
 				require.NoError(t, err)
-				next := &ChangeEvent{RawData: raw}
-				require.NoError(t, parseEventHeader(raw, &next.EventHeader))
-				require.True(t, r.applyDDL(t.Context(), next), "%v", r.Status().Err)
-				require.Equal(t, later, r.Status().CheckpointOpTime)
+				change := &ChangeEvent{RawData: raw}
+				require.NoError(t, parseEventHeader(raw, &change.EventHeader))
 
-				return
-			}
+				applied := r.applyDDL(t.Context(), change)
 
-			require.False(t, applied)
-			require.ErrorContains(t, status.Err, "invalid namespace mapping: target namespace")
-			require.ErrorContains(t, status.Err, tt.wantErr)
-			assert.Equal(t, before, status.CheckpointOpTime)
-			assert.Zero(t, status.EventsApplied)
-			assert.Zero(t, cat.useDatabaseCalls, "the database check must not run")
-			assert.Zero(t, cat.dropCollectionCalls)
-			assert.False(t, cat.createCollectionCalled)
-			assert.Zero(t, cat.renameCalls)
-			assert.False(t, cat.shardCollectionCalled)
-		})
+				status := r.Status()
+				if tt.wantErr == "" {
+					require.True(t, applied, "%v", status.Err)
+					require.NoError(t, status.Err)
+					require.Equal(t, eventTS, status.CheckpointOpTime)
+
+					// A later event still replays.
+					later := bson.Timestamp{T: 30}
+					raw, err := bson.Marshal(bson.D{
+						{"clusterTime", later}, {"operationType", Create}, {"ns", ns("a", "later")},
+					})
+					require.NoError(t, err)
+					next := &ChangeEvent{RawData: raw}
+					require.NoError(t, parseEventHeader(raw, &next.EventHeader))
+					require.True(t, r.applyDDL(t.Context(), next), "%v", r.Status().Err)
+					require.Equal(t, later, r.Status().CheckpointOpTime)
+
+					return
+				}
+
+				require.False(t, applied)
+				require.ErrorContains(t, status.Err, "invalid namespace mapping: target namespace")
+				require.ErrorContains(t, status.Err, tt.wantErr)
+				assert.Equal(t, before, status.CheckpointOpTime)
+				assert.Zero(t, status.EventsApplied)
+				assert.Zero(t, cat.useDatabaseCalls, "the database check must not run")
+				assert.Zero(t, cat.dropCollectionCalls)
+				assert.False(t, cat.createCollectionCalled)
+				assert.Zero(t, cat.renameCalls)
+				assert.False(t, cat.shardCollectionCalled)
+			})
+		}
 	}
 }
 
