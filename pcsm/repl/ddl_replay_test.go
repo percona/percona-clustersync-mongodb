@@ -405,14 +405,14 @@ func TestReadPosition_ReopensAfterLastQueuedEvent(t *testing.T) {
 		"nothing queued: reopen where the run started")
 
 	first := testToken(bson.Timestamp{T: 6}, 1)
-	pos.queued(&ChangeEvent{ID: first, OperationType: Insert})
+	pos.queued(first, false)
 	opts := buildStreamOptions(t, pos.options())
 	require.Equal(t, first, opts.StartAfter, "reopen right behind the last queued event")
 	require.Nil(t, opts.StartAtOperationTime, "never reopen from a cluster time once an event is queued")
 	require.False(t, pos.invalidated)
 
 	invalidate := testToken(bson.Timestamp{T: 7}, 1)
-	pos.queued(&ChangeEvent{ID: invalidate, OperationType: Invalidate})
+	pos.queued(invalidate, true)
 	require.Equal(t, invalidate, buildStreamOptions(t, pos.options()).StartAfter)
 	require.True(t, pos.invalidated)
 
@@ -718,4 +718,55 @@ func TestHandleInvalidate_ExpectedSavesItsToken(t *testing.T) {
 		assert.Equal(t, token, r.resumeToken, "a restore resumes after the accepted invalidate")
 		assert.True(t, r.resumeTokenInvalidate)
 	}
+}
+
+// A pending save that failed leaves nothing pending in memory: a resume in
+// this process saves the event again before sending it, instead of taking it
+// for one a checkpoint holds.
+func TestApplyDDL_FailedPendingSaveIsSavedAgainOnResume(t *testing.T) {
+	t.Parallel()
+
+	predTS, ddlTS := bson.Timestamp{T: 20, I: 1}, bson.Timestamp{T: 20, I: 2}
+	predecessor, own := testToken(predTS, 1), testToken(ddlTS, 2)
+	cat := &ddlCatalog{mockCatalog: &mockCatalog{}, states: map[string]mdb.NamespaceState{"shop.a": present(1)}}
+	r := newDDLTestRepl(t, cat)
+	r.lastHandled, r.lastHandledTS = predecessor, predTS
+	r.checkpointOpTime = bson.Timestamp{T: 10}
+	saved := testToken(bson.Timestamp{T: 15}, 1)
+	r.resumeToken, r.resumeTokenTS = saved, bson.Timestamp{T: 15}
+
+	r.SetCheckpointSaver(func(context.Context) error { return errors.New("checkpoint outcome could not be confirmed") })
+	require.False(t, r.applyDDL(t.Context(), renameChange(t, ddlTS, own, "shop", "b")))
+	assert.Nil(t, r.pending, "an unsaved event is not pending")
+	assert.Equal(t, saved, r.resumeToken, "the resume position stays the saved one")
+
+	var saves []*Checkpoint
+	r.SetCheckpointSaver(func(context.Context) error {
+		saves = append(saves, r.Checkpoint())
+
+		return nil
+	})
+	cat.onRename = func() { require.Len(t, saves, 1, "the rename is sent only after its pending save") }
+	require.True(t, r.applyDDL(t.Context(), renameChange(t, ddlTS, own, "shop", "b")))
+	require.Equal(t, 1, cat.renames)
+	require.NotNil(t, saves[0].PendingDDL)
+}
+
+// On an invalidate the first InvalidResumeToken reopens with startAfter; a
+// refusal of that reopen too is terminal until an event is queued.
+func TestReadPosition_InvalidateTokenRejectedTwiceIsTerminal(t *testing.T) {
+	t.Parallel()
+
+	rejected := mongo.CommandError{Code: 260, Name: "InvalidResumeToken"}
+	pos := &readPosition{start: streamStart{token: testToken(bson.Timestamp{T: 4}, 1), invalidated: true}}
+	pos.invalidated = true
+
+	assert.False(t, isChangeStreamUnrecoverable(pos.watchError(rejected)), "the first rejection reopens")
+	assert.True(t, isChangeStreamUnrecoverable(pos.watchError(rejected)), "startAfter refused too")
+
+	pos.queued(testToken(bson.Timestamp{T: 5}, 1), true)
+	assert.False(t, isChangeStreamUnrecoverable(pos.watchError(rejected)), "a new invalidate reopens again")
+
+	pos.queued(testToken(bson.Timestamp{T: 6}, 1), false)
+	assert.True(t, isChangeStreamUnrecoverable(pos.watchError(rejected)), "not on an invalidate")
 }

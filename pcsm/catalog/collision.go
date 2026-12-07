@@ -35,6 +35,13 @@ func (r CollisionResolution) Fails() bool {
 	return r == CollisionFailDatabases || r == CollisionFailCollections
 }
 
+// OwnsCollections reports whether r judges target collections one by one: the
+// run records each collection and view it creates, claims a collection before
+// its first write and never drops a name before creating it.
+func (r CollisionResolution) OwnsCollections() bool {
+	return r == CollisionFailCollections
+}
+
 // ChecksFirstUse reports whether the first use of a target database can read
 // or change the target under r; replication drains its workers before it.
 func (r CollisionResolution) ChecksFirstUse() bool {

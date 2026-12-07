@@ -12,19 +12,28 @@ import (
 // failFinalization fails the run on a finalize error that is not an index
 // outcome: a namespace collision or a failed guard on the target. Finalize is
 // not complete; an interrupted finalization is not a failure.
+//
+// The failure is published together with releasing finalization, under one
+// lock: a /finalize admitted in between would otherwise start a retry that
+// this execution then marks failed.
 func (p *PCSM) failFinalization(ctx context.Context, err error, lg log.Logger) {
 	p.lock.Lock()
 	p.finalizeActive = false
-	interrupted := ctx.Err() != nil
-	p.lock.Unlock()
 
-	if interrupted {
+	if ctx.Err() != nil {
+		p.lock.Unlock()
 		lg.Warn("Finalization interrupted; reissue /finalize once ACTIVE")
 
 		return
 	}
 
-	p.setFailed(errors.Wrap(err, "finalize"))
+	err = errors.Wrap(err, "finalize")
+	p.state = StateFailed
+	p.err = err
+	go p.onStateChanged(StateFailed)
+	p.lock.Unlock()
+
+	log.New("pcsm").Error(err, "Cluster Replication has failed")
 }
 
 func (p *PCSM) completeFinalization(ctx context.Context, unsuccessful []catalog.UnsuccessfulIndex, lg log.Logger) {

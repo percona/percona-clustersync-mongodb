@@ -702,6 +702,9 @@ type readPosition struct {
 	// invalidated is set when that event is an invalidate, whose token the
 	// server accepts only through startAfter.
 	invalidated bool
+	// rejected is set once the server rejected the position's invalidate
+	// token and a startAfter reopen is being tried.
+	rejected bool
 }
 
 func (p *readPosition) options() *options.ChangeStreamOptionsBuilder {
@@ -712,13 +715,31 @@ func (p *readPosition) options() *options.ChangeStreamOptionsBuilder {
 	return p.start.options()
 }
 
-func (p *readPosition) queued(change *ChangeEvent) {
-	if p == nil || len(change.ID) == 0 {
+// queued records token, the _id of an event just queued. The caller reads it
+// before the send: the dispatcher parses a DDL event's body into the same
+// header once it has the event.
+func (p *readPosition) queued(token bson.Raw, invalidate bool) {
+	if p == nil || len(token) == 0 {
 		return
 	}
 
-	p.token = change.ID
-	p.invalidated = change.OperationType == Invalidate
+	p.token = token
+	p.invalidated = invalidate
+	p.rejected = false
+}
+
+// watchError replaces the first InvalidResumeToken on an invalidate with
+// [reopenAfterInvalidateError], so the stream reopens with startAfter. Once
+// that reopen is refused too, with no event queued since, the rejection is
+// terminal: reopening with the same token cannot get past it.
+func (p *readPosition) watchError(err error) error {
+	if !p.invalidated || !mdb.IsInvalidResumeToken(err) || p.rejected {
+		return err
+	}
+
+	p.rejected = true
+
+	return reopenAfterInvalidateError{msg: err.Error()}
 }
 
 // reopenAfterInvalidateError replaces InvalidResumeToken when the stream sits
@@ -758,11 +779,7 @@ func (r *Repl) watchWithRetry(
 				return err
 			}
 
-			if pos.invalidated && mdb.IsInvalidResumeToken(err) {
-				return reopenAfterInvalidateError{msg: err.Error()}
-			}
-
-			return err
+			return pos.watchError(err)
 		}, isChangeStreamUnrecoverable,
 		mdb.DefaultRetryInterval, maxWatchDelay, 0,
 	)
@@ -868,8 +885,10 @@ func (r *Repl) drainChangeStream(
 			// The dispatcher parses a DDL event's body into this same struct
 			// after receiving it, so everything this loop needs is read before
 			// the send.
+			token, isInvalidate := change.ID, change.OperationType == Invalidate
+
 			var invalidate *changeStreamInvalidateError
-			if change.OperationType == Invalidate {
+			if isInvalidate {
 				invalidate = &changeStreamInvalidateError{
 					invalidEventID: append(bson.Raw(nil), change.ID...),
 					clusterTime:    change.ClusterTime,
@@ -885,7 +904,7 @@ func (r *Repl) drainChangeStream(
 				return nil
 			}
 
-			pos.queued(change)
+			pos.queued(token, isInvalidate)
 
 			if invalidate != nil {
 				invalidateErr = invalidate
@@ -1169,7 +1188,7 @@ func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedT
 		return false
 	}
 
-	if r.catalog.CollisionResolution() == catalog.CollisionFailCollections &&
+	if r.catalog.CollisionResolution().OwnsCollections() &&
 		!r.catalog.CollectionRecorded(ns.Database, ns.Collection) && !r.claimCollection(ctx, ns) {
 		return false
 	}
@@ -1441,6 +1460,7 @@ func (r *Repl) savePendingDDL(ctx context.Context, change *ChangeEvent) bool {
 	}
 
 	r.lock.Lock()
+	prevToken, prevTokenTS, prevInvalidate := r.resumeToken, r.resumeTokenTS, r.resumeTokenInvalidate
 	r.pending = pending
 	// Without a predecessor the event opened the stream, which resumes at
 	// the floor: the event is again the first one delivered.
@@ -1451,6 +1471,14 @@ func (r *Repl) savePendingDDL(ctx context.Context, change *ChangeEvent) bool {
 
 	err = r.saveCheckpoint(ctx)
 	if err != nil {
+		// Nothing was sent: the event is not pending until a save holds it.
+		// A resume in this process saves it again before sending, instead of
+		// taking it for a restored one.
+		r.lock.Lock()
+		r.pending = nil
+		r.resumeToken, r.resumeTokenTS, r.resumeTokenInvalidate = prevToken, prevTokenTS, prevInvalidate
+		r.lock.Unlock()
+
 		if ctx.Err() == nil {
 			r.setFailed(err, "Save pending DDL")
 		}
@@ -1896,7 +1924,7 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent, replay *
 		// failColls never drops before a create: a name it did not create
 		// must be absent, and one it did that the target still holds is the
 		// create already reflected.
-		if r.catalog.CollisionResolution() != catalog.CollisionFailCollections {
+		if !r.catalog.CollisionResolution().OwnsCollections() {
 			err = r.catalog.DropCollection(ctx, db, coll)
 			if err != nil {
 				err = errors.Wrap(err, "drop before create")

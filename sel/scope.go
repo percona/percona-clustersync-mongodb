@@ -2,6 +2,7 @@ package sel
 
 import (
 	"regexp"
+	"slices"
 )
 
 // Scope is a run's namespace resolution: which source namespaces the run
@@ -50,9 +51,11 @@ func AllowAll() *Scope {
 	return NewScope(nil, nil)
 }
 
-// Selected reports whether the run replicates collection db.coll.
+// Selected reports whether the run replicates collection db.coll. An
+// explicit exclusion always wins: a collection named like a server temporary
+// one may be the application's own.
 func (s *Scope) Selected(db, coll string) bool {
-	if s.temporaryInScope && IsServerTemporary(coll) {
+	if s.temporaryInScope && IsServerTemporary(coll) && !s.exclude.Has(db, coll) {
 		return s.HasSelectedCollection(db)
 	}
 
@@ -68,7 +71,8 @@ func (s *Scope) DatabaseSelected(db string) bool {
 }
 
 // HasSelectedCollection reports whether db can hold a selected collection:
-// it is not excluded as a whole and, with an include list, the list names it.
+// it is not excluded as a whole and, with an include list, the list names it
+// or a collection of it the exclusions leave.
 func (s *Scope) HasSelectedCollection(db string) bool {
 	if list, ok := s.exclude[db]; ok && len(list) == 0 {
 		return false
@@ -78,9 +82,12 @@ func (s *Scope) HasSelectedCollection(db string) bool {
 		return true
 	}
 
-	_, ok := s.include[db]
+	list, ok := s.include[db]
+	if !ok {
+		return false
+	}
 
-	return ok
+	return len(list) == 0 || slices.ContainsFunc(list, func(coll string) bool { return !s.exclude.Has(db, coll) })
 }
 
 // RenameKind is how a rename relates to the run's scope.

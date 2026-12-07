@@ -501,6 +501,83 @@ func cloneWindowShapes() []cloneWindowShape {
 			inventory: map[string]string{"a": cloneWindowNow},
 		},
 		{
+			// Drop the database, recreate a(u2): the clone copies a(u2). The
+			// replayed dropDatabase drops the copy and its catalog entry, so
+			// the create of u2 and its writes are no longer history the copy
+			// passed: they rebuild it.
+			name:  "drop_database_recreate_before_inventory",
+			point: cloneWindowBeforeInventory,
+			window: func(ctx context.Context, src *mongo.Client, db string) error {
+				err := src.Database(db).Drop(ctx)
+				if err != nil {
+					return errors.Wrap(err, "drop database")
+				}
+
+				return cloneWindowRecreate(ctx, src, db)
+			},
+			windowOp: func(db string) bson.D {
+				return bson.D{{Key: "op", Value: "c"}, {Key: "ns", Value: db + ".$cmd"}, {Key: "o.dropDatabase", Value: 1}}
+			},
+			inventory: map[string]string{"a": cloneWindowNow},
+		},
+		{
+			// Create c and write it, rename c to b, then d onto b with
+			// dropTarget: the clone copies b(d). Catch-up creates c, whose
+			// rename onto the later copy of b is superseded; c must not stay
+			// behind under a name the source no longer has.
+			name:  "rename_onto_name_replaced_by_rename_before_inventory",
+			point: cloneWindowBeforeInventory,
+			other: true,
+			window: func(ctx context.Context, src *mongo.Client, db string) error {
+				_, err := src.Database(db).Collection("c").InsertMany(ctx, cloneWindowDocs([]string{"c_0", "c_1"}))
+				if err != nil {
+					return errors.Wrap(err, "create c")
+				}
+				err = cloneWindowRenameColl(ctx, src, db, "c", "b")
+				if err != nil {
+					return err
+				}
+
+				return errors.Wrap(src.Database("admin").RunCommand(ctx, bson.D{
+					{Key: "renameCollection", Value: db + ".d"},
+					{Key: "to", Value: db + ".b"},
+					{Key: "dropTarget", Value: true},
+				}).Err(), "rename d onto b")
+			},
+			windowOp: func(db string) bson.D {
+				return bson.D{{Key: "op", Value: "c"}, {Key: "ns", Value: db + ".$cmd"}, {Key: "o.create", Value: "c"}}
+			},
+			inventory: map[string]string{"a": cloneWindowU1, "b": cloneWindowNow},
+		},
+		{
+			// Create c and write it, rename c to b, drop b, create b: the
+			// clone copies the new b. The drop of c's generation follows it
+			// to c, where catch-up created it.
+			name:  "rename_onto_name_dropped_and_recreated_before_inventory",
+			point: cloneWindowBeforeInventory,
+			window: func(ctx context.Context, src *mongo.Client, db string) error {
+				_, err := src.Database(db).Collection("c").InsertMany(ctx, cloneWindowDocs([]string{"c_0", "c_1"}))
+				if err != nil {
+					return errors.Wrap(err, "create c")
+				}
+				err = cloneWindowRenameColl(ctx, src, db, "c", "b")
+				if err != nil {
+					return err
+				}
+				err = src.Database(db).Collection("b").Drop(ctx)
+				if err != nil {
+					return errors.Wrap(err, "drop b")
+				}
+				_, err = src.Database(db).Collection("b").InsertOne(ctx, bson.D{{Key: "_id", Value: "b_new"}})
+
+				return errors.Wrap(err, "recreate b")
+			},
+			windowOp: func(db string) bson.D {
+				return bson.D{{Key: "op", Value: "c"}, {Key: "ns", Value: db + ".$cmd"}, {Key: "o.create", Value: "c"}}
+			},
+			inventory: map[string]string{"a": cloneWindowU1, "b": cloneWindowNow},
+		},
+		{
 			name:  "control_no_rename_before_inventory",
 			point: cloneWindowBeforeInventory,
 			window: func(ctx context.Context, src *mongo.Client, db string) error {

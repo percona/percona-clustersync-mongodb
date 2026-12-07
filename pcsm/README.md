@@ -204,8 +204,9 @@ Under `failDbs` and `failColls` a server temporary collection, which the source
 server creates under a generated name and renames into place (`$out`,
 `convertToCapped`, a rename across databases), is in scope whenever its
 database has a selected collection. `$out` into a selected collection under an
-exact include therefore reaches the target. `dropDbs` and `dropColls` select
-temporary collections by name, as before.
+exact include therefore reaches the target. An explicit exclusion of the name
+still wins. `dropDbs` and `dropColls` select temporary collections by name, as
+before.
 
 ### Replay after a restore
 
@@ -228,8 +229,9 @@ silently, under every collision resolution.
 During the catch-up after the clone, an event is matched to the collection the
 clone copied by its source UUID: a create the clone already copied is skipped,
 an event of a collection gone before the clone's inventory is skipped, and a
-rename the clone already reflects renames nothing. Views, which have no UUID,
-replay by name. After the clone window an event of a collection whose source
+rename the clone already reflects renames nothing. A rename onto a name the
+clone copied a later collection under drops the renamed collection's copy
+instead. Views, which have no UUID, replay by name. After the clone window an event of a collection whose source
 UUID the run never saw stops the run under `failDbs` and `failColls`.
 
 ### Source `dropDatabase` and release

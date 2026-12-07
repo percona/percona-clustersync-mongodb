@@ -100,7 +100,7 @@ Refs unmeasured: reference centrality not measured with LSP/ast-grep.
 make build              # bin/pcsm
 make test-build         # race debug bin/pcsm_test
 make test               # race unit tests
-make test-integration   # Docker; -tags integration -count=1 -timeout 5m: . catalog clone repl mdb ha
+make test-integration   # Docker; -tags integration -count=1 -timeout 10m: . catalog clone repl mdb ha
 make lint               # golangci-lint
 make lint-py; make fmt-py
 make pytest             # live-cluster E2E; slow skipped unless --runslow

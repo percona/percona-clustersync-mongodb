@@ -110,3 +110,22 @@ func TestScope_ServerTemporaryCollections(t *testing.T) {
 	excluded := sel.NewScope(nil, []string{"db.*"}, sel.WithServerTemporaryCollections())
 	assert.False(t, excluded.Selected("db", temporary))
 }
+
+// An explicit exclusion wins over a temporary-looking name: the application
+// may have created the collection under it.
+func TestScope_ServerTemporaryNameExplicitlyExcluded(t *testing.T) {
+	t.Parallel()
+
+	temporary := "tmp.agg_out.1234"
+
+	excluded := sel.NewScope([]string{"db.*"}, []string{"db." + temporary}, sel.WithServerTemporaryCollections())
+	assert.False(t, excluded.Selected("db", temporary))
+	assert.True(t, excluded.Selected("db", "tmp.agg_out.5678"))
+
+	noInclude := sel.NewScope(nil, []string{"db." + temporary}, sel.WithServerTemporaryCollections())
+	assert.False(t, noInclude.Selected("db", temporary))
+
+	allExcluded := sel.NewScope([]string{"db.report"}, []string{"db.report"}, sel.WithServerTemporaryCollections())
+	assert.False(t, allExcluded.HasSelectedCollection("db"), "every exact include of the database is excluded")
+	assert.False(t, allExcluded.Selected("db", "tmp.agg_out.5678"))
+}
