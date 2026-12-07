@@ -554,35 +554,6 @@ func (f *mappedFixture) requireWrite(sent []wireCommand, ns string) {
 	require.True(f.t, found, "no write into %s (client bulk write: %t) among %v", ns, clientBulk, sent)
 }
 
-// addressing returns the commands that address database db: sent to it,
-// naming one of its collections in their payload, as a client-level bulkWrite
-// and a renameCollection do, or asking the target about it, as the
-// listDatabases of an occupancy check does (see probing).
-func addressing(sent []wireCommand, db string) []wireCommand {
-	var found []wireCommand
-
-	for _, cmd := range sent {
-		named := slices.ContainsFunc(cmd.Namespaces, func(ns string) bool {
-			return strings.HasPrefix(ns, db+".")
-		})
-		if cmd.Database == db || named || probes(cmd, db) {
-			found = append(found, cmd)
-		}
-	}
-
-	return found
-}
-
-// probes reports whether cmd is a listDatabases that asks the target about
-// database db. It is sent to admin and names the database in its filter only:
-// the check of a target database the run has no record of sends one that
-// names it alone. One whose filter names no database asks about every
-// database.
-func probes(cmd wireCommand, db string) bool {
-	return cmd.Name == "listDatabases" &&
-		(slices.Contains(cmd.Probes, db) || slices.Contains(cmd.Probes, everyDatabase))
-}
-
 // probing returns the listDatabases commands that ask the target about
 // database db, in the order sent.
 func probing(sent []wireCommand, db string) []wireCommand {
@@ -602,14 +573,15 @@ func probeOf(db string) wireCommand {
 	return wireCommand{Name: "listDatabases", Database: "admin", Probes: []string{db}}
 }
 
-// schemaCommands returns the commands that create, change, rename or drop a
-// collection, an index or a database, in the order sent.
+// schemaCommands returns the commands that create, change, rename, shard or
+// drop a collection, an index or a database, in the order sent.
 func schemaCommands(sent []wireCommand) []wireCommand {
 	var found []wireCommand
 
 	for _, cmd := range sent {
 		switch cmd.Name {
-		case "create", "createIndexes", "collMod", "dropIndexes", "renameCollection", "drop", "dropDatabase":
+		case "create", "createIndexes", "collMod", "dropIndexes", "renameCollection", "drop", "dropDatabase",
+			"shardCollection":
 			found = append(found, cmd)
 		}
 	}
@@ -636,8 +608,15 @@ func renameOf(fromDB, from, toDB, to string) wireCommand {
 // under both names of a rename inside it. The run sends it before the rename,
 // under every resolution: the state is saved with the pending event, and a
 // replay of the rename is judged against it (see [Repl.newPendingDDL]).
-func statesOf(db string) wireCommand {
-	return wireCommand{Name: "listCollections", Database: db}
+// statesOf is the listCollections that reads the state of collections colls
+// of database db, in that order.
+func statesOf(db string, colls ...string) wireCommand {
+	cmd := wireCommand{Name: "listCollections", Database: db}
+	for _, coll := range colls {
+		cmd.Namespaces = append(cmd.Namespaces, db+"."+coll)
+	}
+
+	return cmd
 }
 
 type mappedFactory func(*testing.T, catalog.CollisionResolution) *mappedFixture
@@ -1367,7 +1346,7 @@ func testMappedDropCollsSurvivor(ctx context.Context, t *testing.T, newCase mapp
 		// first; nothing else addresses it.
 		rename := renameOf(f.b, "orders", f.b, "archive")
 		require.Equal(t, []wireCommand{rename}, schemaCommands(sent))
-		require.Equal(t, []wireCommand{statesOf(f.b), rename}, addressing(sent, f.b))
+		require.Equal(t, []wireCommand{statesOf(f.b, "orders", "archive"), rename}, addressing(sent, f.b))
 		require.Equal(t, map[string][]bson.M{"archive": {{"_id": "old"}}}, f.data(ctx, f.b))
 		f.owner(f.a)
 		f.running()

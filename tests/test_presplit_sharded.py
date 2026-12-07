@@ -180,7 +180,7 @@ def test_ranged_mirror_layout_with_namespace_mapping(t: Testing):
     # An unsharded collection under the source namespace on the target: presplit sent
     # there would shard it and leave its contents as they are.
     t.target["db_1"]["coll_1"].insert_one({"_id": "decoy"})
-    decoy = testing.database_contents(t.target, "db_1")
+    decoy = testing.database_state(t.target, "db_1")
 
     with t.run(phase=Runner.Phase.MANUAL, options={"namespace_mapping": ns_mapping}) as r:
         r.start()
@@ -197,11 +197,10 @@ def test_ranged_mirror_layout_with_namespace_mapping(t: Testing):
             f"target chunk count {len(tgt_chunks)} != source {len(src_chunks)}"
         )
         _assert_mirrored_layout(src_chunks, tgt_chunks, src_shards, tgt_shards)
-        assert t.target["config"]["collections"].find_one({"_id": ns}) is None
+        assert testing.database_state(t.target, "db_1") == decoy
 
     t.compare_all_sharded(db_map=ns_mapping, decoys={"db_1"})
-    assert t.target["config"]["collections"].find_one({"_id": ns}) is None
-    assert testing.database_contents(t.target, "db_1") == decoy
+    assert testing.database_state(t.target, "db_1") == decoy
 
 
 def test_ranged_skip_presplit_keeps_native_layout(t: Testing):

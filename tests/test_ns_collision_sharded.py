@@ -113,7 +113,7 @@ def test_mapping_collision_at_start_leaves_sharded_target_empty(t: Testing):
     assert list(testing.list_databases(t.target)) == []
     for db in ("shop", "store"):
         assert t.target["config"]["databases"].find_one({"_id": db}) is None
-        assert testing.sharded_namespaces(t.target, db) == set()
+        assert testing.tracked_namespaces(t.target, db) == set()
 
     # The clone never started, so a new start that separates the two source databases is
     # accepted.
@@ -122,7 +122,7 @@ def test_mapping_collision_at_start_leaves_sharded_target_empty(t: Testing):
     r.wait_for_initial_sync()
     r.finalize()
     t.compare_all_sharded(db_map=separated)
-    assert testing.sharded_namespaces(t.target, "shop") == set()
+    assert testing.tracked_namespaces(t.target, "shop") == set()
 
 
 # The run ends failed for good: it cannot be resumed and a new start is refused. It runs on
@@ -132,8 +132,11 @@ def test_mapping_collision_during_replication_keeps_sharded_owner_collection(
     t: Testing,
     managed_pcsm_args,
 ):
-    """A shardCollection for a second source database resolving to a used target database
-    fails the run and leaves the first one's sharded collection as it is."""
+    """A second source database resolving to a used target database is a first-use
+    mapping collision: the run fails, also on every resume, and the first one's sharded
+    collection is left as it is. The case does not pin which of the second database's
+    events is refused; the Go claimant case does (pcsm/repl,
+    competing_dml_*_existing_collection)."""
     owner = {"_id": 1, "value": "shop"}
     t.source.admin.command("shardCollection", "shop.orders", key={"_id": 1})
     t.source["shop"]["orders"].insert_one(owner)
@@ -147,7 +150,8 @@ def test_mapping_collision_during_replication_keeps_sharded_owner_collection(
     assert list(t.target["store"]["orders"].find()) == [owner]
     owned = testing.database_contents(t.target, "store")
     owned_config = t.target["config"]["collections"].find_one({"_id": "store.orders"})
-    assert owned_config is not None and owned_config["key"] == {"_id": 1}, owned_config
+    assert testing.is_sharded(owned_config), owned_config
+    assert testing.shard_key(owned_config) == [("_id", 1)], owned_config
 
     # A different shard key and a document with the owner's _id: applying either to the
     # target's store.orders would change it.
@@ -163,10 +167,10 @@ def test_mapping_collision_during_replication_keeps_sharded_owner_collection(
         assert set(testing.list_databases(t.target)) == {"store"}
         assert testing.database_contents(t.target, "store") == owned
         config = t.target["config"]["collections"].find_one({"_id": "store.orders"})
-        assert config is not None, "store.orders is no longer sharded on the target"
+        assert testing.is_sharded(config), "store.orders is no longer sharded on the target"
         assert config["uuid"] == owned_config["uuid"], config
-        assert config["key"] == {"_id": 1}, config
-        assert testing.sharded_namespaces(t.target, "shop") == set()
+        assert testing.shard_key(config) == [("_id", 1)], config
+        assert testing.tracked_namespaces(t.target, "shop") == set()
 
     assert_failed_with_owner_collection_intact()
 

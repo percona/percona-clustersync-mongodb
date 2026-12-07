@@ -212,7 +212,9 @@ def test_mapping_collision_during_replication_fails_and_cannot_resume(
     resolution: str,
 ):
     """A source database created during replication that resolves to a target database
-    used for another source database fails the run at that event and on every resume."""
+    used for another source database is a first-use mapping collision: the run fails, also
+    on every resume, and the owner's data is untouched. Which event the run refuses is
+    pinned by the Go claimant case (pcsm/repl, competing_dml_*_existing_collection)."""
     owner = {"_id": 1, "value": "shop"}
     t.source["shop"]["orders"].insert_one(owner)
     r = t.run(

@@ -93,8 +93,11 @@ class Testing:
                 if source_sharded:
                     assert source_config is not None
                     assert target_config is not None
-                    assert source_config["key"] == target_config["key"], (
-                        f"{db}.{coll}: shard key {source_config['key']} != {target_config['key']}"
+                    # A compound key is ordered: compare its fields as ordered pairs.
+                    source_key = shard_key(source_config)
+                    target_key = shard_key(target_config)
+                    assert source_key == target_key, (
+                        f"{db}.{coll}: shard key {source_key} != {target_key}"
                     )
                     src_unique = source_config.get("unique", False)
                     tgt_unique = target_config.get("unique", False)
@@ -229,14 +232,42 @@ def is_sharded(entry: dict | None) -> bool:
     return entry is not None and entry.get("key") is not None and not entry.get("unsplittable")
 
 
-def sharded_namespaces(client: MongoClient, db: str) -> set[str]:
-    """Return the namespaces of the database that have a config.collections entry."""
+def shard_key(entry: dict) -> list[tuple[str, object]]:
+    """Return the shard key of a config.collections entry as ordered (field, value) pairs."""
+    return list(entry["key"].items())
+
+
+def tracking_entries(client: MongoClient, db: str) -> dict[str, dict]:
+    """Return the config.collections entries of the database by namespace.
+
+    An entry means the collection is tracked by the sharding catalog: sharded, or on
+    MongoDB 8.0+ tracked unsharded (see is_sharded).
+    """
     return {
-        entry["_id"]
+        entry["_id"]: entry
         for entry in client["config"]["collections"].find(
             {"_id": {"$regex": f"^{re.escape(db)}\\."}}
         )
     }
+
+
+def tracked_namespaces(client: MongoClient, db: str) -> set[str]:
+    """Return the namespaces of the database that have a config.collections entry."""
+    return set(tracking_entries(client, db))
+
+
+def sharded_namespaces(client: MongoClient, db: str) -> set[str]:
+    """Return the sharded namespaces of the database (see is_sharded)."""
+    return {ns for ns, entry in tracking_entries(client, db).items() if is_sharded(entry)}
+
+
+def database_state(client: MongoClient, db: str):
+    """Return what a database holds and how the sharding catalog tracks it.
+
+    A database the run must leave alone is compared before and after the run: its
+    contents (see database_contents) and its config.collections entries.
+    """
+    return {"contents": database_contents(client, db), "tracked": tracking_entries(client, db)}
 
 
 def compare_namespace(

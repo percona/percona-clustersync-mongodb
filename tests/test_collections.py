@@ -730,6 +730,9 @@ def test_drop_database_with_namespace_mapping(t: Testing, phase: Runner.Phase, r
     t.target["db_1"]["coll_1"].insert_one({"_id": "decoy"})
     decoy = testing.database_contents(t.target, "db_1")
 
+    # In the CLONE phase the source drop is made before the run starts: the case then
+    # proves the clone neither copies the dropped database nor touches the decoy, not that
+    # a replicated drop addresses dst_1.
     options = {"namespace_mapping": ns_mapping, "ns_collision_resolution": resolution}
     with t.run(phase, options=options):
         t.source["db_2"]["coll_1"].insert_one({"_id": 1})  # not mapped, not dropped

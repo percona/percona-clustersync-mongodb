@@ -224,7 +224,9 @@ func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
 				require.Equal(t, before, status.CheckpointOpTime)
 				require.Zero(t, status.EventsApplied)
 				require.False(t, cat.createCollectionCalled)
-				require.Len(t, cat.recorded, len(recorded), "the failed check recorded a database")
+				got := map[string]struct{}{}
+				maps.Copy(got, cat.recorded)
+				require.Equal(t, recorded, got, "the failed check changed the recorded databases")
 			})
 		}
 	}

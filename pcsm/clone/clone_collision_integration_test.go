@@ -4,6 +4,8 @@ package clone_test
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,9 +24,53 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-// sentCommand is one command a client started and the database it addressed.
+// sentCommand is one command a client started, the database it was sent to
+// and the databases its payload names: a command sent to admin names the
+// database it acts on there.
 type sentCommand struct {
 	db, name string
+	names    []string
+}
+
+// payloadDatabases returns the databases the payload of command names: the
+// namespaces of a renameCollection or a shardCollection, and the databases a
+// listDatabases filter asks for.
+func payloadDatabases(name string, command bson.Raw) []string {
+	var dbs []string
+
+	addNS := func(key string) {
+		if ns, ok := command.Lookup(key).StringValueOK(); ok {
+			db, _, _ := strings.Cut(ns, ".")
+			dbs = append(dbs, db)
+		}
+	}
+
+	switch name {
+	case "renameCollection":
+		addNS("renameCollection")
+		addNS("to")
+	case "shardCollection":
+		addNS("shardCollection")
+	case "listDatabases":
+		filter := command.Lookup("filter", "name")
+		if db, ok := filter.StringValueOK(); ok {
+			dbs = append(dbs, db)
+		}
+
+		doc, isDoc := filter.DocumentOK()
+		in, isArray := doc.Lookup("$in").ArrayOK()
+
+		if isDoc && isArray {
+			values, _ := in.Values()
+			for _, value := range values {
+				if db, ok := value.StringValueOK(); ok {
+					dbs = append(dbs, db)
+				}
+			}
+		}
+	}
+
+	return dbs
 }
 
 // commandLog records the commands a client starts. Only the client under test
@@ -38,7 +84,10 @@ func (l *commandLog) monitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
 		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
 			l.mu.Lock()
-			l.commands = append(l.commands, sentCommand{db: cmd.DatabaseName, name: cmd.CommandName})
+			l.commands = append(l.commands, sentCommand{
+				db: cmd.DatabaseName, name: cmd.CommandName,
+				names: payloadDatabases(cmd.CommandName, cmd.Command),
+			})
 			l.mu.Unlock()
 		},
 	}
@@ -64,14 +113,15 @@ func (l *commandLog) sent() []string {
 }
 
 // sentTo returns the names of the commands started so far that addressed
-// database db, nil when there is none.
+// database db, sent to it or naming it in their payload, nil when there is
+// none.
 func (l *commandLog) sentTo(db string) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	var names []string
 	for _, cmd := range l.commands {
-		if cmd.db == db {
+		if cmd.db == db || slices.Contains(cmd.names, db) {
 			names = append(names, cmd.name)
 		}
 	}

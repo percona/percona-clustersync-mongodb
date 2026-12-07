@@ -158,7 +158,7 @@ def test_create_collection_with_include_and_namespace_mapping(
     # writes into dst_0 and dst_1 and must leave these alone.
     t.target["db_0"]["coll_0"].insert_one({"_id": "decoy"})
     t.target["db_1"]["coll_1"].insert_one({"_id": "decoy"})
-    decoys = {db: testing.database_contents(t.target, db) for db in ("db_0", "db_1")}
+    decoys = {db: testing.database_state(t.target, db) for db in ("db_0", "db_1")}
 
     with perform_with_options(
         t.source,
@@ -198,7 +198,5 @@ def test_create_collection_with_include_and_namespace_mapping(
         assert testing.sharded_namespaces(t.target, db) == {
             ns for ns in expected if ns.startswith(f"{db}.")
         }
-    for db in decoys:
-        assert testing.sharded_namespaces(t.target, db) == set()
-    for db, contents in decoys.items():
-        assert testing.database_contents(t.target, db) == contents, db
+    for db, state in decoys.items():
+        assert testing.database_state(t.target, db) == state, db

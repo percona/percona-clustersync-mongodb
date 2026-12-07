@@ -166,7 +166,7 @@ def test_shard_collection_with_namespace_mapping(t: Testing, phase: Runner.Phase
     # An unsharded collection in the source-named target database: a shardCollection sent
     # there would give it a config.collections entry without changing its contents.
     t.target["db_1"]["coll_1"].insert_one({"_id": "decoy"})
-    decoy = testing.database_contents(t.target, "db_1")
+    decoy = testing.database_state(t.target, "db_1")
 
     with t.run(phase, options={"namespace_mapping": ns_mapping}):
         t.source["db_1"].create_collection("coll_1")
@@ -176,8 +176,7 @@ def test_shard_collection_with_namespace_mapping(t: Testing, phase: Runner.Phase
         t.source.admin.command("shardCollection", "db_1.coll_4", key={"a": "hashed", "b": 1})
 
     t.compare_all_sharded(db_map=ns_mapping, decoys={"db_1"})
-    assert testing.sharded_namespaces(t.target, "db_1") == set()
-    assert testing.database_contents(t.target, "db_1") == decoy
+    assert testing.database_state(t.target, "db_1") == decoy
 
 
 @pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
@@ -186,7 +185,7 @@ def test_create_view_on_sharded_with_namespace_mapping(t: Testing, phase: Runner
     t.source.admin.command("shardCollection", "db_1.coll_1", key={"_id": 1})
     t.source["db_1"]["coll_1"].insert_many([{"_id": i, "i": i} for i in range(-3, 3)])
     t.target["db_1"]["coll_1"].insert_many([{"_id": i, "decoy": True} for i in range(3)])
-    decoy = testing.database_contents(t.target, "db_1")
+    decoy = testing.database_state(t.target, "db_1")
 
     with t.run(phase, options={"namespace_mapping": ns_mapping}):
         t.source["db_1"].create_collection(
@@ -196,8 +195,7 @@ def test_create_view_on_sharded_with_namespace_mapping(t: Testing, phase: Runner
         )
 
     t.compare_all_sharded(db_map=ns_mapping, decoys={"db_1"})
-    assert testing.sharded_namespaces(t.target, "db_1") == set()
-    assert testing.database_contents(t.target, "db_1") == decoy
+    assert testing.database_state(t.target, "db_1") == decoy
 
 
 @pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
@@ -206,17 +204,39 @@ def test_rename_sharded_with_namespace_mapping(t: Testing, phase: Runner.Phase):
     # The decoy holds both names of the rename.
     for coll in ("coll_1", "coll_2"):
         t.target["db_1"][coll].insert_one({"_id": f"decoy_{coll}"})
-    decoy = testing.database_contents(t.target, "db_1")
+    decoy = testing.database_state(t.target, "db_1")
+    docs = [{"_id": i, "a": i, "b": -i} for i in range(5)]
 
     with t.run(phase, options={"namespace_mapping": ns_mapping}):
         t.source["db_1"].create_collection("coll_1")
-        t.source.admin.command("shardCollection", "db_1.coll_1", key={"_id": 1})
+        t.source.admin.command("shardCollection", "db_1.coll_1", key={"a": 1, "b": 1})
+        t.source["db_1"]["coll_1"].insert_many(docs)
+        if phase == Runner.Phase.APPLY:
+            # The rename must find the mapped collection sharded, or the case proves
+            # nothing about a sharded rename.
+            wait_sharded(t, "dst_1.coll_1")
         t.source["db_1"]["coll_1"].rename("coll_2")
 
     assert set(testing.list_collections(t.target, "dst_1")) == {"coll_2"}
-    t.compare_all(db_map=ns_mapping, decoys={"db_1"})
-    assert testing.sharded_namespaces(t.target, "db_1") == set()
-    assert testing.database_contents(t.target, "db_1") == decoy
+    assert list(t.target["dst_1"]["coll_2"].find(sort=[("_id", 1)])) == docs
+    entry = t.target["config"]["collections"].find_one({"_id": "dst_1.coll_2"})
+    assert testing.is_sharded(entry), entry
+    assert testing.shard_key(entry) == [("a", 1), ("b", 1)], entry
+    assert "dst_1.coll_1" not in testing.tracked_namespaces(t.target, "dst_1")
+    t.compare_all_sharded(db_map=ns_mapping, decoys={"db_1"})
+    assert testing.database_state(t.target, "db_1") == decoy
+
+
+def wait_sharded(t: Testing, ns: str, timeout: int = 30):
+    """Wait until the target holds ns as a sharded collection."""
+    db, coll = ns.split(".", 1)
+    for _ in range(timeout * 2):
+        if coll in t.target[db].list_collection_names() and testing.is_sharded(
+            t.target["config"]["collections"].find_one({"_id": ns})
+        ):
+            return
+        time.sleep(0.5)
+    raise AssertionError(f"{ns} is not sharded on the target after {timeout}s")
 
 
 # moveCollection is a resharding operation: five minutes at least by default.
@@ -254,7 +274,7 @@ def test_moved_unsharded_collection_with_namespace_mapping(t: Testing):
 
     # The target database named like the source one must stay as it is.
     t.target["shop"]["decoy"].insert_one({"_id": "decoy"})
-    decoy = testing.database_contents(t.target, "shop")
+    decoy = testing.database_state(t.target, "shop")
 
     with t.run(Runner.Phase.CLONE, wait_timeout=60, options={"namespace_mapping": ns_mapping}):
         pass
@@ -268,15 +288,14 @@ def test_moved_unsharded_collection_with_namespace_mapping(t: Testing):
         t.target["config"]["collections"].find_one({"_id": f"{target_db}.{coll}"})
     )
     t.compare_all_sharded(db_map=ns_mapping, decoys={"shop"})
-    assert testing.sharded_namespaces(t.target, "shop") == set()
-    assert testing.database_contents(t.target, "shop") == decoy
+    assert testing.database_state(t.target, "shop") == decoy
 
 
 @pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
 def test_drop_database_sharded_with_namespace_mapping(t: Testing, phase: Runner.Phase):
     ns_mapping = {"db_1": "dst_1"}
     t.target["db_1"]["coll_1"].insert_one({"_id": "decoy"})
-    decoy = testing.database_contents(t.target, "db_1")
+    decoy = testing.database_state(t.target, "db_1")
 
     with t.run(phase, options={"namespace_mapping": ns_mapping}):
         t.source.admin.command("shardCollection", "db_2.coll_1", key={"_id": 1})
@@ -290,6 +309,5 @@ def test_drop_database_sharded_with_namespace_mapping(t: Testing, phase: Runner.
 
     t.compare_all_sharded(db_map=ns_mapping, decoys={"db_1"})
     assert "dst_1" not in t.target.list_database_names()
-    assert testing.sharded_namespaces(t.target, "dst_1") == set()
-    assert testing.sharded_namespaces(t.target, "db_1") == set()
-    assert testing.database_contents(t.target, "db_1") == decoy
+    assert testing.tracked_namespaces(t.target, "dst_1") == set()
+    assert testing.database_state(t.target, "db_1") == decoy

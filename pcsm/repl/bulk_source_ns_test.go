@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,8 +28,10 @@ import (
 // wireCommand is one command a client sent: its name, the database it
 // addressed, and the namespaces it named. For a client-level bulkWrite the
 // namespaces are the ones of its nsInfo payload, in order; for a
-// renameCollection they are its two endpoints, the source first; for every
-// other command it is the one collection the command names.
+// renameCollection they are its two endpoints, the source first; for a
+// shardCollection, sent to admin, the namespace it shards; for a
+// listCollections the names its filter asks for, in order; for every other
+// command it is the one collection the command names.
 type wireCommand struct {
 	Name       string
 	Database   string
@@ -74,6 +77,15 @@ func (w *wireCommands) started(_ context.Context, e *event.CommandStartedEvent) 
 		from, _ := e.Command.Lookup("renameCollection").StringValueOK()
 		to, _ := e.Command.Lookup("to").StringValueOK()
 		cmd.Namespaces = []string{from, to}
+	case "shardCollection":
+		// Sent to admin: the value is the full namespace.
+		if ns, ok := e.Command.Lookup("shardCollection").StringValueOK(); ok {
+			cmd.Namespaces = []string{ns}
+		}
+	case "listCollections":
+		for _, name := range filteredNames(e.Command) {
+			cmd.Namespaces = append(cmd.Namespaces, e.DatabaseName+"."+name)
+		}
 	case "listDatabases":
 		cmd.Probes = probedDatabases(e.Command)
 	default:
@@ -105,6 +117,73 @@ func (w *wireCommands) all() []wireCommand {
 	defer w.lock.Unlock()
 
 	return slices.Clone(w.sent)
+}
+
+// addressing returns the commands that address database db: sent to it,
+// naming one of its collections in their payload, as a client-level
+// bulkWrite, a renameCollection and a shardCollection do, or asking the
+// target about it, as the listDatabases of an occupancy check does.
+func addressing(sent []wireCommand, db string) []wireCommand {
+	var found []wireCommand
+
+	for _, cmd := range sent {
+		named := slices.ContainsFunc(cmd.Namespaces, func(ns string) bool {
+			return strings.HasPrefix(ns, db+".")
+		})
+		if cmd.Database == db || named || probes(cmd, db) {
+			found = append(found, cmd)
+		}
+	}
+
+	return found
+}
+
+// probes reports whether cmd is a listDatabases that asks the target about
+// database db. It is sent to admin and names the database in its filter only:
+// the check of a target database the run has no record of sends one that
+// names it alone. One whose filter names no database asks about every
+// database.
+func probes(cmd wireCommand, db string) bool {
+	return cmd.Name == "listDatabases" &&
+		(slices.Contains(cmd.Probes, db) || slices.Contains(cmd.Probes, everyDatabase))
+}
+
+// filteredNames returns the names a {name: "x"} or {name: {$in: [...]}}
+// filter of command asks for, in order, and none for any other filter.
+func filteredNames(command bson.Raw) []string {
+	name, err := command.LookupErr("filter", "name")
+	if err != nil {
+		return nil
+	}
+
+	if one, ok := name.StringValueOK(); ok {
+		return []string{one}
+	}
+
+	doc, ok := name.DocumentOK()
+	if !ok {
+		return nil
+	}
+
+	in, ok := doc.Lookup("$in").ArrayOK()
+	if !ok {
+		return nil
+	}
+
+	values, err := in.Values()
+	if err != nil {
+		return nil
+	}
+
+	names := make([]string, 0, len(values))
+
+	for _, value := range values {
+		if one, ok := value.StringValueOK(); ok {
+			names = append(names, one)
+		}
+	}
+
+	return names
 }
 
 // probedDatabases returns the databases the filter of a listDatabases names.
@@ -773,4 +852,76 @@ func TestWorkerPool_BulkWritersResolveTheTargetDatabase(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The control of every "no command addressed the decoy" assertion: a command
+// sent to admin, or to another database, that names a collection of the
+// decoy in its payload is found to address it.
+func TestAddressingFindsCommandsNamingTheDatabase(t *testing.T) {
+	t.Parallel()
+
+	marshal := func(doc bson.D) bson.Raw {
+		raw, err := bson.Marshal(doc)
+		require.NoError(t, err)
+
+		return raw
+	}
+
+	for _, tt := range []struct {
+		name    string
+		db      string
+		command bson.D
+	}{
+		{
+			name:    "shardCollection",
+			db:      "admin",
+			command: bson.D{{"shardCollection", "decoy.c"}, {"key", bson.D{{"_id", 1}}}},
+		},
+		{
+			name:    "renameCollection",
+			db:      "admin",
+			command: bson.D{{"renameCollection", "other.c"}, {"to", "decoy.c"}},
+		},
+		{
+			name:    "listDatabases",
+			db:      "admin",
+			command: bson.D{{"listDatabases", 1}, {"filter", bson.D{{"name", bson.D{{"$in", bson.A{"decoy"}}}}}}},
+		},
+		{
+			name:    "sent to the database",
+			db:      "decoy",
+			command: bson.D{{"listCollections", 1}, {"filter", bson.D{{"name", bson.D{{"$in", bson.A{"c", "d"}}}}}}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var w wireCommands
+
+			w.started(t.Context(), &event.CommandStartedEvent{
+				CommandName: tt.command[0].Key, DatabaseName: tt.db, Command: marshal(tt.command),
+			})
+			w.started(t.Context(), &event.CommandStartedEvent{
+				CommandName: "shardCollection", DatabaseName: "admin",
+				Command: marshal(bson.D{{"shardCollection", "decoyed.c"}}),
+			})
+
+			found := addressing(w.all(), "decoy")
+			require.Len(t, found, 1, "%v", w.all())
+			assert.Equal(t, tt.command[0].Key, found[0].Name)
+		})
+	}
+
+	// A listCollections names what its filter asks for.
+	var w wireCommands
+
+	w.started(t.Context(), &event.CommandStartedEvent{
+		CommandName: "listCollections", DatabaseName: "b",
+		Command: marshal(bson.D{
+			{"listCollections", 1},
+			{"filter", bson.D{{"name", bson.D{{"$in", bson.A{"orders", "archive"}}}}}},
+		}),
+	})
+	assert.Equal(t, []wireCommand{{Name: "listCollections", Database: "b", Namespaces: []string{"b.orders", "b.archive"}}},
+		w.all())
 }
