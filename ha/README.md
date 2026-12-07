@@ -49,7 +49,7 @@ Reset commands bypass HTTP and connect straight to the target.
 
 Non-disruptive upgrades aren't supported. A migration runs on one PCSM version on every instance, from `/start` until it's finalized: rolling upgrades, instances on different versions, and upgrades or downgrades during a migration aren't supported. Change the version between migrations, with every instance stopped.
 
-An older version can ignore the settings it doesn't know in a run's checkpoint, such as a [namespace mapping](../pcsm/README.md#namespace-mapping), restore the run without them and replicate as if they were never set.
+An older version can ignore the settings it doesn't know in a run's checkpoint, such as a [namespace mapping](../pcsm/README.md#namespace-mapping), restore the run without them and replicate as if they were never set. A namespace mapping needs a server that supports it before `/start`: a v1.1.0 server ignores the `namespaceMapping` field and starts the run unmapped, also when every instance runs it.
 
 ### 0.9 to 0.10
 

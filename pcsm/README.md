@@ -272,15 +272,17 @@ A release frees the name for later use by the run. On a sharded target a real
 A namespace mapping replicates a source database under another target database
 name. Collection names don't change. It's set with
 `pcsm start --namespace-mapping src=dst`, repeated or comma-separated, or
-`{"namespaceMapping":{"src":"dst"}}` in the `/start` body. It's stored with the
-run, applies for the whole run, and survives failover.
+`{"namespaceMapping":{"src":"dst"}}` in the `/start` body. Only the body can
+map a name holding `,` or `=`. It's stored with the run, applies for the whole
+run, and survives failover.
 
 The namespace filter matches source names, and an unmapped database keeps its
 name. An entry that maps a database to itself changes nothing. A repeated
 source keeps its last target. In the body, an omitted field or `{}` means no
 mapping; `null`, a value that isn't an object, and an entry whose value isn't a
 string are refused with HTTP 400 and the reason in the body. `pcsm start`
-refuses an empty value and an entry that isn't `src=dst`.
+refuses an empty value, an entry that isn't `src=dst`, and any argument that
+isn't a flag: in `--namespace-mapping a=b c=d`, `c=d` is refused, not mapped.
 
 The start is refused at the first check an entry fails, in this order:
 
@@ -302,19 +304,26 @@ database.
 A longer target name makes a namespace longer on the target than on the source.
 Whether it fits depends on the collection name too, so the start checks can't
 refuse it. A namespace past MongoDB's limit on the target, 255 bytes or 235
-for a collection sharded on a sharded target, fails the run before any target
-command for it:
+for a collection sharded on a sharded target, makes the mapping invalid. The
+run fails before any target command for it, with
+`invalid namespace mapping: target namespace "<target>" of source namespace "<source>" is <n> bytes long, the limit is <limit>`:
 
 - in the clone's inventory, before the clone prepares any target database. As
   with a mapping collision at the start, `/start` answers ok; read the failure
   from `/status`. A collection the source renames during the clone is checked
-  under its new name before the clone copies it again.
-- during replication, at the event that creates it on the target, before its
-  target database is checked or written: a create, an index build, a rename of
-  a collection the target holds into it, a `shardCollection`. A time-series
-  create is skipped, as time-series collections aren't supported, and so is a
-  rename out of scope under `failDbs` and `failColls`, which writes nothing at
-  its destination.
+  under its new name before the clone copies it again. Under `failDbs` and
+  `failColls` the target copy of one renamed out of scope, if there is one, is
+  dropped, and its new name isn't checked. A copy the clone moves to the name
+  its collection has now is checked under that name first.
+- during replication, at the first event that writes or sends a command naming
+  it, before its target database is checked and before the event is routed,
+  saved or sent, also in a database the run already uses: a document write, a
+  create, an index build, a `collMod`, a `drop`, a `dropIndexes`, a
+  `shardCollection` (at the sharded limit), and a rename at both its names. A rename's new name takes the sharded
+  limit when the run sharded the collection on a sharded target. The new name
+  of a rename out of scope under `failDbs` and `failColls` isn't checked: the
+  run only drops its copy under the old name. An event that sends nothing, such
+  as a time-series create, isn't checked.
 
 Each event is checked on its own. A collection the source shards after the
 clone's inventory, 236 to 255 bytes on the target, passes at its create, which
@@ -323,7 +332,10 @@ its `shardCollection`.
 
 `ns` in logs and `namespace` in `finalization.unsuccessfulIndexes[]` are source
 namespaces. `targetNs` and `targetNamespace` are added beside them when the
-target namespace differs.
+target namespace differs. A line names each once: the lines of a replicated
+event, of the claim of a first write, of a clone task and of finalize. The
+lines of the per-collection drops of a source `dropDatabase` carry the
+database's `ns` and `targetNs`, not each collection's.
 
 ### Mapping collisions
 
@@ -335,7 +347,8 @@ during replication.
 A mapping collision fails the run under every collision resolution, `failColls`
 included: at the start, before the clone copies anything, or during
 replication, before the second source database's first write to the target
-database. The error names
+database. The databases of one event, such as both ends of a rename, are
+classified together before either is checked for occupancy. The error names
 both source databases and the target database. At the start, `/start` still
 answers ok; read the collision from `/status`. Dropping the target database
 doesn't fix a mapping collision: during replication that database holds the

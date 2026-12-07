@@ -22,7 +22,7 @@ import (
 func RepeatedStructField(doc bson.Raw, fields ...string) (string, error) {
 	elems, err := doc.Elements()
 	if err != nil {
-		return "", err //nolint:wrapcheck
+		return "", err //nolint:wrapcheck // The caller names the document that failed to parse.
 	}
 
 	seen := make(map[string]struct{}, len(fields))

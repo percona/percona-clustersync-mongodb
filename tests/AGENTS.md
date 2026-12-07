@@ -48,3 +48,4 @@ Score 5; retained below the creation threshold for the distinct live-system test
 Setup, environment/CLI precedence, and CI selection:
 [CONTRIBUTING.md](../CONTRIBUTING.md#python-e2e-tests).
 Read [the STANDBY API contract](../ha/README.md#api-on-standby) when testing HA responses.
+Under a namespace mapping, compare with `db_map` (source database -> target database) and name the target-only databases the run must leave alone as `decoys` (`tests/testing.py`, `compare_all`); assert a decoy unchanged with `database_state`, which holds its `config.collections` entries too.

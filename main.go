@@ -351,7 +351,8 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 	cmd.Flags().StringArrayVar(&namespaceMappingArgs, "namespace-mapping", nil,
 		"Source databases to write into another target database, as src=dst "+
 			"(e.g. db1=db1_copy,db2=db2_copy). Unlisted databases keep their name; "+
-			"the namespace filters match source names")
+			"the namespace filters match source names. A name holding ',' or '=' "+
+			"can only be mapped in the namespaceMapping field of the /start body")
 
 	cmd.Flags().Int("clone-num-parallel-collections", 0,
 		"Number of collections to clone in parallel (0 = auto)")
@@ -1709,7 +1710,8 @@ func (r *startRequest) UnmarshalJSON(data []byte) error {
 	// again.
 	type startRequestFields startRequest
 
-	return json.Unmarshal(data, (*startRequestFields)(r)) //nolint:wrapcheck
+	//nolint:wrapcheck // The /start handler returns json's own reason in its 400 body.
+	return json.Unmarshal(data, (*startRequestFields)(r))
 }
 
 // namespaceMapping is the namespaceMapping field of the /start body: source

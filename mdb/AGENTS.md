@@ -42,3 +42,7 @@ Score 11; distinct driver-policy boundary. Owns URI sanitization, topology/versi
 - Do not wrap driver errors when callers intentionally classify them; use a justified `wrapcheck` exception.
 
 <!-- End of init-deep baseline. -->
+
+## PROJECT NOTES
+
+- `ShardingInfo.IsSharded` is false for a `config.collections` entry with `unsplittable: true`: MongoDB 8.0+ tracks an unsharded collection there once `moveCollection` moved it, with key `{_id: 1}`. The clone neither shards it on the target nor holds its mapped name to the sharded limit.

@@ -41,11 +41,11 @@ type runSettings struct {
 }
 
 // newRunSettings admits the settings of a start request. A rule only a new
-// run must pass belongs here, not in checkpoint.settings, so that a run an
-// older binary admitted stays restorable: the start checks of the namespace
-// mapping are such rules. The namespace lists are copied, and the resolver
-// copies the mapping: the writer may install the run after the caller has
-// stopped waiting.
+// run must pass belongs here, not in checkpoint.settings: a run restores,
+// finalized or failed too, without passing such a rule again, and the start
+// checks of the namespace mapping are such rules. The namespace lists are
+// copied, and the resolver copies the mapping: the writer may install the run
+// after the caller has stopped waiting.
 func newRunSettings(opts *StartOptions) (runSettings, error) {
 	wc, err := config.ParseTargetWriteConcern(opts.TargetWriteConcern)
 	if err != nil {
