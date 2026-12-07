@@ -131,7 +131,7 @@ type FinalizeStatus struct {
 // Tests substitute it to hold a finalizer open; production leaves
 // PCSM.finalizer nil and finalizes through the catalog itself.
 type catalogFinalizer interface {
-	Finalize(ctx context.Context) []catalog.UnsuccessfulIndex
+	Finalize(ctx context.Context) ([]catalog.UnsuccessfulIndex, error)
 }
 
 // ErrNotActive is returned by Start, Resume, Recover and Finalize when the
@@ -1247,7 +1247,14 @@ func (p *PCSM) startFinalize(parent context.Context, lg log.Logger) error {
 			close(done)
 		}()
 
-		p.completeFinalization(execCtx, finalizer.Finalize(execCtx), lg)
+		unsuccessful, err := finalizer.Finalize(execCtx)
+		if err != nil {
+			p.failFinalization(execCtx, err, lg)
+
+			return
+		}
+
+		p.completeFinalization(execCtx, unsuccessful, lg)
 	}()
 
 	lg.Info("Finalizing")

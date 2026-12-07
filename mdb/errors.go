@@ -34,6 +34,13 @@ func IsNamespaceExists(err error) bool {
 	return isMongoCommandError(err, "NamespaceExists")
 }
 
+// IsCollectionUUIDMismatch reports CollectionUUIDMismatch (361): a command
+// guarded by a collection UUID met no collection with that UUID under the
+// name, the name being absent included.
+func IsCollectionUUIDMismatch(err error) bool {
+	return isMongoCommandError(err, "CollectionUUIDMismatch")
+}
+
 // IsCommandNotSupportedOnView reports CommandNotSupportedOnView (166), which a
 // 6.0 mongos returns for a rename onto a view where a replica set answers
 // NamespaceExists.

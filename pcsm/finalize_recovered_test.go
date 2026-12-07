@@ -259,11 +259,11 @@ type blockingCatalogFinalizer struct {
 	release chan struct{}
 }
 
-func (f *blockingCatalogFinalizer) Finalize(ctx context.Context) []catalog.UnsuccessfulIndex {
+func (f *blockingCatalogFinalizer) Finalize(ctx context.Context) ([]catalog.UnsuccessfulIndex, error) {
 	select {
 	case f.entered <- struct{}{}:
 	case <-ctx.Done():
-		return nil
+		return nil, nil
 	}
 
 	select {
@@ -271,7 +271,7 @@ func (f *blockingCatalogFinalizer) Finalize(ctx context.Context) []catalog.Unsuc
 	case <-ctx.Done():
 	}
 
-	return nil
+	return nil, nil
 }
 
 // startFinalize must set finalizeActive before its goroutine runs, so that a

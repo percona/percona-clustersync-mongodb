@@ -55,7 +55,7 @@ func TestCatalogRawDDLWriteConcern(t *testing.T) {
 		require.NoError(t, err)
 		seedFailedIndex(cat, db, "data",
 			&mdb.IndexSpecification{Name: "finalize_1", KeysDocument: finalizeKeys, Version: 2})
-		require.Empty(t, cat.finalizeUnsuccessfulIndexes(ctx))
+		require.Empty(t, cat.finalizeUnsuccessful(ctx))
 		require.NoError(t, cat.Rename(ctx, db, "data", db, "renamed"))
 
 		count := 0

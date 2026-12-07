@@ -18,6 +18,10 @@ const (
 	// CollisionFailDatabases fails the run before it writes into an occupied
 	// target database.
 	CollisionFailDatabases CollisionResolution = "failDbs"
+	// CollisionFailCollections fails the run before it writes into, overwrites
+	// or drops a target collection or view it did not create. Other
+	// collections in the same database never collide.
+	CollisionFailCollections CollisionResolution = "failColls"
 	// CollisionDropDatabases drops the occupied database with dropDatabase.
 	CollisionDropDatabases CollisionResolution = "dropDbs"
 	// CollisionDropCollections checks nothing: each collection is dropped right
@@ -28,7 +32,7 @@ const (
 // Fails reports whether r fails the run on a namespace collision instead of
 // dropping what it meets.
 func (r CollisionResolution) Fails() bool {
-	return r == CollisionFailDatabases
+	return r == CollisionFailDatabases || r == CollisionFailCollections
 }
 
 // ChecksFirstUse reports whether the first use of a target database can read
@@ -45,6 +49,9 @@ func ParseCollisionResolution(s string) (CollisionResolution, error) {
 		return CollisionFailDatabases, nil
 	case CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections:
 		return r, nil
+	case CollisionFailCollections:
+		// Not yet accepted: replication does not claim collections yet.
+		fallthrough
 	default:
 		return "", errors.Errorf("invalid namespace collision resolution %q: valid values are %q, %q and %q",
 			s, CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections)

@@ -30,6 +30,10 @@ type memoryTarget struct {
 	listErr error
 	dropErr error
 	sent    []string
+
+	nextUUID   byte
+	ackLost    bool
+	infeasible error
 }
 
 func newMemoryTarget(dbs ...string) *memoryTarget {
@@ -93,6 +97,147 @@ func (t *memoryTarget) dropDatabase(_ context.Context, db string) error {
 	delete(t.dbs, db)
 
 	return nil
+}
+
+func commandError(code int32, name string) error {
+	return mongo.CommandError{Code: code, Name: name, Message: name}
+}
+
+// uuidOf returns a UUID unique to n.
+func uuidOf(n byte) *bson.Binary {
+	data := make([]byte, 16) //nolint:mnd
+	data[15] = n
+
+	return &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: data}
+}
+
+func (t *memoryTarget) newUUID() *bson.Binary {
+	t.nextUUID++
+
+	return uuidOf(t.nextUUID)
+}
+
+func (t *memoryTarget) state(ns Namespace) (mdb.NamespaceState, bool) {
+	s, ok := t.dbs[ns.Database][ns.Collection]
+
+	return s, ok
+}
+
+func (t *memoryTarget) put(ns Namespace, s mdb.NamespaceState) {
+	if t.dbs[ns.Database] == nil {
+		t.dbs[ns.Database] = map[string]mdb.NamespaceState{}
+	}
+
+	t.dbs[ns.Database][ns.Collection] = s
+}
+
+func sameUUID(a, b *bson.Binary) bool {
+	return a != nil && b != nil && string(a.Data) == string(b.Data)
+}
+
+func (t *memoryTarget) createCollection(_ context.Context, ns Namespace, options bson.D) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.sent = append(t.sent, "create "+ns.String())
+	if _, ok := t.state(ns); ok {
+		return commandError(48, "NamespaceExists") //nolint:mnd
+	}
+
+	for _, opt := range options {
+		if opt.Key == "viewOn" {
+			pipeline, _ := bson.Marshal(bson.D{})
+			t.put(ns, mdb.NamespaceState{
+				Exists: true, View: true,
+				Definition: &mdb.ViewDefinition{ViewOn: opt.Value.(string), Pipeline: pipeline}, //nolint:forcetypeassert
+			})
+
+			return nil
+		}
+	}
+
+	t.put(ns, mdb.NamespaceState{Exists: true, UUID: t.newUUID()})
+
+	return nil
+}
+
+func (t *memoryTarget) dropCollection(_ context.Context, ns Namespace, uuid *bson.Binary) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.sent = append(t.sent, "drop "+ns.String())
+	s, ok := t.state(ns)
+	if uuid != nil && (!ok || !sameUUID(s.UUID, uuid)) {
+		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
+	}
+
+	delete(t.dbs[ns.Database], ns.Collection)
+	if t.ackLost {
+		// The server applied the drop; its retry meets the guard.
+		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
+	}
+
+	return nil
+}
+
+func (t *memoryTarget) renameCollection(
+	_ context.Context, from, to Namespace, source *bson.Binary, dropTarget any,
+) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.sent = append(t.sent, "renameCollection "+from.String()+" "+to.String())
+	_, uuidTarget := dropTarget.(bson.Binary)
+	if from.Database != to.Database && (source != nil || uuidTarget) {
+		return commandError(72, "InvalidOptions") //nolint:mnd
+	}
+
+	s, ok := t.state(from)
+	if source != nil && (!ok || !sameUUID(s.UUID, source)) {
+		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
+	}
+
+	if !ok {
+		return commandError(26, "NamespaceNotFound") //nolint:mnd
+	}
+
+	dest, destOK := t.state(to)
+	switch target := dropTarget.(type) {
+	case bson.Binary:
+		if !destOK || !sameUUID(dest.UUID, &target) {
+			return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
+		}
+	case bool:
+		if destOK && !target {
+			return commandError(48, "NamespaceExists") //nolint:mnd
+		}
+	}
+
+	delete(t.dbs[from.Database], from.Collection)
+	if from.Database != to.Database {
+		s.UUID = t.newUUID()
+	}
+
+	t.put(to, s)
+
+	return nil
+}
+
+func (t *memoryTarget) dropIndex(_ context.Context, ns Namespace, index string, uuid *bson.Binary) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.sent = append(t.sent, "dropIndexes "+ns.String()+" "+index)
+	s, ok := t.state(ns)
+	if uuid != nil && (!ok || !sameUUID(s.UUID, uuid)) {
+		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
+	}
+
+	return nil
+}
+
+func (t *memoryTarget) renameFeasible(context.Context, Namespace, Namespace) error {
+	return t.infeasible
 }
 
 func (t *memoryTarget) drops() []string {

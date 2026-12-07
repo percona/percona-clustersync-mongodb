@@ -13,9 +13,12 @@ type Intent int
 const (
 	// IntentCreate creates the namespace when it is absent.
 	IntentCreate Intent = iota + 1
-	// IntentWrite writes into, or changes the options, indexes or sharding
-	// of, the collection or view the run has under the name.
+	// IntentWrite writes into the collection the run has under the name, or
+	// creates its indexes or shards it: an absent name is created first.
 	IntentWrite
+	// IntentModify changes the options or indexes of the collection or view
+	// the run has under the name; an absent name needs nothing.
+	IntentModify
 	// IntentDrop drops the namespace.
 	IntentDrop
 	// IntentRenameFrom renames the namespace away.
@@ -30,6 +33,8 @@ func (i Intent) String() string {
 		return "create if absent"
 	case IntentWrite:
 		return "write"
+	case IntentModify:
+		return "modify"
 	case IntentDrop:
 		return "drop"
 	case IntentRenameFrom:
@@ -77,6 +82,8 @@ func policyFor(r CollisionResolution) collisionPolicy {
 		return databaseUnitPolicy{dropOccupied: false}
 	case CollisionDropDatabases:
 		return databaseUnitPolicy{dropOccupied: true}
+	case CollisionFailCollections:
+		return collectionUnitPolicy{}
 	case CollisionDropCollections:
 		return dropCollectionsPolicy{}
 	}

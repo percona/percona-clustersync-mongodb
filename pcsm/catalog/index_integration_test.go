@@ -133,7 +133,7 @@ func TestFinalizeUnsuccessfulIndexes_RecreatesCurrentSourceSpec(t *testing.T) {
 
 			require.Nil(t, listedIndexByName(t, ctx, target, db, coll, indexName))
 
-			report := cat.finalizeUnsuccessfulIndexes(ctx)
+			report := cat.finalizeUnsuccessful(ctx)
 
 			require.Empty(t, report)
 			assertPartialFilter(t, listedIndexByName(t, ctx, target, db, coll, indexName), "active")
@@ -174,7 +174,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsMissingSourceIndex(t *testing.T) {
 		Inconsistent: true,
 	})
 
-	report := cat.finalizeUnsuccessfulIndexes(ctx)
+	report := cat.finalizeUnsuccessful(ctx)
 
 	require.Equal(t, []UnsuccessfulIndex{{
 		Namespace: db + "." + coll,
@@ -255,7 +255,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsDroppedSourceCollection(t *testing.T
 				})
 			}
 
-			report := cat.finalizeUnsuccessfulIndexes(ctx)
+			report := cat.finalizeUnsuccessful(ctx)
 
 			require.Equal(t, []UnsuccessfulIndex{{
 				Namespace: db + "." + coll,
@@ -333,7 +333,7 @@ func TestFinalizeUnsuccessfulIndexes_ContinuesAfterSourceProbeFailure(t *testing
 		}).Err()
 	})
 
-	report := cat.finalizeUnsuccessfulIndexes(ctx)
+	report := cat.finalizeUnsuccessful(ctx)
 
 	require.Len(t, report, 1)
 	require.Equal(t, IndexIncomplete, report[0].Type)
@@ -408,7 +408,7 @@ func TestFinalizeUnsuccessfulIndexes_CheckpointRace(t *testing.T) {
 	// Writer: recreate the failed indexes on the target. Each successful
 	// recreate writes the spec back into the catalog map via addIndexesToCatalog
 	// under the catalog write lock, serializing against the readers.
-	report := cat.finalizeUnsuccessfulIndexes(ctx)
+	report := cat.finalizeUnsuccessful(ctx)
 
 	close(stop)
 	wg.Wait()
@@ -473,7 +473,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsAttemptedSourceKeysOnRecreateFailure
 		Incomplete: true,
 	})
 
-	report := cat.finalizeUnsuccessfulIndexes(ctx)
+	report := cat.finalizeUnsuccessful(ctx)
 
 	require.Len(t, report, 1)
 	require.Equal(t, IndexIncomplete, report[0].Type)
@@ -524,10 +524,24 @@ func TestFinalizeUnsuccessfulIndexes_FailedIndexRetriesStoredSpecWithoutSourcePr
 		}).Err()
 	})
 
-	report := cat.finalizeUnsuccessfulIndexes(ctx)
+	report := cat.finalizeUnsuccessful(ctx)
 
 	require.Empty(t, report)
 	targetIndex := listedIndexByName(t, ctx, target, db, coll, indexName)
 	assertPartialFilter(t, targetIndex, "stored")
 	require.False(t, catalogIndexByName(t, cat, db, coll, indexName).Unsuccessful())
+}
+
+// finalizeUnsuccessful runs finalize's second pass over every unsuccessful
+// index the catalog holds.
+func (c *Catalog) finalizeUnsuccessful(ctx context.Context) []UnsuccessfulIndex {
+	var targets []finalizeTarget
+
+	for _, target := range c.finalizeTargets() {
+		if target.index.Unsuccessful() {
+			targets = append(targets, target)
+		}
+	}
+
+	return c.finalizeUnsuccessfulIndexes(ctx, targets)
 }

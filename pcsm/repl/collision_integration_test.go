@@ -543,7 +543,9 @@ func testCollisionHiddenDrops(ctx context.Context, t *testing.T, newCase collisi
 					if renamed {
 						f.has(ctx, f.target, f.db, "archive", "old", true)
 						f.commands.reset()
-						require.Empty(t, f.cat.Finalize(ctx))
+						report, err := f.cat.Finalize(ctx)
+						require.NoError(t, err)
+						require.Empty(t, report)
 						require.Equal(t, 1, f.commands.count(f.db, "collMod"))
 						indexes, err := f.target.Database(f.db).Collection("archive").Indexes().List(ctx)
 						require.NoError(t, err)

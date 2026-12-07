@@ -157,6 +157,47 @@ type NamespaceState struct {
 	Exists bool         `bson:"exists"`
 	UUID   *bson.Binary `bson:"uuid,omitempty"`
 	View   bool         `bson:"view,omitempty"`
+	// Definition is a view's definition as the cluster lists it.
+	Definition *ViewDefinition `bson:"definition,omitempty"`
+}
+
+// ViewDefinition is a view's definition as listCollections returns it, which
+// is the form the server normalized it to.
+type ViewDefinition struct {
+	ViewOn    string   `bson:"viewOn"`
+	Pipeline  bson.Raw `bson:"pipeline,omitempty"`
+	Collation bson.Raw `bson:"collation,omitempty"`
+}
+
+// Equal reports whether d and other define the same view.
+func (d *ViewDefinition) Equal(other *ViewDefinition) bool {
+	if d == nil || other == nil {
+		return d == other
+	}
+
+	return d.ViewOn == other.ViewOn && string(d.Pipeline) == string(other.Pipeline) &&
+		string(d.Collation) == string(other.Collation)
+}
+
+func viewDefinition(spec *CollectionSpecification) *ViewDefinition {
+	def := &ViewDefinition{}
+	if spec.Options == nil {
+		return def
+	}
+
+	def.ViewOn, _ = spec.Options.Lookup("viewOn").StringValueOK()
+
+	pipeline := spec.Options.Lookup("pipeline")
+	if pipeline.Type != 0 {
+		def.Pipeline = bson.Raw(pipeline.Value)
+	}
+
+	collation := spec.Options.Lookup("collation")
+	if collation.Type != 0 {
+		def.Collation = bson.Raw(collation.Value)
+	}
+
+	return def
 }
 
 // SameAs reports whether s and other describe the same occupant: both absent,
@@ -195,8 +236,13 @@ func GetNamespaceStates(
 	}
 
 	states := make(map[string]NamespaceState, len(colls))
-	for _, spec := range specs {
-		states[spec.Name] = NamespaceState{Exists: true, UUID: spec.UUID, View: spec.Type == TypeView}
+	for i := range specs {
+		state := NamespaceState{Exists: true, UUID: specs[i].UUID, View: specs[i].Type == TypeView}
+		if state.View {
+			state.Definition = viewDefinition(&specs[i])
+		}
+
+		states[specs[i].Name] = state
 	}
 
 	return states, nil
