@@ -305,7 +305,7 @@ A longer target name makes a namespace longer on the target than on the source.
 Whether it fits depends on the collection name too, so the start checks can't
 refuse it. A namespace past MongoDB's limit on the target, 255 bytes or 235
 for a collection sharded on a sharded target, makes the mapping invalid. The
-run fails before any target command for it, with
+run fails before sending the command for which the namespace is too long, with
 `invalid namespace mapping: target namespace "<target>" of source namespace "<source>" is <n> bytes long, the limit is <limit>`:
 
 - in the clone's inventory, before the clone prepares any target database. As
@@ -315,6 +315,8 @@ run fails before any target command for it, with
   `failColls` the target copy of one renamed out of scope, if there is one, is
   dropped, and its new name isn't checked. A copy the clone moves to the name
   its collection has now is checked under that name first.
+  A collection the source shards after its name was checked is held to the
+  sharded limit right before the clone shards it on the target.
 - during replication, at the first event that writes or sends a command naming
   it, before its target database is checked and before the event is routed,
   saved or sent, also in a database the run already uses: a document write, a

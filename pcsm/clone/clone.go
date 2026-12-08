@@ -711,6 +711,14 @@ func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace) error
 		return nil // source collection is unsharded — nothing to replicate
 	}
 
+	// The inventory and a rename's retry were checked with an earlier reading
+	// of the source: a collection sharded since then is held to the sharded
+	// limit here, before the target is sent a command it would refuse.
+	err = c.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxShardedNamespaceBytes)
+	if err != nil {
+		return err //nolint:wrapcheck // The resolver's error names both namespaces.
+	}
+
 	err = c.catalog.ShardCollection(ctx, ns.Database, ns.Collection, shInfo.ShardKey, shInfo.Unique)
 	if err != nil {
 		return errors.Wrap(err, "shard collection")
