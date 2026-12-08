@@ -109,11 +109,16 @@ func renameChange(t *testing.T, ts bson.Timestamp, id bson.Raw, toDB, to string)
 func newDDLTestRepl(t *testing.T, cat Catalog) *Repl {
 	t.Helper()
 
+	// A failed event parks a pause goroutine until doneCh closes. No run
+	// closes it here: the test does.
+	doneCh := make(chan struct{})
+	t.Cleanup(func() { close(doneCh) })
+
 	return &Repl{
 		catalog: cat, scope: sel.AllowAll(),
 		pool:       makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
 		recordedAt: map[string]bson.Timestamp{"shop": {}, "archive": {}},
-		startTime:  time.Now(), pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
+		startTime:  time.Now(), pauseCh: make(chan struct{}), doneCh: doneCh,
 	}
 }
 

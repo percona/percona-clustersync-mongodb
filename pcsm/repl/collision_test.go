@@ -49,6 +49,7 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
 					recordedAt: make(map[string]bson.Timestamp),
 				}
+				defer close(r.doneCh)
 				op := Create
 				switch path {
 				case "dml_gate":
