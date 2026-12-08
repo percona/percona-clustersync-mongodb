@@ -177,6 +177,7 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
 					recordedAt: map[string]bson.Timestamp{},
 				}
+				defer close(r.doneCh)
 
 				raw, err := bson.Marshal(append(bson.D{{"clusterTime", eventTS}}, tt.event...))
 				require.NoError(t, err)

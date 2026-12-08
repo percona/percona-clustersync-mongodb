@@ -183,6 +183,7 @@ func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
 					recordedAt: make(map[string]bson.Timestamp),
 				}
+				defer close(r.doneCh)
 
 				// The collision comes from the dispatcher's own check of the
 				// database (dml_gate, ddl_gate) or, in a database the run

@@ -92,6 +92,7 @@ func TestApplyDDL_RefusesNamespaceTooLongBeforeFirstUse(t *testing.T) {
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
 					recordedAt: map[string]bson.Timestamp{},
 				}
+				defer close(r.doneCh)
 
 				if recorded {
 					cat.recorded = map[string]struct{}{"a": {}}
@@ -259,6 +260,7 @@ func TestApplyDDL_ChecksEveryDatabaseForMappingCollisionFirst(t *testing.T) {
 				pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
 				recordedAt: map[string]bson.Timestamp{},
 			}
+			defer close(r.doneCh)
 
 			for _, db := range recorded {
 				r.recordedAt[db] = bson.Timestamp{}
