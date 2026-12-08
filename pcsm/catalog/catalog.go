@@ -238,7 +238,7 @@ type Checkpoint struct {
 
 // checkpointDoc is [Checkpoint] as it is read. It has every field of
 // Checkpoint under the same key; TargetDatabases is kept raw for
-// [decodeTargetDatabases].
+// [mdb.DecodeStringMap].
 type checkpointDoc struct {
 	Catalog           map[string]databaseCatalog  `bson:"catalog"`
 	TargetDatabases   bson.RawValue               `bson:"targetDatabases"`
@@ -254,13 +254,22 @@ const (
 	targetCollectionsField = "targetCollections"
 )
 
-// UnmarshalBSONValue reads a checkpoint, refusing target database records
-// that cannot be read as they were written (see [decodeTargetDatabases]). A
-// checkpoint that holds the entries or the records more than once is refused
-// before anything is decoded from it: the driver keeps the last value of a
-// repeated field, so the run would restore with whichever entries or records
-// came last. A field is repeated under every key the driver reads into it,
-// which for the entries includes "Catalog" (see [mdb.RepeatedStructField]).
+// UnmarshalBSONValue reads a checkpoint. The rules it is read by are those of
+// stored run state in mdb; the fields they apply to are named here.
+//
+// A checkpoint that holds the entries or the records more than once is
+// refused before anything is decoded from it: the driver would otherwise
+// combine the values of a repeated field or replace one with another, so the
+// run would restore with a mix of them or with whichever came last. A field
+// is repeated under every key the driver reads into it, which for the entries
+// includes "Catalog" (see [mdb.RepeatedStructField]).
+//
+// The target database records are read as they were written or not at all
+// (see [mdb.DecodeStringMap]): an absent field is no records, and a present
+// one must be a document of strings that holds each target database once. A
+// record that is lost lets the run meet its own target database as an
+// occupied one, and drop it under [CollisionDropDatabases], and a map would
+// keep the source database stored last.
 func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
 	// The driver reports type zero for a document that is not a value of
 	// another one, as when a checkpoint is unmarshaled on its own.
@@ -284,7 +293,7 @@ func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
 		return err //nolint:wrapcheck
 	}
 
-	records, err := decodeTargetDatabases(stored.TargetDatabases)
+	records, err := mdb.DecodeStringMap(stored.TargetDatabases)
 	if err != nil {
 		return errors.Wrap(err, "target databases")
 	}
@@ -294,48 +303,6 @@ func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
 	cp.TargetCollections = stored.TargetCollections
 
 	return nil
-}
-
-// decodeTargetDatabases reads the target database records of a checkpoint. An
-// absent field is no records. A present one must be a document whose every
-// value is a BSON string: it is read element by element, because decoding
-// into a map reads null as no records and turns binary and symbol values
-// into strings. A record that is lost lets the run meet its own target
-// database as an occupied one, and drop it under [CollisionDropDatabases]. A
-// target database stored twice is refused too: a map would keep the source
-// database stored last.
-func decodeTargetDatabases(stored bson.RawValue) (map[string]string, error) {
-	var records map[string]string
-	if stored.IsZero() {
-		return records, nil
-	}
-
-	doc, ok := stored.DocumentOK()
-	if !ok {
-		return nil, errors.New("not a document")
-	}
-
-	elems, err := doc.Elements()
-	if err != nil {
-		return nil, errors.Wrap(err, "read entries")
-	}
-
-	records = make(map[string]string, len(elems))
-
-	for _, elem := range elems {
-		source, ok := elem.Value().StringValueOK()
-		if !ok {
-			return nil, errors.Errorf("entry %q is not a string", elem.Key())
-		}
-
-		if _, ok := records[elem.Key()]; ok {
-			return nil, errors.Errorf("entry %q is repeated", elem.Key())
-		}
-
-		records[elem.Key()] = source
-	}
-
-	return records, nil
 }
 
 // LockWrite locks the catalog for writing.

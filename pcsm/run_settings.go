@@ -200,40 +200,19 @@ func unmarshalCheckpoint(data []byte, cp *checkpoint) error {
 	return errors.Wrap(bson.Unmarshal(data, cp), "unmarshal")
 }
 
-// decodeNSMapping reads the checkpoint value of a namespace mapping. An
-// absent field is no mapping. A present one must be a document whose every
-// value is a BSON string: it is read element by element, because decoding
-// into a map reads null as no mapping and turns binary and symbol values
-// into strings, and a mapping that is lost or altered sends the run's writes
-// and drops to another database. A source database stored twice is refused
-// for the same reason: a map would keep the target stored last.
+// decodeNSMapping reads the checkpoint value of a namespace mapping, as it
+// was written or not at all (see [mdb.DecodeStringMap]). An absent field is
+// no mapping, an empty map. A present one must be a document of strings that
+// holds each source database once: a mapping that is lost or altered sends
+// the run's writes and drops to another database.
 func decodeNSMapping(stored bson.RawValue) (map[string]string, error) {
-	mapping := make(map[string]string)
-	if stored.IsZero() {
-		return mapping, nil
-	}
-
-	doc, ok := stored.DocumentOK()
-	if !ok {
-		return nil, errors.New("not a document")
-	}
-
-	elems, err := doc.Elements()
+	mapping, err := mdb.DecodeStringMap(stored)
 	if err != nil {
-		return nil, errors.Wrap(err, "read entries")
+		return nil, err //nolint:wrapcheck // The caller names the field.
 	}
 
-	for _, elem := range elems {
-		target, ok := elem.Value().StringValueOK()
-		if !ok {
-			return nil, errors.Errorf("entry %q is not a string", elem.Key())
-		}
-
-		if _, ok := mapping[elem.Key()]; ok {
-			return nil, errors.Errorf("entry %q is repeated", elem.Key())
-		}
-
-		mapping[elem.Key()] = target
+	if mapping == nil {
+		mapping = make(map[string]string)
 	}
 
 	return mapping, nil
