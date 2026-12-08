@@ -10,6 +10,37 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/errors"
 )
 
+// DatabasePlacementTime returns the cluster time database db was last placed
+// on a primary shard: config.databases keeps it as the database version's
+// timestamp, set when the database is created and by every movePrimary. A
+// database config.databases does not list returns ErrNotFound. It must be run
+// against a mongos.
+func DatabasePlacementTime(ctx context.Context, m *mongo.Client, db string) (bson.Timestamp, error) {
+	ts, err := RunWithRetryVal(ctx, func(ctx context.Context) (bson.Timestamp, error) {
+		var entry struct {
+			Version struct {
+				Timestamp bson.Timestamp `bson:"timestamp"`
+			} `bson:"version"`
+		}
+
+		err := m.Database("config").
+			Collection("databases").
+			FindOne(ctx, bson.D{{"_id", db}}).
+			Decode(&entry)
+
+		return entry.Version.Timestamp, err //nolint:wrapcheck
+	}, DefaultRetryInterval, DefaultMaxRetries)
+	if err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return bson.Timestamp{}, ErrNotFound
+		}
+
+		return bson.Timestamp{}, errors.Wrapf(err, "find database %s in config.databases", db)
+	}
+
+	return ts, nil
+}
+
 // ListShards returns the shard IDs of the sharded cluster, sorted.
 // It must be run against a mongos.
 func ListShards(ctx context.Context, m *mongo.Client) ([]string, error) {

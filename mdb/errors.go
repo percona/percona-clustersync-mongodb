@@ -34,6 +34,20 @@ func IsNamespaceExists(err error) bool {
 	return isMongoCommandError(err, "NamespaceExists")
 }
 
+// IsCollectionUUIDMismatch reports CollectionUUIDMismatch (361): a command
+// guarded by a collection UUID met no collection with that UUID under the
+// name, the name being absent included.
+func IsCollectionUUIDMismatch(err error) bool {
+	return isMongoCommandError(err, "CollectionUUIDMismatch")
+}
+
+// IsCommandNotSupportedOnView reports CommandNotSupportedOnView (166), which a
+// 6.0 mongos returns for a rename onto a view where a replica set answers
+// NamespaceExists.
+func IsCommandNotSupportedOnView(err error) bool {
+	return isMongoCommandError(err, "CommandNotSupportedOnView")
+}
+
 func IsCollectionDropped(err error) bool {
 	var cmdErr mongo.CommandError
 	if errors.As(err, &cmdErr) && cmdErr.Name == "QueryPlanKilled" {
@@ -59,6 +73,19 @@ func IsChangeStreamHistoryLost(err error) bool {
 
 func IsCappedPositionLost(err error) bool {
 	return isMongoCommandError(err, "CappedPositionLost")
+}
+
+// IsChangeStreamFatal reports ChangeStreamFatalError (280): the server cannot
+// continue or resume the stream, for example from a resume token of another
+// deployment.
+func IsChangeStreamFatal(err error) bool {
+	return isMongoCommandError(err, "ChangeStreamFatalError")
+}
+
+// IsInvalidResumeToken reports InvalidResumeToken (260): the server rejects the
+// token the stream was asked to resume from.
+func IsInvalidResumeToken(err error) bool {
+	return isMongoCommandError(err, "InvalidResumeToken")
 }
 
 // IsDatabaseDropPending checks if an error is caused by a database drop pending state.

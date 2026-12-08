@@ -259,8 +259,8 @@ func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 	require.NoError(t, err, "source server version")
 
 	cat := catalog.NewCatalog(source, target, sourceVer, catalog.CollisionDropCollections)
-	nsFilter := sel.MakeFilter([]string{dbName + ".*"}, nil)
-	c := clone.NewClone(source, target, cat, nsFilter, &clone.Options{}, false)
+	scope := sel.NewScope([]string{dbName + ".*"}, nil)
+	c := clone.NewClone(source, target, cat, scope, &clone.Options{}, false)
 
 	require.NoError(t, c.Start(ctx), "clone start")
 

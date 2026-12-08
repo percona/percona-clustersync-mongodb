@@ -79,6 +79,17 @@ jobs:
 
           poetry run pytest tests/test_collections.py tests/test_documents.py tests/test_indexes.py tests/test_selective.py tests/test_transactions.py tests/test_pipeline_updates.py tests/test_idle_index_build.py tests/test_target_outage.py tests/test_ns_collision.py
 
+      # The HA tests are marked slow; they restore runs from their checkpoints
+      # across failovers under every collision resolution.
+      - name: Run HA tests (pytest --runslow)
+        run: |
+          export TEST_SOURCE_URI=mongodb://rs00:30000
+          export TEST_TARGET_URI=mongodb://rs10:30100
+          export TEST_PCSM_URL=http://127.0.0.1:2242
+          export TEST_PCSM_BIN=./bin/pcsm_test
+
+          poetry run pytest --runslow tests/test_ha.py
+
       - name: Teardown Docker Compose
         if: always()
         run: docker compose -f hack/rs/compose.yml down

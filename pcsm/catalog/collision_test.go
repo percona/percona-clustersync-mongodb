@@ -22,8 +22,9 @@ func TestParseCollisionResolution(t *testing.T) {
 		input string
 		want  CollisionResolution
 	}{
-		{"", CollisionFail},
-		{"fail", CollisionFail},
+		{"", CollisionFailDatabases},
+		{"failDbs", CollisionFailDatabases},
+		{"failColls", CollisionFailCollections},
 		{"dropDbs", CollisionDropDatabases},
 		{"dropColls", CollisionDropCollections},
 	} {
@@ -36,26 +37,39 @@ func TestParseCollisionResolution(t *testing.T) {
 		})
 	}
 
-	got, err := ParseCollisionResolution("invalid")
-	assert.Empty(t, got)
-	assert.EqualError(t, err,
-		`invalid namespace collision resolution "invalid": valid values are "fail", "dropDbs" and "dropColls"`)
+	for _, invalid := range []string{"invalid", "fail"} {
+		got, err := ParseCollisionResolution(invalid)
+		assert.Empty(t, got)
+		assert.EqualError(t, err, `invalid namespace collision resolution "`+invalid+
+			`": valid values are "failDbs", "failColls", "dropDbs" and "dropColls"`)
+	}
 }
 
 func TestNamespaceCollisionError(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
-		dbs  []string
+		err  NamespaceCollisionError
 		want string
 	}{
-		{[]string{"shop"}, `namespace collision: target database "shop" already exists`},
-		{[]string{"a", "b"}, `namespace collision: target databases "a", "b" already exist`},
+		{NamespaceCollisionError{Databases: []string{"shop"}}, `namespace collision: target database "shop" already exists`},
+		{
+			NamespaceCollisionError{Databases: []string{"a", "b"}},
+			`namespace collision: target databases "a", "b" already exist`,
+		},
+		{
+			NamespaceCollisionError{Namespaces: []string{"shop.orders"}},
+			`namespace collision: target collection "shop.orders" already exists`,
+		},
+		{
+			NamespaceCollisionError{Namespaces: []string{"a.x", "b.y"}},
+			`namespace collision: target collections "a.x", "b.y" already exist`,
+		},
 	} {
 		t.Run(tt.want, func(t *testing.T) {
 			t.Parallel()
 
-			assert.EqualError(t, NamespaceCollisionError{Databases: tt.dbs}, tt.want)
+			assert.EqualError(t, tt.err, tt.want)
 		})
 	}
 }
@@ -103,7 +117,7 @@ func TestCatalogCheckpointRecordsWithoutCollections(t *testing.T) {
 	assert.Empty(t, cp.Catalog)
 	assert.Equal(t, map[string]string{"shop": "shop"}, cp.TargetDatabases)
 
-	restored := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFail)
+	restored := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFailDatabases)
 	require.NoError(t, restored.Recover(cp))
 	assert.Equal(t, map[string]struct{}{"shop": {}}, restored.RecordedDatabases())
 	require.NoError(t, restored.UseDatabase(t.Context(), "shop"), "recorded path must need no client")

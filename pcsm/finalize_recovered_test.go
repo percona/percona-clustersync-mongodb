@@ -49,7 +49,7 @@ func recoveredFinalizingPipeline(ctx context.Context, t *testing.T) *PCSM {
 		lifecycleCtx: t.Context(),
 		source:       unreachableSource(ctx, t),
 		state:        StateFinalizing,
-		catalog:      catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFail),
+		catalog:      catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases),
 		clone: &mockCloner{status: clone.Status{
 			StartTime:  time.Unix(1, 0),
 			FinishTime: time.Unix(2, 0),
@@ -259,11 +259,11 @@ type blockingCatalogFinalizer struct {
 	release chan struct{}
 }
 
-func (f *blockingCatalogFinalizer) Finalize(ctx context.Context) []catalog.UnsuccessfulIndex {
+func (f *blockingCatalogFinalizer) Finalize(ctx context.Context) ([]catalog.UnsuccessfulIndex, error) {
 	select {
 	case f.entered <- struct{}{}:
 	case <-ctx.Done():
-		return nil
+		return nil, nil
 	}
 
 	select {
@@ -271,7 +271,7 @@ func (f *blockingCatalogFinalizer) Finalize(ctx context.Context) []catalog.Unsuc
 	case <-ctx.Done():
 	}
 
-	return nil
+	return nil, nil
 }
 
 // startFinalize must set finalizeActive before its goroutine runs, so that a

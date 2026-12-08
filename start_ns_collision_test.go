@@ -27,13 +27,17 @@ func TestResolveStartOptionsNSCollisionResolution(t *testing.T) {
 		want    catalog.CollisionResolution
 		wantErr string
 	}{
-		{name: "omitted is fail", body: `{}`, want: catalog.CollisionFail},
-		{name: "fail", body: `{"nsCollisionResolution":"fail"}`, want: catalog.CollisionFail},
+		{name: "omitted is failDbs", body: `{}`, want: catalog.CollisionFailDatabases},
+		{name: "failDbs", body: `{"nsCollisionResolution":"failDbs"}`, want: catalog.CollisionFailDatabases},
 		{name: "dropDbs", body: `{"nsCollisionResolution":"dropDbs"}`, want: catalog.CollisionDropDatabases},
 		{name: "dropColls", body: `{"nsCollisionResolution":"dropColls"}`, want: catalog.CollisionDropCollections},
 		{
 			name: "invalid", body: `{"nsCollisionResolution":"dropdbs"}`,
 			wantErr: `invalid namespace collision resolution "dropdbs"`,
+		},
+		{
+			name: "fail is not a value", body: `{"nsCollisionResolution":"fail"}`,
+			wantErr: `invalid namespace collision resolution "fail"`,
 		},
 	}
 

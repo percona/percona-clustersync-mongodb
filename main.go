@@ -325,9 +325,10 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 		"Namespaces to include in the replication (e.g. db1.collection1,db2.collection2)")
 	cmd.Flags().StringSlice("exclude-namespaces", nil,
 		"Namespaces to exclude from the replication (e.g. db3.collection3,db4.*)")
-	cmd.Flags().String("ns-collision-resolution", string(catalog.CollisionFail),
-		"What to do when a target database the run is about to write into already exists: "+
-			"fail, dropDbs (drop the database) or dropColls (drop each collection before creating it)")
+	cmd.Flags().String("ns-collision-resolution", string(catalog.CollisionFailDatabases),
+		"What to do when the target already holds a namespace the run is about to write into: "+
+			"failDbs (fail on an existing database), failColls (fail on an existing collection or view), "+
+			"dropDbs (drop the database) or dropColls (drop each collection before creating it)")
 
 	cmd.Flags().Int("clone-num-parallel-collections", 0,
 		"Number of collections to clone in parallel (0 = auto)")

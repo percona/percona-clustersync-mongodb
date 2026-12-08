@@ -112,6 +112,7 @@ func TestWatchChangeEvents_EmitsMonotonicTimestampsWhenWritesCommitAroundAppendO
 					watchCtx,
 					options.ChangeStream().SetStartAtOperationTime(&startAt),
 					changeEvents,
+					nil,
 				)
 			}()
 			t.Cleanup(func() {

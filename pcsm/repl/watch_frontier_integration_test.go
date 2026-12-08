@@ -82,7 +82,7 @@ func TestWatchChangeEvents_TickMatchesServerScannedFrontier(t *testing.T) {
 			watchErr := make(chan error, 1)
 			go func() {
 				watchErr <- r.watchChangeEvents(watchCtx,
-					options.ChangeStream().SetStartAtOperationTime(&startAt), changeCh)
+					options.ChangeStream().SetStartAtOperationTime(&startAt), changeCh, nil)
 			}()
 			t.Cleanup(func() {
 				require.NoError(t, util.CtxWithTimeout(context.Background(), 10*time.Second,

@@ -259,13 +259,13 @@ type gatedFinalizer struct {
 	entered chan struct{}
 }
 
-func (f *gatedFinalizer) Finalize(ctx context.Context) []catalog.UnsuccessfulIndex {
+func (f *gatedFinalizer) Finalize(ctx context.Context) ([]catalog.UnsuccessfulIndex, error) {
 	if f.calls.Add(1) == 1 {
 		close(f.entered)
 		<-ctx.Done()
 	}
 
-	return nil
+	return nil, nil
 }
 
 // TestStop_InterruptedFinalizeIsNotCompletedAndRunsAgain pins the finalizing

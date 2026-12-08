@@ -4,12 +4,9 @@ import (
 	"context"
 	"strings"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-
 	"github.com/percona/percona-clustersync-mongodb/config"
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/log"
-	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
 // CollisionResolution is what a run does when it is about to write into an
@@ -18,8 +15,13 @@ import (
 type CollisionResolution string
 
 const (
-	// CollisionFail fails the run before it writes into the occupied database.
-	CollisionFail CollisionResolution = "fail"
+	// CollisionFailDatabases fails the run before it writes into an occupied
+	// target database.
+	CollisionFailDatabases CollisionResolution = "failDbs"
+	// CollisionFailCollections fails the run before it writes into, overwrites
+	// or drops a target collection or view it did not create. Other
+	// collections in the same database never collide.
+	CollisionFailCollections CollisionResolution = "failColls"
 	// CollisionDropDatabases drops the occupied database with dropDatabase.
 	CollisionDropDatabases CollisionResolution = "dropDbs"
 	// CollisionDropCollections checks nothing: each collection is dropped right
@@ -27,37 +29,63 @@ const (
 	CollisionDropCollections CollisionResolution = "dropColls"
 )
 
+// Fails reports whether r fails the run on a namespace collision instead of
+// dropping what it meets.
+func (r CollisionResolution) Fails() bool {
+	return r == CollisionFailDatabases || r == CollisionFailCollections
+}
+
+// OwnsCollections reports whether r judges target collections one by one: the
+// run records each collection and view it creates, claims a collection before
+// its first write and never drops a name before creating it.
+func (r CollisionResolution) OwnsCollections() bool {
+	return r == CollisionFailCollections
+}
+
+// ChecksFirstUse reports whether the first use of a target database can read
+// or change the target under r; replication drains its workers before it.
+func (r CollisionResolution) ChecksFirstUse() bool {
+	return policyFor(r).readsTarget()
+}
+
 // ParseCollisionResolution parses a collision resolution. Empty means
-// [CollisionFail].
+// [CollisionFailDatabases].
 func ParseCollisionResolution(s string) (CollisionResolution, error) {
 	switch r := CollisionResolution(s); r {
 	case "":
-		return CollisionFail, nil
-	case CollisionFail, CollisionDropDatabases, CollisionDropCollections:
+		return CollisionFailDatabases, nil
+	case CollisionFailDatabases, CollisionFailCollections, CollisionDropDatabases, CollisionDropCollections:
 		return r, nil
 	default:
-		return "", errors.Errorf("invalid namespace collision resolution %q: valid values are %q, %q and %q",
-			s, CollisionFail, CollisionDropDatabases, CollisionDropCollections)
+		return "", errors.Errorf("invalid namespace collision resolution %q: valid values are %q, %q, %q and %q",
+			s, CollisionFailDatabases, CollisionFailCollections, CollisionDropDatabases, CollisionDropCollections)
 	}
 }
 
-// NamespaceCollisionError reports occupied target databases the run was about
-// to write into.
+// NamespaceCollisionError reports occupied target databases, or occupied
+// target collections, the run was about to write into.
 type NamespaceCollisionError struct {
 	Databases []string
+	// Namespaces are occupied target collections, as db.coll.
+	Namespaces []string
 }
 
 func (e NamespaceCollisionError) Error() string {
-	quoted := make([]string, len(e.Databases))
-	for i, db := range e.Databases {
-		quoted[i] = `"` + db + `"`
+	kind, names := "database", e.Databases
+	if len(e.Namespaces) != 0 {
+		kind, names = "collection", e.Namespaces
+	}
+
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = `"` + name + `"`
 	}
 
 	if len(quoted) == 1 {
-		return "namespace collision: target database " + quoted[0] + " already exists"
+		return "namespace collision: target " + kind + " " + quoted[0] + " already exists"
 	}
 
-	return "namespace collision: target databases " + strings.Join(quoted, ", ") + " already exist"
+	return "namespace collision: target " + kind + "s " + strings.Join(quoted, ", ") + " already exist"
 }
 
 // TargetDatabaseError is returned when the run may not go on writing into a
@@ -99,94 +127,36 @@ func (c *Catalog) CollisionResolution() CollisionResolution {
 // only come from an earlier preparation of the same run, restored after a
 // failover, and belongs to that preparation's source anchor.
 //
-// Under [CollisionFail] it fails with a [NamespaceCollisionError] naming every
-// occupied database and records nothing. Under [CollisionDropDatabases] it
-// drops each occupied database before recording it.
+// Under [CollisionFailDatabases] it fails with a [NamespaceCollisionError]
+// naming every occupied database and records nothing. Under
+// [CollisionDropDatabases] it drops each occupied database before recording
+// it.
 func (c *Catalog) PrepareDatabases(ctx context.Context, dbs []string) error {
 	c.lock.Lock()
 	clear(c.targetDBs)
 	c.lock.Unlock()
 
-	if c.resolution == CollisionDropCollections {
-		c.recordDatabases(dbs...)
-
-		return nil
-	}
-
-	listed, err := mdb.ListAllDatabaseNames(ctx, c.target)
-	if err != nil {
-		return &TargetDatabaseError{Err: errors.Wrap(err, "list target databases")}
-	}
-
-	var occupied []string
-
-	listedNames := make(map[string]struct{}, len(listed))
-	for _, db := range listed {
-		listedNames[db] = struct{}{}
-	}
-
-	for _, db := range dbs {
-		if _, ok := listedNames[db]; ok {
-			occupied = append(occupied, db)
-		}
-	}
-
-	if c.resolution == CollisionFail && len(occupied) != 0 {
-		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: occupied}}
-	}
-
-	for _, db := range occupied {
-		err = c.dropOccupiedDatabase(ctx, db)
-		if err != nil {
-			return err
-		}
-
-		c.recordDatabases(db)
-	}
-
-	c.recordDatabases(dbs...)
-
-	return nil
+	return c.policy.prepare(ctx, c, dbs)
 }
 
 // UseDatabase is the check before the run's first write into target database
 // db during replication. A recorded database needs nothing. Otherwise, under
 // [CollisionDropCollections] the database is recorded; under the other
 // resolutions it is recorded when the target does not list it, and an
-// occupied one fails the run ([CollisionFail]) or is dropped first
+// occupied one fails the run ([CollisionFailDatabases]) or is dropped first
 // ([CollisionDropDatabases]). The record is committed before it returns, and
 // under the other resolutions saved too (see [Catalog.SetRecordSaver]).
 func (c *Catalog) UseDatabase(ctx context.Context, db string) error {
-	c.lock.RLock()
-	_, recorded := c.targetDBs[db]
-	c.lock.RUnlock()
-
-	if recorded {
-		return nil
-	}
-
-	if c.resolution == CollisionDropCollections {
-		c.recordDatabases(db)
-
-		return nil
-	}
-
-	err := c.resolveOccupied(ctx, db)
-	if err != nil {
-		return err
-	}
-
-	c.recordDatabases(db)
-
-	return c.saveRecord(ctx, db)
+	return c.Admit(ctx, IntentWrite, Namespace{Database: db})
 }
 
 // SetRecordSaver installs save, which saves a checkpoint of the run. Under
-// [CollisionFail] and [CollisionDropDatabases], [Catalog.UseDatabase] calls it
-// after recording a target database and before returning, so the run's first
-// write into the database follows a checkpoint that holds the record. A run
-// restored after that write, by a crash, a restart or a failover, then knows
-// the database as its own instead of meeting it as occupied.
+// [CollisionFailDatabases] and [CollisionDropDatabases], [Catalog.UseDatabase]
+// calls it after recording a target database and before returning, so the
+// run's first write into the database follows a checkpoint that holds the
+// record. A run restored after that write, by a crash, a restart or a
+// failover, then knows the database as its own instead of meeting it as
+// occupied.
 func (c *Catalog) SetRecordSaver(save func(ctx context.Context) error) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -217,32 +187,13 @@ func (c *Catalog) saveRecord(ctx context.Context, db string) error {
 	return nil
 }
 
-// resolveOccupied applies [CollisionFail] or [CollisionDropDatabases] to db
-// when the target lists it.
-func (c *Catalog) resolveOccupied(ctx context.Context, db string) error {
-	exists, err := mdb.DatabaseExists(ctx, c.target, db)
-	if err != nil {
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "check target database %q", db)}
-	}
-
-	if !exists {
-		return nil
-	}
-
-	if c.resolution == CollisionFail {
-		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: []string{db}}}
-	}
-
-	return c.dropOccupiedDatabase(ctx, db)
-}
-
 // dropOccupiedDatabase drops occupied target database db under [CollisionDropDatabases].
 func (c *Catalog) dropOccupiedDatabase(ctx context.Context, db string) error {
 	if isProtectedDatabase(db) {
 		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: []string{db}}}
 	}
 
-	err := c.dropTargetDatabase(ctx, db)
+	err := c.port.dropDatabase(ctx, db)
 	if err != nil {
 		return &TargetDatabaseError{Err: errors.Wrapf(err, "drop occupied target database %q", db)}
 	}
@@ -256,7 +207,7 @@ func (c *Catalog) dropOccupiedDatabase(ctx context.Context, db string) error {
 // database was dropped: it drops the target database, then removes its
 // collection entries and its record together. On error both stay.
 func (c *Catalog) releaseDatabase(ctx context.Context, db string) error {
-	err := c.dropTargetDatabase(ctx, db)
+	err := c.port.dropDatabase(ctx, db)
 	if err != nil {
 		return &TargetDatabaseError{Err: errors.Wrapf(err, "release target database %q", db)}
 	}
@@ -319,18 +270,4 @@ func (c *Catalog) recordDatabases(dbs ...string) {
 	for _, db := range dbs {
 		c.targetDBs[db] = db
 	}
-}
-
-// dropTargetDatabase sends dropDatabase as a command, so the server's error is
-// kept: [mongo.Database.Drop] reports NamespaceNotFound as success.
-func (c *Catalog) dropTargetDatabase(ctx context.Context, db string) error {
-	//nolint:forbidigo,wrapcheck // Gate and release drops must not acquire the database they drop.
-	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		err := c.target.Database(db).RunCommand(ctx, bson.D{
-			{"dropDatabase", 1},
-			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-		}).Err()
-
-		return errors.Wrapf(err, "drop database %s", db)
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }

@@ -143,7 +143,7 @@ func TestClone_RenameBeforeCopyFollowsNewName(t *testing.T) {
 		sourceVer, err := mdb.Version(ctx, source)
 		require.NoError(t, err)
 		c := clone.NewClone(source, target, catalog.NewCatalog(source, target, sourceVer, catalog.CollisionDropCollections),
-			sel.MakeFilter([]string{dbName + ".*"}, nil), &clone.Options{Parallelism: 1}, false)
+			sel.NewScope([]string{dbName + ".*"}, nil), &clone.Options{Parallelism: 1}, false)
 
 		// When: src is renamed between its creation on the target and its copy.
 		require.NoError(t, c.Start(ctx))
@@ -171,4 +171,66 @@ func TestClone_RenameBeforeCopyFollowsNewName(t *testing.T) {
 
 		return nil
 	}))
+}
+
+// TestClone_RenameOutOfScopeDuringClone renames a selected collection to a
+// name outside the run's scope while the clone is copying it. A failing
+// resolution resolves the new name like any other: it drops the copy and
+// clones nothing outside the scope. dropColls follows the rename as before.
+//
+//nolint:paralleltest // drives the shared containers and renames with a command monitor
+func TestClone_RenameOutOfScopeDuringClone(t *testing.T) {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionFailCollections, catalog.CollisionDropCollections,
+	} {
+		t.Run(string(resolution), func(t *testing.T) {
+			require.NoError(t, util.CtxWithTimeout(t.Context(), 2*time.Minute, func(ctx context.Context) error {
+				dbName := "pcsm232_" + bson.NewObjectID().Hex()
+
+				renamer := connect(t, sourceURI)
+				defer func() { _ = renamer.Disconnect(ctx) }()
+				defer func() { _ = renamer.Database(dbName).Drop(ctx) }()
+
+				hook := &sourceRenameHook{
+					db: dbName, from: "src", to: "renamed",
+					renamer: renamer,
+					renamed: make(chan error, 1),
+				}
+				source := connectWithMonitor(t, sourceURI, hook.monitor())
+				defer func() { _ = source.Disconnect(ctx) }()
+
+				target := connect(t, targetURI)
+				defer func() { _ = target.Disconnect(ctx) }()
+				defer func() { _ = target.Database(dbName).Drop(ctx) }()
+
+				srcDB := renamer.Database(dbName)
+				seedPadded(ctx, t, srcDB.Collection("src"), 200, 1024)
+				seedPadded(ctx, t, srcDB.Collection("other"), 50, 256)
+
+				sourceVer, err := mdb.Version(ctx, source)
+				require.NoError(t, err)
+				scope := sel.NewScope([]string{dbName + ".src", dbName + ".other"}, nil)
+				c := clone.NewClone(source, target, catalog.NewCatalog(source, target, sourceVer, resolution),
+					scope, &clone.Options{Parallelism: 1}, false)
+
+				require.NoError(t, c.Start(ctx))
+				awaitClone(ctx, t, c.Done(), "clone did not finish")
+				require.NoError(t, <-hook.renamed, "rename on the source")
+
+				status := c.Status()
+				require.NoError(t, status.Err)
+				require.True(t, status.IsFinished())
+
+				names, err := target.Database(dbName).ListCollectionNames(ctx, bson.D{})
+				require.NoError(t, err)
+				if resolution.Fails() {
+					require.ElementsMatch(t, []string{"other"}, names, "nothing is cloned outside the scope")
+				} else {
+					require.ElementsMatch(t, []string{"renamed", "other"}, names)
+				}
+
+				return nil
+			}))
+		})
+	}
 }

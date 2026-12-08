@@ -151,6 +151,103 @@ func GetCollectionSpec(
 	return &coll, nil
 }
 
+// NamespaceState is what a cluster lists under one collection name: nothing,
+// a collection with its UUID, or a view, which has no UUID.
+type NamespaceState struct {
+	Exists bool         `bson:"exists"`
+	UUID   *bson.Binary `bson:"uuid,omitempty"`
+	View   bool         `bson:"view,omitempty"`
+	// Definition is a view's definition as the cluster lists it.
+	Definition *ViewDefinition `bson:"definition,omitempty"`
+}
+
+// ViewDefinition is a view's definition as listCollections returns it, which
+// is the form the server normalized it to.
+type ViewDefinition struct {
+	ViewOn    string   `bson:"viewOn"`
+	Pipeline  bson.Raw `bson:"pipeline,omitempty"`
+	Collation bson.Raw `bson:"collation,omitempty"`
+}
+
+// Equal reports whether d and other define the same view.
+func (d *ViewDefinition) Equal(other *ViewDefinition) bool {
+	if d == nil || other == nil {
+		return d == other
+	}
+
+	return d.ViewOn == other.ViewOn && string(d.Pipeline) == string(other.Pipeline) &&
+		string(d.Collation) == string(other.Collation)
+}
+
+func viewDefinition(spec *CollectionSpecification) *ViewDefinition {
+	def := &ViewDefinition{}
+	if spec.Options == nil {
+		return def
+	}
+
+	def.ViewOn, _ = spec.Options.Lookup("viewOn").StringValueOK()
+
+	pipeline := spec.Options.Lookup("pipeline")
+	if pipeline.Type != 0 {
+		def.Pipeline = bson.Raw(pipeline.Value)
+	}
+
+	collation := spec.Options.Lookup("collation")
+	if collation.Type != 0 {
+		def.Collation = bson.Raw(collation.Value)
+	}
+
+	return def
+}
+
+// SameAs reports whether s and other describe the same occupant: both absent,
+// the same collection UUID, or both views.
+func (s NamespaceState) SameAs(other NamespaceState) bool {
+	if s.Exists != other.Exists || s.View != other.View {
+		return false
+	}
+
+	if s.UUID == nil || other.UUID == nil {
+		return s.UUID == nil && other.UUID == nil
+	}
+
+	return s.UUID.Subtype == other.UUID.Subtype && string(s.UUID.Data) == string(other.UUID.Data)
+}
+
+// GetNamespaceStates returns what the cluster lists under the names colls of
+// database db, in one listCollections. An absent name maps to the zero state.
+// The listing is complete or fails: listCollections without
+// authorizedCollections lists every collection or returns an error, never a
+// list shortened to the collections the user is authorized on.
+func GetNamespaceStates(
+	ctx context.Context, m *mongo.Client, db string, colls ...string,
+) (map[string]NamespaceState, error) {
+	names := make(bson.A, 0, len(colls))
+	for _, coll := range colls {
+		names = append(names, coll)
+	}
+
+	specs, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]CollectionSpecification, error) {
+		return m.Database(db).ListCollectionSpecifications(ctx, //nolint:wrapcheck
+			bson.D{{"name", bson.D{{"$in", names}}}})
+	}, DefaultRetryInterval, DefaultMaxRetries)
+	if err != nil && !IsNamespaceNotFound(err) {
+		return nil, errors.Wrapf(err, "list collections of %s", db)
+	}
+
+	states := make(map[string]NamespaceState, len(colls))
+	for i := range specs {
+		state := NamespaceState{Exists: true, UUID: specs[i].UUID, View: specs[i].Type == TypeView}
+		if state.View {
+			state.Definition = viewDefinition(&specs[i])
+		}
+
+		states[specs[i].Name] = state
+	}
+
+	return states, nil
+}
+
 // GetCollectionNameByUUID retrieves the collection name by its UUID.
 func GetCollectionNameByUUID(
 	ctx context.Context,

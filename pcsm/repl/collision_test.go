@@ -38,16 +38,18 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 				defer cancel()
 				cause := mongo.CommandError{Code: code, Name: name, Message: "target command rejected"}
 				dbErr := &catalog.TargetDatabaseError{Err: cause}
-				cat := &mockCatalog{resolution: catalog.CollisionFail}
+				cat := &mockCatalog{resolution: catalog.CollisionFailDatabases}
 				pool := makeTestPoolLiveWithParent(t, ctx, []bulkWriter{&mockBulkWriter{}},
 					func() bulkWriter { return &mockBulkWriter{} })
 				before := bson.Timestamp{T: 10}
 				eventTS := bson.Timestamp{T: 20}
 				r := &Repl{
-					catalog: cat, pool: pool, nsFilter: sel.AllowAllFilter,
+					catalog: cat, pool: pool, scope: sel.AllowAll(),
 					checkpointOpTime: before, lastReplicatedOpTime: before,
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
+					recordedAt: make(map[string]bson.Timestamp),
 				}
+				defer close(r.doneCh)
 				op := Create
 				switch path {
 				case "dml_gate":
@@ -97,37 +99,37 @@ func TestCollision_RedeliveredDropDatabaseKeepsNewerGeneration(t *testing.T) {
 
 	for _, tt := range []struct {
 		name        string
-		filter      sel.NSFilter
+		filter      *sel.Scope
 		usedAt      bson.Timestamp
 		cloneFinish bson.Timestamp
 		want        sourceDropFacts
 	}{
 		{
-			"newer use", sel.AllowAllFilter,
+			"newer use", sel.AllowAll(),
 			bson.Timestamp{T: 30},
 			bson.Timestamp{T: 10},
 			sourceDropFacts{"shop", true, true, true},
 		},
 		{
-			"hidden newer use", sel.MakeFilter([]string{"shop.orders"}, nil),
+			"hidden newer use", sel.NewScope([]string{"shop.orders"}, nil),
 			bson.Timestamp{T: 30},
 			bson.Timestamp{T: 10},
 			sourceDropFacts{"shop", false, true, true},
 		},
 		{
-			"equal use and clone finish", sel.AllowAllFilter,
+			"equal use and clone finish", sel.AllowAll(),
 			bson.Timestamp{T: 20},
 			bson.Timestamp{T: 20},
 			sourceDropFacts{"shop", true, false, false},
 		},
 		{
-			"prepared record inside clone window", sel.AllowAllFilter,
+			"prepared record inside clone window", sel.AllowAll(),
 			bson.Timestamp{},
 			bson.Timestamp{T: 30},
 			sourceDropFacts{"shop", true, false, false},
 		},
 		{
-			"older use", sel.AllowAllFilter,
+			"older use", sel.AllowAll(),
 			bson.Timestamp{T: 19},
 			bson.Timestamp{T: 10},
 			sourceDropFacts{"shop", true, true, false},
@@ -138,14 +140,14 @@ func TestCollision_RedeliveredDropDatabaseKeepsNewerGeneration(t *testing.T) {
 
 			cat := &mockCatalog{}
 			r := &Repl{
-				catalog: cat, nsFilter: tt.filter, cloneFinishTS: tt.cloneFinish,
+				catalog: cat, scope: tt.filter, cloneFinishTS: tt.cloneFinish,
 				recordedAt: map[string]bson.Timestamp{"shop": tt.usedAt},
 			}
 			drop := &ChangeEvent{
 				OperationType: DropDatabase, Namespace: catalog.Namespace{Database: "shop"},
 				ClusterTime: bson.Timestamp{T: 20},
 			}
-			require.NoError(t, r.applyDDLChange(t.Context(), drop))
+			require.NoError(t, r.applyDDLChange(t.Context(), drop, nil))
 			require.Equal(t, []sourceDropFacts{tt.want}, cat.sourceDrops)
 		})
 	}

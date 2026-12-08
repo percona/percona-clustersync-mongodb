@@ -3,6 +3,7 @@ package repl //nolint
 import (
 	"cmp"
 	"context"
+	"encoding/hex"
 	"errors"
 	"maps"
 	"testing"
@@ -19,9 +20,10 @@ import (
 var (
 	errCursorClosedByMongos = errors.New("cursor closed by mongos")
 	errDropIndex            = errors.New("drop index failed")
+	errPlacement            = errors.New("placement read failed")
 )
 
-func TestFindNamespaceByUUIDFallsBackToEventNamespaceOnUUIDMiss(t *testing.T) {
+func TestMatchDMLGeneration_UnknownUUIDAfterCloneWindow(t *testing.T) {
 	t.Parallel()
 
 	eventNS := catalog.Namespace{Database: "db", Collection: "orders"}
@@ -29,11 +31,134 @@ func TestFindNamespaceByUUIDFallsBackToEventNamespaceOnUUIDMiss(t *testing.T) {
 	change := &ChangeEvent{
 		Namespace:      eventNS,
 		CollectionUUID: &bson.Binary{Subtype: 4, Data: []byte("missing-uuid")},
+		ClusterTime:    bson.Timestamp{T: 20},
+	}
+	uuidMap := catalog.UUIDMap{"other": nameMatchedCurrentNS}
+
+	for _, tt := range []struct {
+		resolution catalog.CollisionResolution
+		fails      bool
+	}{
+		{catalog.CollisionDropCollections, false},
+		{catalog.CollisionDropDatabases, false},
+		{catalog.CollisionFailDatabases, true},
+	} {
+		t.Run(string(tt.resolution), func(t *testing.T) {
+			t.Parallel()
+
+			r := &Repl{catalog: &mockCatalog{resolution: tt.resolution}, cloneFinishTS: bson.Timestamp{T: 10}}
+			ns, gen := r.matchDMLGeneration(uuidMap, change)
+			assert.Equal(t, eventNS, ns)
+			if tt.fails {
+				assert.Equal(t, generationUnknown, gen, "a name alone is no evidence of the generation")
+
+				return
+			}
+
+			assert.Equal(t, generationActs, gen, "the dropping resolutions keep the event's own name")
+		})
 	}
 
-	resolved := findNamespaceByUUID(catalog.UUIDMap{"other": nameMatchedCurrentNS}, change)
+	t.Run("inside the clone window", func(t *testing.T) {
+		t.Parallel()
 
-	assert.Equal(t, eventNS, resolved)
+		r := &Repl{
+			catalog:       &mockCatalog{resolution: catalog.CollisionFailDatabases},
+			cloneFinishTS: bson.Timestamp{T: 20},
+		}
+		_, gen := r.matchDMLGeneration(uuidMap, change)
+		assert.Equal(t, generationSkipped, gen, "a collection gone before the inventory is skipped")
+	})
+}
+
+func TestAdoptMovedGeneration(t *testing.T) {
+	t.Parallel()
+
+	oldUUID := &bson.Binary{Subtype: 4, Data: []byte("old-uuid")}
+	newUUID := &bson.Binary{Subtype: 4, Data: []byte("new-uuid")}
+	eventNS := catalog.Namespace{Database: "db", Collection: "orders"}
+
+	for _, tt := range []struct {
+		name      string
+		sharded   bool
+		held      *bson.Binary
+		exists    bool
+		placed    bson.Timestamp
+		placedErr error
+		adopts    bool
+		wantErr   error
+	}{
+		{
+			name: "moved after the clone window", sharded: true, held: oldUUID, exists: true,
+			placed: bson.Timestamp{T: 15}, adopts: true,
+		},
+		{
+			name: "moved inside the clone window", sharded: true, held: oldUUID, exists: true,
+			placed: bson.Timestamp{T: 10},
+		},
+		{
+			name: "database not listed", sharded: true, held: oldUUID, exists: true,
+			placedErr: mdb.ErrNotFound,
+		},
+		{
+			name: "placement unreadable", sharded: true, held: oldUUID, exists: true,
+			placedErr: errPlacement, wantErr: errPlacement,
+		},
+		{name: "replica set source", held: oldUUID, exists: true, placed: bson.Timestamp{T: 15}},
+		{name: "name not held", sharded: true, placed: bson.Timestamp{T: 15}},
+		{name: "name held without a UUID", sharded: true, exists: true, placed: bson.Timestamp{T: 15}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cat := &mockCatalog{
+				resolution:           catalog.CollisionFailDatabases,
+				collectionUUIDResult: tt.held,
+				collectionUUIDExists: tt.exists,
+				uuidMaps:             []catalog.UUIDMap{{hex.EncodeToString(newUUID.Data): eventNS}},
+			}
+			r := &Repl{
+				catalog:         cat,
+				sourceIsSharded: tt.sharded,
+				cloneFinishTS:   bson.Timestamp{T: 10},
+				uuidMap:         catalog.UUIDMap{hex.EncodeToString(oldUUID.Data): eventNS},
+				placementTime: func(_ context.Context, db string) (bson.Timestamp, error) {
+					assert.Equal(t, eventNS.Database, db)
+
+					return tt.placed, tt.placedErr
+				},
+			}
+			change := &ChangeEvent{
+				OperationType:  Insert,
+				Namespace:      eventNS,
+				CollectionUUID: newUUID,
+				ClusterTime:    bson.Timestamp{T: 20},
+			}
+
+			_, gen := r.matchDMLGeneration(r.uuidMap, change)
+			require.Equal(t, generationUnknown, gen)
+
+			adopted, err := r.adoptMovedGeneration(t.Context(), change)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tt.adopts, adopted)
+			assert.Equal(t, tt.adopts, cat.setCollectionUUIDCalled)
+
+			if !tt.adopts {
+				return
+			}
+
+			assert.Equal(t, newUUID, cat.setCollectionUUIDValue)
+
+			ns, gen := r.matchDMLGeneration(r.uuidMap, change)
+			assert.Equal(t, generationActs, gen)
+			assert.Equal(t, eventNS, ns)
+		})
+	}
 }
 
 func TestDispatcherUUIDMapRefreshAfterDDLRestoresShardedMetadata(t *testing.T) {
@@ -53,12 +178,14 @@ func TestDispatcherUUIDMapRefreshAfterDDLRestoresShardedMetadata(t *testing.T) {
 	change := &ChangeEvent{
 		Namespace:      staleNS,
 		CollectionUUID: &bson.Binary{Subtype: 4, Data: []byte("new-uuid")},
+		ClusterTime:    bson.Timestamp{T: 20},
 	}
 
+	r := &Repl{catalog: cat}
 	uuidMap := cat.UUIDMap()
-	resolvedBeforeRefresh := findNamespaceByUUID(uuidMap, change)
+	resolvedBeforeRefresh, _ := r.matchDMLGeneration(uuidMap, change)
 	uuidMap = cat.UUIDMap()
-	resolvedAfterRefresh := findNamespaceByUUID(uuidMap, change)
+	resolvedAfterRefresh, _ := r.matchDMLGeneration(uuidMap, change)
 
 	assert.Equal(t, staleNS, resolvedBeforeRefresh)
 	assert.Equal(t, refreshedNS, resolvedAfterRefresh)
@@ -92,6 +219,8 @@ type mockCatalog struct {
 
 	droppedIndexes []string
 	dropIndexErrs  map[string]error
+
+	addedAt bson.Timestamp
 
 	// resolution defaults to dropColls, which checks no target database.
 	resolution     catalog.CollisionResolution
@@ -226,6 +355,20 @@ func (m *mockCatalog) DropIndex(_ context.Context, _, _, index string) error {
 func (m *mockCatalog) Rename(_ context.Context, _, _, _, _ string) error {
 	return nil
 }
+
+func (m *mockCatalog) TargetNamespaceStates(
+	_ context.Context, _ string, _ ...string,
+) (map[string]mdb.NamespaceState, error) {
+	return map[string]mdb.NamespaceState{}, nil
+}
+
+func (m *mockCatalog) ReconcileRename(_ context.Context, _, _, _, _ string) error { return nil }
+
+func (m *mockCatalog) CollectionRecorded(_, _ string) bool { return false }
+
+func (m *mockCatalog) CollectionAddedAt(_, _ string) bson.Timestamp { return m.addedAt }
+
+func (m *mockCatalog) ClaimCollection(context.Context, catalog.Namespace, bool) error { return nil }
 
 func (m *mockCatalog) ModifyIndex(_ context.Context, _, _ string, _ *catalog.ModifyIndexOption) error {
 	return nil
@@ -507,7 +650,7 @@ func TestApplyCreateDDLChange(t *testing.T) {
 				Event:          tt.createEvent,
 			}
 
-			err := r.applyDDLChange(context.Background(), change)
+			err := r.applyDDLChange(context.Background(), change, nil)
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.expectDrop, cat.dropCollectionCalled)
@@ -585,7 +728,7 @@ func TestApplyDropDDLChange(t *testing.T) {
 				Event:          DropEvent{},
 			}
 
-			err := r.applyDDLChange(context.Background(), change)
+			err := r.applyDDLChange(context.Background(), change, nil)
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.expectDrop, cat.dropCollectionCalled)
@@ -660,7 +803,7 @@ func TestApplyDropIndexesDDLChange(t *testing.T) {
 				Event:         event,
 			}
 
-			err := r.applyDDLChange(t.Context(), change)
+			err := r.applyDDLChange(t.Context(), change, nil)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				assert.Equal(t, tt.wantDropped, cat.droppedIndexes)
@@ -684,6 +827,13 @@ func TestIsChangeStreamUnrecoverable(t *testing.T) {
 	}{
 		{"ChangeStreamHistoryLost", mongo.CommandError{Code: 0, Name: "ChangeStreamHistoryLost"}, true},
 		{"CappedPositionLost", mongo.CommandError{Code: 0, Name: "CappedPositionLost"}, true},
+		{"ChangeStreamFatalError", mongo.CommandError{Code: 280, Name: "ChangeStreamFatalError"}, true},
+		{"InvalidResumeToken", mongo.CommandError{Code: 260, Name: "InvalidResumeToken"}, true},
+		{
+			"InvalidResumeToken on an invalidate",
+			reopenAfterInvalidateError{msg: "resumeAfter from an invalidate"},
+			false,
+		},
 		{"ShutdownInProgress", mongo.CommandError{Code: 91, Name: "ShutdownInProgress"}, false},
 		{"generic error", errors.New("something broke"), false}, //nolint:err113
 		{"context canceled", context.Canceled, false},
@@ -968,7 +1118,7 @@ func TestApplyDDLChange_ShardCollection_SkipsOnRSTarget(t *testing.T) {
 				},
 			}
 
-			err := r.applyDDLChange(t.Context(), change)
+			err := r.applyDDLChange(t.Context(), change, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantCalled, cat.shardCollectionCalled)
 		})

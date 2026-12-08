@@ -1,0 +1,343 @@
+//go:build integration
+
+package repl
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
+	"github.com/percona/percona-clustersync-mongodb/util"
+)
+
+// sourceDropHooks drive a source drop of db.a into the middle of its copy:
+// the first insert batch into the target is held while the source drops a,
+// and the reader's next getMore waits for that drop, so the reader meets the
+// drop while the insert is still in flight.
+type sourceDropHooks struct {
+	t      *testing.T
+	ctx    context.Context //nolint:containedctx // Hooks run inside driver callbacks.
+	source *mongo.Client
+	db     string
+
+	insertHeld    atomic.Bool
+	getMores      atomic.Int32
+	sourceDropped chan struct{}
+	readerMetDrop chan struct{}
+	metDropOnce   sync.Once
+	targetDropped chan struct{}
+	targetOnce    sync.Once
+	dropWhileHeld atomic.Bool
+	done          chan error
+
+	mu         sync.Mutex
+	dropReq    int64
+	getMoreReq map[int64]bool
+}
+
+func newSourceDropHooks(ctx context.Context, t *testing.T, source *mongo.Client, db string) *sourceDropHooks {
+	t.Helper()
+
+	return &sourceDropHooks{
+		t: t, ctx: ctx, source: source, db: db,
+		sourceDropped: make(chan struct{}),
+		readerMetDrop: make(chan struct{}),
+		targetDropped: make(chan struct{}),
+		done:          make(chan error, 1),
+		getMoreReq:    map[int64]bool{},
+	}
+}
+
+// sourceMonitor holds the reader's second getMore on a until the source drop.
+// The first insert batch is 10,000 documents (config.MaxInsertBatchSize) and a
+// 16 MB cursor batch holds about 8,300 of the seeded documents, so the reader
+// hands that batch over before its second getMore.
+func (h *sourceDropHooks) sourceMonitor() *event.CommandMonitor {
+	return &event.CommandMonitor{
+		Started: func(_ context.Context, e *event.CommandStartedEvent) {
+			if e.CommandName != "getMore" || e.DatabaseName != h.db {
+				return
+			}
+			coll, _ := e.Command.Lookup("collection").StringValueOK()
+			if coll != "a" {
+				return
+			}
+
+			h.mu.Lock()
+			h.getMoreReq[e.RequestID] = true
+			h.mu.Unlock()
+
+			if h.getMores.Add(1) != 2 {
+				return
+			}
+
+			select {
+			case <-h.sourceDropped:
+			case <-h.ctx.Done():
+			}
+		},
+		Failed: func(_ context.Context, e *event.CommandFailedEvent) {
+			h.mu.Lock()
+			isGetMore := h.getMoreReq[e.RequestID]
+			h.mu.Unlock()
+
+			// The monitor reports the driver's internal error type, which
+			// mdb.IsCollectionDropped does not unwrap; these are its messages.
+			// Another reply fails the clone itself, which the test reports.
+			msg := ""
+			if e.Failure != nil {
+				msg = e.Failure.Error()
+			}
+			if isGetMore && strings.Contains(msg, "QueryPlanKilled") &&
+				(strings.Contains(msg, "collection dropped") || strings.Contains(msg, "index '_id_' dropped")) {
+				h.metDropOnce.Do(func() { close(h.readerMetDrop) })
+			}
+		},
+	}
+}
+
+// targetMonitor holds the first insert into a: the source drops a, then the
+// insert waits until the reader has met the drop and either the clone dropped
+// the target copy or 5s passed without it doing so. Nothing marks a drop that
+// rightly never comes, so the wait is bounded; a premature drop followed the
+// reader's error by milliseconds.
+func (h *sourceDropHooks) targetMonitor() *event.CommandMonitor {
+	return &event.CommandMonitor{
+		Started: func(_ context.Context, e *event.CommandStartedEvent) {
+			if e.DatabaseName != h.db {
+				return
+			}
+
+			switch e.CommandName {
+			case "insert":
+				coll, _ := e.Command.Lookup("insert").StringValueOK()
+				if coll != "a" || !h.insertHeld.CompareAndSwap(false, true) {
+					return
+				}
+
+				err := h.source.Database(h.db).Collection("a").Drop(h.ctx)
+				close(h.sourceDropped)
+
+				select {
+				case <-h.readerMetDrop:
+				case <-time.After(30 * time.Second):
+				}
+
+				select {
+				case <-h.targetDropped:
+					h.dropWhileHeld.Store(true)
+				case <-time.After(5 * time.Second):
+				}
+
+				h.done <- err
+
+			case "drop":
+				coll, _ := e.Command.Lookup("drop").StringValueOK()
+				if coll == "a" && h.insertHeld.Load() {
+					h.mu.Lock()
+					h.dropReq = e.RequestID
+					h.mu.Unlock()
+				}
+			}
+		},
+		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+
+			if h.dropReq != 0 && e.RequestID == h.dropReq {
+				h.dropReq = 0
+				h.targetOnce.Do(func() { close(h.targetDropped) })
+			}
+		},
+	}
+}
+
+// TestCloneThenRepl_SourceDropDuringCopy drops a collection on the source
+// while its copy has an insert batch in flight. The clone removes its copy and
+// catalog entry; an insert landing after that removal recreated the collection
+// with the documents it carried, and catch-up, which no longer knows the
+// dropped collection's source UUID, skipped the source drop: the target kept a
+// collection the source no longer has.
+//
+//nolint:paralleltest // One source/target container pair shared by serial subtests.
+func TestCloneThenRepl_SourceDropDuringCopy(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 8*time.Minute, func(ctx context.Context) error {
+		sourceURI := newReplTestReplicaSet(ctx, t)
+		source := connectReplTestClient(ctx, t, sourceURI, nil)
+		targetURI := newReplTestReplicaSet(ctx, t)
+		ver, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+
+		const docCount = 20_000
+		pad := strings.Repeat("x", 2000)
+
+		for i, resolution := range []catalog.CollisionResolution{
+			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+		} {
+			t.Run(string(resolution), func(t *testing.T) {
+				db := fmt.Sprintf("source_drop_%d", i)
+				docs := make([]any, 0, docCount)
+				for id := range docCount {
+					docs = append(docs, bson.D{{Key: "_id", Value: fmt.Sprintf("d%05d", id)}, {Key: "pad", Value: pad}})
+				}
+				_, err := source.Database(db).Collection("a").InsertMany(ctx, docs)
+				require.NoError(t, err)
+
+				hooks := newSourceDropHooks(ctx, t, source, db)
+				target := connectReplTestClient(ctx, t, targetURI, hooks.targetMonitor())
+				f := &collisionFixture{
+					t: t, source: source, target: target,
+					cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
+					db: db, control: db + "_control", commands: &collisionCommands{},
+				}
+				require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
+
+				cloneSource := connectReplTestClient(ctx, t, sourceURI, hooks.sourceMonitor())
+				c := clone.NewClone(cloneSource, target, f.cat,
+					runScope(resolution, []string{db + ".*", f.control + ".marker"}),
+					&clone.Options{Parallelism: 1, ReadWorkers: 1, InsertWorkers: 2}, false)
+				require.NoError(t, c.Start(ctx))
+				awaitSignal(ctx, t, c.Done(), "clone did not finish")
+				require.True(t, hooks.insertHeld.Load(), "no insert into a")
+				require.NoError(t, <-hooks.done, "drop a on the source")
+				select {
+				case <-hooks.readerMetDrop:
+				default:
+					require.FailNow(t, "the reader never met the source drop: the insert was not in flight")
+				}
+				status := c.Status()
+				require.NoError(t, status.Err)
+				assert.False(t, hooks.dropWhileHeld.Load(), "the target copy was dropped while an insert of it was in flight")
+
+				f.start(ctx, status.StartTS, status.FinishTS, db+".*")
+				f.marker(ctx, "caught_up")
+				f.pause(ctx)
+
+				assert.Equal(t, cloneWindowState(ctx, t, source, db), cloneWindowState(ctx, t, target, db),
+					"target after clone and catch-up")
+				require.NoError(t, f.r.Status().Err)
+			})
+		}
+
+		return nil
+	}))
+}
+
+// TestCloneThenRepl_ReplacementDroppedDuringCopy renames a to b right after
+// the clone task checked a still holds its collection, and creates a new a:
+// the task's reader opens the replacement by name and meets its drop. The
+// task removed the copy and stopped, so its own collection, now b, was never
+// copied, and catch-up cannot bring back b's documents from before the
+// anchor.
+//
+//nolint:paralleltest // One source/target container pair shared by serial subtests.
+func TestCloneThenRepl_ReplacementDroppedDuringCopy(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 6*time.Minute, func(ctx context.Context) error {
+		sourceURI := newReplTestReplicaSet(ctx, t)
+		source := connectReplTestClient(ctx, t, sourceURI, nil)
+		targetURI := newReplTestReplicaSet(ctx, t)
+		ver, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+
+		// 2 KB documents: the replacement's reader needs a getMore after its
+		// first 16 MB batch.
+		const replacementDocs = 10_000
+		pad := strings.Repeat("x", 2000)
+
+		for i, resolution := range []catalog.CollisionResolution{
+			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+		} {
+			t.Run(string(resolution), func(t *testing.T) {
+				db := fmt.Sprintf("replacement_drop_%d", i)
+				_, err := source.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs(cloneWindowU1IDs))
+				require.NoError(t, err)
+
+				var specChecked, replaced, droppedReplacement atomic.Bool
+				hookErr := make(chan error, 2)
+				mon := &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
+					if e.DatabaseName != db {
+						return
+					}
+
+					switch e.CommandName {
+					case "listCollections":
+						// The task's check of a by name; the inventory filters
+						// by a document.
+						if name, ok := e.Command.Lookup("filter", "name").StringValueOK(); ok && name == "a" {
+							specChecked.Store(true)
+						}
+
+					case "aggregate":
+						coll, _ := e.Command.Lookup("aggregate").StringValueOK()
+						if coll != "a" || !specChecked.Load() || !replaced.CompareAndSwap(false, true) {
+							return
+						}
+
+						err := cloneWindowRenameColl(ctx, source, db, "a", "b")
+						if err == nil {
+							docs := make([]any, 0, replacementDocs)
+							for id := range replacementDocs {
+								docs = append(docs, bson.D{{Key: "_id", Value: fmt.Sprintf("r%05d", id)}, {Key: "pad", Value: pad}})
+							}
+							_, err = source.Database(db).Collection("a").InsertMany(ctx, docs)
+						}
+						hookErr <- err
+
+					case "getMore":
+						coll, _ := e.Command.Lookup("collection").StringValueOK()
+						if coll != "a" || !replaced.Load() || !droppedReplacement.CompareAndSwap(false, true) {
+							return
+						}
+
+						hookErr <- source.Database(db).Collection("a").Drop(ctx)
+					}
+				}}
+
+				target := connectReplTestClient(ctx, t, targetURI, nil)
+				f := &collisionFixture{
+					t: t, source: source, target: target,
+					cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
+					db: db, control: db + "_control", commands: &collisionCommands{},
+				}
+				require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
+
+				cloneSource := connectReplTestClient(ctx, t, sourceURI, mon)
+				c := clone.NewClone(cloneSource, target, f.cat,
+					runScope(resolution, []string{db + ".*", f.control + ".marker"}),
+					&clone.Options{Parallelism: 1, ReadWorkers: 1}, false)
+				require.NoError(t, c.Start(ctx))
+				awaitSignal(ctx, t, c.Done(), "clone did not finish")
+				require.True(t, droppedReplacement.Load(), "the reader never met the replacement's drop")
+				require.NoError(t, <-hookErr, "rename a and create the replacement")
+				require.NoError(t, <-hookErr, "drop the replacement")
+				status := c.Status()
+				require.NoError(t, status.Err)
+
+				f.start(ctx, status.StartTS, status.FinishTS, db+".*")
+				f.marker(ctx, "caught_up")
+				f.pause(ctx)
+
+				assert.Equal(t, cloneWindowState(ctx, t, source, db), cloneWindowState(ctx, t, target, db),
+					"target after clone and catch-up")
+				require.NoError(t, f.r.Status().Err)
+			})
+		}
+
+		return nil
+	}))
+}

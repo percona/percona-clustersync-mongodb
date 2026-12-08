@@ -149,4 +149,5 @@ func (m *mockReplicator) Checkpoint() *repl.Checkpoint { return m.checkpoint }
 func (m *mockReplicator) Recover(context.Context, *repl.Checkpoint) error {
 	return m.recoverErr
 }
-func (m *mockReplicator) ResetError() { m.resetErrorCalled = true }
+func (m *mockReplicator) ResetError()        { m.resetErrorCalled = true }
+func (m *mockReplicator) SnapshotHeld() bool { return false }

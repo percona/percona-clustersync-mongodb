@@ -45,7 +45,7 @@ func TestClone_CancellationPreservesInterruptedCheckpoint(t *testing.T) {
 	// the clone needs no target.
 	c := clone.NewClone(source, nil,
 		catalog.NewCatalog(source, nil, sourceVer, catalog.CollisionDropCollections),
-		sel.MakeFilter([]string{"pcsm352_selects_nothing.c"}, nil), &clone.Options{}, false)
+		sel.NewScope([]string{"pcsm352_selects_nothing.c"}, nil), &clone.Options{}, false)
 	done := c.Done()
 
 	armed.Store(true)

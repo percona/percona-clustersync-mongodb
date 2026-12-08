@@ -75,6 +75,9 @@ type Replicator interface {
 	Checkpoint() *repl.Checkpoint
 	Recover(ctx context.Context, cp *repl.Checkpoint) error
 	ResetError()
+	// SnapshotHeld reports a DDL event being sent, during which no snapshot
+	// of the run may be taken.
+	SnapshotHeld() bool
 }
 
 // Status represents the status of the PCSM.
@@ -128,7 +131,7 @@ type FinalizeStatus struct {
 // Tests substitute it to hold a finalizer open; production leaves
 // PCSM.finalizer nil and finalizes through the catalog itself.
 type catalogFinalizer interface {
-	Finalize(ctx context.Context) []catalog.UnsuccessfulIndex
+	Finalize(ctx context.Context) ([]catalog.UnsuccessfulIndex, error)
 }
 
 // ErrNotActive is returned by Start, Resume, Recover and Finalize when the
@@ -254,7 +257,15 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 // The clone saves one after it starts, before its first copy write.
 // The clone and repl resolve auto tuning in place, so each gets its own copy.
 func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *repl.Repl) {
-	nsFilter := sel.MakeFilter(s.nsInclude, s.nsExclude)
+	var scopeOptions []sel.ScopeOption
+	if s.nsCollisionResolution.Fails() {
+		// A server temporary collection is in scope when its database has a
+		// selected collection: $out into a selected collection under an exact
+		// include renames it inside the scope instead of into it.
+		scopeOptions = append(scopeOptions, sel.WithServerTemporaryCollections())
+	}
+
+	scope := sel.NewScope(s.nsInclude, s.nsExclude, scopeOptions...)
 
 	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, s.nsCollisionResolution)
 	cat.SetRecordSaver(p.saveCheckpoint)
@@ -264,27 +275,33 @@ func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *r
 	replOptions := s.repl
 	replOptions.WriteConcern = s.writeConcern
 
-	cln := clone.NewClone(p.source, p.target, cat, nsFilter, &cloneOptions, p.targetIsSharded)
+	cln := clone.NewClone(p.source, p.target, cat, scope, &cloneOptions, p.targetIsSharded)
 	cln.SetStartSaver(p.saveCheckpoint)
 	rpl := repl.NewRepl(
-		p.source, p.target, cat, nsFilter, &replOptions,
+		p.source, p.target, cat, scope, &replOptions,
 		p.sourceVer, p.sourceIsSharded, p.targetIsSharded,
 	)
+	rpl.SetCheckpointSaver(p.saveCheckpoint)
 
 	return cat, cln, rpl
 }
 
+// errNoCheckpointWriter is returned by a save requested without a tenure's
+// writer: nothing was saved, so nothing that waits for the save may be sent.
+var errNoCheckpointWriter = errors.New("no checkpoint writer")
+
 // saveCheckpoint has the tenure's writer save the run's snapshot as of the
 // write and returns once the writer acknowledges it. The writer captures the
 // snapshot, so one built here cannot overwrite a newer state, such as a pause
-// accepted meanwhile. Without a writer it saves nothing.
+// accepted meanwhile. Without a writer it fails: a caller acts only on an
+// acknowledged save.
 func (p *PCSM) saveCheckpoint(ctx context.Context) error {
 	p.lock.Lock()
 	save := p.saveCurrent
 	p.lock.Unlock()
 
 	if save == nil {
-		return nil
+		return errNoCheckpointWriter
 	}
 
 	return save(ctx)
@@ -300,6 +317,13 @@ func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
 	// prevent catalog changes during checkpoint
 	p.catalog.LockWrite()
 	defer p.catalog.UnlockWrite()
+
+	// While a DDL event is being sent the catalog can already reflect it and
+	// the replication checkpoint still has it pending: no snapshot then. A
+	// periodic write skips it; the event's own save follows.
+	if p.repl.SnapshotHeld() {
+		return nil, nil
+	}
 
 	cp := p.settings.checkpoint(state, p.pauseOnInitialSync)
 	cp.Catalog = p.catalog.Checkpoint()
@@ -558,7 +582,7 @@ type StartOptions struct {
 	// ExcludeNamespaces are the namespaces to exclude.
 	ExcludeNamespaces []string
 	// NSCollisionResolution is what the run does on a namespace collision;
-	// empty means [catalog.CollisionFail].
+	// empty means [catalog.CollisionFailDatabases].
 	NSCollisionResolution catalog.CollisionResolution
 
 	// Clone contains clone tuning options.
@@ -799,9 +823,20 @@ func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 		return cloneStatus, false
 	}
 
-	// Persist the completed clone before replication starts, so a restore in
-	// the next tenure never takes it for an interrupted one.
-	p.notifyStateChanged(StateRunning)
+	// Persist the completed clone and its records before replication starts,
+	// and wait for the acknowledgment: a restore must never take the clone for
+	// an interrupted one, nor replay catch-up against an earlier catalog.
+	err = p.saveCheckpoint(ctx)
+	switch {
+	case errors.Is(err, errNoCheckpointWriter):
+		p.notifyStateChanged(StateRunning)
+	case err != nil:
+		if ctx.Err() == nil {
+			p.setFailed(errors.Wrap(err, "save finished clone"))
+		}
+
+		return cloneStatus, false
+	}
 
 	return cloneStatus, true
 }
@@ -1223,7 +1258,14 @@ func (p *PCSM) startFinalize(parent context.Context, lg log.Logger) error {
 			close(done)
 		}()
 
-		p.completeFinalization(execCtx, finalizer.Finalize(execCtx), lg)
+		unsuccessful, err := finalizer.Finalize(execCtx)
+		if err != nil {
+			p.failFinalization(execCtx, err, lg)
+
+			return
+		}
+
+		p.completeFinalization(execCtx, unsuccessful, lg)
 	}()
 
 	lg.Info("Finalizing")
