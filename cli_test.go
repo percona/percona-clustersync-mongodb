@@ -391,6 +391,18 @@ func TestStartCommand(t *testing.T) {
 			expectedBody: map[string]any{"excludeNamespaces": []any{"db1.*", "db2.coll"}},
 		},
 		{
+			name:         "namespace-mapping single",
+			args:         []string{"start", "--namespace-mapping=db1=db1_copy"},
+			expectedBody: map[string]any{"namespaceMapping": map[string]any{"db1": "db1_copy"}},
+		},
+		{
+			name: "namespace-mapping multiple",
+			args: []string{"start", "--namespace-mapping=db1=x,db2=y", "--namespace-mapping", "db3=z"},
+			expectedBody: map[string]any{
+				"namespaceMapping": map[string]any{"db1": "x", "db2": "y", "db3": "z"},
+			},
+		},
+		{
 			name: "all flags combined",
 			args: []string{
 				"start",

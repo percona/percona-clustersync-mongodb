@@ -2,6 +2,7 @@
 import time
 
 import pytest
+import testing
 from bson.max_key import MaxKey
 from bson.min_key import MinKey
 from pymongo import MongoClient
@@ -158,6 +159,48 @@ def test_ranged_mirror_layout(t: Testing):
         _assert_mirrored_layout(src_chunks, tgt_chunks, src_shards, tgt_shards)
 
     t.compare_all_sharded()
+
+
+def test_ranged_mirror_layout_with_namespace_mapping(t: Testing):
+    """A mapped ranged collection is presplit in the resolved target database: split and
+    moveChunk give it the source's boundaries and the paired owners."""
+    if shard_count(t.source) != shard_count(t.target):
+        pytest.skip("mirroring requires equal shard counts (SRC_SHARDS == TGT_SHARDS)")
+
+    ns = "db_1.coll_1"
+    target_ns = "dst_1.coll_1"
+    ns_mapping = {"db_1": "dst_1"}
+
+    src_shards = sorted_shards(t.source)
+    if len(src_shards) < 2:
+        pytest.skip("mirroring is only observable with at least two shards owning chunks")
+
+    _setup_ranged_layout(t, ns, src_shards)
+
+    # An unsharded collection under the source namespace on the target: presplit sent
+    # there would shard it and leave its contents as they are.
+    t.target["db_1"]["coll_1"].insert_one({"_id": "decoy"})
+    decoy = testing.database_state(t.target, "db_1")
+
+    with t.run(phase=Runner.Phase.MANUAL, options={"namespace_mapping": ns_mapping}) as r:
+        r.start()
+        r.wait_for_clone_completed()
+
+        # Inspect before finalize can let the balancer reshape the layout. A failed
+        # presplit is only logged, so the layout is the proof, not the completed clone.
+        src_chunks = target_chunks(t.source, ns)
+        tgt_chunks = target_chunks(t.target, target_ns)
+        tgt_shards = sorted_shards(t.target)
+        assert len(tgt_shards) == len(src_shards), "test requires equal shard counts"
+
+        assert len(tgt_chunks) == len(src_chunks), (
+            f"target chunk count {len(tgt_chunks)} != source {len(src_chunks)}"
+        )
+        _assert_mirrored_layout(src_chunks, tgt_chunks, src_shards, tgt_shards)
+        assert testing.database_state(t.target, "db_1") == decoy
+
+    t.compare_all_sharded(db_map=ns_mapping, decoys={"db_1"})
+    assert testing.database_state(t.target, "db_1") == decoy
 
 
 def test_ranged_skip_presplit_keeps_native_layout(t: Testing):

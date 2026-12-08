@@ -65,6 +65,18 @@ func NS(database, collection string) AttrFn {
 	}
 }
 
+// TargetNS sets the target namespace attribute: the namespace an operation
+// addresses on the target when it differs from the source namespace in "ns".
+func TargetNS(database, collection string) AttrFn {
+	return func(l zerolog.Context) zerolog.Context {
+		if collection == "" {
+			return l.Str("targetNs", database)
+		}
+
+		return l.Str("targetNs", database+"."+collection)
+	}
+}
+
 // OpTime sets the operation time attribute.
 func OpTime(t, i uint32) AttrFn {
 	return func(l zerolog.Context) zerolog.Context {

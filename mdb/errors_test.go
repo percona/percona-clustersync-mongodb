@@ -331,3 +331,39 @@ func TestIsTransient_WrappedServerErrors(t *testing.T) {
 		})
 	}
 }
+
+// KeyNotFound is transient by its code. A message is no ground to retry on:
+// it can name a database KeyNotFound.
+func TestIsTransient_KeyNotFound(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		err      error
+		expected bool
+	}{
+		{"signing key not found", mongo.CommandError{Code: 211, Name: "KeyNotFound"}, true},
+		{
+			"wrapped signing key not found",
+			errors.Wrap(mongo.CommandError{Code: 211, Name: "KeyNotFound"}, "watch"),
+			true,
+		},
+		{
+			"database named KeyNotFound in a terminal server error",
+			mongo.CommandError{
+				Code: 13297, Name: "DatabaseDifferCase",
+				Message: "db already exists with different case already have: [KeyNotFound] trying to create [keynotfound]",
+			},
+			false,
+		},
+		{"database named KeyNotFound in an error text", errors.New(`check target database "KeyNotFound"`), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.expected, mdb.IsTransient(tt.err))
+		})
+	}
+}

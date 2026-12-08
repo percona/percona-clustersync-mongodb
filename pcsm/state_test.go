@@ -11,6 +11,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 func TestStart_Success(t *testing.T) {
@@ -118,7 +119,7 @@ func TestStart_FailsFromInvalidState(t *testing.T) {
 
 // finishedClone returns a Clone whose Status reports IsFinished() == true.
 func finishedClone() *clone.Clone {
-	c := clone.NewClone(nil, nil, nil, nil, &clone.Options{}, false)
+	c := clone.NewClone(nil, nil, nil, sel.Resolver{}, &clone.Options{}, false)
 
 	err := c.Recover(&clone.Checkpoint{
 		StartTime:  time.Now().Add(-time.Minute),

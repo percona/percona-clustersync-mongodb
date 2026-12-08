@@ -6,15 +6,19 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-func TestFilter(t *testing.T) { //nolint:maintidx
-	t.Parallel()
+// filterCase is one row of the namespace filter matrix: the verdict expected
+// for each listed namespace under the given include and exclude lists.
+type filterCase struct {
+	name           string
+	includeFilter  []string
+	excludeFilter  []string
+	testNamespaces map[string]map[string]bool
+}
 
-	tests := []struct {
-		name           string
-		includeFilter  []string
-		excludeFilter  []string
-		testNamespaces map[string]map[string]bool
-	}{
+// filterCases returns the namespace filter matrix. [sel.MakeFilter] and
+// [sel.Resolver.Selected] must both give these verdicts.
+func filterCases() []filterCase { //nolint:maintidx
+	return []filterCase{
 		// Core filter modes
 		{
 			name:          "both filters empty - allow all",
@@ -345,9 +349,61 @@ func TestFilter(t *testing.T) { //nolint:maintidx
 				},
 			},
 		},
+		{
+			name:          "bare database include selects only the empty collection",
+			includeFilter: []string{"a"},
+			excludeFilter: nil,
+			testNamespaces: map[string]map[string]bool{
+				"a": {
+					"":       true,
+					"orders": false,
+				},
+			},
+		},
+		{
+			name:          "collection include does not select the empty collection",
+			includeFilter: []string{"a.orders"},
+			excludeFilter: nil,
+			testNamespaces: map[string]map[string]bool{
+				"a": {
+					"":       false,
+					"orders": true,
+				},
+			},
+		},
+		{
+			name:          "bare database exclude hides only the empty collection",
+			includeFilter: nil,
+			excludeFilter: []string{"b"},
+			testNamespaces: map[string]map[string]bool{
+				"b": {
+					"":       false,
+					"orders": true,
+				},
+			},
+		},
+		{
+			name:          "database wildcard exclude hides every collection",
+			includeFilter: nil,
+			excludeFilter: []string{"b.*"},
+			testNamespaces: map[string]map[string]bool{
+				"b": {
+					"":       false,
+					"orders": false,
+				},
+				"c": {
+					"":       true,
+					"orders": true,
+				},
+			},
+		},
 	}
+}
 
-	for _, tt := range tests {
+func TestFilter(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range filterCases() {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 

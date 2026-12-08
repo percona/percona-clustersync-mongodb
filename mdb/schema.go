@@ -467,12 +467,18 @@ type ShardingInfo struct {
 	UUID      *bson.Binary `bson:"uuid"`
 	Unique    bool         `bson:"unique"`
 	NoBalance bool         `bson:"noBalance"`
+	// Unsplittable marks a collection MongoDB 8.0+ tracks in
+	// config.collections without sharding it, such as one moveCollection
+	// moved: it has a key ({_id: 1}) and one chunk.
+	Unsplittable bool `bson:"unsplittable"`
 
 	Chunks []ChunkInfo
 }
 
+// IsSharded reports a sharded collection: one with a shard key that MongoDB
+// does not track as unsplittable.
 func (s ShardingInfo) IsSharded() bool {
-	return s.ShardKey != nil
+	return s.ShardKey != nil && !s.Unsplittable
 }
 
 func GetCollectionShardingInfo(

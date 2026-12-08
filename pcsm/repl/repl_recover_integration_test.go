@@ -41,8 +41,8 @@ func TestRepl_Recover_keepsReportedFrontierForInterruptedRun(t *testing.T) {
 		r := NewRepl(
 			client,
 			client,
-			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections),
-			sel.AllowAll(),
+			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections, sel.Resolver{}),
+			sel.Resolver{},
 			&Options{NumWorkers: 1},
 			sourceVersion,
 			false,
@@ -71,8 +71,8 @@ func TestRepl_Recover_keepsReportedFrontierForInterruptedRun(t *testing.T) {
 			"a restore must not move reported progress back to the resume floor")
 
 		trailing := NewRepl(client, client,
-			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections),
-			sel.AllowAll(), &Options{NumWorkers: 1}, sourceVersion, false, false)
+			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections, sel.Resolver{}),
+			sel.Resolver{}, &Options{NumWorkers: 1}, sourceVersion, false, false)
 		require.NoError(t, trailing.Recover(setupCtx, &Checkpoint{
 			StartTime:            startTime,
 			LastReplicatedOpTime: bson.Timestamp{T: 50, I: 1},

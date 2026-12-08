@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,6 +14,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
+	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
@@ -217,6 +219,12 @@ type mockCatalog struct {
 
 	shardCollectionCalled bool
 
+	renameCalls int
+
+	// held is the catalog's collections by "db.coll", each with whether it
+	// is sharded on the target.
+	held map[string]bool
+
 	droppedIndexes []string
 	dropIndexErrs  map[string]error
 
@@ -228,6 +236,28 @@ type mockCatalog struct {
 	useDatabaseErr error
 	sourceDropErr  error
 	sourceDrops    []sourceDropFacts
+
+	// useDatabaseErrFor, when set, limits useDatabaseErr to that database.
+	useDatabaseErrFor string
+	// onUseDatabases, when set, runs in every gate call before it answers.
+	onUseDatabases func()
+
+	// useDatabaseCalls counts the database checks, failed ones included: one
+	// for each database of a gate call the mock has no record of. A gate
+	// call that meets a mapping collision checks none.
+	useDatabaseCalls int
+
+	// mappingChecks holds the databases of each gate call, which are
+	// classified together for a mapping collision first;
+	// mappingCollisionErr is that classification's answer.
+	mappingChecks       [][]string
+	mappingCollisionErr error
+
+	// stateReads counts the reads of target namespace states, which the
+	// pending save of a rename makes; modifyValidationCalls the collMod sends
+	// of a validation change.
+	stateReads            int
+	modifyValidationCalls int
 }
 
 type sourceDropFacts struct {
@@ -320,16 +350,36 @@ func (m *mockCatalog) RecordedDatabases() map[string]struct{} {
 	return maps.Clone(m.recorded)
 }
 
-func (m *mockCatalog) UseDatabase(_ context.Context, db string) error {
-	if m.useDatabaseErr != nil {
-		return m.useDatabaseErr
+// UseDatabases models the catalog's joint first use: the mapping collision of
+// dbs first, then a check for each database it has no record of, in order.
+func (m *mockCatalog) UseDatabases(_ context.Context, dbs ...string) error {
+	m.mappingChecks = append(m.mappingChecks, slices.Clone(dbs))
+
+	if m.onUseDatabases != nil {
+		m.onUseDatabases()
 	}
 
-	if m.recorded == nil {
-		m.recorded = make(map[string]struct{})
+	if m.mappingCollisionErr != nil {
+		return m.mappingCollisionErr
 	}
 
-	m.recorded[db] = struct{}{}
+	for _, db := range dbs {
+		if _, ok := m.recorded[db]; ok {
+			continue
+		}
+
+		m.useDatabaseCalls++
+
+		if m.useDatabaseErr != nil && (m.useDatabaseErrFor == "" || m.useDatabaseErrFor == db) {
+			return m.useDatabaseErr
+		}
+
+		if m.recorded == nil {
+			m.recorded = make(map[string]struct{})
+		}
+
+		m.recorded[db] = struct{}{}
+	}
 
 	return nil
 }
@@ -352,13 +402,23 @@ func (m *mockCatalog) DropIndex(_ context.Context, _, _, index string) error {
 	return m.dropIndexErrs[index]
 }
 
+func (m *mockCatalog) CollectionSharded(db, coll string) (bool, bool) {
+	sharded, ok := m.held[db+"."+coll]
+
+	return sharded, ok
+}
+
 func (m *mockCatalog) Rename(_ context.Context, _, _, _, _ string) error {
+	m.renameCalls++
+
 	return nil
 }
 
 func (m *mockCatalog) TargetNamespaceStates(
 	_ context.Context, _ string, _ ...string,
 ) (map[string]mdb.NamespaceState, error) {
+	m.stateReads++
+
 	return map[string]mdb.NamespaceState{}, nil
 }
 
@@ -368,7 +428,13 @@ func (m *mockCatalog) CollectionRecorded(_, _ string) bool { return false }
 
 func (m *mockCatalog) CollectionAddedAt(_, _ string) bson.Timestamp { return m.addedAt }
 
-func (m *mockCatalog) ClaimCollection(context.Context, catalog.Namespace, bool) error { return nil }
+// ClaimCollection logs a line through the context's logger, as the catalog
+// does when it creates the collection.
+func (m *mockCatalog) ClaimCollection(ctx context.Context, ns catalog.Namespace, _ bool) error {
+	log.Ctx(ctx).Infof("Created collection %q for its first write", ns)
+
+	return nil
+}
 
 func (m *mockCatalog) ModifyIndex(_ context.Context, _, _ string, _ *catalog.ModifyIndexOption) error {
 	return nil
@@ -390,6 +456,8 @@ func (m *mockCatalog) ModifyValidation(
 	_ context.Context, _, _ string,
 	_ *bson.Raw, _, _ *string,
 ) error {
+	m.modifyValidationCalls++
+
 	return nil
 }
 

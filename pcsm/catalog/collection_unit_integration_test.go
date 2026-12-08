@@ -10,6 +10,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 // TestFailColls_ServerContract runs the failColls guards against a real
@@ -21,7 +22,7 @@ func TestFailColls_ServerContract(t *testing.T) {
 	client, monitor := collisionClient(t, targetMongoURI)
 	db := collisionDatabase(t, client)
 	other := collisionDatabase(t, client)
-	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFailCollections)
+	cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionFailCollections, sel.Resolver{})
 	ctx := t.Context()
 	ns := func(db, coll string) Namespace { return Namespace{Database: db, Collection: coll} }
 

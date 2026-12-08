@@ -9,7 +9,6 @@ import (
 // replicates. It is built once from the namespace lists the run started with,
 // reads no cluster and judges source namespaces only.
 type Scope struct {
-	filter  NSFilter
 	include filterMap
 	exclude filterMap
 	// temporaryInScope selects a server temporary collection whenever its
@@ -34,9 +33,12 @@ func WithServerTemporaryCollections() ScopeOption {
 // NewScope builds the scope of the namespace lists include and exclude.
 func NewScope(include, exclude []string, opts ...ScopeOption) *Scope {
 	s := &Scope{
-		filter:  MakeFilter(include, exclude),
 		include: doMakeFilter(include),
 		exclude: doMakeFilter(exclude),
+	}
+
+	if len(include) != 0 || len(exclude) != 0 {
+		logFilter(include, exclude)
 	}
 
 	for _, opt := range opts {
@@ -59,7 +61,7 @@ func (s *Scope) Selected(db, coll string) bool {
 		return s.HasSelectedCollection(db)
 	}
 
-	return s.filter(db, coll)
+	return selects(s.include, s.exclude, db, coll)
 }
 
 // DatabaseSelected reports whether a database-level event of db, a source
@@ -67,7 +69,7 @@ func (s *Scope) Selected(db, coll string) bool {
 // collection name, so db.* and an exact db select the database while a
 // collection-level include such as db.orders does not.
 func (s *Scope) DatabaseSelected(db string) bool {
-	return s.filter(db, "")
+	return selects(s.include, s.exclude, db, "")
 }
 
 // HasSelectedCollection reports whether db can hold a selected collection:

@@ -15,6 +15,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 const hashedKeyType = "hashed"
@@ -28,7 +29,7 @@ type shardSizes struct {
 	mu     sync.Mutex
 	sizes  map[string]int64
 	counts map[string]int
-	// held remembers, per namespace, the chunk sizes and owners currently
+	// held remembers, per source namespace, the chunk sizes and owners currently
 	// charged above, so a collection that is dropped and sharded again
 	// (resume after a suspension, rename) releases its earlier charge instead
 	// of being counted twice.
@@ -97,9 +98,14 @@ func hasHashedField(shardKey bson.D) bool {
 // presplit recreates a balanced chunk layout on the empty target collection so
 // that clone writes spread across all shards instead of piling onto one. It runs
 // after ShardCollection has succeeded, which implies the target is a mongos.
+//
+// ns is the source namespace: the source is read by it and the placement
+// ledger is keyed by it. The target collection is the same collection in the
+// target database that resolver gives for ns.Database.
 func presplit(
 	ctx context.Context,
 	source, target *mongo.Client,
+	resolver sel.Resolver,
 	ns catalog.Namespace,
 	shInfo *mdb.ShardingInfo,
 	targetShardSizes *shardSizes,
@@ -126,10 +132,10 @@ func presplit(
 		}
 
 		if len(srcShards) == len(tgtShards) {
-			return presplitRangedEven(ctx, target, ns, shInfo, srcShards, tgtShards)
+			return presplitRangedEven(ctx, target, resolver, ns, shInfo, srcShards, tgtShards)
 		}
 
-		return presplitRangedUneven(ctx, source, target, ns, shInfo, tgtShards, targetShardSizes)
+		return presplitRangedUneven(ctx, source, target, resolver, ns, shInfo, tgtShards, targetShardSizes)
 	}
 }
 
@@ -140,6 +146,7 @@ func presplit(
 func presplitRangedEven(
 	ctx context.Context,
 	target *mongo.Client,
+	resolver sel.Resolver,
 	ns catalog.Namespace,
 	shInfo *mdb.ShardingInfo,
 	srcShards, tgtShards []string,
@@ -159,12 +166,12 @@ func presplitRangedEven(
 		assignment[i] = dst
 	}
 
-	_, moves, err := replayAndPlace(ctx, target, ns, shInfo, assignment)
+	_, moves, err := replayAndPlace(ctx, target, resolver, ns, shInfo, assignment)
 	if err != nil {
 		return err
 	}
 
-	log.Ctx(ctx).With(log.NS(ns.Database, ns.Collection)).Infof(
+	log.Ctx(ctx).Infof(
 		"Pre-split ranged collection %s: mirrored %d chunks across %d shards (%d moves)",
 		ns.String(), len(shInfo.Chunks), len(tgtShards), moves,
 	)
@@ -178,6 +185,7 @@ func presplitRangedEven(
 func presplitRangedUneven(
 	ctx context.Context,
 	source, target *mongo.Client,
+	resolver sel.Resolver,
 	ns catalog.Namespace,
 	shInfo *mdb.ShardingInfo,
 	tgtShards []string,
@@ -190,7 +198,7 @@ func presplitRangedUneven(
 
 	assignment := targetShardSizes.assignLargestFirst(chunkSizes, tgtShards)
 
-	placed, moves, err := replayAndPlace(ctx, target, ns, shInfo, assignment)
+	placed, moves, err := replayAndPlace(ctx, target, resolver, ns, shInfo, assignment)
 	if err != nil {
 		// The caller keeps cloning with whatever layout exists, so the ledger
 		// must reflect where the chunks actually are, not where they were meant
@@ -203,7 +211,7 @@ func presplitRangedUneven(
 
 	targetShardSizes.record(ns.String(), chunkSizes, assignment)
 
-	log.Ctx(ctx).With(log.NS(ns.Database, ns.Collection)).Infof(
+	log.Ctx(ctx).Infof(
 		"Pre-split ranged collection %s: size-weighted %d chunks across %d shards (%d moves)",
 		ns.String(), len(shInfo.Chunks), len(tgtShards), moves,
 	)
@@ -216,24 +224,29 @@ func presplitRangedUneven(
 // shInfo.Chunks). It returns the last known owners in chunk order and the
 // number of successful moves. Placement is nil if splitting or reading and
 // validating the target layout fails.
+//
+// ns is the source namespace. Every command names the target collection: the
+// same collection in the target database that resolver gives for ns.Database.
 func replayAndPlace(
 	ctx context.Context,
 	target *mongo.Client,
+	resolver sel.Resolver,
 	ns catalog.Namespace,
 	shInfo *mdb.ShardingInfo,
 	assignment []string,
 ) ([]string, int, error) {
-	nsStr := ns.String()
+	targetDB := resolver.Target(ns.Database)
+	targetNS := targetDB + "." + ns.Collection
 
 	// The first chunk's lower bound is the collection minimum, not a split point.
 	for _, chunk := range shInfo.Chunks[1:] {
-		err := mdb.SplitChunkAt(ctx, target, nsStr, chunk.Min)
+		err := mdb.SplitChunkAt(ctx, target, targetNS, chunk.Min)
 		if err != nil {
 			return nil, 0, errors.Wrap(err, "split chunk")
 		}
 	}
 
-	tgtInfo, err := mdb.GetCollectionShardingInfo(ctx, target, ns.Database, ns.Collection)
+	tgtInfo, err := mdb.GetCollectionShardingInfo(ctx, target, targetDB, ns.Collection)
 	if err != nil {
 		return nil, 0, errors.Wrap(err, "get target sharding info")
 	}
@@ -257,7 +270,7 @@ func replayAndPlace(
 			continue
 		}
 
-		err = mdb.MoveChunk(ctx, target, nsStr, tgtChunk.Min, tgtChunk.Max, dstShard)
+		err = mdb.MoveChunk(ctx, target, targetNS, tgtChunk.Min, tgtChunk.Max, dstShard)
 		if err != nil {
 			return placed, moves, errors.Wrap(err, "move chunk")
 		}
@@ -270,7 +283,7 @@ func replayAndPlace(
 }
 
 // estimateChunkSizes returns the estimated byte size of each source chunk, in
-// chunk order, using bounded parallelism.
+// chunk order, using bounded parallelism. ns is the source namespace.
 func estimateChunkSizes(
 	ctx context.Context,
 	source *mongo.Client,

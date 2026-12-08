@@ -206,7 +206,7 @@ func (r *Repl) adoptMovedGeneration(ctx context.Context, change *ChangeEvent) (b
 	r.advanceCheckpoint(change.ClusterTime)
 	r.lock.Unlock()
 
-	loggerForEvent(change).Info("Collection moved by movePrimary under a new UUID; updating UUID")
+	r.loggerForEvent(change).Info("Collection moved by movePrimary under a new UUID; updating UUID")
 	r.catalog.SetCollectionUUID(ctx, db, coll, change.CollectionUUID)
 	r.uuidMap = r.catalog.UUIDMap()
 

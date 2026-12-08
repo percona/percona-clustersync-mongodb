@@ -115,7 +115,7 @@ func newDDLTestRepl(t *testing.T, cat Catalog) *Repl {
 	t.Cleanup(func() { close(doneCh) })
 
 	return &Repl{
-		catalog: cat, scope: sel.AllowAll(),
+		catalog: cat, resolver: sel.Resolver{},
 		pool:       makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
 		recordedAt: map[string]bson.Timestamp{"shop": {}, "archive": {}},
 		startTime:  time.Now(), pauseCh: make(chan struct{}), doneCh: doneCh,

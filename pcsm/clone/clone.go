@@ -36,6 +36,9 @@ type Catalog interface {
 	CheckCollections(ctx context.Context, nss []catalog.Namespace) error
 	CollisionResolution() catalog.CollisionResolution
 	Rename(ctx context.Context, db, coll, targetDB, targetColl string) error
+	// CollectionSharded reports whether the run sharded collection db.coll
+	// on the target, and whether the catalog holds it.
+	CollectionSharded(db, coll string) (sharded, held bool)
 }
 
 // Options configures the clone behavior.
@@ -65,10 +68,10 @@ type Options struct {
 
 // Clone handles the cloning of data from a source MongoDB to a target MongoDB.
 type Clone struct {
-	source  *mongo.Client // Source MongoDB client
-	target  *mongo.Client // Target MongoDB client
-	catalog Catalog       // Catalog for managing collections and indexes
-	scope   *sel.Scope    // namespace resolution
+	source   *mongo.Client // Source MongoDB client
+	target   *mongo.Client // Target MongoDB client
+	catalog  Catalog       // Catalog for managing collections and indexes
+	resolver sel.Resolver  // Namespace resolver
 	// claims gives each clone task its target name alone.
 	claims  nameClaims
 	options *Options // Clone options
@@ -133,7 +136,7 @@ func (s *Status) IsFinished() bool {
 func NewClone(
 	source, target *mongo.Client,
 	cat Catalog,
-	scope *sel.Scope,
+	resolver sel.Resolver,
 	opts *Options,
 	targetIsSharded bool,
 ) *Clone {
@@ -146,7 +149,7 @@ func NewClone(
 		source:           source,
 		target:           target,
 		catalog:          cat,
-		scope:            scope,
+		resolver:         resolver,
 		options:          opts,
 		doneCh:           make(chan struct{}),
 		targetIsSharded:  targetIsSharded,
@@ -285,6 +288,11 @@ func (c *Clone) Start(ctx context.Context) error {
 	namespaces, err := c.prepare(ctx)
 	if err != nil {
 		return err
+	}
+
+	err = c.checkTargetNamespaces(ctx, namespaces, c.isShardedOnSource)
+	if err != nil {
+		return errors.Wrap(err, "check target namespaces")
 	}
 
 	dbs := make([]string, 0, len(namespaces))
@@ -483,7 +491,7 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 	attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
 	defer cancelAttempt(nil)
 
-	copyManager := NewCopyManager(attemptCtx, c.source, c.target, CopyManagerOptions{
+	copyManager := NewCopyManager(attemptCtx, c.source, c.target, c.resolver, CopyManagerOptions{
 		WriteConcern:       c.options.WriteConcern,
 		NumReadWorkers:     c.options.ReadWorkers,
 		NumInsertWorkers:   c.options.InsertWorkers,
@@ -497,9 +505,7 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 
 	for _, task := range namespaces {
 		eg.Go(func() error {
-			lg := cloneLogger.With(log.NS(task.Database, task.Collection))
-
-			return c.cloneTask(lg.WithContext(grpCtx), copyManager, cancelAttempt, task)
+			return c.cloneTask(grpCtx, copyManager, cancelAttempt, task)
 		})
 	}
 
@@ -522,11 +528,15 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 // cloneTask copies one inventory entry to completion, following a rename of
 // the source collection, and commits the task's accounting only once the
 // whole task succeeded.
+//
+// ctx carries the clone's logger, which names no namespace. The task scopes
+// it to the name it copies, and again from ctx once it follows a rename, so a
+// line names the collection once, under its current name.
 func (c *Clone) cloneTask(
 	ctx context.Context, copyManager *CopyManager, abort func(error), task namespaceInfo,
 ) error {
-	lg := log.Ctx(ctx)
 	ns := task
+	lg := log.Ctx(ctx).With(nsAttrs(c.resolver, ns.Namespace)...)
 
 	var copied uint64
 
@@ -543,7 +553,7 @@ func (c *Clone) cloneTask(
 	defer func() { release() }()
 
 	for {
-		n, err := c.doCollectionClone(ctx, copyManager, abortTask, ns)
+		n, err := c.doCollectionClone(lg.WithContext(ctx), copyManager, abortTask, ns)
 		copied += n
 
 		// The copy returned with every insert batch of it: none can recreate
@@ -554,7 +564,7 @@ func (c *Clone) cloneTask(
 		// resolved by UUID below and copied again if it survives.
 		removed := errors.Is(err, errDroppedDuringCopy)
 		if removed {
-			err = c.forgetDroppedCollection(ctx, ns.Namespace, ns.UUID)
+			err = c.forgetDroppedCollection(lg.WithContext(ctx), ns.Namespace, ns.UUID)
 			if err != nil {
 				return errors.Wrap(err, ns.String())
 			}
@@ -596,6 +606,22 @@ func (c *Clone) cloneTask(
 			continue
 		}
 
+		// The new name is resolved like any other: a failing resolution does
+		// not copy a collection renamed out of the run's scope.
+		leaves := c.catalog.CollisionResolution().Fails() && !c.resolver.Scope().Selected(ns.Database, name)
+
+		// The inventory was checked under the old name. A name the run does
+		// not copy needs no room on the target.
+		if !leaves {
+			renamed := ns
+			renamed.Collection = name
+
+			err = c.checkTargetNamespaces(ctx, []namespaceInfo{renamed}, c.isShardedOnSource)
+			if err != nil {
+				return errors.Wrap(err, "check target namespaces")
+			}
+		}
+
 		prevNS := ns
 		ns.Collection = name
 
@@ -605,9 +631,6 @@ func (c *Clone) cloneTask(
 		c.sizeMap[ns.String()] = elem
 		c.lock.Unlock()
 
-		// The new name is resolved like any other: a failing resolution does
-		// not copy a collection renamed out of the run's scope.
-		leaves := c.catalog.CollisionResolution().Fails() && !c.scope.Selected(ns.Database, ns.Collection)
 		if leaves {
 			lg.Warnf("Collection %s was renamed to %s, outside the replicated namespaces; "+
 				"its copy is dropped and not cloned", prevNS.Namespace, ns.Namespace)
@@ -620,7 +643,7 @@ func (c *Clone) cloneTask(
 		// under the previous name must not drop what another task copied
 		// there.
 		if c.ownsCopy(prevNS.Namespace, ns.UUID) {
-			err = c.catalog.DropCollection(ctx, prevNS.Database, prevNS.Collection)
+			err = c.catalog.DropCollection(lg.WithContext(ctx), prevNS.Database, prevNS.Collection)
 			if err != nil {
 				return errors.Wrapf(err, "drop collection %q", prevNS.Namespace)
 			}
@@ -635,12 +658,14 @@ func (c *Clone) cloneTask(
 		copied -= n
 
 		if leaves {
-			c.commitTask(ctx, ns, copied)
+			c.commitTask(lg.WithContext(ctx), ns, copied)
 
 			return nil
 		}
 
 		release()
+
+		lg = log.Ctx(ctx).With(nsAttrs(c.resolver, ns.Namespace)...)
 
 		release, err = c.claims.claim(ctx, ns.Namespace)
 		if err != nil {
@@ -648,7 +673,7 @@ func (c *Clone) cloneTask(
 		}
 	}
 
-	c.commitTask(ctx, ns, copied)
+	c.commitTask(lg.WithContext(ctx), ns, copied)
 
 	return nil
 }
@@ -675,7 +700,7 @@ func (c *Clone) commitTask(ctx context.Context, final namespaceInfo, copied uint
 // it shards the target collection with the same key and, for ranged keys,
 // pre-splits the empty collection unless pre-splitting is disabled.
 func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace) error {
-	lg := log.Ctx(ctx).With(log.NS(ns.Database, ns.Collection))
+	lg := log.Ctx(ctx) // the task's, which names ns
 
 	shInfo, err := mdb.GetCollectionShardingInfo(ctx, c.source, ns.Database, ns.Collection)
 	if err != nil && !errors.Is(err, mdb.ErrNotFound) {
@@ -684,6 +709,14 @@ func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace) error
 
 	if shInfo == nil || !shInfo.IsSharded() {
 		return nil // source collection is unsharded — nothing to replicate
+	}
+
+	// The inventory and a rename's retry were checked with an earlier reading
+	// of the source: a collection sharded since then is held to the sharded
+	// limit here, before the target is sent a command it would refuse.
+	err = c.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxShardedNamespaceBytes)
+	if err != nil {
+		return err //nolint:wrapcheck // The resolver's error names both namespaces.
 	}
 
 	err = c.catalog.ShardCollection(ctx, ns.Database, ns.Collection, shInfo.ShardKey, shInfo.Unique)
@@ -699,7 +732,7 @@ func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace) error
 		return nil
 	}
 
-	err = presplit(ctx, c.source, c.target, ns, shInfo, c.targetShardSizes)
+	err = presplit(ctx, c.source, c.target, c.resolver, ns, shInfo, c.targetShardSizes)
 	if err != nil {
 		if ctx.Err() != nil {
 			return errors.Wrap(err, "presplit chunks")
@@ -714,6 +747,57 @@ func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace) error
 	return nil
 }
 
+// checkTargetNamespaces refuses an inventory the target can't hold, before
+// PrepareDatabases lists, drops or records a target database: a mapped source
+// database can give a namespace a longer name on the target than on the source
+// (see [sel.Resolver.CheckTargetNamespace]). Every namespace is held to
+// [sel.MaxNamespaceBytes]. On a sharded target, one that only exceeds
+// [sel.MaxShardedNamespaceBytes] is refused when isSharded reports its source
+// collection sharded, because the clone shards it on the target too.
+func (c *Clone) checkTargetNamespaces(
+	ctx context.Context,
+	namespaces []namespaceInfo,
+	isSharded func(context.Context, catalog.Namespace) (bool, error),
+) error {
+	for _, ns := range namespaces {
+		err := c.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxNamespaceBytes)
+		if err != nil {
+			return err //nolint:wrapcheck // The resolver's error names both namespaces.
+		}
+
+		if !c.targetIsSharded {
+			continue
+		}
+
+		tooLong := c.resolver.CheckTargetNamespace(ns.Database, ns.Collection, sel.MaxShardedNamespaceBytes)
+		if tooLong == nil {
+			continue
+		}
+
+		sharded, err := isSharded(ctx, ns.Namespace)
+		if err != nil {
+			return errors.Wrap(err, ns.String())
+		}
+
+		if sharded {
+			return tooLong //nolint:wrapcheck // The resolver's error names both namespaces.
+		}
+	}
+
+	return nil
+}
+
+// isShardedOnSource reports whether source collection ns is sharded, the
+// condition under which shardCollection shards it on the target.
+func (c *Clone) isShardedOnSource(ctx context.Context, ns catalog.Namespace) (bool, error) {
+	shInfo, err := mdb.GetCollectionShardingInfo(ctx, c.source, ns.Database, ns.Collection)
+	if err != nil && !errors.Is(err, mdb.ErrNotFound) {
+		return false, errors.Wrap(err, "get sharding info")
+	}
+
+	return shInfo != nil && shInfo.IsSharded(), nil
+}
+
 // doCollectionClone copies one collection and returns the bytes it added to
 // copiedSize, so the caller can roll them back when the task fails. On the
 // first fatal progress error it aborts the attempt but keeps draining the
@@ -724,10 +808,8 @@ func (c *Clone) doCollectionClone(
 	abort func(error),
 	task namespaceInfo,
 ) (uint64, error) {
-	copyLogger := log.Ctx(ctx)
+	lg := log.Ctx(ctx) // the task's, which names ns
 	ns := task.Namespace
-
-	lg := copyLogger.With(log.NS(ns.Database, ns.Collection))
 
 	var startedAt time.Time
 	var totalCopiedCount int64
@@ -927,8 +1009,7 @@ var errDroppedDuringCopy = errors.New("collection dropped during its copy")
 // fails the clone: a collision there is a write the run may not make, and a
 // copy left behind would be met as occupied.
 func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespace, uuid *bson.Binary) error {
-	copyLogger := log.Ctx(ctx)
-	lg := copyLogger.With(log.NS(ns.Database, ns.Collection))
+	lg := log.Ctx(ctx) // the task's, which names ns
 
 	if c.ownsCopy(ns, uuid) {
 		err := c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
@@ -948,12 +1029,26 @@ func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespac
 
 	metrics.SetEstimatedTotalSizeBytes(totalSize)
 
-	copyLogger.With(log.Size(totalSize)).
+	lg.With(log.Size(totalSize)).
 		Infof("Estimated Total Size %s [updated]", humanize.Bytes(totalSize))
 
 	return nil
 }
 
+// nsAttrs returns the log attributes of an operation that copies source
+// namespace ns to the target: ns, and targetNs when the source database has
+// another name on the target.
+func nsAttrs(resolver sel.Resolver, ns catalog.Namespace) []log.AttrFn {
+	attrs := []log.AttrFn{log.NS(ns.Database, ns.Collection)}
+
+	if target := resolver.Target(ns.Database); target != ns.Database {
+		attrs = append(attrs, log.TargetNS(target, ns.Collection))
+	}
+
+	return attrs
+}
+
+// sizeMap is keyed by source namespace.
 type sizeMap map[string]sizeMapElem
 
 type sizeMapElem struct {
@@ -999,13 +1094,14 @@ func (c *Clone) collectSizeMap(ctx context.Context) error {
 					continue
 				}
 
-				if !c.scope.Selected(db, spec.Name) {
+				if !c.resolver.Scope().Selected(db, spec.Name) {
 					lg.With(log.NS(db, spec.Name)).Infof("Namespace %q excluded", db+"."+spec.Name)
 
 					continue
 				}
 
-				lg.With(log.NS(db, spec.Name)).Infof("Namespace %q included", db+"."+spec.Name)
+				lg.With(nsAttrs(c.resolver, catalog.Namespace{Database: db, Collection: spec.Name})...).
+					Infof("Namespace %q included", db+"."+spec.Name)
 
 				collGrp.Go(func() error {
 					ns := db + "." + spec.Name
@@ -1251,11 +1347,16 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 		return errors.Wrapf(errCrossedRenames, "too many copies in the way of %q", ns)
 	}
 
-	name, err := mdb.GetCollectionNameByUUID(ctx, c.source, ns.Database, *other)
-	if errors.Is(err, mdb.ErrNotFound) {
-		log.Ctx(ctx).Infof("Copy of a collection dropped on the source is removed from %q", ns)
+	// This hop acts on the copy under ns: its lines name ns, scoped from the
+	// clone's logger. The caller's names the task's collection, or the
+	// previous hop's.
+	lg := log.New("clone").With(nsAttrs(c.resolver, ns)...)
 
-		return errors.Wrapf(c.catalog.DropCollection(ctx, ns.Database, ns.Collection),
+	name, err := mdb.GetCollectionNameByUUID(lg.WithContext(ctx), c.source, ns.Database, *other)
+	if errors.Is(err, mdb.ErrNotFound) {
+		lg.Infof("Copy of a collection dropped on the source is removed from %q", ns)
+
+		return errors.Wrapf(c.catalog.DropCollection(lg.WithContext(ctx), ns.Database, ns.Collection),
 			"drop copy of a dropped collection under %q", ns)
 	}
 
@@ -1264,11 +1365,25 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 	}
 
 	dest := catalog.Namespace{Database: ns.Database, Collection: name}
-	if c.catalog.CollisionResolution().Fails() && !c.scope.Selected(dest.Database, dest.Collection) {
-		log.Ctx(ctx).Infof("Copy under %q left the replicated namespaces as %q; dropped", ns, dest)
+	if c.catalog.CollisionResolution().Fails() && !c.resolver.Scope().Selected(dest.Database, dest.Collection) {
+		lg.Infof("Copy under %q left the replicated namespaces as %q; dropped", ns, dest)
 
-		return errors.Wrapf(c.catalog.DropCollection(ctx, ns.Database, ns.Collection),
+		return errors.Wrapf(c.catalog.DropCollection(lg.WithContext(ctx), ns.Database, ns.Collection),
 			"drop copy under %q", ns)
+	}
+
+	// The copy moves to dest, which the target must hold under the mapping.
+	// The limit is the copy's own, as for a replicated rename: the source can
+	// have renamed dest again, and then reads as unsharded. The check comes
+	// before the recursion, which drops or moves another copy.
+	limit := sel.MaxNamespaceBytes
+	if sharded, held := c.catalog.CollectionSharded(ns.Database, ns.Collection); c.targetIsSharded && held && sharded {
+		limit = sel.MaxShardedNamespaceBytes
+	}
+
+	err = c.resolver.CheckTargetNamespace(dest.Database, dest.Collection, limit)
+	if err != nil {
+		return errors.Wrap(err, "check target namespaces")
 	}
 
 	release, ok := c.claims.tryClaim(dest)
@@ -1288,8 +1403,8 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 			ns, dest)
 	}
 
-	log.Ctx(ctx).Infof("Copy under %q follows its source collection to %q", ns, dest)
+	lg.Infof("Copy under %q follows its source collection to %q", ns, dest)
 
-	return errors.Wrapf(c.catalog.Rename(ctx, ns.Database, ns.Collection, dest.Database, dest.Collection),
+	return errors.Wrapf(c.catalog.Rename(lg.WithContext(ctx), ns.Database, ns.Collection, dest.Database, dest.Collection),
 		"move the copy under %q to %q", ns, dest)
 }

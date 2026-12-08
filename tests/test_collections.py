@@ -678,3 +678,85 @@ def test_clone_with_nan_id_document_multi_id_types(t: Testing):
     sourceDocCount = t.source["db_1"]["coll_1"].count_documents({})
     targetDocCount = t.target["db_1"]["coll_1"].count_documents({})
     assert sourceDocCount == targetDocCount
+
+
+@pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
+def test_create_view_with_namespace_mapping(t: Testing, phase: Runner.Phase):
+    ns_mapping = {"db_1": "dst_1"}
+    t.source["db_1"]["coll_1"].insert_many([{"i": i} for i in range(-3, 3)])
+    # The target database named like the source one is out of scope and must stay as it is.
+    t.target["db_1"]["coll_1"].insert_many([{"_id": i, "decoy": True} for i in range(3)])
+    decoy = testing.database_contents(t.target, "db_1")
+
+    with t.run(phase, options={"namespace_mapping": ns_mapping}):
+        t.source["db_1"].create_collection(
+            "view_1",
+            viewOn="coll_1",
+            pipeline=[{"$match": {"i": {"$gte": 0}}}],
+        )
+
+    t.compare_all(db_map=ns_mapping, decoys={"db_1"})
+    assert testing.database_contents(t.target, "db_1") == decoy
+
+
+@pytest.mark.parametrize("resolution", ["failDbs", "failColls"])
+@pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
+def test_rename_with_namespace_mapping(t: Testing, phase: Runner.Phase, resolution: str):
+    ns_mapping = {"db_1": "dst_1"}
+    # The decoy holds every name a rename touches, so a rename sent to the source-named
+    # target database would move or overwrite one of its collections.
+    for coll in ("coll_1", "coll_2", "coll_3", "target_coll_3"):
+        t.target["db_1"][coll].insert_one({"_id": f"decoy_{coll}"})
+    decoy = testing.database_contents(t.target, "db_1")
+
+    options = {"namespace_mapping": ns_mapping, "ns_collision_resolution": resolution}
+    with t.run(phase, options=options):
+        t.source["db_1"]["coll_1"].insert_one({"_id": 1})
+        t.source["db_1"]["coll_3"].insert_one({"_id": 3})
+        t.source["db_1"]["target_coll_3"].insert_one({"_id": "overwritten"})
+        t.source["db_1"]["coll_1"].rename("coll_2")
+        t.source["db_1"]["coll_3"].rename("target_coll_3", dropTarget=True)
+
+    assert set(testing.list_collections(t.target, "dst_1")) == {"coll_2", "target_coll_3"}
+    t.compare_all(db_map=ns_mapping, decoys={"db_1"})
+    assert testing.database_contents(t.target, "db_1") == decoy
+
+
+@pytest.mark.parametrize("resolution", ["failDbs", "failColls"])
+@pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
+def test_drop_database_with_namespace_mapping(t: Testing, phase: Runner.Phase, resolution: str):
+    ns_mapping = {"db_1": "dst_1"}
+    # A dropDatabase sent to the source-named target database would remove the decoy.
+    t.target["db_1"]["coll_1"].insert_one({"_id": "decoy"})
+    decoy = testing.database_contents(t.target, "db_1")
+
+    # In the CLONE phase the source drop is made before the run starts: the case then
+    # proves the clone neither copies the dropped database nor touches the decoy, not that
+    # a replicated drop addresses dst_1.
+    options = {"namespace_mapping": ns_mapping, "ns_collision_resolution": resolution}
+    with t.run(phase, options=options):
+        t.source["db_2"]["coll_1"].insert_one({"_id": 1})  # not mapped, not dropped
+        t.source["db_1"]["coll_1"].insert_one({"_id": 1})
+        t.source["db_1"].create_collection(
+            "view_1",
+            viewOn="coll_1",
+            pipeline=[{"$match": {"i": {"$gte": 0}}}],
+        )
+        if phase == Runner.Phase.APPLY:
+            # The run must have written into dst_1 for the drop to remove something.
+            t.wait_target_count("dst_1", "coll_1", 1)
+        t.source.drop_database("db_1")
+
+    if resolution == "failColls":
+        # failColls never sends dropDatabase: the run's collection and view in dst_1 are
+        # dropped by their guards, and a system.views the view left keeps dst_1 listed
+        # (pcsm/README.md, "Source `dropDatabase` and release").
+        assert list(testing.list_collections(t.target, "dst_1")) == []
+        leftover = {"dst_1"} & set(t.target.list_database_names())
+        t.compare_all(db_map=ns_mapping, decoys={"db_1"} | leftover)
+    else:
+        # Only db_2 is left on the source: the target holds it and the decoy, and dst_1 is
+        # gone together with its system.views.
+        t.compare_all(db_map=ns_mapping, decoys={"db_1"})
+        assert "dst_1" not in t.target.list_database_names()
+    assert testing.database_contents(t.target, "db_1") == decoy

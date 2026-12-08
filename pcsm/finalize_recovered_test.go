@@ -13,6 +13,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
@@ -49,7 +50,7 @@ func recoveredFinalizingPipeline(ctx context.Context, t *testing.T) *PCSM {
 		lifecycleCtx: t.Context(),
 		source:       unreachableSource(ctx, t),
 		state:        StateFinalizing,
-		catalog:      catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases),
+		catalog:      catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
 		clone: &mockCloner{status: clone.Status{
 			StartTime:  time.Unix(1, 0),
 			FinishTime: time.Unix(2, 0),

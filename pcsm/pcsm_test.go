@@ -14,6 +14,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 func TestNew(t *testing.T) {
@@ -55,7 +56,7 @@ func TestCheckpoint(t *testing.T) {
 		p := &PCSM{
 			state:          StatePaused,
 			onStateChanged: func(State) {},
-			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases),
+			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
 			clone:          &mockCloner{doneCh: make(chan struct{})},
 			repl:           &mockReplicator{doneCh: make(chan struct{})},
 		}
@@ -83,7 +84,7 @@ func TestCheckpoint(t *testing.T) {
 				}}
 				p := &PCSM{
 					state: StatePausing, repl: r, clone: finishedLifecycleCloner(),
-					catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases),
+					catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
 					onStateChanged: func(State) {},
 				}
 				data, err := p.Checkpoint(t.Context())
@@ -117,7 +118,7 @@ func TestCheckpoint(t *testing.T) {
 				nsInclude: []string{"db1.*", "db2.coll"},
 				nsExclude: []string{"db1.excluded"},
 			},
-			catalog: catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases),
+			catalog: catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
 			clone:   &mockCloner{doneCh: make(chan struct{})},
 			repl:    &mockReplicator{doneCh: make(chan struct{})},
 		}
@@ -140,7 +141,7 @@ func TestCheckpoint(t *testing.T) {
 			state:          StateFailed,
 			onStateChanged: func(State) {},
 			err:            errors.New("test error"),
-			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases),
+			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
 			clone:          &mockCloner{doneCh: make(chan struct{})},
 			repl:           &mockReplicator{doneCh: make(chan struct{})},
 		}
@@ -166,7 +167,7 @@ func TestCheckpoint(t *testing.T) {
 		p := &PCSM{
 			state:          StatePaused,
 			onStateChanged: func(State) {},
-			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases),
+			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
 			clone:          &mockCloner{doneCh: make(chan struct{}), checkpoint: cloneCP},
 			repl:           &mockReplicator{doneCh: make(chan struct{})},
 		}
@@ -194,7 +195,7 @@ func TestCheckpoint(t *testing.T) {
 		p := &PCSM{
 			state:          StatePaused,
 			onStateChanged: func(State) {},
-			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases),
+			catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
 			clone:          &mockCloner{doneCh: make(chan struct{})},
 			repl:           &mockReplicator{doneCh: make(chan struct{}), checkpoint: replCP},
 		}
@@ -271,7 +272,7 @@ func TestRecover_QuiescentPipeline(t *testing.T) {
 			doneCh := make(chan struct{})
 			close(doneCh)
 
-			oldCatalog := catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases)
+			oldCatalog := catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{})
 			p := &PCSM{
 				state:          tt.state,
 				onStateChanged: func(State) {},
@@ -453,7 +454,7 @@ func TestRecover(t *testing.T) {
 		keys, err := bson.Marshal(bson.D{{"email", 1}})
 		require.NoError(t, err)
 
-		cat := catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases)
+		cat := catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{})
 		cat.AddFailedIndexes(context.Background(), "mydb", "users",
 			[]*mdb.IndexSpecification{{Name: "email_idx", KeysDocument: keys}})
 
@@ -491,7 +492,7 @@ func TestRecover(t *testing.T) {
 		keys, err := bson.Marshal(bson.D{{"email", 1}})
 		require.NoError(t, err)
 
-		cat := catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases)
+		cat := catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{})
 		cat.AddFailedIndexes(context.Background(), "mydb", "users",
 			[]*mdb.IndexSpecification{{Name: "email_idx", KeysDocument: keys}})
 

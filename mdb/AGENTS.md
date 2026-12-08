@@ -42,3 +42,8 @@ Score 11; distinct driver-policy boundary. Owns URI sanitization, topology/versi
 - Do not wrap driver errors when callers intentionally classify them; use a justified `wrapcheck` exception.
 
 <!-- End of init-deep baseline. -->
+
+## PROJECT NOTES
+
+- `struct_field.go` holds how a stored checkpoint is read where the driver's own decoding would alter it: `DecodeStringMap` (a document of strings read element by element, for the namespace mapping and the target database records) and `RepeatedStructField` (resolves a key as the driver's struct decoder does: exact, then lowercase). Neither knows a field: the checkpoint schemas in `pcsm` and `pcsm/catalog` name theirs.
+- `ShardingInfo.IsSharded` is false for a `config.collections` entry with `unsplittable: true`: MongoDB 8.0+ tracks an unsharded collection there once `moveCollection` moved it, with key `{_id: 1}`. The clone neither shards it on the target nor holds its mapped name to the sharded limit.

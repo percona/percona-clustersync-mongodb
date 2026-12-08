@@ -22,6 +22,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/metrics"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
@@ -42,9 +43,10 @@ const (
 // handling parallel collection cloning, batching, and segmentation.
 // It encapsulates the logic needed to coordinate concurrent operations and maintain progress.
 type CopyManager struct {
-	source  *mongo.Client      // source MongoDB client
-	target  *mongo.Client      // target MongoDB client
-	options CopyManagerOptions // user-defined options for the clone process
+	source   *mongo.Client      // source MongoDB client
+	target   *mongo.Client      // target MongoDB client
+	resolver sel.Resolver       // resolves the target database of a source database
+	options  CopyManagerOptions // user-defined options for the clone process
 
 	insertTaskCh  chan insertTask // channel for insert batch tasks
 	close         func()          // function to stop workers and clean up resources
@@ -136,7 +138,16 @@ func (o *CopyManagerOptions) applyDefaults() {
 	}
 }
 
-func NewCopyManager(ctx context.Context, source, target *mongo.Client, options CopyManagerOptions) *CopyManager {
+// NewCopyManager starts the insert workers of a clone attempt. A namespace given
+// to [CopyManager.Start] is a source namespace: its documents are read from the
+// source and inserted into the same collection of the target database that
+// resolver gives for its database.
+func NewCopyManager(
+	ctx context.Context,
+	source, target *mongo.Client,
+	resolver sel.Resolver,
+	options CopyManagerOptions,
+) *CopyManager {
 	options.applyDefaults()
 
 	lg := log.New("copy")
@@ -154,9 +165,10 @@ func NewCopyManager(ctx context.Context, source, target *mongo.Client, options C
 	insertCtx, cancelInsert := context.WithCancel(ctx)
 
 	cm := &CopyManager{
-		source:  source,
-		target:  target,
-		options: options,
+		source:   source,
+		target:   target,
+		resolver: resolver,
+		options:  options,
 
 		insertTaskCh: make(chan insertTask),
 		readSem:      make(chan struct{}, options.NumReadWorkers),
@@ -170,7 +182,7 @@ func NewCopyManager(ctx context.Context, source, target *mongo.Client, options C
 			lg.Tracef("Insert Worker %d has started", id+1)
 
 			for t := range cm.insertTaskCh {
-				l := lg.With(log.NS(t.Namespace.Database, t.Namespace.Collection))
+				l := lg.With(nsAttrs(cm.resolver, t.Namespace)...)
 				cm.insertBatch(l.WithContext(insertCtx), t)
 			}
 		})
@@ -215,7 +227,7 @@ func (cm *CopyManager) Start(
 			cm.collectionsWg.Done()
 		}()
 
-		lg := log.New("copy").With(log.NS(namespace.Database, namespace.Collection))
+		lg := log.New("copy").With(nsAttrs(cm.resolver, namespace)...)
 		err := cm.copyCollection(lg.WithContext(ctx), namespace, spec, progressUpdateCh)
 		if err != nil {
 			progressUpdateCh <- CopyProgressUpdate{Err: err}
@@ -397,7 +409,8 @@ func (cm *CopyManager) copyCollection(
 	return errors.Wrap(ctx.Err(), "copy collection")
 }
 
-// insertBatch inserts a batch of documents into the target collection.
+// insertBatch inserts a batch of documents into the target collection: the
+// task's collection in the target database its source database resolves to.
 // Duplicate key errors do not fail the batch, and a successful batch reports
 // all its documents as processed. The result of the insertion is sent back via
 // the OnDone callback.
@@ -406,8 +419,8 @@ func (cm *CopyManager) insertBatch(ctx context.Context, task insertTask) {
 
 	startedAt := time.Now()
 
-	collection := cm.target.Database(task.Namespace.Database).Collection(task.Namespace.Collection,
-		options.Collection().SetWriteConcern(cm.options.WriteConcern))
+	collection := cm.target.Database(cm.resolver.Target(task.Namespace.Database)).
+		Collection(task.Namespace.Collection, options.Collection().SetWriteConcern(cm.options.WriteConcern))
 
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, err := collection.InsertMany(ctx, task.Documents, insertOptions)
@@ -724,7 +737,7 @@ func NewSegmenter(
 		docCount = stats.Size / stats.AvgObjSize
 	}
 	expectedSegments := max(1, (docCount+segmentSize-1)/segmentSize)
-	log.Ctx(ctx).With(log.NS(ns.Database, ns.Collection)).Infof(
+	log.Ctx(ctx).Infof(
 		"Segmenter for %s.%s: %s (%d docs), segmentation: %s, segment size: %d docs, segments: ~%d",
 		ns.Database, ns.Collection,
 		humanize.Bytes(uint64(stats.Size)), //nolint:gosec
@@ -1059,7 +1072,7 @@ func NewCappedSegmenter(
 	if docCount == 0 {
 		docCount = stats.Size / stats.AvgObjSize
 	}
-	log.Ctx(ctx).With(log.NS(ns.Database, ns.Collection)).Infof(
+	log.Ctx(ctx).Infof(
 		"Capped segmenter for %s.%s: %s (%d docs), copy sequentially, single segment covering entire collection",
 		ns.Database, ns.Collection,
 		humanize.Bytes(uint64(stats.Size)), //nolint:gosec

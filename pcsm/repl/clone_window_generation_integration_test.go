@@ -602,7 +602,7 @@ func TestCloneThenRepl_GenerationChangeInCloneWindow(t *testing.T) {
 					target := connectReplTestClient(ctx, t, targetURI, commands.monitor())
 					f := &collisionFixture{
 						t: t, source: source, target: target,
-						cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
+						cat: catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{}), ver: ver,
 						db: db, control: db + "_control", commands: commands,
 					}
 
@@ -622,7 +622,8 @@ func TestCloneThenRepl_GenerationChangeInCloneWindow(t *testing.T) {
 					}
 					cloneSource := connectReplTestClient(ctx, t, sourceURI, hook.monitor())
 					c := clone.NewClone(cloneSource, target, f.cat,
-						sel.NewScope([]string{db + ".*", f.control + ".marker"}, nil), &clone.Options{}, false)
+						sel.Unmapped(sel.NewScope([]string{db + ".*", f.control + ".marker"}, nil)),
+						&clone.Options{}, false)
 
 					// When: the window writes land at the injection point and
 					// the clone finishes.
@@ -737,7 +738,7 @@ func TestCloneThenRepl_UnknownGenerationAfterCloneWindow(t *testing.T) {
 				target := connectReplTestClient(ctx, t, targetURI, nil)
 				f := &collisionFixture{
 					t: t, source: source, target: target,
-					cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
+					cat: catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{}), ver: ver,
 					db: db, control: db + "_control", commands: &collisionCommands{},
 				}
 				require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
@@ -746,7 +747,8 @@ func TestCloneThenRepl_UnknownGenerationAfterCloneWindow(t *testing.T) {
 				include := []string{db + ".a", db + ".b"}
 
 				c := clone.NewClone(source, target, f.cat,
-					sel.NewScope(append(slices.Clone(include), f.control+".marker"), nil), &clone.Options{}, false)
+					sel.Unmapped(sel.NewScope(append(slices.Clone(include), f.control+".marker"), nil)),
+					&clone.Options{}, false)
 				require.NoError(t, c.Start(ctx))
 				awaitSignal(ctx, t, c.Done(), "clone did not finish")
 				status := c.Status()
@@ -825,7 +827,7 @@ func TestCloneThenRepl_RenameOntoCopiedSibling(t *testing.T) {
 					target := connectReplTestClient(ctx, t, targetURI, nil)
 					f := &collisionFixture{
 						t: t, source: source, target: target,
-						cat: catalog.NewCatalog(source, target, ver, resolution), ver: ver,
+						cat: catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{}), ver: ver,
 						db: db, control: db + "_control", commands: &collisionCommands{},
 					}
 					require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
@@ -858,7 +860,7 @@ func TestCloneThenRepl_RenameOntoCopiedSibling(t *testing.T) {
 					}
 					cloneSource := connectReplTestClient(ctx, t, sourceURI, hook.monitor())
 					c := clone.NewClone(cloneSource, target, f.cat,
-						runScope(resolution, []string{db + ".*", f.control + ".marker"}),
+						sel.Unmapped(runScope(resolution, []string{db + ".*", f.control + ".marker"})),
 						&clone.Options{Parallelism: 1}, false)
 
 					hook.armed.Store(true)

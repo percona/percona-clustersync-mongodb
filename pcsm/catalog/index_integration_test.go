@@ -15,6 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 // seedFailedIndex appends a failed unsuccessful-index entry to the catalog.
@@ -128,7 +129,7 @@ func TestFinalizeUnsuccessfulIndexes_RecreatesCurrentSourceSpec(t *testing.T) {
 			case IndexInconsistent:
 				entry.Inconsistent = true
 			}
-			cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections)
+			cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 			seedUnsuccessfulIndex(cat, db, coll, entry)
 
 			require.Nil(t, listedIndexByName(t, ctx, target, db, coll, indexName))
@@ -164,7 +165,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsMissingSourceIndex(t *testing.T) {
 	_, err = target.Database(db).Collection(coll).InsertOne(ctx, bson.D{{"seed", true}})
 	require.NoError(t, err)
 
-	cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	seedUnsuccessfulIndex(cat, db, coll, indexCatalogEntry{
 		IndexSpecification: &mdb.IndexSpecification{
 			Name:         indexName,
@@ -234,7 +235,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsDroppedSourceCollection(t *testing.T
 				},
 				Inconsistent: true,
 			}
-			cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections)
+			cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 			seedUnsuccessfulIndex(cat, db, coll, entry)
 
 			require.NoError(t, source.Database(db).Collection(coll).Drop(ctx))
@@ -301,7 +302,7 @@ func TestFinalizeUnsuccessfulIndexes_ContinuesAfterSourceProbeFailure(t *testing
 	_, err = target.Database(db).Collection(coll).InsertOne(ctx, bson.D{{"seed", true}})
 	require.NoError(t, err)
 
-	cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	probeIndex := &mdb.IndexSpecification{
 		Name:         "source_probe_error",
 		KeysDocument: mustMarshal(t, bson.D{{"probe", 1}}),
@@ -355,7 +356,7 @@ func TestFinalizeUnsuccessfulIndexes_CheckpointRace(t *testing.T) {
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
-	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 
 	db := testDB + "_finalize_race"
 	coll := "race_coll"
@@ -463,7 +464,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsAttemptedSourceKeysOnRecreateFailure
 	})
 	require.NoError(t, err)
 
-	cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	seedUnsuccessfulIndex(cat, db, coll, indexCatalogEntry{
 		IndexSpecification: &mdb.IndexSpecification{
 			Name:         indexName,
@@ -506,7 +507,7 @@ func TestFinalizeUnsuccessfulIndexes_FailedIndexRetriesStoredSpecWithoutSourcePr
 		Version:                 2,
 		PartialFilterExpression: bson.D{{"stored", true}},
 	}
-	cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections)
+	cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	seedFailedIndex(cat, db, coll, stored)
 
 	require.NoError(t, source.Database("admin").RunCommand(ctx, bson.D{

@@ -4,7 +4,7 @@ import pytest
 import testing
 from testing import Testing
 
-from pcsm import PCSM, Runner
+from pcsm import PCSM, PCSMServerError, Runner
 
 
 def test_collision_default_fails_before_clone_and_allows_fresh_start(t: Testing):
@@ -162,6 +162,94 @@ def test_collision_unrecorded_database_drop_preserves_sentinel_after_marker(t: T
         t.wait_target_count("control", "marker", 1)
         assert t.target["control"]["marker"].find_one({"_id": "after-drop"}) is not None
         assert list(t.target["shop"]["sentinel"].find()) == [foreign]
+
+
+@pytest.mark.parametrize("resolution", ["failDbs", "failColls", "dropDbs", "dropColls"])
+def test_mapping_collision_at_start_fails_before_any_write(t: Testing, resolution: str):
+    """Two selected source databases resolving to one target database fail the run before
+    the clone, under every collision resolution, without a command to the target."""
+    t.source["shop"]["orders"].insert_one({"_id": 1, "value": "shop"})
+    t.source["store"]["orders"].insert_one({"_id": 1, "value": "store"})
+    # A mapping collision is decided before the occupied target database is looked at:
+    # it is not reported as a namespace collision and dropDbs does not drop it.
+    t.target["store"]["orders"].insert_one({"_id": 1, "value": "foreign"})
+    foreign = testing.database_contents(t.target, "store")
+    r = t.run(
+        Runner.Phase.MANUAL,
+        wait_timeout=30,
+        options={"namespace_mapping": {"shop": "store"}, "ns_collision_resolution": resolution},
+    )
+
+    r.start()
+    r.wait_for_state(PCSM.State.FAILED)
+    code, status = t.pcsm.raw_status()
+    assert code == 200, status
+    assert status["state"] == PCSM.State.FAILED, status
+    assert "mapping collision" in status["error"], status
+    assert "shop" in status["error"] and "store" in status["error"], status
+    assert status["namespaceMapping"] == {"shop": "store"}, status
+    assert status["nsCollisionResolution"] == resolution, status
+    assert set(testing.list_databases(t.target)) == {"store"}
+    assert testing.database_contents(t.target, "store") == foreign
+
+    # The clone never started, so a new start that separates the two source databases is
+    # accepted. The target database "store" is then used for source "shop" only.
+    separated = {"shop": "store", "store": "depot"}
+    t.target.drop_database("store")
+    assert t.pcsm.start(namespace_mapping=separated, ns_collision_resolution=resolution)["ok"]
+    r.wait_for_initial_sync()
+    r.finalize()
+    t.compare_all(db_map=separated)
+
+
+# The run ends failed for good: it cannot be resumed and a new start is refused. It runs on
+# its own server, so the session server never sees it.
+@pytest.mark.parametrize("managed_pcsm_args", [[]], indirect=True, ids=["own-server"])
+@pytest.mark.parametrize("resolution", ["failDbs", "failColls", "dropDbs", "dropColls"])
+def test_mapping_collision_during_replication_fails_and_cannot_resume(
+    t: Testing,
+    managed_pcsm_args,
+    resolution: str,
+):
+    """A source database created during replication that resolves to a target database
+    used for another source database is a first-use mapping collision: the run fails, also
+    on every resume, and the owner's data is untouched. Which event the run refuses is
+    pinned by the Go claimant case (pcsm/repl, competing_dml_*_existing_collection)."""
+    owner = {"_id": 1, "value": "shop"}
+    t.source["shop"]["orders"].insert_one(owner)
+    r = t.run(
+        Runner.Phase.MANUAL,
+        wait_timeout=30,
+        options={"namespace_mapping": {"shop": "store"}, "ns_collision_resolution": resolution},
+    )
+    r.start()
+    r.wait_for_initial_sync()
+    assert list(t.target["store"]["orders"].find()) == [owner]
+    owned = testing.database_contents(t.target, "store")
+
+    # Same collection and _id as the owner's document: a write for source "store" would
+    # replace it, and dropDbs or dropColls would drop it.
+    t.source["store"]["orders"].insert_one({"_id": 1, "value": "store"})
+
+    def assert_failed_with_owner_data_intact():
+        r.wait_for_state(PCSM.State.FAILED)
+        _, status = t.pcsm.raw_status()
+        assert status["state"] == PCSM.State.FAILED, status
+        assert "mapping collision" in status["error"], status
+        assert "shop" in status["error"] and "store" in status["error"], status
+        assert status["namespaceMapping"] == {"shop": "store"}, status
+        assert set(testing.list_databases(t.target)) == {"store"}
+        assert testing.database_contents(t.target, "store") == owned
+
+    assert_failed_with_owner_data_intact()
+
+    # Resuming replays the same event and fails the same way.
+    assert t.pcsm.resume(from_failure=True)["ok"]
+    assert_failed_with_owner_data_intact()
+
+    # The clone finished, so a new start is refused too: the run is over.
+    with pytest.raises(PCSMServerError):
+        t.pcsm.start()
 
 
 def test_collision_out_under_exact_include_reaches_target(t: Testing):

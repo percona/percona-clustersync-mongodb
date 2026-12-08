@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
@@ -294,8 +295,11 @@ func TestFailColls_ModifyAndDropIndex(t *testing.T) {
 
 			port := collectionPort(tt.target...)
 			c := failCollsCatalog(t, port, tt.owned...)
+			// runModify hands the send its target database: the handle needs
+			// a client, which is sent nothing.
+			c.target = newWireMockCatalog(t).target
 			sent := false
-			err := c.runModify(t.Context(), shopOrders, func(context.Context) error {
+			err := c.runModify(t.Context(), shopOrders, func(context.Context, *mongo.Database) error {
 				sent = true
 
 				return nil
@@ -432,7 +436,7 @@ func TestFailColls_SourceDropDatabase(t *testing.T) {
 
 				port := collectionPort(shopOrders, shopArchive)
 				c := failCollsCatalog(t, port, shopOrders)
-				c.recordDatabases("shop")
+				require.NoError(t, c.recordPairs(c.pair("shop")))
 				require.NoError(t, c.ApplySourceDropDatabase(t.Context(), "shop", true, afterClone, false))
 				_, ordersExist := port.state(shopOrders)
 				_, foreignExists := port.state(shopArchive)
@@ -460,7 +464,7 @@ func TestFailColls_FailedReleaseKeepsItsRecords(t *testing.T) {
 
 	port := collectionPort(shopOrders, shopArchive)
 	c := failCollsCatalog(t, port, shopOrders, shopArchive)
-	c.recordDatabases("shop")
+	require.NoError(t, c.recordPairs(c.pair("shop")))
 	port.put(shopOrders, mdb.NamespaceState{Exists: true, UUID: port.newUUID()}) // replaced: its drop collides
 
 	err := c.ApplySourceDropDatabase(t.Context(), "shop", true, true, false)

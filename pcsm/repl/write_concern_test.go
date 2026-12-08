@@ -6,6 +6,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
+
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 func TestWorkerSuccessiveBulkWriteConcern(t *testing.T) {
@@ -30,7 +32,7 @@ func TestWorkerSuccessiveBulkWriteConcern(t *testing.T) {
 
 			opts := &Options{WriteConcern: tt.wc}
 			opts.applyDefaults()
-			w := newWorker(0, opts, nil, nil, tt.collectionBulk, false, make(chan error, 1))
+			w := newWorker(0, opts, nil, nil, sel.Resolver{}, tt.collectionBulk, false, make(chan error, 1))
 
 			for _, bw := range []bulkWriter{w.currentBulkWrite, w.newBulkWriter(), w.newBulkWriter()} {
 				if tt.collectionBulk {

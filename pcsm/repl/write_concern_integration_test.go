@@ -17,6 +17,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
 //nolint:paralleltest // Shares the integration replica set across cases.
@@ -79,7 +80,7 @@ func TestReplicationWriteConcernCommands(t *testing.T) {
 					if !collectionBulk && !mdb.Support(version).ClientBulkWrite() {
 						continue
 					}
-					w := newWorker(0, opts, client, client, collectionBulk, false, make(chan error, 1))
+					w := newWorker(0, opts, client, client, sel.Resolver{}, collectionBulk, false, make(chan error, 1))
 					for i := range 2 {
 						bw := w.newBulkWriter()
 						id := bson.NewObjectID()
@@ -123,8 +124,9 @@ func TestReplicationWriteConcernCommands(t *testing.T) {
 
 				targetColl := client.Database(db).Collection("fallback",
 					options.Collection().SetWriteConcern(opts.WriteConcern))
+				fallbackNS := catalog.Namespace{Database: db, Collection: "fallback"}
 				doc := bson.D{{"_id", "fallback"}, {"value", "source"}}
-				require.NoError(t, replaceWithDeleteInsert(ctx, targetColl, doc, false))
+				require.NoError(t, replaceWithDeleteInsert(ctx, targetColl, fallbackNS, doc, false))
 				checkCommands(2)
 
 				// Source and target collections differ so the refetch must
