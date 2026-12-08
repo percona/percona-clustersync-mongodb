@@ -63,7 +63,7 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 		// below reads. Only the recreate addresses the target database.
 		p := c.pair(db)
 		target := c.targetHandle(p)
-		targetNS := p.targetNamespace(coll)
+		targetNS := p.targetNSForReport(coll)
 		lg := p.withTargetNS(lg.With(log.NS(db, coll)), coll)
 
 		originalType := index.unsuccessfulType()

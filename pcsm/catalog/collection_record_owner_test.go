@@ -31,8 +31,9 @@ func TestFailColls_RecordIsItsSourceDatabasesAlone(t *testing.T) {
 	newCatalog := func(t *testing.T) (*Catalog, *memoryTarget) {
 		t.Helper()
 
-		port := collectionPort(Namespace{Database: "b", Collection: "orders"})
-		port.put(Namespace{Database: "b", Collection: "v"},
+		port := collectionPort()
+		port.putAt(targetNamespace{db: "b", coll: "orders"}, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
+		port.putAt(targetNamespace{db: "b", coll: "v"},
 			mdb.NamespaceState{Exists: true, View: true, Definition: definition})
 
 		c := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFailCollections,
@@ -41,7 +42,7 @@ func TestFailColls_RecordIsItsSourceDatabasesAlone(t *testing.T) {
 
 		require.NoError(t, c.recordPairs(c.pair("a")))
 
-		orders, _ := port.state(Namespace{Database: "b", Collection: "orders"})
+		orders, _ := port.stateAt(targetNamespace{db: "b", coll: "orders"})
 		c.setCollectionRecord(Namespace{Database: "a", Collection: "orders"}, CollectionRecord{UUID: orders.UUID})
 		c.setCollectionRecord(Namespace{Database: "a", Collection: "v"}, CollectionRecord{View: definition})
 
@@ -124,10 +125,10 @@ func TestFailColls_CreateMeetingNoIdentityNamesTheTargetNamespace(t *testing.T) 
 	assert.Equal(t, []string{"create b.orders"}, sends(port, "create"))
 
 	// The occupant changes into a collection with a UUID before a retry.
-	port.put(occupied, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
+	port.putAt(targetNamespace{db: "b", coll: "orders"}, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
 	requireCollision(t, c.CreateCollection(t.Context(), "a", "orders", &CreateCollectionOptions{}), occupied)
 	assert.False(t, c.CollectionRecorded("a", "orders"), "a retry adopted the occupant")
 
-	_, decoy := port.state(Namespace{Database: "a", Collection: "orders"})
+	_, decoy := port.stateAt(targetNamespace{db: "a", coll: "orders"})
 	assert.False(t, decoy, "the target database named like the source database was written")
 }

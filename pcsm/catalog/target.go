@@ -17,6 +17,12 @@ import (
 // cluster itself. Its listings are complete or fail: a missing privilege is
 // an error, never an absence. mongoTarget is the production adapter; tests use
 // an in-memory one.
+//
+// Every name it takes is a target name. A namespace is a [targetNamespace],
+// so a source [Namespace] does not compile there. A database is a resolved
+// target name passed as a string: nothing checks that it is not a source
+// database, and it need not be admitted, since admission itself lists and
+// drops through the port.
 type targetPort interface {
 	// listDatabases reports which of names the target lists. A sharded
 	// database that holds nothing is not listed.
@@ -28,21 +34,21 @@ type targetPort interface {
 	// is not success.
 	dropDatabase(ctx context.Context, db string) error
 	// createCollection creates ns with the create command's options.
-	createCollection(ctx context.Context, ns Namespace, options bson.D) error
+	createCollection(ctx context.Context, ns targetNamespace, options bson.D) error
 	// dropCollection drops ns. A non-nil uuid guards it: the server drops ns
 	// only while ns holds the collection with that UUID.
-	dropCollection(ctx context.Context, ns Namespace, uuid *bson.Binary) error
+	dropCollection(ctx context.Context, ns targetNamespace, uuid *bson.Binary) error
 	// renameCollection renames from onto to. source, when set, guards the
 	// old name; dropTarget is false, true or the UUID the destination must
 	// hold to be replaced. The server takes UUID guards only within one
 	// database.
-	renameCollection(ctx context.Context, from, to Namespace, source *bson.Binary, dropTarget any) error
+	renameCollection(ctx context.Context, from, to targetNamespace, source *bson.Binary, dropTarget any) error
 	// dropIndex drops index of ns, guarded by uuid when set.
-	dropIndex(ctx context.Context, ns Namespace, index string, uuid *bson.Binary) error
+	dropIndex(ctx context.Context, ns targetNamespace, index string, uuid *bson.Binary) error
 	// renameFeasible reports, before anything is dropped for it, why a rename
 	// across databases cannot succeed on the target: on a sharded target the
 	// old collection must be unsharded and both databases share a primary.
-	renameFeasible(ctx context.Context, from, to Namespace) error
+	renameFeasible(ctx context.Context, from, to targetNamespace) error
 }
 
 // mongoTarget is the [targetPort] of a target cluster client.
@@ -172,25 +178,25 @@ func (t mongoTarget) dropDatabase(ctx context.Context, db string) error {
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }
 
-func (t mongoTarget) createCollection(ctx context.Context, ns Namespace, options bson.D) error {
-	cmd := append(bson.D{{createCommand, ns.Collection}}, options...)
+func (t mongoTarget) createCollection(ctx context.Context, ns targetNamespace, options bson.D) error {
+	cmd := append(bson.D{{createCommand, ns.coll}}, options...)
 	cmd = append(cmd, bson.E{writeConcernOption, bson.D{{"w", majorityWriteConcern}}})
 
 	//nolint:forbidigo,wrapcheck // Admitted by the caller; the closure wraps the error.
 	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		return errors.Wrapf(t.client.Database(ns.Database).RunCommand(ctx, cmd).Err(), "create %s", ns)
+		return errors.Wrapf(t.client.Database(ns.db).RunCommand(ctx, cmd).Err(), "create %s", ns)
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }
 
-func (t mongoTarget) dropCollection(ctx context.Context, ns Namespace, uuid *bson.Binary) error {
-	cmd := bson.D{{"drop", ns.Collection}, {writeConcernOption, bson.D{{"w", majorityWriteConcern}}}}
+func (t mongoTarget) dropCollection(ctx context.Context, ns targetNamespace, uuid *bson.Binary) error {
+	cmd := bson.D{{"drop", ns.coll}, {writeConcernOption, bson.D{{"w", majorityWriteConcern}}}}
 	if uuid != nil {
 		cmd = append(cmd, bson.E{collectionUUIDOption, *uuid})
 	}
 
 	//nolint:forbidigo,wrapcheck // Admitted by the caller; the closure wraps the error.
 	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		err := t.client.Database(ns.Database).RunCommand(ctx, cmd).Err()
+		err := t.client.Database(ns.db).RunCommand(ctx, cmd).Err()
 		if uuid == nil && mdb.IsNamespaceNotFound(err) {
 			return nil
 		}
@@ -200,7 +206,7 @@ func (t mongoTarget) dropCollection(ctx context.Context, ns Namespace, uuid *bso
 }
 
 func (t mongoTarget) renameCollection(
-	ctx context.Context, from, to Namespace, source *bson.Binary, dropTarget any,
+	ctx context.Context, from, to targetNamespace, source *bson.Binary, dropTarget any,
 ) error {
 	cmd := bson.D{
 		{"renameCollection", from.String()},
@@ -218,9 +224,9 @@ func (t mongoTarget) renameCollection(
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }
 
-func (t mongoTarget) dropIndex(ctx context.Context, ns Namespace, index string, uuid *bson.Binary) error {
+func (t mongoTarget) dropIndex(ctx context.Context, ns targetNamespace, index string, uuid *bson.Binary) error {
 	cmd := bson.D{
-		{"dropIndexes", ns.Collection},
+		{"dropIndexes", ns.coll},
 		{"index", index},
 		{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 	}
@@ -230,7 +236,7 @@ func (t mongoTarget) dropIndex(ctx context.Context, ns Namespace, index string, 
 
 	//nolint:forbidigo,wrapcheck // Admitted by the caller; the closure wraps the error.
 	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		err := t.client.Database(ns.Database).RunCommand(ctx, cmd).Err()
+		err := t.client.Database(ns.db).RunCommand(ctx, cmd).Err()
 
 		return errors.Wrapf(err, "drop index %s.%s", ns, index)
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
@@ -239,7 +245,7 @@ func (t mongoTarget) dropIndex(ctx context.Context, ns Namespace, index string, 
 // ErrRenameInfeasible is wrapped by renameFeasible's verdict.
 var ErrRenameInfeasible = errors.New("rename across databases cannot succeed on the target")
 
-func (t mongoTarget) renameFeasible(ctx context.Context, from, to Namespace) error {
+func (t mongoTarget) renameFeasible(ctx context.Context, from, to targetNamespace) error {
 	hello, err := mdb.SayHello(ctx, t.client)
 	if err != nil {
 		return errors.Wrap(err, "hello")
@@ -265,7 +271,7 @@ func (t mongoTarget) renameFeasible(ctx context.Context, from, to Namespace) err
 	}
 
 	cur, err := config.Collection("databases").Find(ctx,
-		bson.D{{"_id", bson.D{{inOperator, bson.A{from.Database, to.Database}}}}})
+		bson.D{{"_id", bson.D{{inOperator, bson.A{from.db, to.db}}}}})
 	if err != nil {
 		return errors.Wrap(err, "read config.databases")
 	}
@@ -285,9 +291,9 @@ func (t mongoTarget) renameFeasible(ctx context.Context, from, to Namespace) err
 		primaries[db.ID] = db.Primary
 	}
 
-	if primaries[from.Database] != primaries[to.Database] {
+	if primaries[from.db] != primaries[to.db] {
 		return errors.Wrapf(ErrRenameInfeasible, "%s and %s have different primary shards on the target",
-			from.Database, to.Database)
+			from.db, to.db)
 	}
 
 	return nil

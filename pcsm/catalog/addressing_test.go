@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -251,11 +252,64 @@ func TestTargetIndexSpec(t *testing.T) {
 	})
 }
 
-func TestPairTargetNamespace(t *testing.T) {
+func TestPairTargetNSForReport(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, "dst.items", databasePair{source: "src", target: "dst"}.targetNamespace("items"))
-	assert.Empty(t, databasePair{source: "src", target: "src"}.targetNamespace("items"))
+	assert.Equal(t, "dst.items", databasePair{source: "src", target: "dst"}.targetNSForReport("items"))
+	assert.Empty(t, databasePair{source: "src", target: "src"}.targetNSForReport("items"))
+}
+
+// A target namespace is shown as a [Namespace] of the same names is, in the
+// text of an error and of a log line. The key of its record is not what is
+// shown: without a collection it keeps the dot.
+func TestTargetNamespace(t *testing.T) {
+	t.Parallel()
+
+	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFailCollections,
+		mappedResolver(t, map[string]string{"src": "dst"}))
+
+	for _, tt := range []struct {
+		name   string
+		source Namespace
+		// want holds the names of the target namespace.
+		want Namespace
+		key  string
+	}{
+		{
+			name:   "mapped",
+			source: Namespace{Database: "src", Collection: "items"},
+			want:   Namespace{Database: "dst", Collection: "items"},
+			key:    "dst.items",
+		},
+		{
+			name:   "unmapped",
+			source: Namespace{Database: "other", Collection: "items"},
+			want:   Namespace{Database: "other", Collection: "items"},
+			key:    "other.items",
+		},
+		{
+			name:   "dotted collection",
+			source: Namespace{Database: "src", Collection: "system.views"},
+			want:   Namespace{Database: "dst", Collection: "system.views"},
+			key:    "dst.system.views",
+		},
+		{
+			name:   "no collection",
+			source: Namespace{Database: "src"},
+			want:   Namespace{Database: "dst"},
+			key:    "dst.",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			target := cat.targetNS(tt.source)
+
+			assert.Equal(t, tt.want.String(), target.String())
+			assert.Equal(t, fmt.Sprintf("%s %q", tt.want, tt.want), fmt.Sprintf("%s %q", target, target))
+			assert.Equal(t, tt.key, recordKey(target))
+		})
+	}
 }
 
 // A catalog log line names the target namespace only when the source

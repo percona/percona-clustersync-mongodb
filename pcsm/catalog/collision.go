@@ -333,8 +333,30 @@ func (c *Catalog) RecordedDatabases() map[string]struct{} {
 // is replicated into. It is the catalog's only resolution of a database name,
 // and its argument is always a source database: a name it returned is never
 // passed to it again.
+//
+// The compiler checks none of that for a database: its name is a string on
+// both sides, resolved or not. For a namespace it does: [Catalog.targetNS]
+// returns a [targetNamespace] and takes none.
 func (c *Catalog) targetDatabase(sourceDB string) string {
 	return c.resolver.Target(sourceDB)
+}
+
+// targetNamespace names a collection or view on the target. Production code
+// obtains it through Catalog.targetNS or databasePair.targetNS. It keeps a
+// source Namespace out of arguments that require a target name; it does not
+// establish admission or ownership.
+type targetNamespace struct {
+	db   string
+	coll string
+}
+
+// String renders ns as [Namespace.String] renders the same names.
+func (ns targetNamespace) String() string {
+	if ns.coll == "" {
+		return ns.db
+	}
+
+	return ns.db + "." + ns.coll
 }
 
 // pair resolves source database sourceDB once.
@@ -352,8 +374,14 @@ func (c *Catalog) pairs(sourceDBs []string) []databasePair {
 // collection in the target database its database resolves to. Target
 // commands, listings and the records of target collections take it; catalog
 // entries stay keyed by the source namespace.
-func (c *Catalog) targetNS(ns Namespace) Namespace {
-	return Namespace{Database: c.targetDatabase(ns.Database), Collection: ns.Collection}
+func (c *Catalog) targetNS(ns Namespace) targetNamespace {
+	return c.pair(ns.Database).targetNS(ns.Collection)
+}
+
+// targetNS returns the target namespace of collection coll of the source
+// database of p, for a caller that resolved the database already.
+func (p databasePair) targetNS(coll string) targetNamespace {
+	return targetNamespace{db: p.target, coll: coll}
 }
 
 // recordPairs records the target database of each pair for its source

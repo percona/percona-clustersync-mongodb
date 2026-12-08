@@ -61,7 +61,7 @@ type readBackFails struct {
 	err error
 }
 
-func (p *readBackFails) createCollection(ctx context.Context, ns Namespace, options bson.D) error {
+func (p *readBackFails) createCollection(ctx context.Context, ns targetNamespace, options bson.D) error {
 	err := p.memoryTarget.createCollection(ctx, ns, options)
 	if err == nil {
 		p.mu.Lock()
@@ -131,7 +131,7 @@ func TestFailColls_UnreadCreateDoesNotOutliveARelease(t *testing.T) {
 
 		// Another writer puts a collection of its own under the name.
 		occupied := Namespace{Database: "b", Collection: "orders"}
-		port.put(occupied, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
+		port.putAt(targetNamespace{db: "b", coll: "orders"}, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
 
 		err := c.CreateCollection(t.Context(), "b", "orders", &CreateCollectionOptions{})
 

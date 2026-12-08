@@ -90,8 +90,8 @@ func (c *Catalog) ownsCollections() bool {
 }
 
 // recordKey is the key of the record of target namespace ns.
-func recordKey(ns Namespace) string {
-	return ns.Database + "." + ns.Collection
+func recordKey(ns targetNamespace) string {
+	return ns.db + "." + ns.coll
 }
 
 // recordKeyOf is the key of the record of source namespace ns: the record is
@@ -130,7 +130,7 @@ func (c *Catalog) collectionRecordLocked(ns Namespace) (CollectionRecord, bool) 
 		return CollectionRecord{}, false
 	}
 
-	rec, ok := c.targetColls[recordKey(Namespace{Database: p.target, Collection: ns.Collection})]
+	rec, ok := c.targetColls[recordKey(p.targetNS(ns.Collection))]
 
 	return rec, ok
 }
@@ -162,7 +162,7 @@ func guardFailed(err error) error {
 
 // collectionCollision is the error of a write into occupied target collection
 // or view ns.
-func collectionCollision(ns Namespace) error {
+func collectionCollision(ns targetNamespace) error {
 	return &TargetDatabaseError{Err: NamespaceCollisionError{Namespaces: []string{ns.String()}}}
 }
 
@@ -170,12 +170,12 @@ func collectionCollision(ns Namespace) error {
 func (c *Catalog) listNamespace(ctx context.Context, ns Namespace) (mdb.NamespaceState, error) {
 	target := c.targetNS(ns)
 
-	states, err := c.port.listCollections(ctx, target.Database, []string{target.Collection})
+	states, err := c.port.listCollections(ctx, target.db, []string{target.coll})
 	if err != nil {
 		return mdb.NamespaceState{}, &TargetDatabaseError{Err: errors.Wrapf(err, "check target %s", target)}
 	}
 
-	return states[target.Collection], nil
+	return states[target.coll], nil
 }
 
 // holdsRecord reports whether state is what rec recorded.
@@ -588,7 +588,7 @@ func (c *Catalog) renameWithinDatabase(
 func (c *Catalog) renameApplied(ctx context.Context, from, to Namespace, fromRec CollectionRecord) (bool, error) {
 	target := c.targetNS(from)
 
-	states, err := c.port.listCollections(ctx, target.Database, []string{from.Collection, to.Collection})
+	states, err := c.port.listCollections(ctx, target.db, []string{from.Collection, to.Collection})
 	if err != nil {
 		return false, &TargetDatabaseError{Err: errors.Wrapf(err, "check target %s", target)}
 	}
@@ -757,7 +757,7 @@ func (c *Catalog) CheckCollections(ctx context.Context, nss []Namespace) error {
 	byDB := map[string][]string{}
 	for _, ns := range nss {
 		target := c.targetNS(ns)
-		byDB[target.Database] = append(byDB[target.Database], target.Collection)
+		byDB[target.db] = append(byDB[target.db], target.coll)
 	}
 
 	var occupied []string

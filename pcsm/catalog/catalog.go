@@ -1469,7 +1469,7 @@ func (c *Catalog) Finalize(ctx context.Context) ([]UnsuccessfulIndex, error) {
 			idxErrors = append(idxErrors, err)
 			report = append(report, UnsuccessfulIndex{
 				Namespace:       db + "." + coll,
-				TargetNamespace: p.targetNamespace(coll),
+				TargetNamespace: p.targetNSForReport(coll),
 				Name:            index.Name,
 				Keys:            index.KeysDocument,
 				Type:            IndexFailed,
@@ -1943,10 +1943,12 @@ func (p databasePair) renamed() bool {
 	return p.target != p.source
 }
 
-// targetNamespace returns the namespace of coll in the target database of p
-// when the source database has another name on the target, "" otherwise. It
-// is what a report shows beside the source namespace.
-func (p databasePair) targetNamespace(coll string) string {
+// targetNSForReport returns the namespace of coll in the target database of
+// p when the source database has another name on the target, "" otherwise. It
+// is what a report shows beside the source namespace: an optional string to
+// read, where [databasePair.targetNS] is the address a command is sent to,
+// set for every database.
+func (p databasePair) targetNSForReport(coll string) string {
 	if !p.renamed() {
 		return ""
 	}

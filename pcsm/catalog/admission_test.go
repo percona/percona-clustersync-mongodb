@@ -122,37 +122,48 @@ func (t *memoryTarget) newUUID() *bson.Binary {
 	return uuidOf(t.nextUUID)
 }
 
+// state and put take the target name as the [Namespace] a test of a run
+// without a mapping names both sides by. A test of a mapped run names the
+// target itself, with stateAt and putAt, as the port's own methods do.
 func (t *memoryTarget) state(ns Namespace) (mdb.NamespaceState, bool) {
-	s, ok := t.dbs[ns.Database][ns.Collection]
+	return t.stateAt(targetNamespace{db: ns.Database, coll: ns.Collection})
+}
+
+func (t *memoryTarget) put(ns Namespace, s mdb.NamespaceState) {
+	t.putAt(targetNamespace{db: ns.Database, coll: ns.Collection}, s)
+}
+
+func (t *memoryTarget) stateAt(ns targetNamespace) (mdb.NamespaceState, bool) {
+	s, ok := t.dbs[ns.db][ns.coll]
 
 	return s, ok
 }
 
-func (t *memoryTarget) put(ns Namespace, s mdb.NamespaceState) {
-	if t.dbs[ns.Database] == nil {
-		t.dbs[ns.Database] = map[string]mdb.NamespaceState{}
+func (t *memoryTarget) putAt(ns targetNamespace, s mdb.NamespaceState) {
+	if t.dbs[ns.db] == nil {
+		t.dbs[ns.db] = map[string]mdb.NamespaceState{}
 	}
 
-	t.dbs[ns.Database][ns.Collection] = s
+	t.dbs[ns.db][ns.coll] = s
 }
 
 func sameUUID(a, b *bson.Binary) bool {
 	return a != nil && b != nil && string(a.Data) == string(b.Data)
 }
 
-func (t *memoryTarget) createCollection(_ context.Context, ns Namespace, options bson.D) error {
+func (t *memoryTarget) createCollection(_ context.Context, ns targetNamespace, options bson.D) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	t.sent = append(t.sent, "create "+ns.String())
-	if _, ok := t.state(ns); ok {
+	if _, ok := t.stateAt(ns); ok {
 		return commandError(48, "NamespaceExists") //nolint:mnd
 	}
 
 	for _, opt := range options {
 		if opt.Key == "viewOn" {
 			pipeline, _ := bson.Marshal(bson.D{})
-			t.put(ns, mdb.NamespaceState{
+			t.putAt(ns, mdb.NamespaceState{
 				Exists: true, View: true,
 				Definition: &mdb.ViewDefinition{ViewOn: opt.Value.(string), Pipeline: pipeline}, //nolint:forcetypeassert
 			})
@@ -162,27 +173,27 @@ func (t *memoryTarget) createCollection(_ context.Context, ns Namespace, options
 	}
 
 	if t.created != nil {
-		t.put(ns, *t.created)
+		t.putAt(ns, *t.created)
 
 		return nil
 	}
 
-	t.put(ns, mdb.NamespaceState{Exists: true, UUID: t.newUUID()})
+	t.putAt(ns, mdb.NamespaceState{Exists: true, UUID: t.newUUID()})
 
 	return nil
 }
 
-func (t *memoryTarget) dropCollection(_ context.Context, ns Namespace, uuid *bson.Binary) error {
+func (t *memoryTarget) dropCollection(_ context.Context, ns targetNamespace, uuid *bson.Binary) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	t.sent = append(t.sent, "drop "+ns.String())
-	s, ok := t.state(ns)
+	s, ok := t.stateAt(ns)
 	if uuid != nil && (!ok || !sameUUID(s.UUID, uuid)) {
 		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
 	}
 
-	delete(t.dbs[ns.Database], ns.Collection)
+	delete(t.dbs[ns.db], ns.coll)
 	if t.ackLost {
 		// The server applied the drop; its retry meets the guard.
 		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
@@ -192,18 +203,18 @@ func (t *memoryTarget) dropCollection(_ context.Context, ns Namespace, uuid *bso
 }
 
 func (t *memoryTarget) renameCollection(
-	_ context.Context, from, to Namespace, source *bson.Binary, dropTarget any,
+	_ context.Context, from, to targetNamespace, source *bson.Binary, dropTarget any,
 ) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	t.sent = append(t.sent, "renameCollection "+from.String()+" "+to.String())
 	_, uuidTarget := dropTarget.(bson.Binary)
-	if from.Database != to.Database && (source != nil || uuidTarget) {
+	if from.db != to.db && (source != nil || uuidTarget) {
 		return commandError(72, "InvalidOptions") //nolint:mnd
 	}
 
-	s, ok := t.state(from)
+	s, ok := t.stateAt(from)
 	if source != nil && (!ok || !sameUUID(s.UUID, source)) {
 		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
 	}
@@ -212,7 +223,7 @@ func (t *memoryTarget) renameCollection(
 		return commandError(26, "NamespaceNotFound") //nolint:mnd
 	}
 
-	dest, destOK := t.state(to)
+	dest, destOK := t.stateAt(to)
 	switch target := dropTarget.(type) {
 	case bson.Binary:
 		if !destOK || !sameUUID(dest.UUID, &target) {
@@ -224,22 +235,22 @@ func (t *memoryTarget) renameCollection(
 		}
 	}
 
-	delete(t.dbs[from.Database], from.Collection)
-	if from.Database != to.Database {
+	delete(t.dbs[from.db], from.coll)
+	if from.db != to.db {
 		s.UUID = t.newUUID()
 	}
 
-	t.put(to, s)
+	t.putAt(to, s)
 
 	return nil
 }
 
-func (t *memoryTarget) dropIndex(_ context.Context, ns Namespace, index string, uuid *bson.Binary) error {
+func (t *memoryTarget) dropIndex(_ context.Context, ns targetNamespace, index string, uuid *bson.Binary) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	t.sent = append(t.sent, "dropIndexes "+ns.String()+" "+index)
-	s, ok := t.state(ns)
+	s, ok := t.stateAt(ns)
 	if uuid != nil && (!ok || !sameUUID(s.UUID, uuid)) {
 		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
 	}
@@ -247,7 +258,7 @@ func (t *memoryTarget) dropIndex(_ context.Context, ns Namespace, index string, 
 	return nil
 }
 
-func (t *memoryTarget) renameFeasible(context.Context, Namespace, Namespace) error {
+func (t *memoryTarget) renameFeasible(context.Context, targetNamespace, targetNamespace) error {
 	return t.infeasible
 }
 
