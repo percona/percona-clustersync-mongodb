@@ -3,6 +3,7 @@ package repl //nolint
 import (
 	"cmp"
 	"context"
+	"encoding/hex"
 	"errors"
 	"maps"
 	"testing"
@@ -19,6 +20,7 @@ import (
 var (
 	errCursorClosedByMongos = errors.New("cursor closed by mongos")
 	errDropIndex            = errors.New("drop index failed")
+	errPlacement            = errors.New("placement read failed")
 )
 
 func TestMatchDMLGeneration_UnknownUUIDAfterCloneWindow(t *testing.T) {
@@ -67,6 +69,96 @@ func TestMatchDMLGeneration_UnknownUUIDAfterCloneWindow(t *testing.T) {
 		_, gen := r.matchDMLGeneration(uuidMap, change)
 		assert.Equal(t, generationSkipped, gen, "a collection gone before the inventory is skipped")
 	})
+}
+
+func TestAdoptMovedGeneration(t *testing.T) {
+	t.Parallel()
+
+	oldUUID := &bson.Binary{Subtype: 4, Data: []byte("old-uuid")}
+	newUUID := &bson.Binary{Subtype: 4, Data: []byte("new-uuid")}
+	eventNS := catalog.Namespace{Database: "db", Collection: "orders"}
+
+	for _, tt := range []struct {
+		name      string
+		sharded   bool
+		held      *bson.Binary
+		exists    bool
+		placed    bson.Timestamp
+		placedErr error
+		adopts    bool
+		wantErr   error
+	}{
+		{
+			name: "moved after the clone window", sharded: true, held: oldUUID, exists: true,
+			placed: bson.Timestamp{T: 15}, adopts: true,
+		},
+		{
+			name: "moved inside the clone window", sharded: true, held: oldUUID, exists: true,
+			placed: bson.Timestamp{T: 10},
+		},
+		{
+			name: "database not listed", sharded: true, held: oldUUID, exists: true,
+			placedErr: mdb.ErrNotFound,
+		},
+		{
+			name: "placement unreadable", sharded: true, held: oldUUID, exists: true,
+			placedErr: errPlacement, wantErr: errPlacement,
+		},
+		{name: "replica set source", held: oldUUID, exists: true, placed: bson.Timestamp{T: 15}},
+		{name: "name not held", sharded: true, placed: bson.Timestamp{T: 15}},
+		{name: "name held without a UUID", sharded: true, exists: true, placed: bson.Timestamp{T: 15}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cat := &mockCatalog{
+				resolution:           catalog.CollisionFailDatabases,
+				collectionUUIDResult: tt.held,
+				collectionUUIDExists: tt.exists,
+				uuidMaps:             []catalog.UUIDMap{{hex.EncodeToString(newUUID.Data): eventNS}},
+			}
+			r := &Repl{
+				catalog:         cat,
+				sourceIsSharded: tt.sharded,
+				cloneFinishTS:   bson.Timestamp{T: 10},
+				uuidMap:         catalog.UUIDMap{hex.EncodeToString(oldUUID.Data): eventNS},
+				placementTime: func(_ context.Context, db string) (bson.Timestamp, error) {
+					assert.Equal(t, eventNS.Database, db)
+
+					return tt.placed, tt.placedErr
+				},
+			}
+			change := &ChangeEvent{
+				OperationType:  Insert,
+				Namespace:      eventNS,
+				CollectionUUID: newUUID,
+				ClusterTime:    bson.Timestamp{T: 20},
+			}
+
+			_, gen := r.matchDMLGeneration(r.uuidMap, change)
+			require.Equal(t, generationUnknown, gen)
+
+			adopted, err := r.adoptMovedGeneration(t.Context(), change)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tt.adopts, adopted)
+			assert.Equal(t, tt.adopts, cat.setCollectionUUIDCalled)
+
+			if !tt.adopts {
+				return
+			}
+
+			assert.Equal(t, newUUID, cat.setCollectionUUIDValue)
+
+			ns, gen := r.matchDMLGeneration(r.uuidMap, change)
+			assert.Equal(t, generationActs, gen)
+			assert.Equal(t, eventNS, ns)
+		})
+	}
 }
 
 func TestDispatcherUUIDMapRefreshAfterDDLRestoresShardedMetadata(t *testing.T) {

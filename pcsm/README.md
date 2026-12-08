@@ -231,13 +231,24 @@ clone copied by its source UUID: a create the clone already copied is skipped,
 an event of a collection gone before the clone's inventory is skipped, and a
 rename the clone already reflects renames nothing. Views, which have no UUID,
 replay by name. After the clone window an event of a collection whose source
-UUID the run never saw stops the run under `failDbs` and `failColls`.
+UUID the run never saw stops the run under `failDbs` and `failColls`, with one
+exception: `movePrimary` gives each moved unsharded collection a new UUID, and
+MongoDB 8.3 emits no event for it. On a sharded source whose database was last
+placed on a primary shard after the clone window, the run takes the new UUID
+for the collection it holds under the event's name.
 
 Known limitation: a rename skipped because the clone copied a newer collection
 at its destination leaves the renamed collection's copy under its old name.
 Later renames during the clone window that reuse that name can overwrite the
 copy, and a collection replaced by a rename with `dropTarget` stays on the
 target, under every collision resolution.
+
+Known limitation: the placement check sees only the database's last
+`movePrimary`. After one move inside the clone window and another after it, a
+drop or rename the window skipped goes unnoticed, and later writes can reach
+the wrong target collection. On MongoDB 8.3 a drop that is the first event of
+a moved collection isn't replicated: the target keeps the collection, under
+every collision resolution.
 
 ### Source `dropDatabase` and release
 

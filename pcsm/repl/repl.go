@@ -225,6 +225,9 @@ type Repl struct {
 	expectMovePrimaryInvalidate bool
 	sourceIsSharded             bool
 	targetIsSharded             bool
+	// placementTime reads when the source last placed a database on a
+	// primary shard (mdb.DatabasePlacementTime).
+	placementTime func(ctx context.Context, db string) (bson.Timestamp, error)
 
 	useCollectionBulk  bool
 	useSimpleCollation bool
@@ -295,6 +298,9 @@ func NewRepl(
 		doneCh:          make(chan struct{}),
 		sourceIsSharded: sourceIsSharded,
 		targetIsSharded: targetIsSharded,
+		placementTime: func(ctx context.Context, db string) (bson.Timestamp, error) {
+			return mdb.DatabasePlacementTime(ctx, source, db)
+		},
 	}
 }
 
@@ -1159,6 +1165,17 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 // It returns false when the run must stop.
 func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedTS *bson.Timestamp) bool {
 	ns, gen := r.matchDMLGeneration(r.uuidMap, change)
+	if gen == generationUnknown {
+		adopted, ok := r.adoptMovedDMLGeneration(ctx, change)
+		if !ok {
+			return false
+		}
+
+		if adopted {
+			ns, gen = r.matchDMLGeneration(r.uuidMap, change)
+		}
+	}
+
 	if gen == generationSkipped {
 		log.New("repl").With(log.NS(change.Namespace.Database, change.Namespace.Collection),
 			log.OpTime(change.ClusterTime.T, change.ClusterTime.I)).
@@ -1345,6 +1362,20 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 	}
 
 	gen := r.matchDDLGeneration(r.uuidMap, change)
+	if gen == generationUnknown {
+		adopted, err := r.adoptMovedGeneration(ctx, change)
+		if err != nil {
+			if ctx.Err() == nil {
+				r.setFailed(err, "Match source generation")
+			}
+
+			return false
+		}
+
+		if adopted {
+			gen = r.matchDDLGeneration(r.uuidMap, change)
+		}
+	}
 
 	r.lock.Lock()
 	replay := r.pending

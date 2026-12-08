@@ -1,9 +1,11 @@
 package repl
 
 import (
+	"context"
 	"encoding/hex"
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
+	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
@@ -163,6 +165,83 @@ func (r *Repl) renameSuperseded(change *ChangeEvent, current catalog.Namespace) 
 	}
 
 	return !change.ClusterTime.After(r.catalog.CollectionAddedAt(to.Database, to.Collection))
+}
+
+// adoptMovedGeneration takes the source UUID of a generationUnknown event as
+// the new UUID of the collection the catalog holds under the event's name, and
+// reports whether it did. movePrimary gives each untracked collection it moves
+// a new UUID. MongoDB 8.3 emits no event for it, so the first event of a moved
+// collection carries the new UUID; earlier versions leak a create of it, which
+// applyDDLChange adopts. The UUID is taken only on a sharded source that
+// placed the event's database after the clone window: every drop, rename and
+// create of the name since then was seen, while a move inside the window can
+// hide those the window skipped. A drop never reaches here for a name the
+// catalog holds under a UUID: matchDDLGeneration acts on it.
+//
+// The caller holds a worker barrier: every event before this one is applied.
+// The resume floor moves to this event before the catalog takes its UUID, so
+// a snapshot holding the new UUID replays nothing of the previous one.
+func (r *Repl) adoptMovedGeneration(ctx context.Context, change *ChangeEvent) (bool, error) {
+	db, coll := change.Namespace.Database, change.Namespace.Collection
+
+	known, ok := r.catalog.CollectionUUID(db, coll)
+	if !r.sourceIsSharded || !ok || known == nil {
+		return false, nil
+	}
+
+	placed, err := r.placementTime(ctx, db)
+	if errors.Is(err, mdb.ErrNotFound) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, errors.Wrap(err, "read database placement")
+	}
+
+	if !placed.After(r.cloneFinishTS) {
+		return false, nil
+	}
+
+	r.lock.Lock()
+	r.advanceCheckpoint(change.ClusterTime)
+	r.lock.Unlock()
+
+	loggerForEvent(change).Info("Collection moved by movePrimary under a new UUID; updating UUID")
+	r.catalog.SetCollectionUUID(ctx, db, coll, change.CollectionUUID)
+	r.uuidMap = r.catalog.UUIDMap()
+
+	return true, nil
+}
+
+// adoptMovedDMLGeneration runs adoptMovedGeneration for a DML event behind a
+// worker barrier. It returns false as its second value when the run must
+// stop.
+func (r *Repl) adoptMovedDMLGeneration(ctx context.Context, change *ChangeEvent) (bool, bool) {
+	defer r.pool.ReleaseBarrier()
+
+	err := r.pool.Barrier()
+	if err != nil {
+		if ctx.Err() == nil {
+			r.setFailed(err, "Worker error during barrier")
+		}
+
+		return false, false
+	}
+
+	if ctx.Err() != nil {
+		return false, false
+	}
+
+	adopted, err := r.adoptMovedGeneration(ctx, change)
+	if err != nil {
+		if ctx.Err() == nil {
+			r.setFailed(err, "Match source generation")
+		}
+
+		return false, false
+	}
+
+	return adopted, true
 }
 
 func unknownGeneration(change *ChangeEvent) error {

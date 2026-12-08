@@ -601,6 +601,106 @@ func TestDispatchDML_FailCollsClaimsBeforeTheFirstWrite(t *testing.T) {
 	}
 }
 
+// movedCatalog holds shop.a under one source UUID, as copied by the clone and
+// recorded under failColls, and records whether every routed event was
+// committed when a new UUID is set.
+type movedCatalog struct {
+	*mockCatalog
+
+	uuid    *bson.Binary
+	pool    func() *workerPool
+	drained []bool
+}
+
+func (c *movedCatalog) CollectionUUID(db, coll string) (*bson.Binary, bool) {
+	if db != "shop" || coll != "a" {
+		return nil, false
+	}
+
+	return c.uuid, true
+}
+
+func (c *movedCatalog) SetCollectionUUID(_ context.Context, _, _ string, uuid *bson.Binary) {
+	drained := true
+	for _, w := range c.pool().workers {
+		drained = drained && w.eventsCommitted.Load() == w.eventsRouted.Load()
+	}
+
+	c.drained = append(c.drained, drained)
+	c.uuid = uuid
+}
+
+func (c *movedCatalog) UUIDMap() catalog.UUIDMap {
+	return catalog.UUIDMap{hex.EncodeToString(c.uuid.Data): {Database: "shop", Collection: "a"}}
+}
+
+func (c *movedCatalog) CollectionRecorded(_, _ string) bool { return true }
+
+// On a sharded 8.3 source movePrimary gives shop.a a new UUID with no event:
+// its first insert after the move carries it. A move after the clone window
+// takes the UUID once every earlier write is applied; one inside the window
+// stops the run.
+func TestDispatchDML_MovedCollectionUnderANewUUID(t *testing.T) {
+	t.Parallel()
+
+	ns := catalog.Namespace{Database: "shop", Collection: "a"}
+	oldUUID := &bson.Binary{Subtype: 4, Data: []byte("0123456789abcdef")}
+	newUUID := &bson.Binary{Subtype: 4, Data: []byte("fedcba9876543210")}
+	cloneFinish := bson.Timestamp{T: 10}
+
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+	} {
+		for name, placed := range map[string]bson.Timestamp{
+			"moved after the clone window":  {T: 25},
+			"moved inside the clone window": {T: 5},
+		} {
+			t.Run(string(resolution)+"/"+name, func(t *testing.T) {
+				t.Parallel()
+
+				cat := &movedCatalog{mockCatalog: &mockCatalog{resolution: resolution}, uuid: oldUUID}
+				r := newDDLTestRepl(t, cat)
+				cat.pool = func() *workerPool { return r.pool }
+				r.sourceIsSharded = true
+				r.cloneFinishTS = cloneFinish
+				r.uuidMap = cat.UUIDMap()
+				r.placementTime = func(context.Context, string) (bson.Timestamp, error) { return placed, nil }
+
+				insert := func(id int, uuid *bson.Binary, ts bson.Timestamp) *ChangeEvent {
+					change := makeChangeEvent(bson.D{{Key: "_id", Value: id}}, ns)
+					change.OperationType = Insert
+					change.CollectionUUID = uuid
+					change.ClusterTime = ts
+
+					return change
+				}
+
+				var lastRouted bson.Timestamp
+				require.True(t, r.dispatchDML(t.Context(), insert(1, oldUUID, bson.Timestamp{T: 20}), &lastRouted))
+
+				moved := insert(2, newUUID, bson.Timestamp{T: 30})
+				ok := r.dispatchDML(t.Context(), moved, &lastRouted)
+
+				if placed.After(cloneFinish) {
+					require.True(t, ok)
+					assert.Equal(t, []bool{true}, cat.drained,
+						"every write of the old UUID is applied before the catalog stops knowing it")
+					assert.Equal(t, newUUID, cat.uuid)
+					assert.Equal(t, moved.ClusterTime, r.Status().CheckpointOpTime,
+						"a restore holding the new UUID resumes at the event that carried it")
+					assert.Equal(t, moved.ClusterTime, lastRouted)
+
+					return
+				}
+
+				require.False(t, ok)
+				require.ErrorContains(t, r.Status().Err, "belongs to a collection the run never created or copied")
+				assert.Empty(t, cat.drained, "a move inside the clone window is no evidence of the generation")
+			})
+		}
+	}
+}
+
 // A rename the server applied but whose reply was lost is retried and finds
 // its old name gone; the saved target state tells the outcome.
 func TestApplyDDL_RenameSourceMissingOnFirstDelivery(t *testing.T) {
