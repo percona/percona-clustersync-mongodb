@@ -476,7 +476,7 @@ func newResetCmd(cfg *config.Config) *cobra.Command {
 
 	cmd.AddCommand(
 		newResetRecoveryCmd(cfg),
-		newResetMembersCmd(cfg),
+		newResetInstancesCmd(cfg),
 		newResetLeaseCmd(cfg),
 	)
 
@@ -553,12 +553,15 @@ func newResetRecoveryCmd(cfg *config.Config) *cobra.Command {
 	}
 }
 
-func newResetMembersCmd(cfg *config.Config) *cobra.Command {
+func newResetInstancesCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
-		Use:    "members",
-		Hidden: true,
-		Args:   cobra.NoArgs,
-		Short:  "Reset HA member state",
+		Use: "instances",
+		// members is the name this command had before instances: existing
+		// automation must keep resetting instance state, not everything.
+		Aliases: []string{"members"},
+		Hidden:  true,
+		Args:    cobra.NoArgs,
+		Short:   "Reset HA instance state",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 
@@ -576,10 +579,10 @@ func newResetMembersCmd(cfg *config.Config) *cobra.Command {
 
 			err = ha.DeleteInstances(ctx, target)
 			if err != nil {
-				return errors.Wrap(err, "delete members")
+				return errors.Wrap(err, "delete instances")
 			}
 
-			log.New("cli").Info("OK: reset members")
+			log.New("cli").Info("OK: reset instances")
 
 			return nil
 		},
@@ -599,14 +602,12 @@ func resetState(ctx context.Context, cfg *config.Config) error {
 		}
 	}()
 
-	err = ha.DeleteLease(ctx, target)
-	if err != nil {
-		return errors.Wrap(err, "delete lease")
-	}
-
+	// Liveness and legacy cleanup run before the lease goes: a failure between
+	// deleting the lease and deleting the checkpoint would restart lease terms
+	// below the surviving checkpoint's.
 	err = ha.DeleteInstances(ctx, target)
 	if err != nil {
-		return errors.Wrap(err, "delete members")
+		return errors.Wrap(err, "delete instances")
 	}
 
 	// Part of the 0.9.0 -> 0.10.0 migration; startup separately refuses to run
@@ -614,6 +615,11 @@ func resetState(ctx context.Context, cfg *config.Config) error {
 	err = dropLegacyHeartbeat(ctx, target)
 	if err != nil {
 		return errors.Wrap(err, "drop legacy heartbeat")
+	}
+
+	err = ha.DeleteLease(ctx, target)
+	if err != nil {
+		return errors.Wrap(err, "delete lease")
 	}
 
 	err = DeleteRecoveryData(ctx, target)
@@ -1478,7 +1484,7 @@ type ResponseEnvelope struct {
 func (s *server) buildEnvelope(ctx context.Context) *ResponseEnvelope {
 	instances, err := ha.Instances(ctx, s.targetCluster)
 	if err != nil {
-		log.New("http:envelope").Warn("list members: " + err.Error())
+		log.New("http:envelope").Warn("list instances: " + err.Error())
 
 		return nil
 	}

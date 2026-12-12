@@ -50,7 +50,7 @@ const (
 	aggMax    = "$max"
 )
 
-// InstanceInfo is the per-instance liveness/identity document in the members
+// InstanceInfo is the per-instance liveness/identity document in the instances
 // collection. Role and Term are informational; the lease document is the
 // source of truth for election state.
 // Group, Host, Port, PCSMVersion and StartedAt describe the instance for

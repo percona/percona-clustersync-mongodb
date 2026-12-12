@@ -91,7 +91,7 @@ func instancesCollection(client *mongo.Client) *mongo.Collection {
 	return client.Database(config.PCSMDatabase).Collection(config.InstancesCollection)
 }
 
-// cleanState drops the members collection so each test starts from a known baseline.
+// cleanState drops the instances collection so each test starts from a known baseline.
 func cleanState(t *testing.T, ctx context.Context, client *mongo.Client) {
 	t.Helper()
 
@@ -226,9 +226,22 @@ func TestDeleteInstances(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	// A document an earlier version left under the old collection name.
+	legacy := client.Database(config.PCSMDatabase).Collection(config.LegacyMembersCollection)
+	_, err = legacy.InsertOne(ctx, bson.D{{"_id", "old"}, {"lastHeartbeat", time.Now()}})
+	require.NoError(t, err)
+
 	require.NoError(t, DeleteInstances(ctx, client))
 
 	count, err := instancesCollection(client).CountDocuments(ctx, bson.D{})
 	require.NoError(t, err)
-	assert.Equal(t, int64(0), count, "DeleteMembers should remove all member documents")
+	assert.Equal(t, int64(0), count, "DeleteInstances should remove all liveness documents")
+
+	names, err := client.Database(config.PCSMDatabase).ListCollectionNames(ctx,
+		bson.D{{"name", config.LegacyMembersCollection}})
+	require.NoError(t, err)
+	assert.Empty(t, names, "DeleteInstances should drop the legacy members collection")
+
+	// Nothing left to drop is not an error.
+	require.NoError(t, DeleteInstances(ctx, client))
 }

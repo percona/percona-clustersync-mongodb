@@ -28,7 +28,10 @@ const (
 	// by reset as part of the 0.9.0 -> 0.10.0 migration.
 	LegacyHeartbeatCollection = "heartbeats"
 	// InstancesCollection holds one liveness/identity document per PCSM instance.
-	InstancesCollection = "members"
+	InstancesCollection = "instances"
+	// LegacyMembersCollection is the earlier name of InstancesCollection. Nothing
+	// reads it; resetting instance state drops it.
+	LegacyMembersCollection = "members"
 	// LeaseCollection holds the single HA lease document used for
 	// active-standby election and term-based fencing.
 	LeaseCollection = "lease"

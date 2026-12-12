@@ -4,7 +4,7 @@
 # Usage: ./hack/ha/run.sh [rs|sh] [--reset]
 #   rs        target the RS topology     (default)
 #   sh        target the sharded topology
-#   --reset   clear target state (lease/members/checkpoints) before starting
+#   --reset   clear target state (lease/instances/checkpoints) before starting
 #
 # Prerequisites: start the clusters first (hack/rs/run.sh or hack/sh/run.sh).
 #

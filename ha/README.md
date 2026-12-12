@@ -6,7 +6,7 @@ For pause/finalize deadlines and the target data write concern, see the pipeline
 
 ## Roles and persistence
 
-Exactly one instance holds the target lease `percona_clustersync_mongodb.lease`. It's ACTIVE and drives change replication. Every other live instance is STANDBY and can become ACTIVE. Each instance keeps a liveness document in `percona_clustersync_mongodb.members`.
+Exactly one instance holds the target lease `percona_clustersync_mongodb.lease`. It's ACTIVE and drives change replication. Every other live instance is STANDBY and can become ACTIVE. Each instance keeps a liveness document in `percona_clustersync_mongodb.instances`.
 
 - Startup does one synchronous lease attempt before serving HTTP, so a sole instance with an available lease becomes ACTIVE without a transient STANDBY window.
 - Every instance connects to source and target before election and runs the version and hello reads. A STANDBY source connection then carries only driver monitoring traffic. An unreachable or incompatible source fails startup, not a PCSM failover, and becoming ACTIVE skips connection setup.
@@ -38,12 +38,16 @@ Treat every reset as a stopped-system procedure.
 
 | Command               | Effect                                              |
 | --------------------- | --------------------------------------------------- |
-| `pcsm reset`          | Clear lease, recovery, member and legacy heartbeat state (preferred) |
+| `pcsm reset`          | Clear lease, recovery, instance and legacy heartbeat state (preferred) |
 | `pcsm reset lease`    | Hidden. Clear HA lease state only                   |
 | `pcsm reset recovery` | Hidden. Clear recovery state only                   |
-| `pcsm reset members`  | Hidden. Clear HA member state only                  |
+| `pcsm reset instances` | Hidden. Clear HA instance state only; `members` is an alias |
 
 Reset commands bypass HTTP and connect straight to the target.
+
+Earlier versions kept liveness documents in `percona_clustersync_mongodb.members`. A server ignores that collection, so a version change needs no reset for it; `pcsm reset` and `pcsm reset instances` drop it, which needs the `dropCollection` action on that namespace (the roles in [Privileges](../pcsm/README.md#privileges) grant it).
+
+Run `pcsm reset instances` only with a binary that has it. Older binaries don't know the subcommand and run the full `pcsm reset` instead, clearing the lease and the checkpoint. PCSM 1.0.0 to 1.1.1 have `pcsm reset members` for the partial reset; earlier versions have neither.
 
 ### PCSM version changes
 

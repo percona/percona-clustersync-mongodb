@@ -202,7 +202,12 @@ func TestMongoDBOperationTimeoutFlagAcceptedByMongoDBCommands(t *testing.T) {
 			expectedError: "required flag --target not set",
 		},
 		{
-			name:          "reset members",
+			name:          "reset instances",
+			args:          []string{"reset", "instances", "--mongodb-operation-timeout=1s"},
+			expectedError: "required flag --target not set",
+		},
+		{
+			name:          "reset members (alias of instances)",
 			args:          []string{"reset", "members", "--mongodb-operation-timeout=1s"},
 			expectedError: "required flag --target not set",
 		},
@@ -255,9 +260,15 @@ func TestResetRejectsArguments(t *testing.T) {
 			expectedError: `unknown command "extra" for "pcsm reset recovery"`,
 		},
 		{
-			name:          "argument after members",
+			name:          "argument after instances",
+			args:          []string{"reset", "instances", "extra", unreachableTarget},
+			expectedError: `unknown command "extra" for "pcsm reset instances"`,
+		},
+		{
+			// The old spelling resolves to the partial reset, not to the parent.
+			name:          "argument after members alias",
 			args:          []string{"reset", "members", "extra", unreachableTarget},
-			expectedError: `unknown command "extra" for "pcsm reset members"`,
+			expectedError: `unknown command "extra" for "pcsm reset instances"`,
 		},
 	}
 

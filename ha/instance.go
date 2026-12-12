@@ -312,32 +312,42 @@ func Instances(ctx context.Context, target *mongo.Client) ([]InstanceInfo, error
 	instances, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) ([]InstanceInfo, error) {
 		cur, err := instancesColl(target).Aggregate(ctx, pipeline)
 		if err != nil {
-			return nil, errors.Wrap(err, "aggregate members")
+			return nil, errors.Wrap(err, "aggregate instances")
 		}
 
 		var out []InstanceInfo
 		err = cur.All(ctx, &out)
 		if err != nil {
-			return nil, errors.Wrap(err, "decode members")
+			return nil, errors.Wrap(err, "decode instances")
 		}
 
 		return out, nil
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
-	return instances, errors.Wrap(err, "list members")
+	return instances, errors.Wrap(err, "list instances")
 }
 
 func instancesColl(target *mongo.Client) *mongo.Collection {
 	return target.Database(config.PCSMDatabase).Collection(config.InstancesCollection)
 }
 
-// DeleteInstances removes all liveness documents. Used by reset.
+// DeleteInstances removes all liveness documents and drops the collection an
+// earlier version kept them in (config.LegacyMembersCollection). Used by
+// reset.
 func DeleteInstances(ctx context.Context, target *mongo.Client) error {
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, err := instancesColl(target).DeleteMany(ctx, bson.D{})
 
 		return err //nolint:wrapcheck
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	if err != nil {
+		return errors.Wrap(err, "delete instances")
+	}
 
-	return errors.Wrap(err, "delete members")
+	legacy := target.Database(config.PCSMDatabase).Collection(config.LegacyMembersCollection)
+	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
+		return legacy.Drop(ctx) //nolint:wrapcheck
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+
+	return errors.Wrap(err, "drop legacy members collection")
 }

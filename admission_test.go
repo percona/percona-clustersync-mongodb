@@ -28,8 +28,8 @@ func emptyCursor(ns string) bson.D {
 	}}}
 }
 
-// mockTarget answers every command with an empty members cursor, enough for
-// the not_active envelope's members read.
+// mockTarget answers every command with an empty instances cursor, enough for
+// the not_active envelope's instances read.
 func mockTarget(t *testing.T, n int) *mongo.Client {
 	t.Helper()
 
