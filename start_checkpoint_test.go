@@ -64,22 +64,22 @@ func checkStartCheckpoint(t *testing.T, hold time.Duration, fence bool) {
 		cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
 		sourceCluster: source,
 		targetCluster: target,
-		membership:    &ha.Membership{},
+		instance:      &ha.Instance{},
 	}
-	s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
+	s.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
 	synctest.Wait()
 	tn := currentTenure(s)
 	require.NotNil(t, tn)
 	require.True(t, tn.isReady())
 
 	// The mock deployment's response queue is not safe for concurrent
-	// operations. Membership reads use a separate mock connection.
-	emptyMembers := bson.D{{"ok", 1}, {"cursor", bson.D{
-		{"id", int64(0)}, {"ns", config.PCSMDatabase + "." + config.MembersCollection}, {"firstBatch", bson.A{}},
+	// operations. Instance reads use a separate mock connection.
+	emptyInstances := bson.D{{"ok", 1}, {"cursor", bson.D{
+		{"id", int64(0)}, {"ns", config.PCSMDatabase + "." + config.InstancesCollection}, {"firstBatch", bson.A{}},
 	}}}
-	members := mockedTarget(t, nil, emptyMembers, emptyMembers)
-	t.Cleanup(func() { require.NoError(t, members.Disconnect(t.Context())) })
-	api := &server{cfg: s.cfg, tenure: tn, targetCluster: members, membership: s.membership}
+	instances := mockedTarget(t, nil, emptyInstances, emptyInstances)
+	t.Cleanup(func() { require.NoError(t, instances.Disconnect(t.Context())) })
+	api := &server{cfg: s.cfg, tenure: tn, targetCluster: instances, instance: s.instance}
 
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
@@ -146,7 +146,7 @@ func checkStartCheckpoint(t *testing.T, hold time.Duration, fence bool) {
 		require.Equal(t, pcsm.StateRunning, data.Lookup("state").StringValue())
 		require.Equal(t, "chosen", data.Lookup("nsInclude", "0").StringValue())
 	}
-	s.observeOwnership(ctx, ha.Ownership{})
+	s.observeHolding(ctx, ha.Holding{})
 }
 
 func decodeCheckpointStartResponse(t *testing.T, rec *httptest.ResponseRecorder) startResponse {

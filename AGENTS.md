@@ -59,10 +59,10 @@ Refs unmeasured: reference centrality not measured with LSP/ast-grep.
 | `server.admit` / `writeNotActive`               | method      | `main.go`                  | unmeasured | 409 `not_active` gate                                                 |
 | `startRequest`                                  | struct      | `main.go`                  | unmeasured | `/start` body; pointer fields = omitted vs zero                       |
 | `Restore`                                       | func        | `recovery.go`              | unmeasured | Fence checkpoint at lease term, then recover                          |
-| `RunCheckpointing` / `observeOwnership`         | func/method | `recovery.go`, `tenure.go` | unmeasured | Single writer / lifecycle controller                                  |
+| `RunCheckpointing` / `observeHolding`           | func/method | `recovery.go`, `tenure.go` | unmeasured | Single writer / lifecycle controller                                  |
 | `openTenure` / `endTenure` / `onCheckpointLost` | method      | `tenure.go`                | unmeasured | ACTIVE epoch; `minTerm = term+1`                                      |
 | `mdb.CheckVersionCompat`                        | func        | `mdb/version.go`           | unmeasured | Source major must not exceed target; FCV check: `GetFCV`/`CheckFCVCompat` |
-| `Membership.SetRole`                            | method      | `ha/membership.go`         | unmeasured | Role/term gauges, transition counter                                  |
+| `Instance.SetRole`                              | method      | `ha/instance.go`           | unmeasured | Role/term gauges, transition counter                                  |
 | `errors.Wrap*`                                  | func        | `errors/errors.go`         | unmeasured | Project error wrapping                                                |
 | `util.CtxWithTimeout`                           | func        | `util/context.go`          | unmeasured | Bounded op; nil parent -> Background                                  |
 

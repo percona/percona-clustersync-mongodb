@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Drive a takeover through the real server controller.
+package main //nolint:testpackage // Drive a PCSM failover through the real server controller.
 
 import (
 	"context"
@@ -27,7 +27,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
+func TestLifecycleCheckpointSurvivesFailover(t *testing.T) {
 	t.Parallel()
 
 	sourceURI, source := checkpointFaultMongo(t)
@@ -72,10 +72,10 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 		},
 	})
 	old := &server{
-		cfg: cfg, sourceCluster: source, targetCluster: gated, sourceVersion: sourceVer, membership: &ha.Membership{},
+		cfg: cfg, sourceCluster: source, targetCluster: gated, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
 	defer closeTenure(ctx, old)
-	old.observeOwnership(ctx, ha.Ownership{Held: true, Term: 1})
+	old.observeHolding(ctx, ha.Holding{Held: true, Term: 1})
 	before := awaitTenure(t, ctx, old)
 
 	start := make(chan *httptest.ResponseRecorder, 1)
@@ -100,7 +100,7 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 	require.True(t, initial.Data.Lookup("clone").IsZero())
 	require.Equal(t, pcsm.State(pcsm.StateIdle), before.pipeline.Status(ctx).State)
 
-	old.observeOwnership(ctx, ha.Ownership{})
+	old.observeHolding(ctx, ha.Holding{})
 	release()
 	select {
 	case response := <-start:
@@ -113,15 +113,15 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 	}
 
 	active := &server{
-		cfg: cfg, sourceCluster: source, targetCluster: target, sourceVersion: sourceVer, membership: &ha.Membership{},
+		cfg: cfg, sourceCluster: source, targetCluster: target, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
 	defer closeTenure(ctx, active)
-	active.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
+	active.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
 	current := awaitTenure(t, ctx, active)
 	requireStatusNSCollisionResolution(t, ctx, active, catalog.CollisionDropCollections)
-	checkTakeoverAndFinalize(t, ctx, active, current, chosen, target.Database(db), targetDecoy)
+	checkFailoverAndFinalize(t, ctx, active, current, chosen, target.Database(db), targetDecoy)
 
-	active.observeOwnership(ctx, ha.Ownership{})
+	active.observeHolding(ctx, ha.Holding{})
 	var reopened atomic.Bool
 	freshSource := connectLifecycleTestClient(t, sourceURI, &event.CommandMonitor{
 		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
@@ -132,10 +132,10 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 		},
 	})
 	promoted := &server{
-		cfg: cfg, sourceCluster: freshSource, targetCluster: target, sourceVersion: sourceVer, membership: &ha.Membership{},
+		cfg: cfg, sourceCluster: freshSource, targetCluster: target, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
 	defer closeTenure(ctx, promoted)
-	promoted.observeOwnership(ctx, ha.Ownership{Held: true, Term: 3})
+	promoted.observeHolding(ctx, ha.Holding{Held: true, Term: 3})
 	status := awaitTenure(t, ctx, promoted).pipeline.Status(ctx)
 	require.Equal(t, pcsm.State(pcsm.StateFinalized), status.State)
 	require.NotNil(t, status.FinalizeStatus)
@@ -222,12 +222,12 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 		},
 	})
 	old := &server{
-		cfg: cfg, sourceCluster: gatedSource, targetCluster: gated, sourceVersion: sourceVer, membership: &ha.Membership{},
+		cfg: cfg, sourceCluster: gatedSource, targetCluster: gated, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
 	defer closeTenure(ctx, old)
 	// Runs first: closing the tenure joins the clone blocked on the gate.
 	defer release()
-	old.observeOwnership(ctx, ha.Ownership{Held: true, Term: 1})
+	old.observeHolding(ctx, ha.Holding{Held: true, Term: 1})
 	before := awaitTenure(t, ctx, old)
 
 	rec := httptest.NewRecorder()
@@ -244,17 +244,17 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
-		old.observeOwnership(ctx, ha.Ownership{})
+		old.observeHolding(ctx, ha.Holding{})
 	}()
 	awaitCheckpointSignal(t, ctx, before.ctx.Done())
 	release()
 	awaitCheckpointSignal(t, ctx, ended)
 
 	active := &server{
-		cfg: cfg, sourceCluster: source, targetCluster: target, sourceVersion: sourceVer, membership: &ha.Membership{},
+		cfg: cfg, sourceCluster: source, targetCluster: target, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
 	defer closeTenure(ctx, active)
-	active.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
+	active.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
 	current := awaitTenure(t, ctx, active)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		status := current.pipeline.Status(ctx)
@@ -283,7 +283,7 @@ func requireStatusNSCollisionResolution(
 	require.Equal(t, want, status.NSCollisionResolution)
 }
 
-func checkTakeoverAndFinalize(
+func checkFailoverAndFinalize(
 	t *testing.T, ctx context.Context, active *server, current *tenure,
 	chosen *mongo.Collection, target *mongo.Database, targetDecoy *mongo.Collection,
 ) {

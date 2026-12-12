@@ -42,11 +42,11 @@ func TestHALeaseTTLTargetWriteOutageKeepsTenure(t *testing.T) {
 	}))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, target.Disconnect(t.Context())) }()
-	membership, err := ha.JoinMembership(ctx, target, ha.MembershipOptions{
+	instance, err := ha.JoinGroup(ctx, target, ha.InstanceOptions{
 		InstanceID: "outage-owner", LeaseTTL: time.Minute,
 	})
 	require.NoError(t, err)
-	defer func() { require.NoError(t, membership.Stop(t.Context())) }()
+	defer func() { require.NoError(t, instance.Stop(t.Context())) }()
 	version, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
 	s := &server{
@@ -54,20 +54,20 @@ func TestHALeaseTTLTargetWriteOutageKeepsTenure(t *testing.T) {
 		sourceCluster: source,
 		targetCluster: target,
 		sourceVersion: version,
-		membership:    membership,
+		instance:      instance,
 	}
 	defer closeTenure(ctx, s)
 	var transitions atomic.Int64
-	observe := s.ownershipObserver(ctx)
-	tracked := func(o ha.Ownership) {
-		before, _ := membership.CurrentRole()
+	observe := s.holdingObserver(ctx)
+	tracked := func(o ha.Holding) {
+		before, _ := instance.CurrentRole()
 		observe(o)
-		after, _ := membership.CurrentRole()
+		after, _ := instance.CurrentRole()
 		if before != after {
 			transitions.Add(1)
 		}
 	}
-	membership.FirstLeaseTick(ctx, tracked)
+	instance.FirstLeaseTick(ctx, tracked)
 	tn := awaitTenure(t, ctx, s)
 	initialTransitions := transitions.Load()
 	require.Equal(t, int64(1), initialTransitions)
@@ -75,7 +75,7 @@ func TestHALeaseTTLTargetWriteOutageKeepsTenure(t *testing.T) {
 	leaseDone := make(chan struct{})
 	go func() {
 		defer close(leaseDone)
-		membership.RunLease(leaseCtx, tracked)
+		instance.RunLease(leaseCtx, tracked)
 	}()
 	defer func() {
 		cancelLease()
@@ -124,7 +124,7 @@ func TestHALeaseTTLTargetWriteOutageKeepsTenure(t *testing.T) {
 	awaitCheckpointSignal(t, ctx, renewalFailed)
 	require.Same(t, tn, currentTenure(s))
 	require.NoError(t, tn.ctx.Err())
-	role, term := membership.CurrentRole()
+	role, term := instance.CurrentRole()
 	require.Equal(t, ha.RoleActive, role)
 	require.Equal(t, tn.term, term)
 	require.Equal(t, initialTransitions, transitions.Load(), "no role transitions during outage")

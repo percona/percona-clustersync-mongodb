@@ -126,7 +126,7 @@ func (c *Catalog) collectionRecord(ns Namespace) (CollectionRecord, bool) {
 // collectionRecordLocked is collectionRecord for a caller that holds c.lock.
 func (c *Catalog) collectionRecordLocked(ns Namespace) (CollectionRecord, bool) {
 	p := c.pair(ns.Database)
-	if c.targetDBs.class(p) == ownerOther {
+	if c.targetDBs.class(p) == claimOther {
 		return CollectionRecord{}, false
 	}
 

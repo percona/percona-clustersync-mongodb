@@ -507,9 +507,9 @@ func postStart(t *testing.T, body string) startOutcome {
 			cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
 			sourceCluster: source,
 			targetCluster: target,
-			membership:    &ha.Membership{},
+			instance:      &ha.Instance{},
 		}
-		s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
+		s.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
 		synctest.Wait()
 		tn := currentTenure(s)
 		require.NotNil(t, tn)
@@ -517,11 +517,11 @@ func postStart(t *testing.T, body string) startOutcome {
 		require.Empty(t, issued, "no checkpoint before the request")
 
 		// The mock deployment's response queue is not safe for concurrent
-		// operations. Membership reads use a separate mock connection.
-		emptyMembers := emptyCursor(config.PCSMDatabase + "." + config.MembersCollection)
-		members := mockedTarget(t, nil, emptyMembers, emptyMembers)
-		t.Cleanup(func() { require.NoError(t, members.Disconnect(t.Context())) })
-		api := &server{cfg: s.cfg, tenure: tn, targetCluster: members, membership: s.membership}
+		// operations. Instance reads use a separate mock connection.
+		emptyInstances := emptyCursor(config.PCSMDatabase + "." + config.InstancesCollection)
+		instances := mockedTarget(t, nil, emptyInstances, emptyInstances)
+		t.Cleanup(func() { require.NoError(t, instances.Disconnect(t.Context())) })
+		api := &server{cfg: s.cfg, tenure: tn, targetCluster: instances, instance: s.instance}
 
 		rec := httptest.NewRecorder()
 		api.HandleStart(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/start", strings.NewReader(body)))
@@ -542,7 +542,7 @@ func postStart(t *testing.T, body string) startOutcome {
 		require.Equal(t, http.StatusOK, rec.Code)
 		out.status = rec.Body.Bytes()
 
-		s.observeOwnership(ctx, ha.Ownership{})
+		s.observeHolding(ctx, ha.Holding{})
 	})
 
 	return out

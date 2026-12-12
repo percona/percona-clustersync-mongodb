@@ -22,7 +22,7 @@ func (c *Catalog) ApplySourceDropDatabase(ctx context.Context, db string, select
 	owner := c.targetDBs[p.target]
 	c.lock.RUnlock()
 
-	if class == ownerOther {
+	if class == claimOther {
 		lg.Debugf("Source database %q dropped, but its target database %q is in use for source database %q; skipped",
 			p.source, p.target, owner)
 

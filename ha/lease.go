@@ -14,28 +14,28 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
-// Ownership is what one lease attempt established: whether this instance
+// Holding is what one lease attempt established: whether this instance
 // holds the lease and, when it does, at which term. The lease loop reports it
 // after every attempt that settles it, as a level, not a transition: an
-// observer reconciles against the latest ownership and never depends on
+// observer reconciles against the latest holding and never depends on
 // having seen every change. A canceled attempt, or a failed one while the
 // lease is held within its deadline, settles nothing and reports nothing.
-type Ownership struct {
+type Holding struct {
 	Held bool
 	Term Term
 }
 
-// Observer receives the ownership each lease attempt established. The lease
+// Observer receives the holding each lease attempt established. The lease
 // loop calls it synchronously, so the next attempt waits for it to return and
 // an observer that ends work on a loss has done so before the next renewal.
-type Observer func(Ownership)
+type Observer func(Holding)
 
 // runLease tries to acquire or renew the lease on every tick and reports the
-// resulting ownership, until ctx is canceled. Holding the lease grants the
+// resulting holding, until ctx is canceled. Holding the lease grants the
 // right to be ACTIVE. MongoDB uses its server clock ($$NOW) for lease expiry.
 // A local monotonic deadline bounds how long a holder can tolerate renewal
 // errors before it reports the lease lost.
-func (m *Membership) runLease(ctx context.Context, observe Observer) {
+func (m *Instance) runLease(ctx context.Context, observe Observer) {
 	lg := log.New("ha:lease").With(log.String("instanceId", m.instanceID))
 
 	ticker := time.NewTicker(config.LeaseRenewInterval)
@@ -62,17 +62,17 @@ func (m *Membership) runLease(ctx context.Context, observe Observer) {
 
 		case <-expiryCh:
 			lg.Warn("Lease deadline passed without a successful renewal")
-			m.report(Ownership{}, observe)
+			m.report(Holding{}, observe)
 		}
 	}
 }
 
 // FirstLeaseTick performs one synchronous acquire/renew attempt and reports
 // its outcome. Called once at startup, before the HTTP server serves requests,
-// so ownership is settled by then: without it a fresh instance would briefly
+// so holding is settled by then: without it a fresh instance would briefly
 // report the STANDBY default and spuriously reject writes. Subsequent attempts
 // run in RunLease.
-func (m *Membership) FirstLeaseTick(ctx context.Context, observe Observer) {
+func (m *Instance) FirstLeaseTick(ctx context.Context, observe Observer) {
 	lg := log.New("ha:lease").With(log.String("instanceId", m.instanceID))
 	m.leaseTick(ctx, lg, observe)
 }
@@ -84,10 +84,10 @@ type leaseAttempt struct {
 	Term     Term
 }
 
-// leaseTick performs one acquire/renew attempt and reports the ownership it
+// leaseTick performs one acquire/renew attempt and reports the holding it
 // established. A failed attempt while the lease is held and the local deadline
-// has not passed reports nothing: ownership is unchanged until the deadline.
-func (m *Membership) leaseTick(ctx context.Context, lg log.Logger, observe Observer) {
+// has not passed reports nothing: holding is unchanged until the deadline.
+func (m *Instance) leaseTick(ctx context.Context, lg log.Logger, observe Observer) {
 	if m.held {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, m.leaseDeadline)
@@ -115,25 +115,25 @@ func (m *Membership) leaseTick(ctx context.Context, lg log.Logger, observe Obser
 		}
 
 		lg.Error(err, "acquire or renew lease")
-		m.report(Ownership{}, observe)
+		m.report(Holding{}, observe)
 
 		return
 	}
 
 	if att.Acquired {
 		m.leaseDeadline = sentAt.Add(m.leaseTTL)
-		m.report(Ownership{Held: true, Term: att.Term}, observe)
+		m.report(Holding{Held: true, Term: att.Term}, observe)
 
 		return
 	}
 
-	m.report(Ownership{}, observe)
+	m.report(Holding{}, observe)
 }
 
-// report records the ownership the lease loop established and hands it to
+// report records the holding the lease loop established and hands it to
 // the observer. Only the lease loop (and FirstLeaseTick before it starts)
 // calls it.
-func (m *Membership) report(o Ownership, observe Observer) {
+func (m *Instance) report(o Holding, observe Observer) {
 	m.held = o.Held
 	observe(o)
 }
@@ -146,8 +146,8 @@ func (m *Membership) report(o Ownership, observe Observer) {
 //     $expr filter is "I own it OR it has expired".
 //  2. If nothing matched, bootstrap with an insert. Insert (not upsert) is
 //     deliberate: a duplicate-key error is how a losing contender is detected,
-//     without overwriting the current owner's lease.
-func (m *Membership) tryAcquireOrRenew(ctx context.Context) (leaseAttempt, error) {
+//     without overwriting the current holder's lease.
+func (m *Instance) tryAcquireOrRenew(ctx context.Context) (leaseAttempt, error) {
 	ctx, cancel := context.WithTimeout(ctx, config.HAOperationTimeout)
 	defer cancel()
 
@@ -188,7 +188,7 @@ func (m *Membership) tryAcquireOrRenew(ctx context.Context) (leaseAttempt, error
 // (returned unwrapped) means another instance owns the lease: a loss. The
 // client-clock timestamps are provisional; the caller re-renews immediately to
 // re-stamp them with the server clock.
-func (m *Membership) tryInsertLease(ctx context.Context) error {
+func (m *Instance) tryInsertLease(ctx context.Context) error {
 	now := time.Now().UTC()
 
 	// A duplicate-key error is not transient: returned immediately, unwrapped.
@@ -212,7 +212,7 @@ func (m *Membership) tryInsertLease(ctx context.Context) error {
 // or it has expired (per the server clock). matched=false means the lease is
 // absent or held by another instance; the caller disambiguates. A match is
 // always an acquisition: the pipeline sets instanceId unconditionally.
-func (m *Membership) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bool, error) {
+func (m *Instance) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bool, error) {
 	ttlMS := m.leaseTTL.Milliseconds()
 
 	// isRenew is true when this instance already owns the lease in the pre-image.
@@ -282,8 +282,8 @@ func (m *Membership) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, 
 }
 
 // releaseLease expires the lease (only if this instance still owns it) so a
-// standby can take over without waiting for the TTL.
-func (m *Membership) releaseLease(ctx context.Context) error {
+// STANDBY can become ACTIVE without waiting for the TTL.
+func (m *Instance) releaseLease(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, config.HAOperationTimeout)
 	defer cancel()
 
@@ -310,7 +310,7 @@ func (m *Membership) releaseLease(ctx context.Context) error {
 // It gives a new ACTIVE tenure a term no earlier tenure used: a renewal after
 // a loss keeps the term when nobody else took the lease in between, which
 // would otherwise let two tenures write under one term.
-func (m *Membership) AdvanceTerm(ctx context.Context, to Term) (bool, error) {
+func (m *Instance) AdvanceTerm(ctx context.Context, to Term) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, config.HAOperationTimeout)
 	defer cancel()
 
@@ -329,7 +329,7 @@ func (m *Membership) AdvanceTerm(ctx context.Context, to Term) (bool, error) {
 			options.FindOneAndUpdate().SetReturnDocument(options.After),
 		).Decode(&lease)
 		if errors.Is(err, mongo.ErrNoDocuments) {
-			// Not the owner: nothing to advance.
+			// Not the holder: nothing to advance.
 			lease = Lease{}
 
 			return nil
@@ -344,7 +344,7 @@ func (m *Membership) AdvanceTerm(ctx context.Context, to Term) (bool, error) {
 	return lease.InstanceID == m.instanceID && lease.Term >= to, nil
 }
 
-func (m *Membership) leaseColl() *mongo.Collection {
+func (m *Instance) leaseColl() *mongo.Collection {
 	return m.target.Database(config.PCSMDatabase).Collection(config.LeaseCollection)
 }
 

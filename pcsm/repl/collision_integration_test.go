@@ -824,7 +824,7 @@ func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionF
 func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisionFactory) {
 	t.Helper()
 
-	// A crash, restart or failover after the first write into a new database
+	// A crash, restart or PCSM failover after the first write into a new database
 	// restores the checkpoint saved before that write: the run knows the
 	// database as its own (compare restore_missing_record).
 	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {

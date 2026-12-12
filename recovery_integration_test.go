@@ -132,7 +132,7 @@ func dataFieldType(t *testing.T, ctx context.Context, client *mongo.Client) bson
 	return raw.Lookup("data").Type
 }
 
-func TestRestoreClaimsAndCheckpointWrites(t *testing.T) {
+func TestRestoreFencesAndCheckpointWrites(t *testing.T) {
 	ctx := t.Context()
 	client := recoveryTestClient(t)
 	defer func() { _ = client.Disconnect(ctx) }()
@@ -141,7 +141,7 @@ func TestRestoreClaimsAndCheckpointWrites(t *testing.T) {
 
 	rec := staticRecoverable{data: []byte{0x05, 0x00, 0x00, 0x00, 0x00}}
 
-	// The first claim creates the document at term 1, owned by the claimant,
+	// The first fence creates the document at term 1, fenced by that tenure,
 	// with nothing to restore.
 	require.ErrorIs(t, Restore(ctx, client, rec, 1, "pcsm-a"), errNoCheckpoint)
 	cp := readCheckpoint(t, ctx, client)
@@ -149,26 +149,26 @@ func TestRestoreClaimsAndCheckpointWrites(t *testing.T) {
 	assert.Equal(t, "pcsm-a", cp.InstanceID)
 	assert.Empty(t, cp.Data)
 
-	// A write of the claimed term saves the snapshot.
+	// A write of the fenced term saves the snapshot.
 	require.NoError(t, DoCheckpoint(ctx, client, rec, 1, "pcsm-a"))
 	assert.Equal(t, int64(1), readCheckpoint(t, ctx, client).Term)
 	assert.Equal(t, bson.TypeEmbeddedDocument, dataFieldType(t, ctx, client),
 		"a write must store data as an embedded document")
 
-	// A claim at a newer term takes the document over, keeping the snapshot,
-	// and the new owner's writes are accepted.
+	// A fence at a newer term takes the document over, keeping the snapshot,
+	// and the new tenure's writes are accepted.
 	require.NoError(t, Restore(ctx, client, rec, 2, "pcsm-b"))
 	cp = readCheckpoint(t, ctx, client)
 	assert.Equal(t, int64(2), cp.Term)
 	assert.Equal(t, "pcsm-b", cp.InstanceID)
 	assert.Equal(t, bson.TypeEmbeddedDocument, dataFieldType(t, ctx, client),
-		"a claim must keep the stored snapshot")
+		"a fence must keep the stored checkpoint")
 	require.NoError(t, DoCheckpoint(ctx, client, rec, 2, "pcsm-b"))
 	assert.Equal(t, int64(2), readCheckpoint(t, ctx, client).Term)
 }
 
 // TestDoCheckpointNeverCreatesTheDocument pins that a write only lands on a
-// document a claim created: a tenure writes what it claimed, nothing else.
+// document a fence created: a tenure writes what it fenced, nothing else.
 func TestDoCheckpointNeverCreatesTheDocument(t *testing.T) {
 	ctx := t.Context()
 	client := recoveryTestClient(t)
@@ -194,25 +194,25 @@ func TestDoCheckpointFencedByNewerTerm(t *testing.T) {
 
 	rec := staticRecoverable{data: []byte{0x05, 0x00, 0x00, 0x00, 0x00}}
 
-	// A new active claims the document at term 2.
+	// A new active fences the document at term 2.
 	require.ErrorIs(t, Restore(ctx, client, rec, 2, "pcsm-b"), errNoCheckpoint)
 	require.NoError(t, DoCheckpoint(ctx, client, rec, 2, "pcsm-b"))
 
 	// A deposed active still on term 1 must be fenced, on a write and on a
-	// claim alike.
+	// fence alike.
 	require.ErrorIs(t, DoCheckpoint(ctx, client, rec, 1, "pcsm-a"), errCheckpointFenced)
 	require.ErrorIs(t, Restore(ctx, client, rec, 1, "pcsm-a"), errCheckpointFenced)
 
-	// The stored term and owner are unchanged by the fenced attempts.
+	// The stored term and holder are unchanged by the fenced attempts.
 	cp := readCheckpoint(t, ctx, client)
 	assert.Equal(t, int64(2), cp.Term)
 	assert.Equal(t, "pcsm-b", cp.InstanceID)
 }
 
 // TestRestoreBootstrapCollision pins that losing the bootstrap insert to
-// another claimant is settled by the stored term, not by the collision: an
-// older term's late bootstrap does not depose this claimant, which still
-// claims the document; a newer term fences.
+// another fencing tenure is settled by the stored term, not by the collision: an
+// older term's late bootstrap does not depose this fencing tenure, which still
+// fences the document; a newer term fences.
 //
 //nolint:paralleltest // the cases share the suite's single checkpoint document
 func TestRestoreBootstrapCollision(t *testing.T) {
@@ -235,7 +235,7 @@ func TestRestoreBootstrapCollision(t *testing.T) {
 
 			rec := staticRecoverable{data: []byte{0x05, 0x00, 0x00, 0x00, 0x00}}
 
-			// The other claimant creates the document after this claimant's
+			// The other fencing tenure creates the document after this fencing tenure's
 			// term-gated update found none and before its bootstrap insert
 			// reaches the server.
 			var raced atomic.Bool

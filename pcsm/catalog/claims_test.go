@@ -1,4 +1,4 @@
-package catalog //nolint:testpackage // Tests the unexported ownership decision core.
+package catalog //nolint:testpackage // Tests the unexported claim decision core.
 
 import (
 	"fmt"
@@ -85,27 +85,27 @@ func TestPairsOf(t *testing.T) {
 	}
 }
 
-func TestTargetOwnersClass(t *testing.T) {
+func TestTargetClaimsClass(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
 		name   string
-		record targetOwners
+		record targetClaims
 		pair   databasePair
-		want   ownerClass
+		want   claimClass
 	}{
-		{"nil record", nil, databasePair{"a", "b"}, ownerNone},
-		{"other target recorded", targetOwners{"c": "a"}, databasePair{"a", "b"}, ownerNone},
-		{"recorded for the source", targetOwners{"b": "a"}, databasePair{"a", "b"}, ownerSame},
-		{"unmapped, recorded for itself", targetOwners{"a": "a"}, databasePair{"a", "a"}, ownerSame},
-		{"recorded for another source", targetOwners{"b": "a"}, databasePair{"b", "b"}, ownerOther},
-		{"mapped onto another's target", targetOwners{"b": "b"}, databasePair{"a", "b"}, ownerOther},
+		{"nil record", nil, databasePair{"a", "b"}, claimNone},
+		{"other target recorded", targetClaims{"c": "a"}, databasePair{"a", "b"}, claimNone},
+		{"recorded for the source", targetClaims{"b": "a"}, databasePair{"a", "b"}, claimSame},
+		{"unmapped, recorded for itself", targetClaims{"a": "a"}, databasePair{"a", "a"}, claimSame},
+		{"recorded for another source", targetClaims{"b": "a"}, databasePair{"b", "b"}, claimOther},
+		{"mapped onto another's target", targetClaims{"b": "b"}, databasePair{"a", "b"}, claimOther},
 		// The record is keyed by target: the source name of a pair is never
 		// looked up as a key.
-		{"source name is another target", targetOwners{"a": "x"}, databasePair{"a", "b"}, ownerNone},
+		{"source name is another target", targetClaims{"a": "x"}, databasePair{"a", "b"}, claimNone},
 		// Names compare exactly; case-only variants are left to the server.
-		{"target differs by case", targetOwners{"B": "x"}, databasePair{"a", "b"}, ownerNone},
-		{"source differs by case", targetOwners{"b": "A"}, databasePair{"a", "b"}, ownerOther},
+		{"target differs by case", targetClaims{"B": "x"}, databasePair{"a", "b"}, claimNone},
+		{"source differs by case", targetClaims{"b": "A"}, databasePair{"a", "b"}, claimOther},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -115,21 +115,21 @@ func TestTargetOwnersClass(t *testing.T) {
 	}
 }
 
-func TestTargetOwnersAcquisitionConflict(t *testing.T) {
+func TestTargetClaimsAcquisitionConflict(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
 		name   string
-		record targetOwners
+		record targetClaims
 		pairs  []databasePair
 		want   *MappingCollisionError
 	}{
-		{"no pairs", targetOwners{"b": "a"}, nil, nil},
+		{"no pairs", targetClaims{"b": "a"}, nil, nil},
 		{"no owner", nil, []databasePair{{"a", "b"}}, nil},
-		{"same source", targetOwners{"b": "a"}, []databasePair{{"a", "b"}}, nil},
+		{"same source", targetClaims{"b": "a"}, []databasePair{{"a", "b"}}, nil},
 		{
 			"other source",
-			targetOwners{"b": "a"},
+			targetClaims{"b": "a"},
 			[]databasePair{{"b", "b"}},
 			&MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
 		},
@@ -146,24 +146,24 @@ func TestTargetOwnersAcquisitionConflict(t *testing.T) {
 			&MappingCollisionError{Owner: "b", Claimant: "a", Target: "b"},
 		},
 		{"one source twice", nil, []databasePair{{"a", "b"}, {"a", "b"}}, nil},
-		{"one recorded source twice", targetOwners{"b": "a"}, []databasePair{{"a", "b"}, {"a", "b"}}, nil},
+		{"one recorded source twice", targetClaims{"b": "a"}, []databasePair{{"a", "b"}, {"a", "b"}}, nil},
 		{"chain a=b,b=c", nil, []databasePair{{"a", "b"}, {"b", "c"}}, nil},
-		{"chain with its records", targetOwners{"b": "a", "c": "b"}, []databasePair{{"a", "b"}, {"b", "c"}}, nil},
+		{"chain with its records", targetClaims{"b": "a", "c": "b"}, []databasePair{{"a", "b"}, {"b", "c"}}, nil},
 		{
 			"second pair against the record",
-			targetOwners{"b": "a"},
+			targetClaims{"b": "a"},
 			[]databasePair{{"a", "b"}, {"b", "b"}},
 			&MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
 		},
 		{
 			"first conflict in pair order wins",
-			targetOwners{"c": "x"},
+			targetClaims{"c": "x"},
 			[]databasePair{{"a", "b"}, {"b", "b"}, {"y", "c"}},
 			&MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
 		},
 		{
 			"record conflict of an earlier pair wins",
-			targetOwners{"c": "x"},
+			targetClaims{"c": "x"},
 			[]databasePair{{"y", "c"}, {"a", "b"}, {"b", "b"}},
 			&MappingCollisionError{Owner: "x", Claimant: "y", Target: "c"},
 		},
@@ -187,12 +187,12 @@ func TestTargetOwnersAcquisitionConflict(t *testing.T) {
 	}
 }
 
-func TestTargetOwnersPreparationConflict(t *testing.T) {
+func TestTargetClaimsPreparationConflict(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
 		name   string
-		record targetOwners
+		record targetClaims
 		pairs  []databasePair
 		want   *MappingCollisionError
 	}{
@@ -212,10 +212,10 @@ func TestTargetOwnersPreparationConflict(t *testing.T) {
 			&MappingCollisionError{Owner: "x", Claimant: "y", Target: "z"},
 		},
 		// A preparation discards earlier records, so they decide nothing.
-		{"earlier record for another source", targetOwners{"b": "a"}, []databasePair{{"b", "b"}}, nil},
+		{"earlier record for another source", targetClaims{"b": "a"}, []databasePair{{"b", "b"}}, nil},
 		{
 			"earlier record does not hide a collision among the pairs",
-			targetOwners{"b": "a"},
+			targetClaims{"b": "a"},
 			[]databasePair{{"a", "b"}, {"b", "b"}},
 			&MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
 		},
@@ -314,21 +314,21 @@ func TestApplySourceDropDatabaseAction(t *testing.T) {
 	t.Parallel()
 
 	const (
-		none = ownerNone
-		same = ownerSame
+		none = claimNone
+		same = claimSame
 	)
 
-	classNames := map[ownerClass]string{ownerNone: "none", ownerSame: "same", ownerOther: "other"}
+	classNames := map[claimClass]string{claimNone: "none", claimSame: "same", claimOther: "other"}
 	pair := databasePair{source: "a", target: "b"}
-	records := map[ownerClass]targetOwners{
-		ownerNone:  {},
-		ownerSame:  {"b": "a"},
-		ownerOther: {"b": "x"},
+	records := map[claimClass]targetClaims{
+		claimNone:  {},
+		claimSame:  {"b": "a"},
+		claimOther: {"b": "x"},
 	}
 
 	for _, tt := range []struct {
 		resolution           CollisionResolution
-		class                ownerClass
+		class                claimClass
 		selected, afterClone bool
 		// emptied and populated are the actions when the catalog entry of
 		// the source database holds no collection and when it holds one.
@@ -366,7 +366,7 @@ func TestApplySourceDropDatabaseAction(t *testing.T) {
 	} {
 		for _, hasCollections := range []bool{false, true} {
 			for _, stale := range []bool{false, true} {
-				for _, class := range []ownerClass{tt.class, ownerOther} {
+				for _, class := range []claimClass{tt.class, claimOther} {
 					name := fmt.Sprintf("%s/row=%s/class=%s/selected=%t/afterClone=%t/stale=%t/hasCollections=%t",
 						tt.resolution, classNames[tt.class], classNames[class],
 						tt.selected, tt.afterClone, stale, hasCollections)
@@ -380,7 +380,7 @@ func TestApplySourceDropDatabaseAction(t *testing.T) {
 						}
 
 						switch {
-						case class == ownerOther:
+						case class == claimOther:
 							want = sourceDropOtherSource
 						case stale:
 							want = sourceDropStale
@@ -432,7 +432,7 @@ func TestApplySourceDropDatabaseOfOtherSourceNeverActs(t *testing.T) {
 
 				// No response is queued: any command fails the drop.
 				cat, sent := newMockTargetCatalog(t, resolution, mappedResolver(t, map[string]string{"a": "b"}))
-				cat.targetDBs = targetOwners{"b": "a"}
+				cat.targetDBs = targetClaims{"b": "a"}
 				if hasCollections {
 					cat.addCollectionToCatalog(t.Context(), "b", "orders", false)
 				}
@@ -440,7 +440,7 @@ func TestApplySourceDropDatabaseOfOtherSourceNeverActs(t *testing.T) {
 				require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "b", selected, afterClone, stale))
 
 				assert.Empty(t, sent.all())
-				assert.Equal(t, targetOwners{"b": "a"}, cat.targetDBs)
+				assert.Equal(t, targetClaims{"b": "a"}, cat.targetDBs)
 				assert.Equal(t, hasCollections, cat.CollectionExists("b", "orders"))
 			})
 		}

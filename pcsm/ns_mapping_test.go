@@ -860,7 +860,7 @@ func TestCheckpointRoutingFieldKeys(t *testing.T) {
 }
 
 // The checkpoint a start saves for a mapped run holds the mapping once and no
-// target database record yet. A takeover that finds only this checkpoint
+// target database record yet. A PCSM failover that finds only this checkpoint
 // restores the run with the mapping.
 func TestRecoverStartSnapshotWithNamespaceMapping(t *testing.T) {
 	t.Parallel()

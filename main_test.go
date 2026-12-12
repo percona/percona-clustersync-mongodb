@@ -10,33 +10,33 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/ha"
 )
 
-func TestActiveMemberAddr(t *testing.T) {
+func TestActiveInstanceAddr(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name    string
-		members []groupMember
-		want    string
+		name      string
+		instances []groupInstance
+		want      string
 	}{
 		{
 			name: "returns active host:port",
-			members: []groupMember{
+			instances: []groupInstance{
 				{InstanceID: "a", Host: "host-a", Port: 2242, Role: ha.RoleStandby},
 				{InstanceID: "b", Host: "host-b", Port: 2243, Role: ha.RoleActive},
 			},
 			want: "host-b:2243",
 		},
 		{
-			name: "empty when no active member",
-			members: []groupMember{
+			name: "empty when no active instance",
+			instances: []groupInstance{
 				{InstanceID: "a", Host: "host-a", Port: 2242, Role: ha.RoleStandby},
 			},
 			want: "",
 		},
 		{
-			name:    "empty when no members",
-			members: nil,
-			want:    "",
+			name:      "empty when no instances",
+			instances: nil,
+			want:      "",
 		},
 	}
 
@@ -44,17 +44,17 @@ func TestActiveMemberAddr(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			env := &ResponseEnvelope{Group: groupInfo{Members: tt.members}}
-			assert.Equal(t, tt.want, activeMemberAddr(env))
+			env := &ResponseEnvelope{Group: groupInfo{Instances: tt.instances}}
+			assert.Equal(t, tt.want, activeInstanceAddr(env))
 		})
 	}
 }
 
-func TestActiveMemberAddrNilEnvelope(t *testing.T) {
+func TestActiveInstanceAddrNilEnvelope(t *testing.T) {
 	t.Parallel()
 
 	// A single-instance deployment has no envelope; the helper must be nil-safe.
-	assert.Empty(t, activeMemberAddr(nil))
+	assert.Empty(t, activeInstanceAddr(nil))
 }
 
 func TestEnvelopeJSONShape(t *testing.T) {
@@ -66,7 +66,7 @@ func TestEnvelopeJSONShape(t *testing.T) {
 		Group: groupInfo{
 			Name: "default",
 			Term: 7,
-			Members: []groupMember{
+			Instances: []groupInstance{
 				{InstanceID: "pcsm-abc", Host: "host-2", Port: 2242, Role: ha.RoleActive},
 				{InstanceID: "pcsm-xyz", Host: "host-1", Port: 2242, Role: ha.RoleStandby},
 			},
@@ -95,9 +95,9 @@ func TestEnvelopeJSONShape(t *testing.T) {
 	assert.Equal(t, "default", group["name"])
 	assert.InDelta(t, float64(7), group["term"], 0)
 
-	members, ok := group["members"].([]any)
+	instances, ok := group["members"].([]any)
 	require.True(t, ok)
-	assert.Len(t, members, 2)
+	assert.Len(t, instances, 2)
 }
 
 func TestEnvelopeOmittedForSingleNode(t *testing.T) {
@@ -129,7 +129,7 @@ func TestResponseEnvelopeRoundTrip(t *testing.T) {
 			Group: groupInfo{
 				Name: "default",
 				Term: 3,
-				Members: []groupMember{
+				Instances: []groupInstance{
 					{InstanceID: "pcsm-abc", Host: "host-2", Port: 2242, Role: ha.RoleActive},
 				},
 			},
@@ -150,7 +150,7 @@ func TestResponseEnvelopeRoundTrip(t *testing.T) {
 	assert.Equal(t, "pcsm-xyz", decoded.Me.InstanceID)
 	assert.Equal(t, ha.RoleStandby, decoded.Role)
 	assert.Equal(t, "default", decoded.Group.Name)
-	assert.Len(t, decoded.Group.Members, 1)
+	assert.Len(t, decoded.Group.Instances, 1)
 	assert.True(t, decoded.Ok)
 }
 
@@ -162,7 +162,7 @@ func TestNotActiveResponseJSONShape(t *testing.T) {
 			Me:   meInfo{InstanceID: "pcsm-xyz"},
 			Role: ha.RoleStandby,
 			Group: groupInfo{
-				Members: []groupMember{
+				Instances: []groupInstance{
 					{InstanceID: "pcsm-abc", Host: "host-2", Port: 2242, Role: ha.RoleActive},
 				},
 			},

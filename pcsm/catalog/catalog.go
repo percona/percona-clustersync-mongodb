@@ -168,7 +168,7 @@ type Catalog struct {
 	// targetDBs records which source database each target database is used
 	// for, keyed by target database. Unlike Databases, which is keyed by
 	// source database, it keeps a database without collections.
-	targetDBs targetOwners
+	targetDBs targetClaims
 	// targetColls records, under failColls, each target collection or view
 	// the run created, by its target namespace db.coll: the target UUID it
 	// read right after the create, or the view's definition.
@@ -221,7 +221,7 @@ func NewCatalog(
 		policy:      policyFor(resolution),
 		port:        newMongoTarget(target),
 		Databases:   make(map[string]databaseCatalog),
-		targetDBs:   make(targetOwners),
+		targetDBs:   make(targetClaims),
 		targetColls: make(map[string]CollectionRecord),
 	}
 }
@@ -346,7 +346,7 @@ func (c *Catalog) Recover(cp *Checkpoint) error {
 		return err
 	}
 
-	err = c.checkOwners(cp)
+	err = c.checkClaims(cp)
 	if err != nil {
 		return err
 	}
@@ -384,7 +384,7 @@ func checkCollectionRecords(records map[string]CollectionRecord) error {
 	return nil
 }
 
-// checkOwners checks the target database records of a checkpoint against the
+// checkClaims checks the target database records of a checkpoint against the
 // run's resolver, records and entries in sorted order, and returns the first
 // contradiction:
 //
@@ -399,8 +399,8 @@ func checkCollectionRecords(records map[string]CollectionRecord) error {
 // A record without collections is sound: the record outlives the entry. So
 // is, in a run without a mapping, an entry without a record: a checkpoint
 // written before the records existed holds such entries.
-func (c *Catalog) checkOwners(cp *Checkpoint) error {
-	records := targetOwners(cp.TargetDatabases)
+func (c *Catalog) checkClaims(cp *Checkpoint) error {
+	records := targetClaims(cp.TargetDatabases)
 
 	for _, target := range slices.Sorted(maps.Keys(records)) {
 		source := records[target]
@@ -424,11 +424,11 @@ func (c *Catalog) checkOwners(cp *Checkpoint) error {
 		p := c.pair(source)
 
 		switch records.class(p) {
-		case ownerSame:
-		case ownerNone:
+		case claimSame:
+		case claimNone:
 			return errors.Errorf("source database %q has collections, but its target database %q is not recorded",
 				p.source, p.target)
-		case ownerOther:
+		case claimOther:
 			return errors.Errorf("source database %q has collections, but its target database %q is recorded "+
 				"for source database %q", p.source, p.target, records[p.target])
 		}

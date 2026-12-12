@@ -86,8 +86,8 @@ func TestPauseHTTPReportsDrainingUntilTargetWriteCompletes(t *testing.T) {
 			}
 		})
 
-		membership := &ha.Membership{}
-		membership.SetRole(ha.RoleActive, 1)
+		instance := &ha.Instance{}
+		instance.SetRole(ha.RoleActive, 1)
 		activeTenure := &tenure{
 			term: 1, ctx: epoch, cancel: endEpoch, pipeline: pipeline,
 			ready: make(chan struct{}), done: make(chan struct{}),
@@ -98,7 +98,7 @@ func TestPauseHTTPReportsDrainingUntilTargetWriteCompletes(t *testing.T) {
 			cfg:           &config.Config{},
 			sourceCluster: source,
 			targetCluster: target,
-			membership:    membership,
+			instance:      instance,
 			tenure:        activeTenure,
 		}
 		httpServer := httptest.NewServer(s.Handler())

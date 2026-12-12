@@ -355,7 +355,7 @@ func TestCheckpointRoundTrip(t *testing.T) {
 
 // Recover installs a checkpoint only when its records agree with the run's
 // resolver. One that contradicts it leaves the catalog empty.
-func TestRecoverChecksOwners(t *testing.T) {
+func TestRecoverChecksClaims(t *testing.T) {
 	t.Parallel()
 
 	unmapped := sel.Resolver{}
@@ -500,7 +500,7 @@ func TestRecoverChecksOwners(t *testing.T) {
 				if len(tt.cp.TargetDatabases) == 0 {
 					assert.Empty(t, cat.targetDBs)
 				} else {
-					assert.Equal(t, targetOwners(tt.cp.TargetDatabases), cat.targetDBs)
+					assert.Equal(t, targetClaims(tt.cp.TargetDatabases), cat.targetDBs)
 				}
 
 				return

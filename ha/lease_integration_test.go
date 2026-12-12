@@ -26,12 +26,12 @@ func cleanLease(t *testing.T, ctx context.Context, client *mongo.Client) {
 	require.NoError(t, leaseCollection(client).Drop(ctx))
 }
 
-// newLeaseMemberForTest joins membership for instanceID, mirroring production
+// newLeaseInstanceForTest joins the PCSM group for instanceID, mirroring production
 // wiring. The refresh loop is stopped on test cleanup.
-func newLeaseMemberForTest(t *testing.T, ctx context.Context, client *mongo.Client, instanceID string) *Membership {
+func newLeaseInstanceForTest(t *testing.T, ctx context.Context, client *mongo.Client, instanceID string) *Instance {
 	t.Helper()
 
-	m, err := JoinMembership(ctx, client, MembershipOptions{InstanceID: instanceID, Group: "group-a"})
+	m, err := JoinGroup(ctx, client, InstanceOptions{InstanceID: instanceID, Group: "group-a"})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = m.Stop(ctx) })
 
@@ -39,7 +39,7 @@ func newLeaseMemberForTest(t *testing.T, ctx context.Context, client *mongo.Clie
 }
 
 // forceExpireLease moves expiresAt into the past so the lease is immediately
-// acquirable, keeping failover tests deterministic without sleeping a full TTL.
+// acquirable, keeping PCSM failover tests deterministic without sleeping a full TTL.
 func forceExpireLease(t *testing.T, ctx context.Context, client *mongo.Client) {
 	t.Helper()
 
@@ -71,7 +71,7 @@ func TestLeaseSingleAcquirer(t *testing.T) {
 
 	cleanLease(t, ctx, client)
 
-	m := newLeaseMemberForTest(t, ctx, client, "pcsm-solo")
+	m := newLeaseInstanceForTest(t, ctx, client, "pcsm-solo")
 
 	att, err := m.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
@@ -92,7 +92,7 @@ func TestLeaseRenewKeepsTerm(t *testing.T) {
 
 	cleanLease(t, ctx, client)
 
-	m := newLeaseMemberForTest(t, ctx, client, "pcsm-renew")
+	m := newLeaseInstanceForTest(t, ctx, client, "pcsm-renew")
 
 	att, err := m.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
@@ -121,7 +121,7 @@ func TestLeaseConfiguredTTLExpiry(t *testing.T) {
 	defer func() { require.NoError(t, client.Disconnect(t.Context())) }()
 	cleanLease(t, ctx, client)
 
-	m, err := JoinMembership(ctx, client, MembershipOptions{InstanceID: "ttl-owner", LeaseTTL: time.Minute})
+	m, err := JoinGroup(ctx, client, InstanceOptions{InstanceID: "ttl-owner", LeaseTTL: time.Minute})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, m.Stop(t.Context())) }()
 
@@ -149,26 +149,26 @@ func TestLeaseConfiguredTTLExpiry(t *testing.T) {
 func TestLeaseMixedTTLStoredExpiry(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		owner   time.Duration
+		holder  time.Duration
 		standby time.Duration
 	}{
-		{name: "long owner short standby", owner: time.Minute, standby: 10 * time.Second},
-		{name: "short owner long standby", owner: 10 * time.Second, standby: time.Minute},
+		{name: "long owner short standby", holder: time.Minute, standby: 10 * time.Second},
+		{name: "short owner long standby", holder: 10 * time.Second, standby: time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), tc.owner+15*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), tc.holder+15*time.Second)
 			defer cancel()
 			client := connectToMongoDB(t)
 			defer func() { require.NoError(t, client.Disconnect(t.Context())) }()
 			cleanLease(t, ctx, client)
 
-			owner, err := JoinMembership(ctx, client, MembershipOptions{InstanceID: "owner", LeaseTTL: tc.owner})
+			holder, err := JoinGroup(ctx, client, InstanceOptions{InstanceID: "owner", LeaseTTL: tc.holder})
 			require.NoError(t, err)
-			defer func() { require.NoError(t, owner.Stop(t.Context())) }()
-			standby, err := JoinMembership(ctx, client, MembershipOptions{InstanceID: "standby", LeaseTTL: tc.standby})
+			defer func() { require.NoError(t, holder.Stop(t.Context())) }()
+			standby, err := JoinGroup(ctx, client, InstanceOptions{InstanceID: "standby", LeaseTTL: tc.standby})
 			require.NoError(t, err)
 			defer func() { require.NoError(t, standby.Stop(t.Context())) }()
-			att, err := owner.tryAcquireOrRenew(ctx)
+			att, err := holder.tryAcquireOrRenew(ctx)
 			require.NoError(t, err)
 			require.True(t, att.Acquired)
 			original := readLease(t, ctx, client)
@@ -180,37 +180,37 @@ func TestLeaseMixedTTLStoredExpiry(t *testing.T) {
 				att, err := standby.tryAcquireOrRenew(ctx)
 				require.NoError(c, err)
 				require.True(c, att.Acquired)
-			}, tc.owner+5*time.Second, 100*time.Millisecond)
+			}, tc.holder+5*time.Second, 100*time.Millisecond)
 
 			taken := readLease(t, ctx, client)
 			require.Equal(t, "standby", taken.InstanceID)
 			require.Equal(t, original.Term+1, taken.Term)
 			require.False(t, taken.ElectionDate.Before(original.ExpiresAt),
-				"takeover's server timestamp must not precede the stored expiry")
+				"the new holder's server timestamp must not precede the stored expiry")
 			require.Equal(t, tc.standby, taken.ExpiresAt.Sub(taken.ElectionDate))
 		})
 	}
 }
 
 // A lease that fell behind the checkpoint's fencing term is repaired by its
-// owner only: a non-owner must not move another instance's term, the owner
+// holder only: a non-holder must not move another instance's term, the holder
 // raises it to the requested floor, never lowers it, and renews at the new
 // term afterwards.
-func TestAdvanceTermOnlyForOwner(t *testing.T) {
+func TestAdvanceTermOnlyForHolder(t *testing.T) {
 	ctx := t.Context()
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
 	cleanLease(t, ctx, client)
 
-	owner := newLeaseMemberForTest(t, ctx, client, "pcsm-owner")
-	other := newLeaseMemberForTest(t, ctx, client, "pcsm-other")
+	holder := newLeaseInstanceForTest(t, ctx, client, "pcsm-owner")
+	other := newLeaseInstanceForTest(t, ctx, client, "pcsm-other")
 
-	advanced, err := owner.AdvanceTerm(ctx, 5)
+	advanced, err := holder.AdvanceTerm(ctx, 5)
 	require.NoError(t, err)
 	assert.False(t, advanced, "no lease to advance before the first acquisition")
 
-	att, err := owner.tryAcquireOrRenew(ctx)
+	att, err := holder.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	require.True(t, att.Acquired)
 	require.Equal(t, Term(1), att.Term)
@@ -220,17 +220,17 @@ func TestAdvanceTermOnlyForOwner(t *testing.T) {
 	assert.False(t, advanced, "a non-owner must not advance the lease")
 	assert.Equal(t, Term(1), readLease(t, ctx, client).Term)
 
-	advanced, err = owner.AdvanceTerm(ctx, 5)
+	advanced, err = holder.AdvanceTerm(ctx, 5)
 	require.NoError(t, err)
 	assert.True(t, advanced)
 	assert.Equal(t, Term(5), readLease(t, ctx, client).Term)
 
-	advanced, err = owner.AdvanceTerm(ctx, 3)
+	advanced, err = holder.AdvanceTerm(ctx, 3)
 	require.NoError(t, err)
 	assert.True(t, advanced, "already at or past the floor still counts as owned at that term")
 	assert.Equal(t, Term(5), readLease(t, ctx, client).Term, "the term never goes backwards")
 
-	att, err = owner.tryAcquireOrRenew(ctx)
+	att, err = holder.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	assert.True(t, att.Acquired)
 	assert.Equal(t, Term(5), att.Term, "the owner renews at the advanced term")
@@ -247,7 +247,7 @@ func TestLeaseContentionExactlyOneActive(t *testing.T) {
 
 	winners := 0
 	for i := range n {
-		m := newLeaseMemberForTest(t, ctx, client, "pcsm-contender-"+string(rune('a'+i)))
+		m := newLeaseInstanceForTest(t, ctx, client, "pcsm-contender-"+string(rune('a'+i)))
 
 		att, err := m.tryAcquireOrRenew(ctx)
 		require.NoError(t, err)
@@ -269,15 +269,15 @@ func TestLeaseFailoverBumpsTerm(t *testing.T) {
 
 	cleanLease(t, ctx, client)
 
-	active := newLeaseMemberForTest(t, ctx, client, "pcsm-active")
-	standby := newLeaseMemberForTest(t, ctx, client, "pcsm-standby")
+	active := newLeaseInstanceForTest(t, ctx, client, "pcsm-active")
+	standby := newLeaseInstanceForTest(t, ctx, client, "pcsm-standby")
 
 	att, err := active.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	require.True(t, att.Acquired)
 	require.Equal(t, Term(1), att.Term)
 
-	// While the active's lease is valid, the standby cannot take over.
+	// While the active's lease is valid, the STANDBY cannot become ACTIVE.
 	att, err = standby.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	require.False(t, att.Acquired, "standby must not win while the lease is valid")
@@ -302,8 +302,8 @@ func TestLeaseReleaseFreesPromptly(t *testing.T) {
 
 	cleanLease(t, ctx, client)
 
-	active := newLeaseMemberForTest(t, ctx, client, "pcsm-active")
-	standby := newLeaseMemberForTest(t, ctx, client, "pcsm-standby")
+	active := newLeaseInstanceForTest(t, ctx, client, "pcsm-active")
+	standby := newLeaseInstanceForTest(t, ctx, client, "pcsm-standby")
 
 	att, err := active.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
@@ -326,14 +326,14 @@ func TestLeaseLosingContenderDoesNotAcquire(t *testing.T) {
 	cleanLease(t, ctx, client)
 
 	// Another instance owns an unexpired lease.
-	owner := newLeaseMemberForTest(t, ctx, client, "pcsm-owner")
-	att, err := owner.tryAcquireOrRenew(ctx)
+	holder := newLeaseInstanceForTest(t, ctx, client, "pcsm-owner")
+	att, err := holder.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	require.True(t, att.Acquired)
 
 	// A contender that reached the re-renew step sees no match: the lease is
 	// held by another instance and unexpired.
-	contender := newLeaseMemberForTest(t, ctx, client, "pcsm-contender")
+	contender := newLeaseInstanceForTest(t, ctx, client, "pcsm-contender")
 	att, matched, err := contender.tryTakeOrRenewExisting(ctx)
 	require.NoError(t, err)
 	assert.False(t, matched, "foreign unexpired lease must not match the take/renew filter")
@@ -349,19 +349,19 @@ func TestLeaseLosingContenderDoesNotAcquire(t *testing.T) {
 	assert.Equal(t, "pcsm-owner", lease.InstanceID)
 }
 
-func TestLeaseFirstTickReportsOwnership(t *testing.T) {
+func TestLeaseFirstTickReportsHolding(t *testing.T) {
 	ctx := t.Context()
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
 	cleanLease(t, ctx, client)
 
-	m := newLeaseMemberForTest(t, ctx, client, "pcsm-run")
+	m := newLeaseInstanceForTest(t, ctx, client, "pcsm-run")
 
-	// FirstLeaseTick settles ownership synchronously, as at startup.
-	var reports []Ownership
-	m.FirstLeaseTick(ctx, func(o Ownership) { reports = append(reports, o) })
+	// FirstLeaseTick settles holding synchronously, as at startup.
+	var reports []Holding
+	m.FirstLeaseTick(ctx, func(o Holding) { reports = append(reports, o) })
 
-	assert.Equal(t, []Ownership{{Held: true, Term: 1}}, reports, "the sole instance holds the lease at term 1")
+	assert.Equal(t, []Holding{{Held: true, Term: 1}}, reports, "the sole instance holds the lease at term 1")
 	assert.True(t, m.held)
 }

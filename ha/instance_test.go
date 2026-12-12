@@ -22,7 +22,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
+func TestInstancePeriodicHeartbeatWithoutSetRole(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
@@ -55,7 +55,7 @@ func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
 				context.WithoutCancel(t.Context()), config.HAOperationTimeout, client.Disconnect))
 		}()
 
-		m := newTestMembership()
+		m := newTestInstance()
 		m.target = client
 		m.instanceID = "pcsm-periodic"
 		m.group = "periodic-group"
@@ -76,7 +76,7 @@ func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
 					case <-done:
 						return nil
 					case <-cleanupCtx.Done():
-						return errors.Wrap(cleanupCtx.Err(), "membership heartbeat loop did not stop during cleanup")
+						return errors.Wrap(cleanupCtx.Err(), "instance heartbeat loop did not stop during cleanup")
 					}
 				}))
 		}()
@@ -94,7 +94,7 @@ func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
 		}
 
 		// Time advances only inside the synctest bubble.
-		<-time.After(config.MemberHeartbeatInterval)
+		<-time.After(config.InstanceHeartbeatInterval)
 		synctest.Wait()
 		select {
 		case <-completed:
@@ -108,7 +108,7 @@ func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
 			require.FailNow(t, "completed heartbeat had no observed update command")
 		}
 		assert.Equal(t, config.PCSMDatabase, command.Lookup("$db").StringValue())
-		assert.Equal(t, config.MembersCollection, command.Lookup("update").StringValue())
+		assert.Equal(t, config.InstancesCollection, command.Lookup("update").StringValue())
 		update := command.Lookup("updates").Array().Index(0).Document()
 		assert.Equal(t, m.instanceID, update.Lookup("q", "_id").StringValue())
 		assert.True(t, update.Lookup("upsert").Boolean())
@@ -127,15 +127,15 @@ func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
 		select {
 		case <-done:
 		default:
-			require.FailNow(t, "membership heartbeat loop did not exit on cancellation")
+			require.FailNow(t, "instance heartbeat loop did not exit on cancellation")
 		}
 	})
 }
 
-// newTestMembership builds a Membership with only the in-memory fields needed
+// newTestInstance builds an Instance with only the in-memory fields needed
 // for role/signal logic. It does not touch MongoDB and never starts the loop.
-func newTestMembership() *Membership {
-	return &Membership{
+func newTestInstance() *Instance {
+	return &Instance{
 		role:    RoleStandby,
 		term:    0,
 		beatNow: make(chan struct{}, 1),
@@ -153,10 +153,10 @@ func TestNewInstanceID(t *testing.T) {
 	assert.Greater(t, len(a), len("pcsm-"), "instance id should contain a uuid suffix")
 }
 
-func TestMembershipDefaultRole(t *testing.T) {
+func TestInstanceDefaultRole(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	role, term := m.currentRole()
 	assert.Equal(t, RoleStandby, role, "default role should be STANDBY")
@@ -166,7 +166,7 @@ func TestMembershipDefaultRole(t *testing.T) {
 func TestSetRoleRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	m.SetRole(RoleActive, 7)
 	role, term := m.currentRole()
@@ -183,7 +183,7 @@ func TestSetRoleRoundTrip(t *testing.T) {
 func TestSetRoleReportsTransition(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	assert.True(t, m.SetRole(RoleActive, 1), "STANDBY->ACTIVE is a transition")
 	assert.False(t, m.SetRole(RoleActive, 1), "a renewal is not")
@@ -194,7 +194,7 @@ func TestSetRoleReportsTransition(t *testing.T) {
 func TestSetRoleSignalsBeatNow(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	m.SetRole(RoleActive, 1)
 
@@ -209,7 +209,7 @@ func TestSetRoleSignalsBeatNow(t *testing.T) {
 func TestSetRoleNudgeCoalesces(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	// First call fills the cap-1 buffer.
 	m.SetRole(RoleActive, 1)
@@ -233,7 +233,7 @@ func TestSetRoleNudgeCoalesces(t *testing.T) {
 func TestSetRoleConcurrent(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	// Continuously drain nudges so writers never observe a full buffer issue;
 	// this also exercises concurrent send/receive on beatNow under -race.

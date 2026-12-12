@@ -18,17 +18,17 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/metrics"
 )
 
-// MembershipOptions configures this instance's participation in the set.
-type MembershipOptions struct {
+// InstanceOptions configures this instance's participation in the set.
+type InstanceOptions struct {
 	// InstanceID uniquely identifies this PCSM process. If empty, a random
 	// UUID is generated.
 	InstanceID string
 	// Host is the host the instance is reachable on (advisory; used for the
-	// cluster member list).
+	// instance list).
 	Host string
-	// Port is the HTTP server port (advisory; used for the cluster member list).
+	// Port is the HTTP server port (advisory; used for the instance list).
 	Port int
-	// PCSMVersion is the build version reported in the member document.
+	// PCSMVersion is the build version reported in the liveness document.
 	PCSMVersion string
 	// Group is the logical name of the active-standby group this instance joins.
 	Group string
@@ -36,12 +36,12 @@ type MembershipOptions struct {
 	LeaseTTL time.Duration
 }
 
-// Membership is this instance's participation in the HA set. It owns the
-// instance identity, refreshes the instance's member document on a timer so
+// Instance is this instance's participation in the HA set. It owns the
+// instance identity, refreshes the instance's liveness document on a timer so
 // other instances can discover it and detect liveness, and runs the lease
-// loop that reports ownership to its observer. The role it advertises is the
-// one the observer derived from that ownership; membership never decides it.
-type Membership struct {
+// loop that reports holding to its observer. The role it advertises is the
+// one the observer derived from that holding; Instance never decides it.
+type Instance struct {
 	target     *mongo.Client
 	instanceID string
 	host       string
@@ -60,8 +60,8 @@ type Membership struct {
 	role Role
 	term Term
 
-	// held is whether the last reported ownership held the lease, and
-	// leaseDeadline a conservative, monotonic bound on that ownership. Only the
+	// held is whether the last reported holding held the lease, and
+	// leaseDeadline a conservative, monotonic bound on that holding. Only the
 	// lease loop (and FirstLeaseTick before it starts) accesses them.
 	held          bool
 	leaseDeadline time.Time
@@ -69,7 +69,7 @@ type Membership struct {
 	acquire func(context.Context) (leaseAttempt, error)
 
 	// beatNow signals the refresh loop to write an immediate heartbeat so a
-	// role change lands in the member document without waiting for the next tick.
+	// role change lands in the liveness document without waiting for the next tick.
 	beatNow chan struct{}
 }
 
@@ -78,10 +78,10 @@ func NewInstanceID() string {
 	return "pcsm-" + uuid.NewString()
 }
 
-// JoinMembership writes the initial member document and starts the periodic
-// refresh loop, joining this instance to the set. The returned Membership's Stop
-// method cancels the loop and removes the member document.
-func JoinMembership(ctx context.Context, target *mongo.Client, opts MembershipOptions) (*Membership, error) {
+// JoinGroup writes the initial liveness document and starts the periodic
+// refresh loop, joining this instance to the PCSM group. The returned Instance's
+// Stop method cancels the loop and removes the liveness document.
+func JoinGroup(ctx context.Context, target *mongo.Client, opts InstanceOptions) (*Instance, error) {
 	instanceID := opts.InstanceID
 	if instanceID == "" {
 		instanceID = NewInstanceID()
@@ -102,7 +102,7 @@ func JoinMembership(ctx context.Context, target *mongo.Client, opts MembershipOp
 	// One millisecond-granular value for both clocks: the local deadline adds
 	// the duration, the stored expiry adds its millisecond count.
 
-	m := &Membership{
+	m := &Instance{
 		target:     target,
 		instanceID: instanceID,
 		host:       host,
@@ -127,27 +127,27 @@ func JoinMembership(ctx context.Context, target *mongo.Client, opts MembershipOp
 
 	go m.run(loopCtx)
 
-	log.New("ha:membership").With(log.String("instanceId", instanceID)).Info("Joined membership")
+	log.New("ha:instance").With(log.String("instanceId", instanceID)).Info("Joined PCSM group")
 
 	return m, nil
 }
 
 // InstanceID returns this instance's identifier.
-func (m *Membership) InstanceID() string { return m.instanceID }
+func (m *Instance) InstanceID() string { return m.instanceID }
 
-// Group returns the HA group name this instance joined.
-func (m *Membership) Group() string { return m.group }
+// Group returns the name of the PCSM group this instance joined.
+func (m *Instance) Group() string { return m.group }
 
 // LeaseTTL returns the effective lease validity duration, in whole milliseconds.
-func (m *Membership) LeaseTTL() time.Duration { return m.leaseTTL }
+func (m *Instance) LeaseTTL() time.Duration { return m.leaseTTL }
 
-// SetRole publishes the advertised role and term: to the member document,
+// SetRole publishes the advertised role and term: to the liveness document,
 // through an immediate heartbeat, and to the HA gauges, under the lock so the
 // gauges never report a transition out of the order it was recorded. It
 // returns true when the role changed, which is what the transition counter
-// counts. The observer of lease ownership is the only caller that decides
-// a role; membership only advertises it.
-func (m *Membership) SetRole(role Role, term Term) bool {
+// counts. The observer of lease holding is the only caller that decides
+// a role; Instance only advertises it.
+func (m *Instance) SetRole(role Role, term Term) bool {
 	m.mu.Lock()
 	transitioned := m.role != role
 	m.role = role
@@ -169,14 +169,14 @@ func (m *Membership) SetRole(role Role, term Term) bool {
 }
 
 // CurrentRole returns the role and term this instance currently advertises.
-func (m *Membership) CurrentRole() (Role, Term) {
+func (m *Instance) CurrentRole() (Role, Term) {
 	return m.currentRole()
 }
 
-// RunLease runs the lease loop, through which this member competes for the
-// lease, until ctx is canceled or Release is called. The ownership each
+// RunLease runs the lease loop, through which this instance competes for the
+// lease, until ctx is canceled or Release is called. The holding each
 // attempt establishes is reported to observe.
-func (m *Membership) RunLease(ctx context.Context, observe Observer) {
+func (m *Instance) RunLease(ctx context.Context, observe Observer) {
 	loopCtx, cancel := context.WithCancel(ctx)
 
 	m.mu.Lock()
@@ -187,9 +187,9 @@ func (m *Membership) RunLease(ctx context.Context, observe Observer) {
 }
 
 // Release stops the lease loop and best-effort releases the lease (if held)
-// so a standby can take over without waiting for the TTL. Use it on shutdown;
+// so a STANDBY can become ACTIVE without waiting for the TTL. Use it on shutdown;
 // the instance no longer competes afterwards.
-func (m *Membership) Release(ctx context.Context) error {
+func (m *Instance) Release(ctx context.Context) error {
 	m.mu.Lock()
 	cancel := m.leaseCancel
 	m.mu.Unlock()
@@ -203,23 +203,23 @@ func (m *Membership) Release(ctx context.Context) error {
 
 // RelinquishLease gives up the lease (if held) without stopping the lease
 // loop, so the instance keeps competing. Use it when an instance cannot
-// currently act as ACTIVE (e.g. failed to restore on promotion) but should
-// remain a viable standby. The next attempt reports the resulting ownership.
-func (m *Membership) RelinquishLease(ctx context.Context) error {
+// currently act as ACTIVE (e.g. failed to restore after becoming ACTIVE) but should
+// remain a viable standby. The next attempt reports the resulting holding.
+func (m *Instance) RelinquishLease(ctx context.Context) error {
 	return m.releaseLease(ctx)
 }
 
-func (m *Membership) currentRole() (Role, Term) {
+func (m *Instance) currentRole() (Role, Term) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	return m.role, m.term
 }
 
-func (m *Membership) run(ctx context.Context) {
-	lg := log.New("ha:membership")
+func (m *Instance) run(ctx context.Context) {
+	lg := log.New("ha:instance")
 
-	ticker := time.NewTicker(config.MemberHeartbeatInterval)
+	ticker := time.NewTicker(config.InstanceHeartbeatInterval)
 	defer ticker.Stop()
 
 	for {
@@ -244,9 +244,9 @@ func (m *Membership) run(ctx context.Context) {
 	}
 }
 
-// beat upserts this instance's member document, stamping lastHeartbeat with the
+// beat upserts this instance's liveness document, stamping lastHeartbeat with the
 // server clock ($$NOW) so staleness checks do not depend on client clocks.
-func (m *Membership) beat(ctx context.Context) error {
+func (m *Instance) beat(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, config.HAOperationTimeout)
 	defer cancel()
 
@@ -267,7 +267,7 @@ func (m *Membership) beat(ctx context.Context) error {
 	}
 
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		_, err := membersColl(m.target).UpdateOne(ctx,
+		_, err := instancesColl(m.target).UpdateOne(ctx,
 			bson.D{{"_id", m.instanceID}},
 			update,
 			options.UpdateOne().SetUpsert(true),
@@ -279,43 +279,43 @@ func (m *Membership) beat(ctx context.Context) error {
 	return errors.Wrap(err, "heartbeat")
 }
 
-// Stop cancels the refresh loop and removes this instance's member document,
+// Stop cancels the refresh loop and removes this instance's liveness document,
 // leaving the set.
-func (m *Membership) Stop(ctx context.Context) error {
+func (m *Instance) Stop(ctx context.Context) error {
 	if m.cancel != nil {
 		m.cancel()
 	}
 
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		_, err := membersColl(m.target).DeleteOne(ctx, bson.D{{"_id", m.instanceID}})
+		_, err := instancesColl(m.target).DeleteOne(ctx, bson.D{{"_id", m.instanceID}})
 
 		return err //nolint:wrapcheck
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
-	return errors.Wrap(err, "delete member")
+	return errors.Wrap(err, "delete instance")
 }
 
-// Members returns the live members: documents whose lastHeartbeat is within the
+// Instances returns the live instances: documents whose lastHeartbeat is within the
 // stale threshold, evaluated against the server clock ($$NOW).
-func Members(ctx context.Context, target *mongo.Client) ([]Member, error) {
+func Instances(ctx context.Context, target *mongo.Client) ([]InstanceInfo, error) {
 	pipeline := mongo.Pipeline{
 		{{"$match", bson.D{
 			{"$expr", bson.D{
 				{"$gte", bson.A{
 					"$" + fieldLastHeartbeat,
-					bson.D{{"$subtract", bson.A{aggNow, config.StaleMemberDuration.Milliseconds()}}},
+					bson.D{{"$subtract", bson.A{aggNow, config.StaleInstanceDuration.Milliseconds()}}},
 				}},
 			}},
 		}}},
 	}
 
-	members, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) ([]Member, error) {
-		cur, err := membersColl(target).Aggregate(ctx, pipeline)
+	instances, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) ([]InstanceInfo, error) {
+		cur, err := instancesColl(target).Aggregate(ctx, pipeline)
 		if err != nil {
 			return nil, errors.Wrap(err, "aggregate members")
 		}
 
-		var out []Member
+		var out []InstanceInfo
 		err = cur.All(ctx, &out)
 		if err != nil {
 			return nil, errors.Wrap(err, "decode members")
@@ -324,17 +324,17 @@ func Members(ctx context.Context, target *mongo.Client) ([]Member, error) {
 		return out, nil
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
-	return members, errors.Wrap(err, "list members")
+	return instances, errors.Wrap(err, "list members")
 }
 
-func membersColl(target *mongo.Client) *mongo.Collection {
-	return target.Database(config.PCSMDatabase).Collection(config.MembersCollection)
+func instancesColl(target *mongo.Client) *mongo.Collection {
+	return target.Database(config.PCSMDatabase).Collection(config.InstancesCollection)
 }
 
-// DeleteMembers removes all member documents. Used by reset.
-func DeleteMembers(ctx context.Context, target *mongo.Client) error {
+// DeleteInstances removes all liveness documents. Used by reset.
+func DeleteInstances(ctx context.Context, target *mongo.Client) error {
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		_, err := membersColl(target).DeleteMany(ctx, bson.D{})
+		_, err := instancesColl(target).DeleteMany(ctx, bson.D{})
 
 		return err //nolint:wrapcheck
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)

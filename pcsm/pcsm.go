@@ -341,7 +341,7 @@ func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
 		cp.State = StateFailed
 	} else if cp.State == StatePausing {
 		// Persist recovery intent using the existing checkpoint shape. A
-		// pending operator pause must not auto-resume after failover.
+		// pending operator pause must not auto-resume after a PCSM failover.
 		cp.State = StatePaused
 	}
 
@@ -901,7 +901,7 @@ func (p *PCSM) monitorInitialSync(ctx context.Context) {
 		if replStatus.LastReplicatedOpTime.After(cloneStatus.FinishTS) {
 			elapsed := time.Since(replStatus.StartTime)
 			lg.With(log.Elapsed(elapsed)).
-				Infof("Clone event backlog processed in %s", elapsed.Round(time.Second))
+				Infof("Catch-up completed in %s", elapsed.Round(time.Second))
 			elapsed = time.Since(cloneStatus.StartTime)
 			lg.With(log.Elapsed(elapsed)).
 				Infof("Initial Sync completed in %s", elapsed.Round(time.Second))
@@ -1230,7 +1230,7 @@ func checkFinalizePreconditions(status *Status) error {
 // startFinalize launches catalog finalization on an execution derived from
 // parent. The caller must hold p.lock. A finalizer ended by cancellation did
 // not finish: Completed stays false and the state stays finalizing, so an
-// explicit /finalize after a promotion runs it again.
+// explicit /finalize after a PCSM failover runs it again.
 func (p *PCSM) startFinalize(parent context.Context, lg log.Logger) error {
 	execCtx, execution, err := p.admitExecution(parent, &p.finalizeExec)
 	if err != nil {

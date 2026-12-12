@@ -352,11 +352,11 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 			sourceCluster: source,
 			targetCluster: target,
 			sourceVersion: sourceVer,
-			membership:    &ha.Membership{},
+			instance:      &ha.Instance{},
 		}
 		defer closeTenure(ctx, s)
 
-		s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 1})
+		s.observeHolding(ctx, ha.Holding{Held: true, Term: 1})
 		first := awaitTenure(t, ctx, s)
 		pipeline := first.pipeline
 
@@ -393,7 +393,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		releaseBound := time.AfterFunc(10*time.Second, gate.releaseAll)
 		defer releaseBound.Stop()
 
-		s.observeOwnership(ctx, ha.Ownership{})
+		s.observeHolding(ctx, ha.Holding{})
 
 		var byCancel bool
 		select {
@@ -420,11 +420,11 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 			"a deposed ACTIVE wrote user data to the target after losing the lease to term 2")
 		require.Zero(t, gate.lateStarts(), "a data write was started while demoted")
 
-		// And: ownership at a later term opens a tenure with a new pipeline,
+		// And: holding at a later term opens a tenure with a new pipeline,
 		// restored from the stand-in successor's checkpoint, which replays the
 		// abandoned write from the inclusive checkpoint floor.
 		gate.setDemoted(false)
-		s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 3})
+		s.observeHolding(ctx, ha.Holding{Held: true, Term: 3})
 		second := awaitTenure(t, ctx, s)
 		require.NotSame(t, pipeline, second.pipeline, "a new tenure must not reuse the ended one's pipeline")
 

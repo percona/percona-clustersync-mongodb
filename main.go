@@ -148,12 +148,12 @@ func newRootCmd() *cobra.Command {
 		mongoDBOperationTimeoutHelp)
 
 	rootCmd.Flags().String("group-name", config.DefaultGroup,
-		"HA group name, recorded and advertised for observability "+
+		"PCSM group name, recorded and advertised for observability "+
 			"(cross-group isolation is not yet enforced)")
 	rootCmd.Flags().Duration("ha-lease-ttl", config.LeaseTTL,
 		"How long the HA lease stays valid after a renewal. "+
 			"The ACTIVE tolerates target outages up to this long before it steps down, "+
-			"a standby takes over after it. Set the same value on every instance.")
+			"a STANDBY becomes ACTIVE after it. Set the same value on every instance.")
 
 	rootCmd.Flags().StringSlice("source-client-compressors", nil,
 		fmt.Sprintf("Compressors for the source MongoDB client (comma-separated: zstd,zlib,snappy; default: %s)",
@@ -574,7 +574,7 @@ func newResetMembersCmd(cfg *config.Config) *cobra.Command {
 				}
 			}()
 
-			err = ha.DeleteMembers(ctx, target)
+			err = ha.DeleteInstances(ctx, target)
 			if err != nil {
 				return errors.Wrap(err, "delete members")
 			}
@@ -604,7 +604,7 @@ func resetState(ctx context.Context, cfg *config.Config) error {
 		return errors.Wrap(err, "delete lease")
 	}
 
-	err = ha.DeleteMembers(ctx, target)
+	err = ha.DeleteInstances(ctx, target)
 	if err != nil {
 		return errors.Wrap(err, "delete members")
 	}
@@ -724,17 +724,17 @@ type server struct {
 	sourceVersion  mdb.ServerVersion
 	sourceIsMongos bool
 	targetIsMongos bool
-	// membership maintains this instance's member document and runs the lease
-	// loop whose ownership reports drive the lifecycle; see observeOwnership.
-	membership *ha.Membership
+	// instance maintains this instance's liveness document and runs the lease
+	// loop whose holding reports drive the lifecycle; see observeHolding.
+	instance *ha.Instance
 
 	// promRegistry is the Prometheus registry for metrics.
 	promRegistry *prometheus.Registry
 
-	// mu serializes the lifecycle: ownership reports, fenced checkpoints,
+	// mu serializes the lifecycle: holding reports, fenced checkpoints,
 	// shutdown and request admission. It guards tenure, term and minTerm. The
-	// advertised (role, term) lives in membership; read it via
-	// membership.CurrentRole().
+	// advertised (role, term) lives in instance; read it via
+	// instance.CurrentRole().
 	mu sync.Mutex
 	// tenure is the current ACTIVE tenure, nil while STANDBY.
 	tenure *tenure
@@ -742,7 +742,7 @@ type server struct {
 	term ha.Term
 	// minTerm is the lowest term a new tenure may open at: above every term a
 	// tenure of this process ran at, so no two tenures ever write under one
-	// term. Ownership below it is advanced through the lease instead of acted
+	// term. Holding below it is advanced through the lease instead of acted
 	// on.
 	minTerm ha.Term
 }
@@ -751,7 +751,7 @@ type server struct {
 //
 // Source and target connections are established eagerly, before the HA role is
 // known, so an unreachable source or incompatible version fails at boot rather
-// than on the failover path, and promotion stays low-latency. A STANDBY's idle
+// than on the PCSM failover path, and becoming ACTIVE stays low-latency. A STANDBY's idle
 // source connection carries only driver monitoring traffic.
 func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 	lg := log.Ctx(ctx)
@@ -864,25 +864,25 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 		groupName = config.DefaultGroup
 	}
 
-	membership, err := ha.JoinMembership(ctx, target, ha.MembershipOptions{
+	instance, err := ha.JoinGroup(ctx, target, ha.InstanceOptions{
 		Group:       groupName,
 		LeaseTTL:    cfg.HALeaseTTL,
 		Port:        cfg.Port,
 		PCSMVersion: buildVersion(),
 	})
 	if err != nil {
-		return nil, errors.Wrap(err, "join membership")
+		return nil, errors.Wrap(err, "join PCSM group")
 	}
 
-	lg.Infof("Config: HALeaseTTL: %s", membership.LeaseTTL())
+	lg.Infof("Config: HALeaseTTL: %s", instance.LeaseTTL())
 
 	promRegistry := prometheus.NewRegistry()
 	metrics.Init(promRegistry)
 
 	// Publish HA identity and seed the role gauges so a STANDBY exports its
 	// state from the first scrape, before FirstLeaseTick settles the role.
-	metrics.SetHAInfo(membership.InstanceID(), membership.Group())
-	initialRole, initialTerm := membership.CurrentRole()
+	metrics.SetHAInfo(instance.InstanceID(), instance.Group())
+	initialRole, initialTerm := instance.CurrentRole()
 	metrics.SetHARoleAndTerm(initialRole == ha.RoleActive, int64(initialTerm))
 
 	s := &server{
@@ -892,17 +892,17 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 		sourceVersion:  sourceVersion,
 		sourceIsMongos: srcHello.IsMongos(),
 		targetIsMongos: tgtHello.IsMongos(),
-		membership:     membership,
+		instance:       instance,
 		promRegistry:   promRegistry,
 	}
 
-	// Settle ownership before the HTTP server serves any request; see
+	// Settle holding before the HTTP server serves any request; see
 	// FirstLeaseTick. A won lease opens the first tenure.
-	s.membership.FirstLeaseTick(ctx, s.ownershipObserver(ctx))
+	s.instance.FirstLeaseTick(ctx, s.holdingObserver(ctx))
 
 	s.logInitialRole()
 
-	go s.membership.RunLease(ctx, s.ownershipObserver(ctx))
+	go s.instance.RunLease(ctx, s.holdingObserver(ctx))
 
 	return s, nil
 }
@@ -910,7 +910,7 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 // logInitialRole logs the role settled at startup. The lifecycle only logs
 // transitions, which never happen for an instance that starts and stays STANDBY.
 func (s *server) logInitialRole() {
-	role, term := s.membership.CurrentRole()
+	role, term := s.instance.CurrentRole()
 	lg := log.New("ha:role").With(log.Int64("term", int64(term)))
 
 	if role == ha.RoleActive {
@@ -923,7 +923,7 @@ func (s *server) logInitialRole() {
 }
 
 // Close ends the ACTIVE tenure and joins its pipeline's work, releases the
-// lease (so a standby can take over promptly), leaves the membership set, and
+// lease (so a STANDBY can become ACTIVE promptly), leaves the PCSM group, and
 // closes the server connections. The tenure ends before the lease is released,
 // so no pipeline execution outlives the lease; a command already on the wire
 // may still apply.
@@ -932,8 +932,8 @@ func (s *server) Close(ctx context.Context) error {
 	s.endTenure(ctx, log.New("ha:role"))
 	s.mu.Unlock()
 
-	err0 := s.membership.Release(ctx)
-	err1 := s.membership.Stop(ctx)
+	err0 := s.instance.Release(ctx)
+	err1 := s.instance.Stop(ctx)
 	err2 := s.sourceCluster.Disconnect(ctx)
 	err3 := s.targetCluster.Disconnect(ctx)
 
@@ -1440,9 +1440,9 @@ type meInfo struct {
 	InstanceID string `json:"instanceId"`
 }
 
-// groupMember is one instance in the HA group, as advertised in the members
+// groupInstance is one instance in the PCSM group, as advertised in the members
 // collection.
-type groupMember struct {
+type groupInstance struct {
 	InstanceID string  `json:"instanceId"`
 	Host       string  `json:"host,omitempty"`
 	Port       int     `json:"port,omitempty"`
@@ -1451,9 +1451,9 @@ type groupMember struct {
 
 // groupInfo describes the HA group this instance belongs to.
 type groupInfo struct {
-	Name    string        `json:"name,omitempty"`
-	Term    ha.Term       `json:"term"`
-	Members []groupMember `json:"members"`
+	Name      string          `json:"name,omitempty"`
+	Term      ha.Term         `json:"term"`
+	Instances []groupInstance `json:"members"`
 }
 
 // ResponseEnvelope is embedded in every API response. It advertises the
@@ -1469,38 +1469,38 @@ type ResponseEnvelope struct {
 	Group groupInfo `json:"group"`
 }
 
-// buildEnvelope assembles the response envelope from membership state and the
-// live member list. It returns nil unless more than one live member is
+// buildEnvelope assembles the response envelope from instance state and the
+// live instance list. It returns nil unless more than one live instance is
 // observed, so a single-instance deployment keeps responses byte-identical to
-// the pre-HA API. Pessimistic by design: a member-read error or a group
+// the pre-HA API. Pessimistic by design: an instance-read error or a group
 // momentarily degraded to one node also omits the envelope, so HA consumers
 // must treat it as optional.
 func (s *server) buildEnvelope(ctx context.Context) *ResponseEnvelope {
-	members, err := ha.Members(ctx, s.targetCluster)
+	instances, err := ha.Instances(ctx, s.targetCluster)
 	if err != nil {
 		log.New("http:envelope").Warn("list members: " + err.Error())
 
 		return nil
 	}
 
-	if len(members) <= 1 {
+	if len(instances) <= 1 {
 		return nil
 	}
 
-	role, term := s.membership.CurrentRole()
+	role, term := s.instance.CurrentRole()
 
 	env := &ResponseEnvelope{
-		Me:   meInfo{InstanceID: s.membership.InstanceID()},
+		Me:   meInfo{InstanceID: s.instance.InstanceID()},
 		Role: role,
 		Group: groupInfo{
-			Name:    s.membership.Group(),
-			Term:    term,
-			Members: make([]groupMember, 0, len(members)),
+			Name:      s.instance.Group(),
+			Term:      term,
+			Instances: make([]groupInstance, 0, len(instances)),
 		},
 	}
 
-	for _, mem := range members {
-		env.Group.Members = append(env.Group.Members, groupMember{
+	for _, mem := range instances {
+		env.Group.Instances = append(env.Group.Instances, groupInstance{
 			InstanceID: mem.InstanceID,
 			Host:       mem.Host,
 			Port:       mem.Port,
@@ -1511,14 +1511,14 @@ func (s *server) buildEnvelope(ctx context.Context) *ResponseEnvelope {
 	return env
 }
 
-// activeMemberAddr returns the ACTIVE member's "host:port", or "" when the
+// activeInstanceAddr returns the ACTIVE instance's "host:port", or "" when the
 // envelope is nil or no ACTIVE is known.
-func activeMemberAddr(env *ResponseEnvelope) string {
+func activeInstanceAddr(env *ResponseEnvelope) string {
 	if env == nil {
 		return ""
 	}
 
-	for _, mem := range env.Group.Members {
+	for _, mem := range env.Group.Instances {
 		if mem.Role == ha.RoleActive {
 			return fmt.Sprintf("%s:%d", mem.Host, mem.Port)
 		}
@@ -1542,7 +1542,7 @@ type notActiveResponse struct {
 // pipeline: work the request launches ends with the tenure and is refused
 // once the tenure has ended. A tenure still restoring its pipeline admits the
 // request once the restore is done, within the request's context, so a client
-// that reached a just-promoted instance is served rather than bounced. With
+// that reached an instance that just became ACTIVE is served rather than bounced. With
 // no tenure open for requests (STANDBY, or a tenure that has ended) it
 // answers 409 not_active and reports false.
 func (s *server) admit(ctx context.Context, w http.ResponseWriter) (context.Context, *pcsm.PCSM, bool) {
@@ -1561,7 +1561,7 @@ func (s *server) admit(ctx context.Context, w http.ResponseWriter) (context.Cont
 	// A request that expired while waiting is refused even if the tenure is
 	// ready by now: nothing may launch for a caller that has gone away.
 	if t == nil || t.ctx.Err() != nil || !t.isReady() || ctx.Err() != nil {
-		role, _ := s.membership.CurrentRole()
+		role, _ := s.instance.CurrentRole()
 		s.writeNotActive(ctx, w, role)
 
 		return ctx, nil, false
@@ -1577,7 +1577,7 @@ func (s *server) refusedNotActive(ctx context.Context, w http.ResponseWriter, er
 		return false
 	}
 
-	role, _ := s.membership.CurrentRole()
+	role, _ := s.instance.CurrentRole()
 	s.writeNotActive(ctx, w, role)
 
 	return true
@@ -1590,8 +1590,8 @@ func (s *server) writeNotActive(ctx context.Context, w http.ResponseWriter, role
 	switch {
 	case role == ha.RoleActive:
 		msg += " Its ACTIVE tenure is not open for requests; retry."
-	case activeMemberAddr(env) != "":
-		msg += " Active is running on " + activeMemberAddr(env) + "."
+	case activeInstanceAddr(env) != "":
+		msg += " Active is running on " + activeInstanceAddr(env) + "."
 	default:
 		msg += " No active instance is currently known."
 	}

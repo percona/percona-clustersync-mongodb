@@ -11,7 +11,7 @@ import (
 
 // tenure is one ACTIVE epoch of this process: the lease term it opened at, the
 // context every execution of it derives from, and the pipeline built for it.
-// A tenure ends as a whole, on any loss of ownership or when its checkpoint
+// A tenure ends as a whole, on any loss of the lease or when its checkpoint
 // writer ends, and nothing of it is reused: the next tenure builds a new
 // pipeline and restores it from the checkpoint, the one recovery path, the
 // same one a restarted process takes.
@@ -39,20 +39,20 @@ func (t *tenure) isReady() bool {
 	}
 }
 
-// ownershipObserver adapts the lifecycle to the lease loop's Observer.
-func (s *server) ownershipObserver(ctx context.Context) ha.Observer {
-	return func(o ha.Ownership) { s.observeOwnership(ctx, o) }
+// holdingObserver adapts the lifecycle to the lease loop's Observer.
+func (s *server) holdingObserver(ctx context.Context) ha.Observer {
+	return func(o ha.Holding) { s.observeHolding(ctx, o) }
 }
 
-// observeOwnership reconciles the lifecycle with the ownership the lease loop
+// observeHolding reconciles the lifecycle with the holding the lease loop
 // reports. The report is a level, not a transition: a tenure open at the
 // reported term is a renewal and nothing happens; any other open tenure ends;
-// ownership at an acceptable term with no tenure open opens one. A report
+// holding at an acceptable term with no tenure open opens one. A report
 // that ended a tenure opens nothing itself: ending one joins its work, and
 // the report may be older than the lease by then, so the next report, a
-// fresh level, decides. Ownership below minTerm is advanced through the lease
+// fresh level, decides. Holding below minTerm is advanced through the lease
 // instead, so the tenure that follows gets a term no earlier one used.
-func (s *server) observeOwnership(ctx context.Context, o ha.Ownership) {
+func (s *server) observeHolding(ctx context.Context, o ha.Holding) {
 	lg := log.New("ha:role").With(log.Int64("term", int64(o.Term)))
 
 	s.mu.Lock()
@@ -86,7 +86,7 @@ func (s *server) observeOwnership(ctx context.Context, o ha.Ownership) {
 	}
 
 	if o.Term < s.minTerm {
-		advanced, err := s.membership.AdvanceTerm(ctx, s.minTerm)
+		advanced, err := s.instance.AdvanceTerm(ctx, s.minTerm)
 		switch {
 		case err != nil:
 			lg.Error(err, "advance the lease term for a new tenure")
@@ -122,11 +122,11 @@ func (s *server) publishRole() {
 		role = ha.RoleActive
 	}
 
-	if current, term := s.membership.CurrentRole(); current == role && term == s.term {
+	if current, term := s.instance.CurrentRole(); current == role && term == s.term {
 		return
 	}
 
-	s.membership.SetRole(role, s.term)
+	s.instance.SetRole(role, s.term)
 }
 
 // openTenure opens a tenure at term with a new pipeline and launches its
@@ -147,7 +147,7 @@ func (s *server) openTenure(ctx context.Context, term ha.Term, lg log.Logger) {
 	s.minTerm = term + 1
 	s.publishRole()
 
-	lg.Info("Instance role: ACTIVE (promoted)")
+	lg.Info("Instance role: ACTIVE (lease held)")
 
 	go s.runTenure(ctx, t)
 }
@@ -185,8 +185,8 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 	t.pipeline.SetTransitionSaver(transitions.submit)
 	t.pipeline.SetCheckpointSaver(transitions.current(t.pipeline))
 
-	//nolint:contextcheck // Restore belongs to t.ctx, not the server context used to reconcile ownership.
-	err := Restore(ectx, s.targetCluster, t.pipeline, int64(t.term), s.membership.InstanceID())
+	//nolint:contextcheck // Restore belongs to t.ctx, not the server context used to reconcile holding.
+	err := Restore(ectx, s.targetCluster, t.pipeline, int64(t.term), s.instance.InstanceID())
 	switch {
 	case err == nil, errors.Is(err, errNoCheckpoint):
 
@@ -199,7 +199,7 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 		return
 
 	default:
-		lg.Error(err, "restore on promotion; relinquishing the lease")
+		lg.Error(err, "restore after becoming ACTIVE; relinquishing the lease")
 		go s.relinquish(ctx, t)
 
 		return
@@ -210,7 +210,7 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 	go func() {
 		//nolint:contextcheck // Checkpoint writes must end with this tenure, even while the server stays live.
 		err := RunCheckpointing(t.ctx, s.targetCluster, t.pipeline, int64(t.term),
-			s.membership.InstanceID(), s.cfg.RecoveryCheckpointInterval,
+			s.instance.InstanceID(), s.cfg.RecoveryCheckpointInterval,
 			checkpointTriggers{stateChanged: saveNow, transition: transitions.requests})
 		close(transitions.stopped)
 		if err != nil {
@@ -252,11 +252,11 @@ func (s *server) endTenure(ctx context.Context, lg log.Logger) {
 	}
 }
 
-// onCheckpointLost handles the end of tenure t's claim or checkpoint writer:
+// onCheckpointLost handles the end of tenure t's fence or checkpoint writer:
 // a write of t's term was fenced by a newer term, or returned an error that
 // the writer treats as unsettled. Either way no further write of t's term may
 // be issued, so t is over. A report for a tenure that already ended ends
-// nothing: the current tenure opened above t's term and claimed the
+// nothing: the current tenure opened above t's term and fenced the
 // checkpoint for itself.
 func (s *server) onCheckpointLost(ctx context.Context, t *tenure, err error) {
 	lg := log.New("ha:role").With(log.Int64("term", int64(t.term)))
@@ -280,7 +280,7 @@ func (s *server) onCheckpointLost(ctx context.Context, t *tenure, err error) {
 }
 
 // relinquish ends tenure t, while it is still current, and gives the lease up
-// so another instance, or this one at a later term, can take over.
+// so another instance, or this one at a later term, can become ACTIVE.
 func (s *server) relinquish(ctx context.Context, t *tenure) {
 	lg := log.New("ha:role").With(log.Int64("term", int64(t.term)))
 
@@ -293,7 +293,7 @@ func (s *server) relinquish(ctx context.Context, t *tenure) {
 
 	s.endTenure(ctx, lg)
 
-	err := s.membership.RelinquishLease(ctx)
+	err := s.instance.RelinquishLease(ctx)
 	if err != nil {
 		lg.Error(err, "relinquish lease")
 	}

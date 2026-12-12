@@ -413,7 +413,7 @@ func TestRecover(t *testing.T) {
 		t.Parallel()
 
 		// A running checkpoint with a started-but-unfinished clone means the
-		// clone was interrupted by failover. Recover must fail instead of
+		// clone was interrupted by a PCSM failover. Recover must fail instead of
 		// resuming.
 		cp := checkpoint{
 			State: StateRunning,

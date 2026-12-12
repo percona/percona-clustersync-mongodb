@@ -90,9 +90,9 @@ func checkFinalizationCheckpoint(t *testing.T, ack bool) {
 		cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
 		sourceCluster: source,
 		targetCluster: target,
-		membership:    &ha.Membership{},
+		instance:      &ha.Instance{},
 	}
-	s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
+	s.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
 	synctest.Wait()
 	tn := currentTenure(s)
 	require.NotNil(t, tn)

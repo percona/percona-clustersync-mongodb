@@ -33,18 +33,18 @@ func pairsOf(sourceDBs []string, resolve func(sourceDB string) databasePair) []d
 	return pairs
 }
 
-// ownerClass says, by the record, whose the target database of a pair is.
-type ownerClass int
+// claimClass says, by the record, whose the target database of a pair is.
+type claimClass int
 
 const (
-	// ownerNone means the record does not hold the target database.
-	ownerNone ownerClass = iota
-	// ownerSame means the target database is recorded for the pair's source
+	// claimNone means the record does not hold the target database.
+	claimNone claimClass = iota
+	// claimSame means the target database is recorded for the pair's source
 	// database.
-	ownerSame
-	// ownerOther means the target database is recorded for another source
+	claimSame
+	// claimOther means the target database is recorded for another source
 	// database.
-	ownerOther
+	claimOther
 )
 
 // MappingCollisionError reports two source databases of the run that resolve
@@ -66,23 +66,23 @@ func (e MappingCollisionError) Error() string {
 		`" both resolve to target database "` + e.Target + `"`
 }
 
-// targetOwners is the record of which source database each target database
+// targetClaims is the record of which source database each target database
 // is used for, keyed by target database. It decides every question of target
-// database ownership and nothing else: it reads no MongoDB and takes no lock,
+// database claims and nothing else: it reads no MongoDB and takes no lock,
 // so its caller holds the catalog lock while it reads the record.
-type targetOwners map[string]string
+type targetClaims map[string]string
 
 // class classifies p by the record.
-func (o targetOwners) class(p databasePair) ownerClass {
+func (o targetClaims) class(p databasePair) claimClass {
 	owner, recorded := o[p.target]
 
 	switch {
 	case !recorded:
-		return ownerNone
+		return claimNone
 	case owner == p.source:
-		return ownerSame
+		return claimSame
 	default:
-		return ownerOther
+		return claimOther
 	}
 }
 
@@ -90,26 +90,26 @@ func (o targetOwners) class(p databasePair) ownerClass {
 // operation is about to use: a pair whose target database is recorded for
 // another source database, or two pairs with one target database and
 // different source databases.
-func (o targetOwners) acquisitionConflict(pairs []databasePair) (MappingCollisionError, bool) {
+func (o targetClaims) acquisitionConflict(pairs []databasePair) (MappingCollisionError, bool) {
 	return firstConflict(o, pairs)
 }
 
 // preparationConflict returns the first mapping collision among the pairs of
 // a preparation. It does not read the record: a preparation discards every
 // earlier record, so only the pairs themselves can collide.
-func (targetOwners) preparationConflict(pairs []databasePair) (MappingCollisionError, bool) {
+func (targetClaims) preparationConflict(pairs []databasePair) (MappingCollisionError, bool) {
 	return firstConflict(nil, pairs)
 }
 
 // firstConflict walks pairs in order and returns the first one whose target
 // database belongs to another source database, by record or by an earlier
 // pair.
-func firstConflict(record targetOwners, pairs []databasePair) (MappingCollisionError, bool) {
-	claimed := make(targetOwners, len(pairs))
+func firstConflict(record targetClaims, pairs []databasePair) (MappingCollisionError, bool) {
+	claimed := make(targetClaims, len(pairs))
 
 	for _, p := range pairs {
-		for _, owners := range []targetOwners{record, claimed} {
-			if owners.class(p) == ownerOther {
+		for _, owners := range []targetClaims{record, claimed} {
+			if owners.class(p) == claimOther {
 				return MappingCollisionError{Owner: owners[p.target], Claimant: p.source, Target: p.target}, true
 			}
 		}

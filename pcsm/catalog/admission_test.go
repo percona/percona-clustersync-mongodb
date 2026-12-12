@@ -407,7 +407,7 @@ func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 
 	for _, tt := range []struct {
 		name   string
-		record targetOwners
+		record targetClaims
 		dbs    []string
 		// admitted is the databases a successful call lists, records and
 		// saves under failDbs and dropDbs, and records under the others.
@@ -417,7 +417,7 @@ func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 		{name: "fresh databases that resolve apart", dbs: []string{"a", "c"}, admitted: []string{"a", "c"}},
 		{name: "one database twice", dbs: []string{"a", "a"}, admitted: []string{"a"}},
 		{
-			name: "the record, its own", record: targetOwners{"b": "a"}, dbs: []string{"a", "c"},
+			name: "the record, its own", record: targetClaims{"b": "a"}, dbs: []string{"a", "c"},
 			admitted: []string{"c"},
 		},
 		{
@@ -429,11 +429,11 @@ func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 			wantErr: `mapping collision: source databases "b" and "a" both resolve to target database "b"`,
 		},
 		{
-			name: "the record, after a fresh database", record: targetOwners{"b": "a"}, dbs: []string{"c", "b"},
+			name: "the record, after a fresh database", record: targetClaims{"b": "a"}, dbs: []string{"c", "b"},
 			wantErr: `mapping collision: source databases "a" and "b" both resolve to target database "b"`,
 		},
 		{
-			name: "the record, before a fresh database", record: targetOwners{"b": "a"}, dbs: []string{"b", "c"},
+			name: "the record, before a fresh database", record: targetClaims{"b": "a"}, dbs: []string{"b", "c"},
 			wantErr: `mapping collision: source databases "a" and "b" both resolve to target database "b"`,
 		},
 	} {
@@ -452,7 +452,7 @@ func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 				c.resolver = mappedResolver(t, map[string]string{"a": "b"})
 				c.targetDBs = maps.Clone(tt.record)
 				if c.targetDBs == nil {
-					c.targetDBs = targetOwners{}
+					c.targetDBs = targetClaims{}
 				}
 
 				saves := 0
@@ -464,7 +464,7 @@ func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 
 				err := c.UseDatabases(t.Context(), tt.dbs...)
 
-				want := targetOwners{}
+				want := targetClaims{}
 				maps.Copy(want, tt.record)
 
 				if tt.wantErr != "" {

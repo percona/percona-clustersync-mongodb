@@ -144,7 +144,7 @@ func (c *Catalog) CollisionResolution() CollisionResolution {
 // fails with a [MappingCollisionError] under every collision resolution,
 // before anything else happens. Otherwise every earlier record is discarded
 // first: one can only come from an earlier preparation of the same run,
-// restored after a failover, and belongs to that preparation's source anchor.
+// restored after a PCSM failover, and belongs to that preparation's source anchor.
 //
 // Under [CollisionFailDatabases] it fails with a [NamespaceCollisionError]
 // naming every occupied target database and records nothing. Under
@@ -153,7 +153,7 @@ func (c *Catalog) CollisionResolution() CollisionResolution {
 func (c *Catalog) PrepareDatabases(ctx context.Context, dbs []string) error {
 	pairs := c.pairs(dbs)
 
-	conflict, collides := targetOwners(nil).preparationConflict(pairs)
+	conflict, collides := targetClaims(nil).preparationConflict(pairs)
 	if collides {
 		return &TargetDatabaseError{Err: conflict}
 	}
@@ -210,7 +210,7 @@ func (c *Catalog) UseDatabases(ctx context.Context, dbs ...string) error {
 // or returns, so the
 // run's first write into the database follows a checkpoint that holds the
 // record. A run restored after that write, by a crash, a restart or a
-// failover, then knows the database as its own instead of meeting it as
+// PCSM failover, then knows the database as its own instead of meeting it as
 // occupied.
 func (c *Catalog) SetRecordSaver(save func(ctx context.Context) error) {
 	c.lock.Lock()
@@ -288,7 +288,7 @@ func (c *Catalog) releaseDatabaseRecord(ctx context.Context, p databasePair) boo
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	if c.targetDBs.class(p) != ownerSame || len(c.Databases[p.source].Collections) != 0 {
+	if c.targetDBs.class(p) != claimSame || len(c.Databases[p.source].Collections) != 0 {
 		return false
 	}
 
@@ -312,7 +312,7 @@ func (c *Catalog) isPairRecorded(p databasePair) bool {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
 
-	return c.targetDBs.class(p) == ownerSame
+	return c.targetDBs.class(p) == claimSame
 }
 
 // RecordedDatabases returns a snapshot of the source databases the run uses
@@ -344,7 +344,7 @@ func (c *Catalog) targetDatabase(sourceDB string) string {
 // targetNamespace names a collection or view on the target. Production code
 // obtains it through Catalog.targetNS or databasePair.targetNS. It keeps a
 // source Namespace out of arguments that require a target name; it does not
-// establish admission or ownership.
+// establish admission or claims.
 type targetNamespace struct {
 	db   string
 	coll string

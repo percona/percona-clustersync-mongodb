@@ -8,13 +8,13 @@ Score 8; distinct election domain. Owns instance liveness, leases, lease holding
 
 | Task | Location | Notes |
 | --- | --- | --- |
-| HA data model | `ha.go` | `Role`, `Term`, `Member`, `Lease` |
-| Membership lifecycle | `membership.go` | Join, heartbeat, `SetRole`, liveness queries |
+| HA data model | `ha.go` | `Role`, `Term`, `InstanceInfo`, `Lease` |
+| Instance lifecycle | `instance.go` | `JoinGroup`, heartbeat, `SetRole`, liveness queries |
 | Election | `lease.go` | Acquire/renew, bootstrap, deadline, holding, `AdvanceTerm` |
-| Tenure controller | `../tenure.go` | `observeOwnership`, `minTerm`, epoch, admission |
+| Tenure controller | `../tenure.go` | `observeHolding`, `minTerm`, epoch, admission |
 | Checkpoint fence | `../recovery.go` | `Restore` fence, `RunCheckpointing`, checkpoint contract |
 | Timing constants | `../config/const.go` | Renew, heartbeat, `HAOperationTimeout`, default TTL |
-| Unit tests | `lease_test.go`, `membership_test.go` | Attempt outcomes and holding reports |
+| Unit tests | `lease_test.go`, `instance_test.go` | Attempt outcomes and holding reports |
 | Live PCSM failover tests | `*_integration_test.go` | MongoDB-backed contention and lease acquisition |
 
 ## CONVENTIONS

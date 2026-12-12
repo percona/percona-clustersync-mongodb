@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Exercise promotion and recovery against the real checkpoint store.
+package main //nolint:testpackage // Exercise PCSM failover and recovery against the real checkpoint store.
 
 import (
 	"context"
@@ -21,13 +21,13 @@ import (
 )
 
 // A checkpoint write of an ended tenure that reaches the server after the
-// next tenure claimed the document is rejected, whatever it holds, so a
-// process restarted after that promotion recovers what the promotion
+// next tenure fenced the document is rejected, whatever it holds, so a
+// process restarted after that PCSM failover recovers what the PCSM failover
 // restored, never the late write. The write is held before the server by the
 // command monitor, so the race is driven, not waited for.
 //
 //nolint:paralleltest // The recovery integration suite shares one checkpoint document.
-func TestLateWriteOfEndedTermCannotRegressTheClaimedCheckpoint(t *testing.T) {
+func TestLateWriteOfEndedTermCannotRegressTheFencedCheckpoint(t *testing.T) {
 	target := recoveryTestClient(t)
 	defer func() { require.NoError(t, target.Disconnect(t.Context())) }()
 
@@ -35,7 +35,7 @@ func TestLateWriteOfEndedTermCannotRegressTheClaimedCheckpoint(t *testing.T) {
 	defer cancel()
 	require.NoError(t, recoveryColl(target).Drop(ctx))
 
-	// Given: the tenure at term 7 claimed the checkpoint and saved a
+	// Given: the tenure at term 7 fenced the checkpoint and saved a
 	// finalizing snapshot.
 	pipeline := pcsm.New(ctx, target, target, mdb.ServerVersion{}, false, false)
 	recoverFrom := func(state pcsm.State) {
@@ -98,14 +98,14 @@ func TestLateWriteOfEndedTermCannotRegressTheClaimedCheckpoint(t *testing.T) {
 		cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
 		sourceCluster: target,
 		targetCluster: target,
-		membership:    &ha.Membership{},
+		instance:      &ha.Instance{},
 	}
 	defer closeTenure(ctx, s)
 
-	// When: ownership at term 8 opens a tenure, which claims the document
+	// When: holding at term 8 opens a tenure, which fences the document
 	// and restores the finalizing snapshot, and the held write then reaches
 	// the server.
-	s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 8})
+	s.observeHolding(ctx, ha.Holding{Held: true, Term: 8})
 	promoted := awaitTenure(t, ctx, s)
 	require.Equal(t, ha.Term(8), promoted.term)
 	require.Equal(t, pcsm.State(pcsm.StateFinalizing), promoted.pipeline.Status(ctx).State)
@@ -122,9 +122,9 @@ func TestLateWriteOfEndedTermCannotRegressTheClaimedCheckpoint(t *testing.T) {
 	require.Equal(t, int64(8), readCheckpoint(t, ctx, target).Term)
 	promoted.cancel() // Model a crash before the first checkpoint of the new tenure.
 
-	// And: a fresh process recovers what the promotion restored.
+	// And: a fresh process recovers what the PCSM failover restored.
 	restarted := pcsm.New(ctx, target, target, mdb.ServerVersion{}, false, false)
 	require.NoError(t, Restore(ctx, target, restarted, 9, "pcsm-new"))
 	require.Equal(t, pcsm.State(pcsm.StateFinalizing), restarted.Status(ctx).State,
-		"a late write of the ended term replaced the promoted state")
+		"a late write of the ended term replaced the restored state")
 }

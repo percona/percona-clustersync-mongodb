@@ -27,8 +27,8 @@ const (
 	// LegacyHeartbeatCollection is the pre-0.10.0 heartbeat collection, dropped
 	// by reset as part of the 0.9.0 -> 0.10.0 migration.
 	LegacyHeartbeatCollection = "heartbeats"
-	// MembersCollection holds one liveness/identity document per PCSM instance.
-	MembersCollection = "members"
+	// InstancesCollection holds one liveness/identity document per PCSM instance.
+	InstancesCollection = "members"
 	// LeaseCollection holds the single HA lease document used for
 	// active-standby election and term-based fencing.
 	LeaseCollection = "lease"
@@ -57,18 +57,18 @@ const (
 
 // High-availability (active-standby) settings.
 const (
-	// MemberHeartbeatInterval is how often an instance refreshes its member document.
-	MemberHeartbeatInterval = 3 * time.Second
-	// StaleMemberDuration is the age after which a member is dropped from the member list.
-	StaleMemberDuration = 3 * MemberHeartbeatInterval
+	// InstanceHeartbeatInterval is how often an instance refreshes its liveness document.
+	InstanceHeartbeatInterval = 3 * time.Second
+	// StaleInstanceDuration is the age after which an instance is dropped from the instance list.
+	StaleInstanceDuration = 3 * InstanceHeartbeatInterval
 	// LeaseRenewInterval is how often the active instance renews the lease.
 	LeaseRenewInterval = 3 * time.Second
 	// LeaseTTL is the default lease validity duration, overridable by
 	// --ha-lease-ttl / PCSM_HA_LEASE_TTL. An ACTIVE
 	// tolerates renewal errors only until this duration from its last successful
-	// attempt's start, before a standby may take over.
+	// attempt's start, before a STANDBY may become ACTIVE.
 	LeaseTTL = 10 * time.Second
-	// HAOperationTimeout bounds a single lease or membership MongoDB operation.
+	// HAOperationTimeout bounds a single lease or instance liveness MongoDB operation.
 	HAOperationTimeout = 5 * time.Second
 )
 

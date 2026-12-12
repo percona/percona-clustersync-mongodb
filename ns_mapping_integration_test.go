@@ -58,7 +58,7 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 	)
 	mapping := map[string]string{srcDB: dstDB}
 	// Checkpoints are saved on state changes and by the run's own saves only,
-	// so the test decides which snapshot a takeover restores.
+	// so the test decides which checkpoint a PCSM failover restores.
 	cfg := &config.Config{RecoveryCheckpointInterval: time.Hour}
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
@@ -158,23 +158,23 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 			}
 		}, arrival, tick)
 	}
-	// takeOver opens a tenure at term on a new server, which restores a new
+	// failOver opens a tenure at term on a new server, which restores a new
 	// pipeline from the saved checkpoint.
-	takeOver := func(term ha.Term) (*server, *tenure) {
+	failOver := func(term ha.Term) (*server, *tenure) {
 		t.Helper()
 
 		s := &server{
 			cfg: cfg, sourceCluster: source, targetCluster: target, sourceVersion: sourceVer,
-			membership: &ha.Membership{},
+			instance: &ha.Instance{},
 		}
 		t.Cleanup(func() { closeTenure(context.WithoutCancel(ctx), s) })
-		s.observeOwnership(ctx, ha.Ownership{Held: true, Term: term})
+		s.observeHolding(ctx, ha.Holding{Held: true, Term: term})
 
 		return s, awaitTenure(t, ctx, s)
 	}
 
 	// Given a mapped run that finished its clone and replicates.
-	first, started := takeOver(1)
+	first, started := failOver(1)
 	require.NoError(t, started.pipeline.Start(pcsm.WithEpoch(ctx, started.ctx), &pcsm.StartOptions{
 		IncludeNamespaces:     []string{srcDB + ".*"},
 		NamespaceMapping:      mapping,
@@ -202,8 +202,8 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 
 	// When the next tenure restores it as running from the saved checkpoint.
 	requireSaved(pcsm.StateRunning)
-	first.observeOwnership(ctx, ha.Ownership{})
-	second, restored := takeOver(2)
+	first.observeHolding(ctx, ha.Holding{})
+	second, restored := failOver(2)
 	require.NotSame(t, started.pipeline, restored.pipeline)
 	status := restored.pipeline.Status(ctx)
 	require.NoError(t, status.Error)
@@ -215,8 +215,8 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 	require.NoError(t, restored.pipeline.Pause(ctx))
 	requireState(restored.pipeline, pcsm.StatePaused)
 	requireSaved(pcsm.StatePaused)
-	second.observeOwnership(ctx, ha.Ownership{})
-	_, resumed := takeOver(3)
+	second.observeHolding(ctx, ha.Holding{})
+	_, resumed := failOver(3)
 	require.NotSame(t, restored.pipeline, resumed.pipeline)
 	status = resumed.pipeline.Status(ctx)
 	require.NoError(t, status.Error)
