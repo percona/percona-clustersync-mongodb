@@ -117,8 +117,8 @@ default. Runtime version compatibility compares binary major versions only: the
 source major must not exceed the target major. PCSM also compares
 `featureCompatibilityVersion` at startup and refuses to start if the source FCV
 is higher than the target FCV, or if either side has an FCV change in progress.
-A source FCV lower than the target's only logs a warning, since reversing the
-replication direction would not be possible. Acceptance outside the CI matrix is
+A source FCV lower than the target's only logs a warning, since a reversal of the
+migration would not be possible. Acceptance outside the CI matrix is
 not validation.
 
 Reading the FCV needs extra privileges. Replica sets need the `getParameter`
@@ -182,9 +182,9 @@ readiness:
 curl -fsS http://localhost:2242/metrics >/dev/null
 ```
 
-### 5. Run the replication lifecycle
+### 5. Run the migration lifecycle
 
-Use another terminal to start replication and inspect progress:
+Use another terminal to start a migration and inspect progress:
 
 ```sh
 curl -fsS -X POST http://localhost:2242/start \
@@ -219,7 +219,7 @@ curl -fsS http://localhost:2242/status | jq .
 
 Wait for `finalization.completed: true` before stopping PCSM. Pause acceptance,
 draining, failure, and finalize retry rules are in
-[Pausing replication](pcsm/README.md#pausing-replication).
+[Pausing change replication](pcsm/README.md#pausing-change-replication).
 
 ### 6. Clean up
 
@@ -259,7 +259,7 @@ are read directly from flags. The complete bindings are in
 [`config/config.go`](config/config.go), and flag declarations and defaults are
 in [`main.go`](main.go).
 
-For failover, lease settings, reset procedures, and monitoring, use the
+For PCSM failover, lease settings, reset procedures, and monitoring, use the
 [HA reference](ha/README.md).
 
 ### Diagnostics
@@ -314,8 +314,8 @@ go test -race -v -run TestSanitizeConnString ./mdb
 ### Integration and lint checks
 
 `make test-integration` runs uncached Go tests with the
-`integration` build tag and a five-minute timeout across the root package,
-catalog, clone, replication, driver helpers, and HA. Docker/testcontainers must
+`integration` build tag and a ten-minute timeout across the root package,
+catalog, clone, change replication, driver helpers, and HA. Docker/testcontainers must
 be available. `MONGO_VERSION` selects the test image.
 
 ```sh

@@ -12,7 +12,7 @@ Score 6; retained below the creation threshold for the distinct operator-tooling
 | Start replica sets | `rs/run.sh` | Source `rs0` and target `rs1` |
 | Start sharded clusters | `sh/run.sh` | Config servers, shards, mongos, variable shard counts |
 | Start PCSM HA group | `ha/run.sh` | Three PCSM instances attached to an existing cluster network |
-| Run failover drill | `ha/kill-active.sh` | Active-instance termination and restart behavior |
+| Run PCSM failover drill | `ha/kill-active.sh` | Active-instance termination and restart behavior |
 | Inspect HA roles | `ha/status-group.sh` | Port, instance, role, state, and term |
 | Clean environments | `cleanup.sh` | Ordered removal of PCSM, RS, sharded, and HA resources |
 | Run metrics stack | `metrics/` | Prometheus and Grafana compose/config |

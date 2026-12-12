@@ -6,17 +6,17 @@
 
 ## OVERVIEW
 
-Percona ClusterSync for MongoDB (PCSM): Go service for initial clone plus continuous replication between replica sets or sharded clusters. One binary = HTTP server, HTTP client subcommands, direct target-state reset; MongoDB-backed HA always on.
+Percona ClusterSync for MongoDB (PCSM): Go service for initial sync plus continuous change replication between replica sets or sharded clusters. One binary = HTTP server, HTTP client subcommands, direct target-state reset; MongoDB-backed HA always on.
 
 ## STRUCTURE
 
 ```text
 ./
 |-- main.go               # CLI, HTTP server/client, startup, reset subcommands
-|-- recovery.go           # Checkpoint claim/restore and single checkpoint writer
+|-- recovery.go           # Checkpoint fence/restore and single checkpoint writer
 |-- transition_checkpoint.go # Start and finalize checkpoint handoff
 |-- tenure.go             # ACTIVE tenure lifecycle controller
-|-- config/ ha/ mdb/      # Flags/env, lease+membership, driver boundary
+|-- config/ ha/ mdb/      # Flags/env, lease+instance liveness, driver boundary
 |-- pcsm/                 # Pipeline state machine; catalog/ clone/ repl/
 |-- errors/ util/ sel/    # Global helpers (root-owned), namespace selection
 |-- log/ metrics/         # Structured logging, telemetry contract
@@ -33,12 +33,12 @@ Deeper guidance owns local invariants; read it before changing that domain.
 | CLI, HTTP routing, startup           | `main.go`                                              | `startRequest` defines `/start` body |
 | Checkpoint fencing, tenures          | `recovery.go`, `tenure.go`; `ha/AGENTS.md`             | Read `ha/README.md`                   |
 | Flags, env bindings, defaults        | `config/AGENTS.md`                                     | Hidden/deprecated flags there        |
-| Lease, membership, failure timing    | `ha/AGENTS.md`                                         |                                      |
+| Lease, instance liveness, failure timing | `ha/AGENTS.md`                                         |                                      |
 | Driver policy, retry, compat         | `mdb/AGENTS.md`                                        |                                      |
 | States, pause/finalize, recovery     | `pcsm/AGENTS.md`                                       | Includes `pausing`                   |
 | Target collections, indexes          | `pcsm/catalog/AGENTS.md`                               |                                      |
 | Initial copy, presplit               | `pcsm/clone/AGENTS.md`                                 |                                      |
-| Ordered replay, frontier             | `pcsm/repl/AGENTS.md`                                  |                                      |
+| Ordered replay, resume point         | `pcsm/repl/AGENTS.md`                                  |                                      |
 | Logging                              | `log/AGENTS.md`                                        |                                      |
 | Metrics, Grafana panels              | `metrics/AGENTS.md`                                    |                                      |
 | Hosts, topologies, cleanup, HA drill | `hack/AGENTS.md`                                       |                                      |
@@ -53,12 +53,12 @@ Refs unmeasured: reference centrality not measured with LSP/ast-grep.
 | Symbol                                          | Type        | Location                   | Refs       | Role                                                                  |
 | ----------------------------------------------- | ----------- | -------------------------- | ---------- | --------------------------------------------------------------------- |
 | `pcsm.PCSM` / `pcsm.New`                        | struct/func | `pcsm/pcsm.go`             | unmeasured | Pipeline, fresh per tenure                                            |
-| `createServer`                                  | func        | `main.go`                  | unmeasured | Connect both sides, version compat, join membership, first lease tick |
+| `createServer`                                  | func        | `main.go`                  | unmeasured | Connect both sides, version compat, register instance, first lease tick |
 | `runServer`                                     | func        | `main.go`                  | unmeasured | Serves HTTP                                                           |
 | `server.Handler`                                | method      | `main.go`                  | unmeasured | Routes API, `/metrics`, pprof                                         |
 | `server.admit` / `writeNotActive`               | method      | `main.go`                  | unmeasured | 409 `not_active` gate                                                 |
 | `startRequest`                                  | struct      | `main.go`                  | unmeasured | `/start` body; pointer fields = omitted vs zero                       |
-| `Restore`                                       | func        | `recovery.go`              | unmeasured | Claim checkpoint at term, then recover                                |
+| `Restore`                                       | func        | `recovery.go`              | unmeasured | Fence checkpoint at lease term, then recover                          |
 | `RunCheckpointing` / `observeOwnership`         | func/method | `recovery.go`, `tenure.go` | unmeasured | Single writer / lifecycle controller                                  |
 | `openTenure` / `endTenure` / `onCheckpointLost` | method      | `tenure.go`                | unmeasured | ACTIVE epoch; `minTerm = term+1`                                      |
 | `mdb.CheckVersionCompat`                        | func        | `mdb/version.go`           | unmeasured | Source major must not exceed target; FCV check: `GetFCV`/`CheckFCVCompat` |
@@ -77,11 +77,11 @@ Refs unmeasured: reference centrality not measured with LSP/ast-grep.
 
 ## ANTI-PATTERNS (THIS PROJECT)
 
-- Never call a replication checkpoint wholly applied: inclusive, timestamp may be uncommitted.
-- Never run any `pcsm reset*` while a server runs; resets are stopped-system procedures. Prefer full `pcsm reset` (or `--reset-state`) over hidden `reset lease`: lease-only reset restarts terms below a surviving checkpoint term.
+- Never call the resume point wholly applied: it is inclusive, and the change at it may not be applied.
+- Never run any `pcsm reset*` while a server runs; resets are stopped-system procedures. Prefer full `pcsm reset` (or `--reset-state`) over hidden `reset lease`: lease-only reset restarts lease terms below a surviving checkpoint's lease term.
 - Never switch RS/sharded topologies without `./hack/cleanup.sh`: host ports overlap.
 - Never probe health with `/status`: STANDBY returns 409 `not_active`. Use `/metrics`.
-- Never require the `me`/`role`/`group` envelope: present only with >1 observed live member.
+- Never require the `me`/`role`/`group` envelope: present only with >1 observed live instance.
 - Never change telemetry without checking `metrics/AGENTS.md` and its dashboard contract.
 - Never infer Go coverage from packaging builds or equate local E2E scope with CI selection.
 
@@ -90,8 +90,8 @@ Refs unmeasured: reference centrality not measured with LSP/ast-grep.
 - Server on localhost:2242 by default; `status/start/pause/resume/finalize` subcommands are HTTP clients; reset/version bypass HTTP.
 - `/status` GET; `/start`, `/pause`, `/resume`, `/finalize` POST; `/metrics`, `/debug/pprof/*` on every role. Wrong-method check precedes role check.
 - Pause lifecycle: `running -> pausing -> paused`. `pausing` means the request was accepted and work is draining; only `paused` confirms the stop.
-- Finalize needs `initialSync.completed`; a running pipeline pauses first. Deadline and retry behavior: [pipeline reference](pcsm/README.md#pausing-replication).
-- Failed replication resumes only explicitly: `--from-failure` / `{"fromFailure":true}`; interrupted clone restores as failed, needs new `/start`.
+- Finalize needs `initialSync.completed`; a running pipeline pauses first. Deadline and retry behavior: [pipeline reference](pcsm/README.md#pausing-change-replication).
+- Failed change replication resumes only explicitly: `--from-failure` / `{"fromFailure":true}`; interrupted clone restores as failed, needs new `/start`.
 - Local topology and exact URI/hosts setup: [CONTRIBUTING.md](CONTRIBUTING.md#running-pcsm-locally).
 
 ## COMMANDS
@@ -128,12 +128,13 @@ The generated header records the baseline scan, not later authored-note revision
 ### Reference owners
 
 Read [HA](ha/README.md) before changing election, tenure, recovery, HA-facing HTTP,
-or failover tooling, including files outside `ha/`.
+or PCSM failover tooling, including files outside `ha/`.
 
 | Topic | Canonical reference |
 | --- | --- |
 | States, status, pause/finalize, target write concern | [Pipeline/API](pcsm/README.md) |
-| HA, fencing, failover, resets/upgrades, monitoring, drills | [HA](ha/README.md) |
+| HA, fencing, PCSM failover, resets/upgrades, monitoring, drills | [HA](ha/README.md) |
+| Vocabulary: terms to use and terms to avoid | [Glossary](GLOSSARY.md) |
 | Local setup, configuration, diagnostics | [Contributing](CONTRIBUTING.md#running-pcsm-locally) |
 | Tests, CI matrix and QA branch selection | [Contributing](CONTRIBUTING.md#running-tests-locally) |
 

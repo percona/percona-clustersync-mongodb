@@ -10,7 +10,7 @@ Score 6; retained below the creation threshold for the telemetry schema contract
 |------|----------|-------|
 | Add or register collectors | `metrics.go:Init` | Registers application, Go-runtime, and process collectors |
 | Track copy progress | `metrics.go:AddCopy*` | Separate read/insert documents and bytes |
-| Track replication work | `metrics.go:IncEventsRead`, `AddEventsApplied` | Source-read versus target-applied counters |
+| Track change replication work | `metrics.go:IncEventsRead`, `AddEventsApplied` | Source-read versus target-applied counters |
 | Observe queue pressure | `metrics.go:SetRepl*QueueSize` | Reader, worker input, and sealed-bulk queue gauges |
 | Observe bulk flushes | `metrics.go:ObserveReplWorkerFlush*` | Batch-size and duration histograms |
 | Report HA state | `metrics.go:SetHARoleAndTerm`, `SetHAInfo` | Role/term gauges and identity metadata |
@@ -22,7 +22,7 @@ Score 6; retained below the creation threshold for the telemetry schema contract
 - Worker vectors use the single `worker` label; HA identity uses `instance_id` and `group`.
 - Collectors are package-level instances; `Init` attaches those instances to the supplied registerer.
 - `Init` also registers Go and process collectors; process metrics use the application namespace.
-- Copy batch durations are latest-value gauges; replication flush durations are histograms.
+- Copy batch durations are latest-value gauges; change replication flush durations are histograms.
 - Durations are seconds, sizes are bytes, and lag is measured in logical seconds.
 - Reader-to-dispatcher, worker input, and pending sealed-bulk queues are separate measurements.
 - Worker applied-event counters are separate from the aggregate applied counter; do not substitute queue depth or flush batch size for completed operations.

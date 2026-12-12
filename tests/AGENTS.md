@@ -11,7 +11,7 @@ Score 5; retained below the creation threshold for the distinct live-system test
 | Change suite lifecycle | `conftest.py` | CLI/env options, Mongo clients, cleanup, managed PCSM process |
 | Change HTTP test client | `pcsm.py` | API wrapper, state waits, clone/apply `Runner` phases |
 | Change data assertions | `testing.py` | DB/collection/index/content comparison helpers |
-| Change HA orchestration | `ha.py` | Multi-instance role and failover helpers |
+| Change HA orchestration | `ha.py` | Multi-instance role and PCSM failover helpers |
 | Add general E2E coverage | `test_*.py` | Feature-focused source operations and target assertions |
 | Add sharded-only coverage | `test_*_sharded.py` | Shard metadata and sharded DDL cases |
 | Change the sharded FCV startup test | `test_fcv_sharded.py` | Needs `TGT_DEDICATED_CONFIGSVR=1`; skips otherwise |
@@ -48,4 +48,4 @@ Score 5; retained below the creation threshold for the distinct live-system test
 Setup, environment/CLI precedence, and CI selection:
 [CONTRIBUTING.md](../CONTRIBUTING.md#python-e2e-tests).
 Read [the STANDBY API contract](../ha/README.md#api-on-standby) when testing HA responses.
-Under a namespace mapping, compare with `db_map` (source database -> target database) and name the target-only databases the run must leave alone as `decoys` (`tests/testing.py`, `compare_all`); assert a decoy unchanged with `database_state`, which holds its `config.collections` entries too.
+Under a namespace mapping, compare with `db_map` (source database -> target database) and name the target-only databases the migration must leave alone as `decoys` (`tests/testing.py`, `compare_all`); assert a decoy unchanged with `database_state`, which holds its `config.collections` entries too.

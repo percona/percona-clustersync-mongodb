@@ -41,8 +41,8 @@ concern, see the [pipeline and API reference](pcsm/README.md).
 ## High availability
 
 See [HA architecture and operations](ha/README.md) for election, tenure and
-checkpoint fencing, failover timing, reset and upgrade procedures, monitoring,
-and local failover drills.
+checkpoint fencing, PCSM failover timing, reset and upgrade procedures,
+monitoring, and local PCSM failover drills.
 
 ## Submit Bug Report / Feature Request
 
