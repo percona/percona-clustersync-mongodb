@@ -226,6 +226,55 @@ func TestMongoDBOperationTimeoutFlagAcceptedByMongoDBCommands(t *testing.T) {
 	}
 }
 
+// TestResetRejectsArguments pins that a misspelled or removed reset
+// subcommand fails before connecting: an argument the parent accepted would
+// run the full reset instead of the partial one asked for.
+func TestResetRejectsArguments(t *testing.T) {
+	t.Parallel()
+
+	const unreachableTarget = "--target=mongodb://127.0.0.1:1"
+
+	tests := []struct {
+		name          string
+		args          []string
+		expectedError string
+	}{
+		{
+			name:          "unknown subcommand",
+			args:          []string{"reset", "leas", unreachableTarget},
+			expectedError: `unknown command "leas" for "pcsm reset"`,
+		},
+		{
+			name:          "argument after lease",
+			args:          []string{"reset", "lease", "extra", unreachableTarget},
+			expectedError: `unknown command "extra" for "pcsm reset lease"`,
+		},
+		{
+			name:          "argument after recovery",
+			args:          []string{"reset", "recovery", "extra", unreachableTarget},
+			expectedError: `unknown command "extra" for "pcsm reset recovery"`,
+		},
+		{
+			name:          "argument after members",
+			args:          []string{"reset", "members", "extra", unreachableTarget},
+			expectedError: `unknown command "extra" for "pcsm reset members"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, stderr, err := runPCSM(t, tt.args, nil)
+
+			require.Error(t, err)
+			require.NotErrorIs(t, err, errCommandTimeout, "stderr: %s", stderr)
+			assert.Contains(t, stderr, tt.expectedError)
+			assert.NotContains(t, stderr, "connect")
+		})
+	}
+}
+
 type commandTestCase struct {
 	name         string
 	args         []string

@@ -442,6 +442,9 @@ func newResetCmd(cfg *config.Config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "reset",
 		Short: "Reset PCSM state (heartbeat and recovery data)",
+		// An argument the parent accepted would run the full reset in place of
+		// a misspelled or removed partial one.
+		Args: cobra.NoArgs,
 		// Reset command has an override for the --target flag
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			err := cmd.Root().PersistentPreRunE(cmd, args)
@@ -484,6 +487,7 @@ func newResetLeaseCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
 		Use:    "lease",
 		Hidden: true,
+		Args:   cobra.NoArgs,
 		Short:  "Reset HA lease state",
 		Long: "Delete the HA lease document only. Lease terms restart at 1, below the term of a " +
 			"surviving checkpoint, so the next instance opens one fenced tenure per term until it " +
@@ -520,6 +524,7 @@ func newResetRecoveryCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
 		Use:    "recovery",
 		Hidden: true,
+		Args:   cobra.NoArgs,
 		Short:  "Reset recovery state",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -552,6 +557,7 @@ func newResetMembersCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
 		Use:    "members",
 		Hidden: true,
+		Args:   cobra.NoArgs,
 		Short:  "Reset HA member state",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
