@@ -133,7 +133,7 @@ func (c *Catalog) CollisionResolution() CollisionResolution {
 	return c.resolution
 }
 
-// PrepareDatabases checks the target databases the initial clone is about to
+// PrepareDatabases checks the target databases the clone is about to
 // copy into and claims them. dbs are the distinct source databases of the
 // clone inventory; each is resolved once.
 //

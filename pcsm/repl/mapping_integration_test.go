@@ -152,7 +152,7 @@ func (f *mappedFixture) decoy(ctx context.Context, colls ...string) map[string][
 	return f.data(ctx, f.a)
 }
 
-// prepare records the databases an initial clone of source database a would:
+// prepare records the databases a clone of source database a would:
 // target database b for a, and the marker database. Under a failing
 // resolution it then copies the marker collection (see copyMarker).
 func (f *mappedFixture) prepare(ctx context.Context) {
@@ -164,7 +164,7 @@ func (f *mappedFixture) prepare(ctx context.Context) {
 }
 
 // copyMarker puts the marker collection, which exists on the source before
-// every run, where an initial clone would: the target and the catalog, under
+// every run, where a clone would: the target and the catalog, under
 // its source UUID.
 //
 // Only a failing resolution needs the copy. After the clone window it stops a
@@ -193,7 +193,7 @@ func (f *mappedFixture) copyMarker(ctx context.Context) {
 }
 
 // copyCollection puts a collection of source database a and its documents
-// where an initial clone would: the catalog, and target database b.
+// where a clone would: the catalog, and target database b.
 func (f *mappedFixture) copyCollection(ctx context.Context, coll string, docs ...any) {
 	f.t.Helper()
 

@@ -259,7 +259,7 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		status := current.pipeline.Status(ctx)
 		require.Equal(c, pcsm.State(pcsm.StateFailed), status.State)
-		require.ErrorContains(c, status.Error, "initial clone interrupted")
+		require.ErrorContains(c, status.Error, "clone interrupted")
 	}, 10*time.Second, 50*time.Millisecond)
 }
 

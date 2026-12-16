@@ -22,7 +22,7 @@ const renameReplayPreDocs = 5
 
 // How the documents written before the rename reached the target.
 const (
-	// renameReplayCloned copies them the way the initial clone does: the
+	// renameReplayCloned copies them the way the clone does: the
 	// catalog holds db.a with its source UUID and the stream starts after them.
 	renameReplayCloned = "cloned"
 	// renameReplayReplicated replicates them, then a later DDL advances the

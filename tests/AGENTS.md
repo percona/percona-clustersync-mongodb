@@ -23,7 +23,7 @@ Score 5; retained below the creation threshold for the distinct live-system test
 - Required connection inputs are `TEST_SOURCE_URI`, `TEST_TARGET_URI`, and `TEST_PCSM_URL`; pytest options override env values.
 - `TEST_PCSM_BIN` enables suite-owned server startup and teardown.
 - The autouse fixture drops non-system databases on source and target before each test.
-- Use `Runner.Phase.CLONE` and `Runner.Phase.APPLY` when behavior must work during both initial copy and live replay.
+- Use `Runner.Phase.CLONE` and `Runner.Phase.APPLY` when behavior must work during both the clone and live replay.
 - `PCSM.status()` is strict; HA tests use `raw_status()` when a STANDBY 409 body is the assertion target.
 - `Testing.compare_all*` compares namespaces, options, indexes, counts, and raw-batch content hashes; raw batches default to `_id` ascending order.
 - Request `suspend_managed_pcsm` for self-managed HA groups; its teardown restores the suite-owned process.

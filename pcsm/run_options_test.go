@@ -138,7 +138,7 @@ func TestPauseOnInitialSyncPausesOnce(t *testing.T) {
 			close(monitorDone)
 		}()
 		synctest.Wait()
-		r.lastOp.Store(2) // last replicated time passes the initial clone's finish
+		r.lastOp.Store(2) // last replicated time passes the clone's finish
 		<-monitorDone
 		synctest.Wait()
 

@@ -86,7 +86,7 @@ def test_collision_runtime_create_and_resume_from_failure(t: Testing, resolution
     t.compare_all()
 
 
-# The migration ends failed after its initial clone finished, which requires a full reset:
+# The migration ends failed after its clone finished, which requires a full reset:
 # it runs on a server of its own, stopped afterwards.
 @pytest.mark.parametrize("managed_pcsm_args", [[]], indirect=True)
 def test_collision_runtime_rename_into_scope_fails(t: Testing, managed_pcsm_args):  # noqa: ARG001
@@ -247,7 +247,7 @@ def test_mapping_collision_during_replication_fails_and_cannot_resume(
     assert t.pcsm.resume(from_failure=True)["ok"]
     assert_failed_with_owner_data_intact()
 
-    # The initial clone finished, so a new start is refused until a full reset.
+    # The clone finished, so a new start is refused until a full reset.
     with pytest.raises(PCSMServerError):
         t.pcsm.start()
 

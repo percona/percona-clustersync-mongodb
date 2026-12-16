@@ -126,7 +126,7 @@ const (
 
 const (
 	// DefaultCloneNumParallelCollection defines the default number of collections
-	// to clone in parallel during the initial clone.
+	// the clone copies in parallel.
 	DefaultCloneNumParallelCollection = 2
 
 	// AutoCloneSegmentSize enables auto segment size per collection during cloning.

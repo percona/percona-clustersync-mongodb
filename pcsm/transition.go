@@ -34,7 +34,7 @@ func (p *PCSM) SetTransitionSaver(save TransitionSaver) {
 type CheckpointSaver func(ctx context.Context) error
 
 // SetCheckpointSaver connects the migration to the tenure's checkpoint writer
-// for saves before initial clone writes, catalog first-use writes and DDL replay.
+// for saves before clone writes, catalog first-use writes and DDL replay.
 func (p *PCSM) SetCheckpointSaver(save CheckpointSaver) {
 	p.lock.Lock()
 	defer p.lock.Unlock()

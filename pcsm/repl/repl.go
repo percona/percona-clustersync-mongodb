@@ -520,7 +520,7 @@ func (r *Repl) Done() <-chan struct{} {
 }
 
 // Start begins change replication inclusively at startAt.
-// cloneFinishTS is the source cluster time at which the initial clone finished.
+// cloneFinishTS is the source cluster time at which the clone finished.
 func (r *Repl) Start(ctx context.Context, startAt, cloneFinishTS bson.Timestamp) error {
 	r.lock.Lock()
 	defer r.lock.Unlock()
@@ -634,7 +634,7 @@ func (r *Repl) setFailed(err error, msg string) {
 
 // Resume continues change replication after the saved resume token when set,
 // otherwise inclusively from the resume point. cloneFinishTS is the source
-// cluster time at which the initial clone finished.
+// cluster time at which the clone finished.
 func (r *Repl) Resume(ctx context.Context, cloneFinishTS bson.Timestamp) error {
 	r.lock.Lock()
 	defer r.lock.Unlock()
@@ -2158,7 +2158,7 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent, replay *
 	}
 
 	if err != nil {
-		// During catch-up after the initial clone, DDL events may target
+		// During catch-up after the clone, DDL events may target
 		// collections whose state has since changed on the target (dropped,
 		// recreated as non-capped, etc.). These errors are treated as benign;
 		// the filter also applies after the clone window.

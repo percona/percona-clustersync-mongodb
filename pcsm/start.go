@@ -55,7 +55,7 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 		return p.launchStartLocked(parent, settings, opts.PauseOnInitialSync)
 	}
 
-	// A new migration has no catalog entries, initial clone progress or change replication progress.
+	// A new migration has no catalog entries, clone progress or change replication progress.
 	data, err := bson.Marshal(settings.checkpoint(StateRunning, opts.PauseOnInitialSync))
 	if err != nil {
 		p.lock.Unlock()
@@ -93,7 +93,7 @@ func (p *PCSM) checkStartStateLocked() error {
 	case StateRunning, StatePausing, StateFinalizing:
 		return errors.New("already running")
 	case StateFailed:
-		// Re-clone only if the initial clone never finished. A change replication failure
+		// Re-clone only if the clone never finished. A change replication failure
 		// must be recovered with resume --from-failure.
 		if p.clone != nil {
 			status := p.clone.Status()

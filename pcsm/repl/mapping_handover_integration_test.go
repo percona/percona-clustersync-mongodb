@@ -103,7 +103,7 @@ func testMappedHandoffUnderDropColls(ctx context.Context, t *testing.T, newCase 
 		require.NoError(t, f.source.Database(f.a).CreateView(ctx, "v", "base", mongo.Pipeline{}))
 
 		f.prepare(ctx)
-		// The view where an initial clone puts it: target database b.
+		// The view where a clone puts it: target database b.
 		require.NoError(t, f.cat.CreateCollection(ctx, f.a, "v",
 			&catalog.CreateCollectionOptions{ViewOn: "base", Pipeline: bson.A{}}))
 

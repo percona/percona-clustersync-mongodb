@@ -514,7 +514,7 @@ func TestRecover(t *testing.T) {
 		assert.Nil(t, p.finalizeStatus)
 	})
 
-	// Recover launches run for StateRunning unless the initial clone was
+	// Recover launches run for StateRunning unless the clone was
 	// interrupted; that case restores as failed without launching work.
 }
 

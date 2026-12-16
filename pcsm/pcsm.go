@@ -45,7 +45,7 @@ const (
 
 type OnStateChangedFunc func(newState State)
 
-// Cloner defines the interface for the initial clone component.
+// Cloner defines the interface for the clone component.
 type Cloner interface {
 	Start(ctx context.Context) error
 	Done() <-chan struct{}
@@ -78,7 +78,7 @@ type Status struct {
 	Error error
 
 	// TotalLagTimeSeconds is the migration lag in logical seconds, measured
-	// from the last replicated time or, before it exists, the initial clone's start.
+	// from the last replicated time or, before it exists, the clone's start.
 	TotalLagTimeSeconds int64
 	// InitialSyncLagTimeSeconds is the lag time during the initial sync.
 	InitialSyncLagTimeSeconds int64
@@ -95,7 +95,7 @@ type Status struct {
 
 	// Repl is the status of change replication.
 	Repl repl.Status
-	// Clone is the status of the initial clone.
+	// Clone is the status of the clone.
 	Clone clone.Status
 	// FinalizeStatus is the status of the finalize stage.
 	// It is non-nil once /finalize has been triggered (states: finalizing, finalized,
@@ -249,9 +249,9 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 	return p.checkpointLocked(p.state)
 }
 
-// newComponents builds the migration's catalog, initial clone and change
+// newComponents builds the migration's catalog, clone and change
 // replication components from s. It installs checkpoint savers for catalog
-// claims, the initial clone's start and DDL replay.
+// claims, the clone's start and DDL replay.
 // The clone and repl resolve auto tuning in place, so each gets its own copy.
 func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *repl.Repl) {
 	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, s.nsCollisionResolution, s.resolver)
@@ -432,12 +432,12 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 	}
 
 	if cp.State == StateRunning {
-		// The initial clone is not resumable. If it was interrupted mid-flight
+		// The clone is not resumable. If it was interrupted mid-flight
 		// (started but not finished), fail with a clear reason. Recovery is a
 		// fresh /start, which re-clones from scratch.
 		if interruptedClone {
 			err := errors.New(
-				"initial clone interrupted by failover and is not resumable; " +
+				"clone interrupted by failover and is not resumable; " +
 					"start a new run to re-clone from scratch",
 			)
 			p.state = StateFailed
@@ -577,7 +577,7 @@ type StartOptions struct {
 	// checked when the migration starts and cannot change during the migration.
 	NamespaceMapping map[string]string
 
-	// Clone contains initial clone tuning options.
+	// Clone contains clone tuning options.
 	Clone clone.Options
 	// Repl contains change replication options.
 	Repl repl.Options
@@ -745,7 +745,7 @@ func (p *PCSM) setFailed(err error) {
 	log.New("pcsm").Error(err, "Cluster Replication has failed")
 }
 
-// run executes the initial clone, then change replication and its monitors.
+// run executes the clone, then change replication and its monitors.
 func (p *PCSM) run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	var monitors sync.WaitGroup
@@ -781,7 +781,7 @@ func (p *PCSM) run(ctx context.Context) {
 	}
 }
 
-// runClone runs the initial clone when it has not finished and reports
+// runClone runs the clone when it has not finished and reports
 // whether change replication may start. A clone ended by the cancellation of the
 // tenure is not a failure: the pipeline is discarded with the tenure.
 //
@@ -815,7 +815,7 @@ func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 		return cloneStatus, false
 	}
 
-	// Persist the completed initial clone and its claims before change
+	// Persist the completed clone and its claims before change
 	// replication starts, and wait for the acknowledgment: a restore must never
 	// take the clone for an interrupted one, nor replay catch-up against an
 	// earlier catalog.

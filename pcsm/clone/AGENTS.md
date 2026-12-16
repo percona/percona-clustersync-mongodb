@@ -1,8 +1,8 @@
-# INITIAL CLONE KNOWLEDGE
+# CLONE KNOWLEDGE
 
 ## OVERVIEW
 
-Score 8; distinct initial-copy domain. Owns sizing, segmentation, parallel reads/inserts, presplitting, and recovery state.
+Score 8; distinct clone domain. Owns sizing, segmentation, parallel reads/inserts, presplitting, and recovery state.
 
 ## WHERE TO LOOK
 
@@ -24,7 +24,7 @@ Score 8; distinct initial-copy domain. Owns sizing, segmentation, parallel reads
 - Clone's `Catalog` interface embeds `catalog.BaseCatalog`; repl defines its own richer interface.
 - Checkpoints persist estimated/copied bytes plus start/finish timestamps and errors.
 - Recovery is valid only before the clone has been used.
-- Target shard size estimates live for one initial clone and guide presplit placement under a shared mutex.
+- Target shard size estimates live for one clone and guide presplit placement under a shared mutex.
 - `Options.SkipPresplit` skips `presplit` after `ShardCollection` succeeds; the target stays sharded with the source key and keeps the native chunk layout.
 - Any hashed shard-key field disables ranged presplitting; equal shard counts mirror sorted source/target pairing.
 - Unequal shard counts place largest chunks on the lightest target; failed placement reconciles reservations to last-known owners.

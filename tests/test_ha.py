@@ -172,7 +172,7 @@ def test_failover_preserves_collision_resolution(
 ):
     source_conn["control"]["marker"].insert_one({"_id": "before"})
     active = ha_cluster.active()
-    # Subscribe before start to observe a checkpoint with the initial clone
+    # Subscribe before start to observe a checkpoint with the clone
     # finished and change replication state saved before crashing the ACTIVE.
     pipeline = [
         {
@@ -374,7 +374,7 @@ def _wait_state(inst, state, timeout=60):
 
 @pytest.mark.timeout(600)
 def test_failover_during_clone(ha_cluster: PCSMCluster, source_conn, target_conn):
-    """ACTIVE killed mid-clone: since the initial clone is not resumable, the
+    """ACTIVE killed mid-clone: since the clone is not resumable, the
     promoted STANDBY must land in a clean `failed` state with an explanatory
     error (not a silent auto-resume), and the operator must be able to recover
     with a fresh /start that re-clones from scratch to a consistent target.
@@ -418,6 +418,6 @@ def test_failover_during_clone(ha_cluster: PCSMCluster, source_conn, target_conn
 
     promoted.client.finalize()
 
-    # The new initial clone must have replaced any partial data from the interrupted migration.
+    # The new clone must have replaced any partial data from the interrupted migration.
     t = testing.Testing(source_conn, target_conn, ha_cluster.active().client)
     t.compare_all()

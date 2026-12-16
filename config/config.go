@@ -91,7 +91,7 @@ type ReplConfig struct {
 	WorkerBulkQueueSize int `mapstructure:"repl-worker-bulk-queue-size"`
 }
 
-// CloneConfig holds initial clone configuration.
+// CloneConfig holds clone configuration.
 type CloneConfig struct {
 	// NumParallelCollections is the number of collections to clone in parallel.
 	// 0 means auto (calculated at runtime).

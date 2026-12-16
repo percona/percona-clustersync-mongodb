@@ -37,7 +37,7 @@ Deeper guidance owns local invariants; read it before changing that domain.
 | Driver policy, retry, compat         | `mdb/AGENTS.md`                                        |                                      |
 | States, pause/finalize, recovery     | `pcsm/AGENTS.md`                                       | Includes `pausing`                   |
 | Target collections, indexes          | `pcsm/catalog/AGENTS.md`                               |                                      |
-| Initial copy, presplit               | `pcsm/clone/AGENTS.md`                                 |                                      |
+| Clone, presplit                      | `pcsm/clone/AGENTS.md`                                 |                                      |
 | Ordered replay, resume point         | `pcsm/repl/AGENTS.md`                                  |                                      |
 | Logging                              | `log/AGENTS.md`                                        |                                      |
 | Metrics, Grafana panels              | `metrics/AGENTS.md`                                    |                                      |

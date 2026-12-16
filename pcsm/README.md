@@ -26,7 +26,7 @@ See [Pausing change replication](#pausing-change-replication) for request deadli
 | State | Meaning |
 | --- | --- |
 | `idle` | Waiting for `/start` |
-| `running` | Initial clone or change replication is active |
+| `running` | Clone or change replication is active |
 | `pausing` | Pause accepted; queued writes and monitors are still draining |
 | `paused` | Change replication has stopped and can resume |
 | `finalizing` | Change replication has stopped; catalog and index completion is in progress |
@@ -67,7 +67,7 @@ HA role checks and the optional response envelope are documented in
 | `lastReplicatedOpTime.ts` | string | Last replicated time; with nothing left to apply, a highwatermark token can advance it |
 | `lastReplicatedOpTime.isoDate` | string | Last replicated time in RFC3339 |
 | `initialSync.completed` | bool | Clone and catch-up completed |
-| `initialSync.cloneCompleted` | bool | Initial clone completed |
+| `initialSync.cloneCompleted` | bool | Clone completed |
 | `initialSync.lagTimeSeconds` | int64 | Estimated migration lag while the initial sync is incomplete, omitted when zero |
 | `initialSync.estimatedCloneSizeBytes` | uint64 | Estimated clone size, omitted when zero |
 | `initialSync.clonedSizeBytes` | uint64 | Bytes cloned |
@@ -430,7 +430,7 @@ A migration saves a checkpoint holding the claim on a target database (`failDbs`
 `dropDbs`) or collection (`failColls`) before its first write into it during
 change replication, so a migration restored after a crash, a restart or a PCSM failover knows
 what it created as its own. Each such first use waits for a full
-checkpoint. An interrupted initial clone isn't resumable: a new `/start` meets
+checkpoint. An interrupted clone isn't resumable: a new `/start` meets
 what the earlier attempt copied as occupied. With `failDbs` or `failColls`,
 clean it up or start with a dropping resolution.
 

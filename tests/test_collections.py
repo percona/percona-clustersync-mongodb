@@ -613,7 +613,7 @@ def test_pcsm_110_rename_during_clone_and_repl(t: Testing):
         r.start()
         r.wait_for_state(PCSM.State.RUNNING)
 
-        time.sleep(1)  # allow time for the initial clone to start; not a readiness check
+        time.sleep(1)  # allow time for the clone to start; not a readiness check
 
         for ns in testing.list_all_namespaces(t.source):
             t.source.admin.command({"renameCollection": ns, "to": ns + "_renamed"})

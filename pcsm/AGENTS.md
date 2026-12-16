@@ -14,7 +14,7 @@ Score 8; distinct orchestration domain. Owns the state machine and composes cata
 | Test state transitions | `state_test.go` | State sequencing and invalid-operation coverage |
 | Test finalization status | `finalize_status_test.go` | Started/completed timestamps and unsuccessful indexes |
 | Change lag monitoring | `pcsm.go` | `monitorInitialSync` uses clone finish time; `monitorLagTime` uses source cluster time |
-| Work on initial copy | `clone/` | Child guidance applies |
+| Work on the clone | `clone/` | Child guidance applies |
 | Work on change replay | `repl/` | Child guidance applies |
 | Work on target schema state | `catalog/` | Child guidance applies |
 

@@ -24,7 +24,7 @@ const hashedKeyType = "hashed"
 const presplitSizeWorkers = 4
 
 // shardSizes tracks cumulative estimated bytes and chunk counts assigned to
-// each target shard across all collections in one initial clone.
+// each target shard across all collections in one clone.
 type shardSizes struct {
 	mu     sync.Mutex
 	sizes  map[string]int64

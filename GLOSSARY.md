@@ -41,20 +41,20 @@ _Avoid_: failback, switchback
 ### Phases
 
 **Initial sync**:
-The first part of the **forward leg**: an **initial clone** followed by its **catch-up**. It has the shape of a replica set initial sync, applied between clusters; a member's own is always called a replica set initial sync.
+The first part of the **forward leg**: a **clone** followed by its **catch-up**. It has the shape of a replica set initial sync, applied between clusters; a member's own is always called a replica set initial sync.
 
-**Initial clone**:
-The copy of the collections in a **migration**'s **scope**, with their documents, from the **source cluster** to the **target cluster**, made while the source keeps taking writes.
-_Avoid_: collection copy, bulk clone
+**Clone**:
+The copy of the collections in a **migration**'s **scope**, with their documents, from the **source cluster** to the **target cluster**, made while the source keeps taking writes. A migration makes one, in its **initial sync**.
+_Avoid_: initial clone, collection copy, bulk clone
 
 **Clone inventory**:
-The collections and views in the **scope** that the **initial clone** finds on the **source cluster** at its start: the candidates it copies.
+The collections and views in the **scope** that the **clone** finds on the **source cluster** at its start: the candidates it copies.
 
 **Clone window**:
-The time on the **source cluster** between the start and the finish of the **initial clone**. Changes made inside it are replayed by the **catch-up** and can be older than what the clone copied.
+The time on the **source cluster** between the start and the finish of the **clone**. Changes made inside it are replayed by the **catch-up** and can be older than what the clone copied.
 
 **Catch-up**:
-The part of **change replication** that replays the changes made inside the **clone window**, through its end. Some are older than what the clone copied: DDL the clone already reflects is skipped, data changes are applied again and can briefly put an older value back.
+The part of **change replication** that replays the changes made inside the **clone window**, through its end. Some are older than what the **clone** copied: DDL the clone already reflects is skipped, data changes are applied again and can briefly put an older value back.
 _Avoid_: clone event backlog
 
 **Change replication**:
@@ -172,7 +172,7 @@ The source cluster time that status reports **change replication** has reached. 
 _Avoid_: frontier, reported frontier, optime, last replicated optime
 
 **Migration lag**:
-The estimated time between the **source cluster**'s current cluster time and the **last replicated time**, or the start of the **initial clone** before there is one.
+The estimated time between the **source cluster**'s current cluster time and the **last replicated time**, or the start of the **clone** before there is one.
 _Avoid_: replication lag, lag time
 
 **Checkpoint**:
