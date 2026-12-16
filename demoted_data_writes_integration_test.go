@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Exercise demotion against a real source, target and pipeline.
+package main //nolint:testpackage // Exercise a tenure ending against a real source, target and pipeline.
 
 import (
 	"bytes"
@@ -154,7 +154,7 @@ func demotedContainerURI(ctx context.Context, container testcontainers.Container
 // inside its CommandStarted hook. The hook returns when the write's own
 // context is canceled (the containment under test) or, as a failure bound only,
 // when the gate is released. It also records how the parked command finished
-// and whether any data write was started while the instance was demoted.
+// and whether any data write was started after the instance's tenure ended.
 type markerWriteGate struct {
 	marker []byte
 
@@ -164,7 +164,7 @@ type markerWriteGate struct {
 	parkedID  int64
 	started   map[int64]struct{} // RequestIDs of data writes carrying the marker
 	demoted   bool
-	late      int // data writes started while demoted
+	late      int // data writes started after the tenure ended
 
 	armed   chan struct{}
 	release chan struct{}
@@ -376,11 +376,11 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		}
 
 		// Another instance takes the lease and establishes lease term 2. This instance
-		// is now provably deposed: its own checkpoint writes are fenced.
+		// has provably lost its tenure: its own checkpoint writes are fenced.
 		// Only the lease term matters to the fence, and the payload is never read back
 		// here, so the successor is a checkpoint rather than a second pipeline.
 		// A real one would clone the source, and its copy of the document below
-		// would be indistinguishable from a write by the deposed instance.
+		// would be indistinguishable from a write by the instance whose tenure ended.
 		require.NoError(t, DoCheckpoint(ctx, target, pipeline, 2, "pcsm-successor"))
 		require.ErrorIs(t, DoCheckpoint(ctx, target, pipeline, 1, "pcsm-deposed"), errCheckpointFenced)
 
@@ -401,7 +401,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		case <-ctx.Done():
 			require.FailNow(t, "parked write was never released", "%v", ctx.Err())
 		}
-		require.True(t, byCancel, "demotion did not cancel the parked write's context")
+		require.True(t, byCancel, "the tenure ending did not cancel the parked write's context")
 
 		select {
 		case <-gate.parkedFailed:
@@ -409,7 +409,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 			require.FailNow(t, "parked write did not report CommandFailed", "%v", ctx.Err())
 		}
 
-		// Then: the deposed instance landed nothing and its tenure is over.
+		// Then: the instance whose tenure ended landed nothing and its tenure is over.
 		require.Nil(t, currentTenure(s), "a lost lease did not end the tenure")
 		require.ErrorIs(t, first.ctx.Err(), context.Canceled)
 
@@ -417,8 +417,8 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		count, err := targetColl.CountDocuments(ctx, bson.D{{"_id", demotedMarker}})
 		require.NoError(t, err)
 		require.Zero(t, count,
-			"a deposed ACTIVE wrote user data to the target after losing the lease to another instance at lease term 2")
-		require.Zero(t, gate.lateStarts(), "a data write was started while demoted")
+			"a former ACTIVE wrote user data to the target after losing the lease to another instance at lease term 2")
+		require.Zero(t, gate.lateStarts(), "a data write was started after the tenure ended")
 
 		// And: holding at a later lease term opens a tenure with a new pipeline,
 		// restored from the stand-in successor's checkpoint, which replays the

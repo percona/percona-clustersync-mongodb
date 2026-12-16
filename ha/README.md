@@ -2,7 +2,7 @@
 
 Service-wide HA spans three places: [`ha/`](.) (lease, instance liveness, lease holding reports), [`../tenure.go`](../tenure.go) (ACTIVE tenure lifecycle), and [`../recovery.go`](../recovery.go) (checkpoint fence, restore, single writer). HA is always on. A lone instance is a PCSM group of one.
 
-For pause/finalize deadlines and the target data write concern, see the pipeline reference: [Pausing change replication](../pcsm/README.md#pausing-change-replication) and [Target data write concern](../pcsm/README.md#target-data-write-concern).
+For pause/finalize deadlines and the target data write concern, see the migration reference: [Pausing change replication](../pcsm/README.md#pausing-change-replication) and [Target data write concern](../pcsm/README.md#target-data-write-concern).
 
 ## Roles and persistence
 
@@ -38,9 +38,9 @@ Treat every reset as a stopped-system procedure.
 
 | Command               | Effect                                              |
 | --------------------- | --------------------------------------------------- |
-| `pcsm reset`          | Clear lease, recovery, instance and legacy heartbeat state (preferred) |
+| `pcsm reset`          | Clear lease, checkpoint, instance and legacy heartbeat state (preferred) |
 | `pcsm reset lease`    | Hidden. Clear HA lease state only                   |
-| `pcsm reset recovery` | Hidden. Clear recovery state only                   |
+| `pcsm reset recovery` | Hidden. Clear the checkpoint only                   |
 | `pcsm reset instances` | Hidden. Clear HA instance state only; `members` is an alias |
 
 Reset commands bypass HTTP and connect straight to the target.
@@ -107,7 +107,7 @@ Every role exports these ([`../metrics/`](../metrics)):
 - **Lease Term**: ACTIVE-only `max(...)`, holding the last sample through a brief gap and skipping STANDBY's initial zero.
 - **Role Transitions**: per-instance `increase(...[$__range])`. 0 is stable, 1 is a warning, 3 or more means flapping.
 
-Change replication and clone panels filter with `<metric> and on(instance) (percona_clustersync_mongodb_ha_active == 1)` so a demoted ACTIVE's frozen gauges don't render. Rate panels keep instance identity rather than summing. Old increments stay in `rate()` until the window passes them.
+Change replication and clone panels filter with `<metric> and on(instance) (percona_clustersync_mongodb_ha_active == 1)` so the frozen gauges of an instance that is no longer ACTIVE don't render. Rate panels keep instance identity rather than summing. Old increments stay in `rate()` until the window passes them.
 
 Dashboard capacity lines are fixed reference thresholds, not values discovered
 from runtime queue configuration.

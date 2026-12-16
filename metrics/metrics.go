@@ -101,7 +101,7 @@ var (
 	//nolint:gochecknoglobals
 	catchUpLagSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "initial_sync_lag_time_seconds",
-		Help: "Remaining catch-up lag: the clone's finish time minus the last replicated time, " +
+		Help: "Catch-up lag: the clone's finish time minus the last replicated time, " +
 			"in logical seconds; not updated after catch-up completes.",
 		Namespace: metricNamespace,
 	})
@@ -260,7 +260,7 @@ func SetMigrationLagSeconds(v uint32) {
 	migrationLagSeconds.Set(float64(v))
 }
 
-// SetCatchUpLagSeconds sets the remaining catch-up lag gauge in logical seconds.
+// SetCatchUpLagSeconds sets the catch-up lag gauge in logical seconds.
 func SetCatchUpLagSeconds(v uint32) {
 	catchUpLagSeconds.Set(float64(v))
 }

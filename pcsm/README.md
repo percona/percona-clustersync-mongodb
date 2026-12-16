@@ -1,4 +1,4 @@
-# Pipeline and API reference
+# Migration and API reference
 
 Pipeline state and recovery live in [pcsm.go](pcsm.go); HTTP handlers and JSON
 responses live in [main.go](../main.go). This reference covers their public
@@ -19,7 +19,7 @@ running / pausing / finalizing --error--> failed
 finalized --start--> running
 ```
 
-`/finalize` can also accept a running pipeline once initial sync is complete.
+`/finalize` can also accept a running migration once initial sync is complete.
 It requests a pause and waits for the drain before entering `finalizing`.
 See [Pausing change replication](#pausing-change-replication) for request deadlines and retries.
 
@@ -40,7 +40,7 @@ An interrupted clone requires a new `/start` to re-clone. Wait for
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/status` | GET | Pipeline status |
+| `/status` | GET | Migration status |
 | `/start` | POST | Start with optional namespace filters, namespace mapping, collision resolution, clone and change replication tuning, and write concern |
 | `/pause` | POST | Accept a pause of running change replication, not an in-flight clone |
 | `/resume` | POST | Resume paused change replication or eligible explicit failure recovery |
@@ -54,9 +54,9 @@ HA role checks and the optional response envelope are documented in
 
 | Status field | Type | Meaning |
 | --- | --- | --- |
-| `ok` | bool | No pipeline error is reported |
+| `ok` | bool | No migration error is reported |
 | `error` | string | Error text, omitted when empty |
-| `state` | string | Current pipeline state |
+| `state` | string | Current migration state |
 | `info` | string | Human-readable detail, omitted when empty |
 | `nsCollisionResolution` | string | The migration's [collision resolution](#namespace-collisions), present when a migration exists |
 | `namespaceMapping` | object | The migration's [namespace mapping](#namespace-mapping), source database to target database, omitted when the migration has none |
@@ -486,6 +486,6 @@ If a numeric write concern is unsatisfiable while a majority remains available
 (for example, `w:3` with one of three target nodes down), HA and checkpoint
 writes can still succeed. Change replication bulk writes retry transient errors until
 their execution context is canceled or an unrecoverable error occurs, so the
-pipeline can remain `running`. Clone inserts make at most three attempts,
+migration can remain `running`. Clone inserts make at most three attempts,
 with 5s and 10s backoffs between attempts, and fail the migration. Each attempt is
 subject to the MongoDB operation timeout and can end earlier.

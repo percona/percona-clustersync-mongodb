@@ -39,7 +39,7 @@ func TestEnqueueBulk_EmptyBulkIsNoop(t *testing.T) {
 }
 
 // TestEnqueueBulk_SealsBulkAndQueues verifies that enqueueBulk() seals the current
-// bulkWriter into a pendingBulk with the correct checkpoint timestamp,
+// bulkWriter into a pendingBulk with the correct commit timestamp,
 // queues it, and replaces w.currentBulkWrite with a fresh writer.
 func TestEnqueueBulk_SealsBulkAndQueues(t *testing.T) {
 	t.Parallel()

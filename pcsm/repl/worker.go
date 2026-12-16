@@ -28,7 +28,7 @@ type routedEvent struct {
 }
 
 // pendingBulk is a sealed bulk ready for writing by the writer goroutine.
-// It bundles the filled bulkWriter with the checkpoint timestamp that should
+// It bundles the filled bulkWriter with the commit timestamp that should
 // be committed after a successful write.
 type pendingBulk struct {
 	writer   bulkWriter     // filled bulk, ready to execute
@@ -626,7 +626,8 @@ func (p *workerPool) ReleaseBarrier() {
 	}
 }
 
-// ResumeBound returns the inclusive resume point across all workers.
+// ResumeBound returns the inclusive bound across all workers that the
+// migration's resume point may advance to.
 // For each worker:
 //   - If the worker was never routed an event (lastRoutedTS == nil), it
 //     imposes no constraint and is skipped.
@@ -644,7 +645,7 @@ func (p *workerPool) ReleaseBarrier() {
 //
 // The scan runs under routeMu so it observes a routing-consistent pool: it is
 // called from the progress tracker concurrently with Route. A commit landing
-// mid-scan is fine, it only makes the floor staler.
+// mid-scan is fine, it only makes the bound staler.
 func (p *workerPool) ResumeBound() bson.Timestamp {
 	p.routeMu.Lock()
 	defer p.routeMu.Unlock()
@@ -685,7 +686,7 @@ func (p *workerPool) ResumeBound() bson.Timestamp {
 
 // ReportingBound returns a bound for the last replicated time:
 // every routed event strictly before it has committed. It differs
-// from Checkpoint in one way: a fully drained worker (committed == routed)
+// from ResumeBound in one way: a fully drained worker (committed == routed)
 // imposes no constraint, so a worker that finished its share early cannot
 // freeze reporting while the others apply their backlog. When every routed
 // worker has drained, the bound is the newest committed timestamp. Zero
@@ -719,8 +720,8 @@ func (p *workerPool) ReportingBound() bson.Timestamp {
 			continue
 		}
 
-		// Outstanding events: same bound as Checkpoint. A worker that never
-		// committed, including one whose write failed, holds the frontier at
+		// Outstanding events: same bound as ResumeBound. A worker that never
+		// committed, including one whose write failed, holds the reporting bound at
 		// its first routed event.
 		bound := committedTS
 		if bound == nil {
@@ -743,7 +744,7 @@ func (p *workerPool) ReportingBound() bson.Timestamp {
 // Idle returns true when every worker has committed (flushed) every event
 // routed to it.
 //
-// Checkpoint returns a timestamp bound, using the first routed timestamp
+// ResumeBound returns a timestamp bound, using the first routed timestamp
 // for a worker with no commit. Idle instead compares exact event
 // counts instead of timestamps: distinct events can share a clusterTime, so
 // a committed timestamp equal to the last routed one does not prove the

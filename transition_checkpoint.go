@@ -102,7 +102,7 @@ func (r transitionCheckpoint) save(ctx context.Context, persist func(context.Con
 
 		data, err = r.capture(ctx)
 		if err == nil && len(data) == 0 {
-			err = errNoRecoveryData
+			err = errNoCheckpointCaptured
 		}
 		if err != nil {
 			// Nothing was written. As for a periodic checkpoint, a failed

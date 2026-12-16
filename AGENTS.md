@@ -90,7 +90,7 @@ Refs unmeasured: reference centrality not measured with LSP/ast-grep.
 - Server on localhost:2242 by default; `status/start/pause/resume/finalize` subcommands are HTTP clients; reset/version bypass HTTP.
 - `/status` GET; `/start`, `/pause`, `/resume`, `/finalize` POST; `/metrics`, `/debug/pprof/*` on every role. Wrong-method check precedes role check.
 - Pause lifecycle: `running -> pausing -> paused`. `pausing` means the request was accepted and work is draining; only `paused` confirms the stop.
-- Finalize needs `initialSync.completed`; a running pipeline pauses first. Deadline and retry behavior: [pipeline reference](pcsm/README.md#pausing-change-replication).
+- Finalize needs `initialSync.completed`; a running migration pauses first. Deadline and retry behavior: [migration reference](pcsm/README.md#pausing-change-replication).
 - Failed change replication resumes only explicitly: `--from-failure` / `{"fromFailure":true}`; interrupted clone restores as failed, needs new `/start`.
 - Local topology and exact URI/hosts setup: [CONTRIBUTING.md](CONTRIBUTING.md#running-pcsm-locally).
 
@@ -132,7 +132,7 @@ or PCSM failover tooling, including files outside `ha/`.
 
 | Topic | Canonical reference |
 | --- | --- |
-| States, status, pause/finalize, target write concern | [Pipeline/API](pcsm/README.md) |
+| States, status, pause/finalize, target write concern | [Migration/API](pcsm/README.md) |
 | HA, fencing, PCSM failover, resets/upgrades, monitoring, drills | [HA](ha/README.md) |
 | Vocabulary: terms to use and terms to avoid | [Glossary](GLOSSARY.md) |
 | Local setup, configuration, diagnostics | [Contributing](CONTRIBUTING.md#running-pcsm-locally) |

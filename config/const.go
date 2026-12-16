@@ -22,7 +22,7 @@ const (
 const (
 	// PCSMDatabase is the name of the MongoDB database used by PCSM.
 	PCSMDatabase = "percona_clustersync_mongodb"
-	// RecoveryCollection is the name of the collection used for recovery data.
+	// RecoveryCollection is the name of the collection that holds the checkpoint.
 	RecoveryCollection = "checkpoints"
 	// LegacyHeartbeatCollection is the pre-0.10.0 heartbeat collection, dropped
 	// by reset for the 0.9.0 -> 0.10.0 version change.

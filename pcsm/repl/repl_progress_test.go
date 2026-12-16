@@ -30,7 +30,7 @@ func TestTrackPoolProgress(t *testing.T) {
 		wantIdle bool
 	}{
 		{
-			name:     "committed floor advances while pool is busy",
+			name:     "committed resume bound advances while pool is busy",
 			routed:   []bson.Timestamp{first, second},
 			want:     first,
 			wantPool: first,
@@ -42,7 +42,7 @@ func TestTrackPoolProgress(t *testing.T) {
 			wantIdle: true,
 		},
 		{
-			name:     "older committed floor cannot regress progress",
+			name:     "older committed resume bound cannot regress progress",
 			routed:   []bson.Timestamp{first},
 			advance:  newer,
 			want:     newer,

@@ -35,8 +35,8 @@ PCSM is a CLI tool, but also exposes HTTP API as well.
 
 For reference see [PCSM commands](https://docs.percona.com/percona-clustersync-for-mongodb/pcsm-commands.html) and [HTTP API](https://docs.percona.com/percona-clustersync-for-mongodb/api.html) docs.
 
-For pipeline states, status fields, pause/finalize behavior, and target write
-concern, see the [pipeline and API reference](pcsm/README.md).
+For migration states, status fields, pause/finalize behavior, and target write
+concern, see the [migration and API reference](pcsm/README.md).
 
 ## High availability
 

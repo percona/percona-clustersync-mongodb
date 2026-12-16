@@ -398,7 +398,7 @@
         "type": "prometheus",
         "uid": "pcsm-prometheus"
       },
-      "description": "Estimated migration lag: source cluster time minus the last replicated time, in logical seconds. Remaining catch-up lag: the clone's finish time minus the last replicated time, updated only until catch-up completes, so its last sample can stay on the graph afterwards.",
+      "description": "Estimated migration lag: source cluster time minus the last replicated time, in logical seconds. Catch-up lag: the clone's finish time minus the last replicated time, updated only until catch-up completes, so its last sample can stay on the graph afterwards.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -498,7 +498,7 @@
           "editorMode": "code",
           "expr": "(percona_clustersync_mongodb_initial_sync_lag_time_seconds) and on(instance) (percona_clustersync_mongodb_ha_active == 1)",
           "instant": false,
-          "legendFormat": "Remaining Catch-up Lag — {{instance}}",
+          "legendFormat": "Catch-up Lag — {{instance}}",
           "range": true,
           "refId": "B"
         }

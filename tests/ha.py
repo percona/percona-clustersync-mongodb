@@ -104,7 +104,7 @@ class PCSMCluster:
         self.instances = [PCSMInstance(pcsm_bin, source, target, p) for p in ports]
 
     def reset_state(self):
-        """Clear target-side HA + recovery state before starting the PCSM group."""
+        """Clear target-side HA state and the checkpoint before starting the PCSM group."""
         subprocess.run(
             [self._bin, "reset", "--target", self._target],
             check=True,

@@ -1,4 +1,4 @@
-package repl //nolint:testpackage // Exercises worker pool frontier accounting through the real writer path.
+package repl //nolint:testpackage // Exercises worker pool reporting-bound accounting through the real writer path.
 
 import (
 	"testing"
@@ -38,7 +38,7 @@ func TestReportedFrontier(t *testing.T) {
 			want: bson.Timestamp{T: 101, I: 1},
 		},
 		{
-			name: "never committed worker holds the frontier at its first event",
+			name: "never committed worker holds the reporting bound at its first event",
 			events: []routed{
 				{worker: 0, ts: bson.Timestamp{T: 101, I: 1}},
 				{worker: 1, ts: bson.Timestamp{T: 201, I: 1}, commit: true},

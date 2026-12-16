@@ -175,9 +175,13 @@ _Avoid_: frontier, reported frontier, optime, last replicated optime
 The estimated time between the **source cluster**'s current cluster time and the **last replicated time**, or the start of the **clone** before there is one.
 _Avoid_: replication lag, lag time
 
+**Catch-up lag**:
+The estimated time on the **source cluster** from the **last replicated time** to the end of the **clone window**, while the **catch-up** runs.
+_Avoid_: initial sync lag, remaining catch-up lag
+
 **Checkpoint**:
 The saved state of a **migration** that a restore rebuilds it from after a restart or a **PCSM failover**: its settings, its progress and its **resume point**. A storage engine checkpoint is always called a WiredTiger checkpoint.
-_Avoid_: snapshot, replication checkpoint
+_Avoid_: snapshot, replication checkpoint, recovery data
 
 **Resume point**:
 The inclusive source cluster time from which **change replication** can replay without missing a change: everything before it has been handled, anything at it may need replaying. A restore resumes no earlier than it.
@@ -218,7 +222,7 @@ _Avoid_: secondary, follower, passive
 
 **Tenure**:
 One **PCSM instance**'s period as **ACTIVE** under one **lease term**: it opens with a **fence** and a restore of the **checkpoint**, and ends when the instance loses the **lease** or can no longer write the checkpoint. Each tenure rebuilds the **migration** from the checkpoint, never from an earlier tenure's memory.
-_Avoid_: epoch, session
+_Avoid_: epoch, session, demotion
 
 **PCSM failover**:
 Another **PCSM instance** becoming **ACTIVE** after the one driving the **migration** fails or loses its **lease**, restoring the migration from the **checkpoint** if there is one; the result can be idle, paused or failed rather than running. Never a replica set failover of the source or target cluster, which bare "failover" always means.

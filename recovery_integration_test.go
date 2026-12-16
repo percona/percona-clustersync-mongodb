@@ -211,7 +211,7 @@ func TestDoCheckpointFencedByNewerTerm(t *testing.T) {
 
 // TestRestoreBootstrapCollision pins that losing the bootstrap insert to
 // another fencing tenure is settled by the stored lease term, not by the collision: an
-// older lease term's late bootstrap does not depose this fencing tenure, which still
+// older lease term's late bootstrap does not end this fencing tenure, which still
 // fences the document; a newer lease term fences.
 //
 //nolint:paralleltest // the cases share the suite's single checkpoint document
@@ -269,7 +269,8 @@ func TestRestoreBootstrapCollision(t *testing.T) {
 				return
 			}
 
-			require.ErrorIs(t, err, errNoCheckpoint, "an older-lease-term collision must not read as deposed")
+			require.ErrorIs(t, err, errNoCheckpoint,
+				"an older-lease-term collision must not read as fenced by a newer lease term")
 			assert.Equal(t, int64(2), cp.Term)
 			assert.Equal(t, "pcsm-self", cp.InstanceID)
 		})
@@ -287,7 +288,7 @@ func TestDeleteRecoveryData(t *testing.T) {
 	require.ErrorIs(t, Restore(ctx, client, rec, 1, "pcsm-a"), errNoCheckpoint)
 	require.NoError(t, DoCheckpoint(ctx, client, rec, 1, "pcsm-a"))
 
-	require.NoError(t, DeleteRecoveryData(ctx, client))
+	require.NoError(t, DeleteCheckpoint(ctx, client))
 
 	count, err := recoveryColl(client).CountDocuments(ctx, bson.D{})
 	require.NoError(t, err)

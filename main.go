@@ -79,7 +79,7 @@ func newRootCmd() *cobra.Command {
 
 	rootCmd := &cobra.Command{
 		Use:   "pcsm",
-		Short: "Percona ClusterSync for MongoDB replication tool",
+		Short: "Percona ClusterSync for MongoDB: replicates one MongoDB cluster into another",
 
 		SilenceUsage: true,
 
@@ -441,7 +441,7 @@ func newResumeCmd(cfg *config.Config) *cobra.Command {
 func newResetCmd(cfg *config.Config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "reset",
-		Short: "Reset PCSM state (heartbeat and recovery data)",
+		Short: "Clear the PCSM group's lease, checkpoint and instance state",
 		// An argument the parent accepted would run the full reset in place of
 		// a misspelled or removed partial one.
 		Args: cobra.NoArgs,
@@ -491,7 +491,7 @@ func newResetLeaseCmd(cfg *config.Config) *cobra.Command {
 		Short:  "Reset HA lease state",
 		Long: "Delete the HA lease document only. Lease terms restart at 1, below the lease term of a " +
 			"surviving checkpoint, so the next instance opens one fenced tenure per lease term until it " +
-			"reaches the checkpoint's. Use 'pcsm reset' to reset the lease and recovery state " +
+			"reaches the checkpoint's. Use 'pcsm reset' to reset the lease and checkpoint " +
 			"together. Stop every instance before running either.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -525,7 +525,7 @@ func newResetRecoveryCmd(cfg *config.Config) *cobra.Command {
 		Use:    "recovery",
 		Hidden: true,
 		Args:   cobra.NoArgs,
-		Short:  "Reset recovery state",
+		Short:  "Delete the checkpoint only",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 
@@ -541,7 +541,7 @@ func newResetRecoveryCmd(cfg *config.Config) *cobra.Command {
 				}
 			}()
 
-			err = DeleteRecoveryData(ctx, target)
+			err = DeleteCheckpoint(ctx, target)
 			if err != nil {
 				return err
 			}
@@ -622,9 +622,9 @@ func resetState(ctx context.Context, cfg *config.Config) error {
 		return errors.Wrap(err, "delete lease")
 	}
 
-	err = DeleteRecoveryData(ctx, target)
+	err = DeleteCheckpoint(ctx, target)
 	if err != nil {
-		return errors.Wrap(err, "delete recovery data")
+		return errors.Wrap(err, "delete checkpoint")
 	}
 
 	return nil

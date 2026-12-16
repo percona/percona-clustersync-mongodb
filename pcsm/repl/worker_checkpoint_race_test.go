@@ -50,11 +50,11 @@ func makeRacePool(numWorkers int) *workerPool {
 // proof: it can only fail when the scan is not snapshot-consistent with Route.
 //
 // The first worker receives exactly one event at T=100 and never commits, so
-// the correct floor is 100 for the whole test. Every later event goes to the
+// the correct resume bound is 100 for the whole test. Every later event goes to the
 // last worker with a newer timestamp. A scan that reads the first worker before
 // its Route and the last worker after it takes the last worker's firstRoutedTS
-// as the floor and runs past the unapplied T=100, which is the
-// silent-loss-on-resume case Checkpoint's doc comment forbids. The workers in
+// as the resume bound and runs past the unapplied T=100, which is the
+// silent-loss-on-resume case ResumeBound's doc comment forbids. The workers in
 // between only widen the window between those two loads. The scanner and the
 // router run concurrently, iterations are bounded, nothing sleeps.
 //

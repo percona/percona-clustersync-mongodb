@@ -70,9 +70,9 @@ func TestEmptyCurrentCheckpointWritesNothing(t *testing.T) {
 
 		return nil
 	})
-	require.ErrorIs(t, err, errNoRecoveryData)
+	require.ErrorIs(t, err, errNoCheckpointCaptured)
 	require.False(t, wrote)
-	require.ErrorIs(t, <-done, errNoRecoveryData)
+	require.ErrorIs(t, <-done, errNoCheckpointCaptured)
 }
 
 func TestCanceledTransitionDoesNotIssueCheckpoint(t *testing.T) {

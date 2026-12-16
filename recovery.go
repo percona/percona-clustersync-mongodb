@@ -19,7 +19,7 @@ type checkpointTriggers struct {
 }
 
 var (
-	errNoRecoveryData = errors.New("no recovery data")
+	errNoCheckpointCaptured = errors.New("no checkpoint captured")
 	// errCheckpointFenced is returned when a checkpoint fence or write is
 	// rejected because the document is fenced at a newer lease term. It prevents
 	// an ended tenure from replacing a newer tenure's checkpoint.
@@ -55,7 +55,7 @@ type Recoverable interface {
 //
 // This ordering covers restarts, PCSM failover, lease expiry and uncertain write
 // outcomes. It assumes lease terms are not reused while a checkpoint survives:
-// reset lease and recovery state together, with every instance stopped and
+// reset the lease and checkpoint together, with every instance stopped and
 // its outstanding operations finished. Live resets and manual deletion of HA
 // state are operator errors, not recovery paths this protocol repairs.
 type checkpoint struct {
@@ -100,24 +100,24 @@ func fencedAtOrBelow(term int64) bson.D {
 func Restore(ctx context.Context, m *mongo.Client, rec Recoverable, term int64, instanceID string) error {
 	lg := log.New("recovery").With(log.Int64("term", term))
 
-	lg.Infof("Fencing Recovery Data for %q", recoveryID)
+	lg.Infof("Fencing the checkpoint for %q", recoveryID)
 
 	cp, err := fenceCheckpoint(ctx, recoveryCollection(m), term, instanceID)
 	if err != nil {
 		if errors.Is(err, errCheckpointFenced) {
-			lg.Warn("Recovery Data is fenced at a newer lease term")
+			lg.Warn("Checkpoint is fenced at a newer lease term")
 		}
 
 		return err
 	}
 
 	if len(cp.Data) == 0 {
-		lg.Info("Recovery Data not found")
+		lg.Info("No checkpoint to restore")
 
 		return errNoCheckpoint
 	}
 
-	lg.Info("Found Recovery Data. Recovering...")
+	lg.Info("Found a checkpoint. Restoring...")
 
 	err = rec.Recover(ctx, cp.Data)
 	if err != nil {
@@ -227,7 +227,7 @@ func RunCheckpointing(
 		}
 
 		switch {
-		case err == nil, errors.Is(err, errNoRecoveryData):
+		case err == nil, errors.Is(err, errNoCheckpointCaptured):
 
 		case ctx.Err() != nil:
 			return nil
@@ -262,7 +262,7 @@ func logCheckpointResult(lg log.Logger, err error) {
 		// Expected for a tenure fenced by a newer lease term.
 		lg.Debug("Checkpoint fenced by a newer lease term")
 
-	case errors.Is(err, errNoRecoveryData), errors.Is(err, context.Canceled):
+	case errors.Is(err, errNoCheckpointCaptured), errors.Is(err, context.Canceled):
 		// Nothing to persist yet, or shutting down.
 
 	default:
@@ -276,7 +276,7 @@ func doCheckpoint(ctx context.Context, m *mongo.Client, rec Recoverable, term in
 		return errors.Wrap(err, "checkpoint")
 	}
 	if len(data) == 0 {
-		return errNoRecoveryData
+		return errNoCheckpointCaptured
 	}
 
 	return saveCheckpoint(ctx, m, term, instanceID, data)
@@ -304,7 +304,7 @@ func saveCheckpoint(ctx context.Context, m *mongo.Client, term int64, instanceID
 	return errors.Wrap(err, "save checkpoint")
 }
 
-func DeleteRecoveryData(ctx context.Context, m *mongo.Client) error {
+func DeleteCheckpoint(ctx context.Context, m *mongo.Client) error {
 	_, err := recoveryCollection(m).DeleteOne(ctx, bson.D{{"_id", recoveryID}})
 
 	return err //nolint:wrapcheck

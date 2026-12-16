@@ -1,4 +1,4 @@
-package clone //nolint:testpackage // Tests the unexported name claims.
+package clone //nolint:testpackage // Tests the unexported name holds.
 
 import (
 	"context"
@@ -14,20 +14,20 @@ import (
 func TestNameClaims_OneTaskPerTargetName(t *testing.T) {
 	t.Parallel()
 
-	var claims nameHolds
+	var holds nameHolds
 	orders := catalog.Namespace{Database: "shop", Collection: "orders"}
 	other := catalog.Namespace{Database: "shop", Collection: "other"}
 
-	release, err := claims.hold(t.Context(), orders)
+	release, err := holds.hold(t.Context(), orders)
 	require.NoError(t, err)
 
-	releaseOther, err := claims.hold(t.Context(), other)
+	releaseOther, err := holds.hold(t.Context(), other)
 	require.NoError(t, err, "another name is free")
 	releaseOther()
 
 	got := make(chan struct{})
 	go func() {
-		second, err := claims.hold(t.Context(), orders)
+		second, err := holds.hold(t.Context(), orders)
 		assert.NoError(t, err)
 		close(got)
 		second()
@@ -49,10 +49,10 @@ func TestNameClaims_OneTaskPerTargetName(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())
-	held, err := claims.hold(t.Context(), orders)
+	held, err := holds.hold(t.Context(), orders)
 	require.NoError(t, err)
 	defer held()
 	cancel()
-	_, err = claims.hold(ctx, orders)
+	_, err = holds.hold(ctx, orders)
 	require.ErrorIs(t, err, context.Canceled)
 }

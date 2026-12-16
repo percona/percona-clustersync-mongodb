@@ -223,8 +223,8 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 
 // endTenure ends the current tenure, if any: it cancels the tenure context, advertises
 // STANDBY, then joins the goroutine that opened the tenure and the pipeline's
-// executions, and drops the pipeline. Cancellation contains a deposed
-// instance's writes; a command already on the wire may still apply. The
+// executions, and drops the pipeline. Cancellation contains the writes of
+// an instance whose tenure ended; a command already on the wire may still apply. The
 // caller holds mu, also while joining: nothing of the tenure may be reused,
 // so no replacement opens before the join. Cancellation makes the join short
 // except where a component finishes its own cleanup on a bounded context of
@@ -271,7 +271,7 @@ func (s *server) onCheckpointLost(ctx context.Context, t *tenure, err error) {
 	}
 
 	if errors.Is(err, errCheckpointFenced) {
-		lg.Info("Instance role: STANDBY (demoted: checkpoint fenced by a newer lease term)")
+		lg.Info("Instance role: STANDBY (tenure ended: checkpoint fenced by a newer lease term)")
 	} else {
 		lg.Error(err, "Instance role: STANDBY (checkpoint write outcome unknown)")
 	}
