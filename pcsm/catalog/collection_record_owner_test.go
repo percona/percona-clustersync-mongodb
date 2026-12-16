@@ -1,4 +1,4 @@
-package catalog //nolint:testpackage // Reads the failColls records through the in-memory target port.
+package catalog //nolint:testpackage // Reads the failColls claims through the in-memory target port.
 
 import (
 	"testing"
@@ -10,8 +10,8 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
-// Under failColls a record is kept under the target namespace. With the
-// mapping a=b the record of source a.orders has the key b.orders, the name
+// Under failColls a claim is kept under the target namespace. With the
+// mapping a=b the claim on source a.orders has the key b.orders, the name
 // source b.orders resolves to as well. It is source database a's alone: no
 // read made with a name of source database b finds it, also before the name
 // is admitted.
@@ -26,7 +26,7 @@ func TestFailColls_RecordIsItsSourceDatabasesAlone(t *testing.T) {
 	definition := &mdb.ViewDefinition{ViewOn: "base", Pipeline: bson.Raw(pipeline).Lookup(pipelineOption).Value}
 	index := []indexCatalogEntry{{IndexSpecification: &mdb.IndexSpecification{Name: "value_1"}}}
 
-	// Target b holds a collection and a view, both recorded for source
+	// Target b holds a collection and a view, both claimed for source
 	// database a; the catalog holds entries of both source databases.
 	newCatalog := func(t *testing.T) (*Catalog, *memoryTarget) {
 		t.Helper()

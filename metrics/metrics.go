@@ -94,14 +94,15 @@ var (
 	//nolint:gochecknoglobals
 	lagTimeSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name:      "lag_time_seconds",
-		Help:      "Lag time in logical seconds between source and target clusters.",
+		Help:      "Estimated migration lag: source cluster time minus the last replicated time, in logical seconds.",
 		Namespace: metricNamespace,
 	})
 
 	//nolint:gochecknoglobals
 	intialSyncLagTimeSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name:      "initial_sync_lag_time_seconds",
-		Help:      "Lag time during the initial sync in seconds.",
+		Name: "initial_sync_lag_time_seconds",
+		Help: "Remaining catch-up lag: the clone's finish time minus the last replicated time, " +
+			"in logical seconds; not updated after catch-up completes.",
 		Namespace: metricNamespace,
 	})
 

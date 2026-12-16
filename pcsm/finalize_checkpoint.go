@@ -33,7 +33,7 @@ func (p *PCSM) failFinalization(ctx context.Context, err error, lg log.Logger) {
 	go p.onStateChanged(StateFailed)
 	p.lock.Unlock()
 
-	log.New("pcsm").Error(err, "Cluster Replication has failed")
+	log.New("pcsm").Error(err, "Migration has failed")
 }
 
 func (p *PCSM) completeFinalization(ctx context.Context, unsuccessful []catalog.UnsuccessfulIndex, lg log.Logger) {

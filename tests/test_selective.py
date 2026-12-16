@@ -35,9 +35,9 @@ def check_if_target_is_subset(
 ):
     """Check if the target MongoDB is a subset of the source MongoDB.
 
-    db_map is the run's namespace mapping (source database -> target database): a target
-    database is compared with the source database that resolves to it. decoys are
-    target-only databases the run must leave alone; they are skipped here and their
+    db_map is the migration's namespace mapping (source database -> target database): a
+    target database is compared with the source database that resolves to it. decoys are
+    target-only databases the migration must leave alone; they are skipped here and their
     contents are asserted by the test.
     """
     resolved_dbs = testing.resolve_databases(testing.list_databases(source), db_map)

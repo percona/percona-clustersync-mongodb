@@ -1,4 +1,4 @@
-package repl //nolint:testpackage // Exercises dispatcher failure and resume-frontier internals.
+package repl //nolint:testpackage // Exercises dispatcher failure and resume-point internals.
 
 import (
 	"context"
@@ -31,11 +31,12 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 
 	for code, name := range names {
 		transient := code == 10107
-		for _, path := range []string{"dml_gate", "ddl_gate", "release"} {
+		for _, path := range []string{"dml_gate", "ddl_gate", "disown"} {
 			t.Run(fmt.Sprintf("%s_%s", path, name), func(t *testing.T) {
 				t.Parallel()
-				// A transient cause waits out the first retry delay; the run
-				// context ends inside it, so nothing is applied or failed.
+				// A transient cause waits out the first retry delay; the
+				// execution's context ends inside it, so nothing is applied or
+				// failed.
 				timeout := 3 * time.Second
 				if transient {
 					timeout = time.Second
@@ -61,8 +62,8 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 				case "dml_gate":
 					cat.useDatabaseErr = dbErr
 					require.False(t, r.useDatabase(ctx, "shop", eventTS))
-				case "ddl_gate", "release":
-					if path == "release" {
+				case "ddl_gate", "disown":
+					if path == "disown" {
 						op = DropDatabase
 						cat.recorded = map[string]struct{}{"shop": {}}
 						cat.sourceDropErr = dbErr
@@ -100,7 +101,7 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 	}
 }
 
-// keyNotFoundCollisions are the two collisions of a run that has a database
+// keyNotFoundCollisions are the two collisions of a migration that has a database
 // named KeyNotFound. Their text holds the name of a transient server error.
 func keyNotFoundCollisions() map[string]error {
 	return map[string]error{
@@ -157,7 +158,7 @@ func TestIsNonTransient_TargetDatabaseError(t *testing.T) {
 	assert.True(t, isNonTransient(final))
 }
 
-// A gate that returns a collision naming database KeyNotFound fails the run
+// A gate that returns a collision naming database KeyNotFound fails the migration
 // at its first call: the dispatcher's retry loops must not take the name in
 // the text for a transient error and call the gate again.
 func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
@@ -186,8 +187,8 @@ func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
 				defer close(r.doneCh)
 
 				// The collision comes from the dispatcher's own check of the
-				// database (dml_gate, ddl_gate) or, in a database the run
-				// already uses, from the catalog command (ddl_send).
+				// database (dml_gate, ddl_gate) or, in a database the
+				// migration already uses, from the catalog command (ddl_send).
 				gateCalls := &cat.useDatabaseCalls
 				recorded := map[string]struct{}{}
 
@@ -217,7 +218,7 @@ func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
 					require.False(t, r.applyDDL(ctx, change))
 				}
 
-				require.NoError(t, ctx.Err(), "the gate was retried until the run context ended")
+				require.NoError(t, ctx.Err(), "the gate was retried until the execution's context ended")
 				require.Equal(t, 1, *gateCalls, "the gate must be called once")
 				status := r.Status()
 				require.ErrorIs(t, status.Err, collision)
@@ -227,7 +228,7 @@ func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
 				require.False(t, cat.createCollectionCalled)
 				got := map[string]struct{}{}
 				maps.Copy(got, cat.recorded)
-				require.Equal(t, recorded, got, "the failed check changed the recorded databases")
+				require.Equal(t, recorded, got, "the failed check changed the claimed databases")
 			})
 		}
 	}
@@ -235,7 +236,7 @@ func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
 
 // A failed check of an event's databases keeps its text: a mapping collision
 // is the catalog's own under DDL and DML, any other failure of a DDL event
-// names the operation. The databases the catalog recorded before the failing
+// names the operation. The databases the catalog claimed before the failing
 // one get the event's stamp, the failing one none; older stamps stay.
 func TestGateDatabases_FailureTextAndStamps(t *testing.T) {
 	t.Parallel()
@@ -300,16 +301,16 @@ func TestGateDatabases_FailureTextAndStamps(t *testing.T) {
 
 			require.EqualError(t, r.Status().Err, tt.wantErr)
 			assert.Equal(t, [][]string{{"other", "first", "second"}}, cat.mappingChecks, "one call, not retried")
-			assert.Equal(t, tt.wantChecks, cat.useDatabaseCalls, "a recorded database is not checked")
+			assert.Equal(t, tt.wantChecks, cat.useDatabaseCalls, "a claimed database is not checked")
 			assert.Equal(t, tt.wantStamps, r.recordedAt)
 		})
 	}
 }
 
-// A run canceled while its gate is deciding reports nothing from it, a mapping
-// collision included: the event is neither saved as pending nor passed by the
-// checkpoint. Without the cancellation the same collision fails the run with
-// the catalog's text.
+// An execution canceled while its gate is deciding reports nothing from it, a
+// mapping collision included: the event is neither saved as pending nor
+// passed by the checkpoint. Without the cancellation the same collision fails
+// the migration with the catalog's text.
 func TestGateDatabases_CanceledRunReportsNoMappingCollision(t *testing.T) {
 	t.Parallel()
 
@@ -333,7 +334,7 @@ func TestGateDatabases_CanceledRunReportsNoMappingCollision(t *testing.T) {
 					},
 				}
 				if canceled {
-					// The run ends right before the catalog answers.
+					// The execution ends right before the catalog answers.
 					cat.onUseDatabases = cancel
 				}
 
@@ -382,7 +383,7 @@ func TestGateDatabases_CanceledRunReportsNoMappingCollision(t *testing.T) {
 
 				if canceled {
 					require.Error(t, ctx.Err())
-					require.NoError(t, status.Err, "a canceled run reports nothing from the gate")
+					require.NoError(t, status.Err, "a canceled execution reports nothing from the gate")
 				} else {
 					require.EqualError(t, status.Err, message)
 				}
@@ -433,7 +434,7 @@ func TestCollision_RedeliveredDropDatabaseKeepsNewerGeneration(t *testing.T) {
 			sourceDropFacts{"shop", true, false, false},
 		},
 		{
-			"prepared record inside clone window",
+			"prepared claim inside clone window",
 			sel.Resolver{},
 			bson.Timestamp{},
 			bson.Timestamp{T: 30},

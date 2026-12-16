@@ -1,4 +1,4 @@
-"""Black-box regression coverage for truthful replication lag and frontier progress."""
+"""Black-box regression coverage for truthful migration lag and last replicated time progress."""
 
 import time
 from dataclasses import dataclass
@@ -13,7 +13,7 @@ from pcsm import PCSM, Runner
 @pytest.mark.slow
 @pytest.mark.timeout(120)
 def test_lag_reporting_during_resume_backlog(t: Testing):
-    """The reported frontier must not overtake acknowledged target writes."""
+    """The last replicated time must not overtake acknowledged target writes."""
     seed_count = 10
     total_docs = 60_000
     batch_size = 1_000
@@ -34,13 +34,13 @@ def test_lag_reporting_during_resume_backlog(t: Testing):
                 assert op_time is not None, "acknowledged insert has no session operationTime"
                 batch_op_times.append(op_time)
 
-        # Fresh writes can legitimately have <= 1s lag, so the backlog must be
-        # at least 3s old on the source's logical clock before lag is asserted
-        # (3s also covers PCSM's +1s oplog-note rounding). The logical clock
-        # follows wall time but only ticks on writes: wait out the wall-clock
-        # gap, then append one oplog note to materialize the advance. Reads such
-        # as `hello` do not move the clock, so polling them would depend on the
-        # server's periodic no-op writer.
+        # Fresh writes can legitimately have <= 1s migration lag, so the backlog
+        # must be at least 3s old on the source's logical clock before migration
+        # lag is asserted (3s also covers PCSM's +1s oplog-note rounding). The
+        # logical clock follows wall time but only ticks on writes: wait out the
+        # wall-clock gap, then append one oplog note to materialize the advance.
+        # Reads such as `hello` do not move the clock, so polling them would
+        # depend on the server's periodic no-op writer.
         age_target = batch_op_times[-1].time + 3
         remaining = age_target - time.time()
         if remaining > 0:
@@ -77,20 +77,22 @@ def test_lag_reporting_during_resume_backlog(t: Testing):
                 f"batch={batch_index}, batch_op_time={batch_op_times[batch_index]}, "
                 f"reported={reported}, lagTimeSeconds={status['lagTimeSeconds']}"
             )
-            assert reported.time <= upper_bound, f"replication frontier ran ahead: {detail}"
+            assert reported.time <= upper_bound, f"last replicated time ran ahead: {detail}"
             if applied_since_resume < total_docs - batch_size:
-                assert status["lagTimeSeconds"] > 1, f"lag vanished with a backlog: {detail}"
+                assert status["lagTimeSeconds"] > 1, (
+                    f"migration lag vanished with a backlog: {detail}"
+                )
         else:
-            pytest.fail(f"backlog did not catch up within 90s; last status: {status}")
+            pytest.fail(f"backlog did not drain within 90s; last status: {status}")
 
-        assert backlog_samples > 0, "catch-up completed before any backlog status was sampled"
+        assert backlog_samples > 0, "backlog drained before any backlog status was sampled"
         assert t.target["db_1"]["coll_1"].count_documents({}) == seed_count + total_docs
 
 
 @pytest.mark.slow
 @pytest.mark.timeout(120)
 def test_lag_frontier_advances_during_catchup_barrier(t: Testing):
-    """PCSM-383: worker commits must advance the frontier during a DDL barrier."""
+    """PCSM-383: worker commits must advance the last replicated time during a DDL barrier."""
     seed_count = 10
     total_docs = 4_000
     batch_size = 500
@@ -152,7 +154,7 @@ def test_lag_frontier_advances_during_catchup_barrier(t: Testing):
             batch_index = min(len(batch_op_times) - 1, applied_since_resume // batch_size)
             upper_bound = batch_op_times[batch_index].time + 1
             assert reported.time <= upper_bound, (
-                "replication frontier ran ahead: "
+                "last replicated time ran ahead: "
                 f"applied_since_resume={applied_since_resume}/{total_docs}, "
                 f"batch={batch_index}, batch_op_time={batch_op_times[batch_index]}, "
                 f"reported={reported}, lagTimeSeconds={status['lagTimeSeconds']}"
@@ -161,7 +163,7 @@ def test_lag_frontier_advances_during_catchup_barrier(t: Testing):
             # last replicated time at the same cadence as its 500ms progress timer.
             time.sleep(0.5)
         else:
-            pytest.fail(f"backlog did not catch up within 90s; last status: {status}")
+            pytest.fail(f"backlog did not drain within 90s; last status: {status}")
 
         assert progress_samples > 0, "no worker progress sampled before backlog completion"
 
@@ -226,8 +228,8 @@ def test_lag_frontier_not_pinned_by_drained_worker(t: Testing):
 
     Two workers. Worker 0 gets one document and drains at once; worker 1 gets
     the whole backlog and applies it one bulk at a time behind a create DDL
-    barrier. The reported frontier must follow worker 1's commits, never run
-    ahead of them, and the persisted resume floor is out of scope here.
+    barrier. The last replicated time must follow worker 1's commits, never run
+    ahead of them, and the resume point is out of scope here.
     """
     num_workers = 2
     seed_count = 10
@@ -299,7 +301,7 @@ def test_lag_frontier_not_pinned_by_drained_worker(t: Testing):
             # last replicated time cannot pass the acknowledged batch its progress sits in.
             batch_index = min(len(batch_op_times) - 1, hot_applied // batch_size)
             assert reported <= batch_op_times[batch_index], (
-                "replication frontier ran ahead: "
+                "last replicated time ran ahead: "
                 f"hot_applied={hot_applied}/{hot_docs}, batch={batch_index}, "
                 f"batch_op_time={batch_op_times[batch_index]}, reported={reported}, "
                 f"lagTimeSeconds={status['lagTimeSeconds']}"
@@ -308,7 +310,7 @@ def test_lag_frontier_not_pinned_by_drained_worker(t: Testing):
             # last replicated time at the same cadence as its 500ms progress timer.
             time.sleep(0.5)
         else:
-            pytest.fail(f"backlog did not catch up within 90s; last status: {status}")
+            pytest.fail(f"backlog did not drain within 90s; last status: {status}")
 
         runner.wait_for_current_optime()
         assert t.target["db_1"]["coll_1"].count_documents({"_id": cold_id}) == 1

@@ -1,6 +1,6 @@
 # Percona ClusterSync for MongoDB
 
-Replicates one source MongoDB cluster into one target cluster: an initial sync followed by continuous change replication.
+Replicates one source MongoDB cluster into one target cluster: a clone followed by continuous change replication.
 
 MongoDB terms such as namespace, change event, resume token, highwatermark token, cluster time, primary shard, DDL and CRUD keep their meaning from the [MongoDB glossary](https://www.mongodb.com/docs/manual/reference/glossary/) and aren't redefined here. Where a term below reuses a MongoDB word, it names the same idea applied to PCSM; a MongoDB term that would mean something else is avoided, not overloaded.
 

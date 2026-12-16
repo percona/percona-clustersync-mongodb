@@ -58,7 +58,7 @@ func TestShutdownSignalReleasesHAState(t *testing.T) {
 			port := freePort(t, ctx)
 
 			// The source and target are standalones: the server starts as
-			// ACTIVE without a run, which needs no replica set.
+			// ACTIVE without a migration, which needs no replica set.
 			var output bytes.Buffer
 			// The TTL outlasts the exit wait, so only a release expires the lease.
 			cmd := exec.CommandContext(ctx, binaryPath,

@@ -26,7 +26,7 @@ func TestFailColls_ServerContract(t *testing.T) {
 	ctx := t.Context()
 	ns := func(db, coll string) Namespace { return Namespace{Database: db, Collection: coll} }
 
-	// A create records the UUID the target gives it.
+	// A create claims the name with the UUID the target gives it.
 	require.NoError(t, cat.CreateCollection(ctx, db, "owned", &CreateCollectionOptions{}))
 	rec, ok := cat.collectionRecord(ns(db, "owned"))
 	require.True(t, ok)
@@ -35,7 +35,7 @@ func TestFailColls_ServerContract(t *testing.T) {
 	assert.Equal(t, spec.UUID.Data, rec.UUID.Data)
 
 	// Another writer's collection under the same name never collides with a
-	// name the run creates elsewhere in the database, and is never dropped.
+	// name the migration creates elsewhere in the database, and is never dropped.
 	_, err = client.Database(db).Collection("foreign").InsertOne(ctx, bson.D{{"_id", 1}})
 	require.NoError(t, err)
 	requireCollision(t, cat.CreateCollection(ctx, db, "foreign", &CreateCollectionOptions{}), ns(db, "foreign"))
@@ -45,7 +45,7 @@ func TestFailColls_ServerContract(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, count)
 
-	// The UUID guard keeps a collection another writer put under the run's
+	// The UUID guard keeps a collection another writer put under the migration's
 	// name: the drop, the index drop and the rename onto it all collide.
 	require.NoError(t, cat.CreateCollection(ctx, db, "replaced", &CreateCollectionOptions{}))
 	require.NoError(t, client.Database(db).Collection("replaced").Drop(ctx))
@@ -58,14 +58,14 @@ func TestFailColls_ServerContract(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, count)
 
-	// Within a database a rename onto the run's own name replaces it by UUID.
+	// Within a database a rename onto the migration's own name replaces it by UUID.
 	require.NoError(t, cat.CreateCollection(ctx, db, "dest", &CreateCollectionOptions{}))
 	require.NoError(t, cat.Rename(ctx, db, "owned", db, "dest"))
 	moved, ok := cat.collectionRecord(ns(db, "dest"))
 	require.True(t, ok)
 	assert.Equal(t, rec.UUID.Data, moved.UUID.Data, "a rename within a database keeps the UUID")
 
-	// Across databases no UUID guard is accepted: the run's own destination
+	// Across databases no UUID guard is accepted: the migration's own destination
 	// is dropped by its guard first, then the rename replaces nothing.
 	require.NoError(t, cat.CreateCollection(ctx, other, "dest", &CreateCollectionOptions{}))
 	require.NoError(t, cat.Rename(ctx, db, "dest", other, "dest"))
@@ -75,7 +75,7 @@ func TestFailColls_ServerContract(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, spec.UUID.Data, crossed.UUID.Data, "the destination's new UUID is read back")
 
-	// A view is recorded by the definition the server normalized it to.
+	// A view is claimed by the definition the server normalized it to.
 	require.NoError(t, cat.CreateCollection(ctx, db, "v", &CreateCollectionOptions{
 		ViewOn: "foreign", Pipeline: bson.A{bson.D{{"$match", bson.D{{"_id", 1}}}}},
 	}))
@@ -85,7 +85,7 @@ func TestFailColls_ServerContract(t *testing.T) {
 	assert.Equal(t, "foreign", view.View.ViewOn)
 	require.NoError(t, cat.ModifyView(ctx, db, "v", "foreign", bson.A{}))
 	refreshed, _ := cat.collectionRecord(ns(db, "v"))
-	assert.False(t, view.View.Equal(refreshed.View), "a collMod refreshes the recorded definition")
+	assert.False(t, view.View.Equal(refreshed.View), "a collMod refreshes the claim's definition")
 
 	// A restore from before the collMod's own save holds the old definition
 	// while the target already has the new one. On a first delivery that is
@@ -97,10 +97,10 @@ func TestFailColls_ServerContract(t *testing.T) {
 	require.NoError(t, cat.ModifyView(WithReplay(ctx), db, "v", "foreign", bson.A{}))
 	assert.NotContains(t, collisionCommandNames(t, monitor.take()), "collMod")
 	reflected, _ := cat.collectionRecord(ns(db, "v"))
-	assert.True(t, refreshed.View.Equal(reflected.View), "the record follows the reflected collMod")
+	assert.True(t, refreshed.View.Equal(reflected.View), "the claim follows the reflected collMod")
 	require.NoError(t, cat.DropCollection(ctx, db, "v"))
 
-	// The guarded drop of the run's own collection.
+	// The guarded drop of the migration's own collection.
 	require.NoError(t, cat.DropCollection(ctx, other, "dest"))
 	names, err := client.Database(other).ListCollectionNames(ctx, bson.D{})
 	require.NoError(t, err)

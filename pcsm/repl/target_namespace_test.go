@@ -13,7 +13,7 @@ import (
 )
 
 // A DDL event whose namespace the target can't hold under the mapping fails
-// the run before the catalog is called, so no target database is checked,
+// the migration before the catalog is called, so no target database is checked,
 // dropped or written. Source database a maps to a 30-byte name: a 210-byte
 // collection is 212 bytes on the source and 241 on the target.
 func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
@@ -111,8 +111,8 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 			},
 		},
 		{
-			// The name makes the mapping invalid, also where the run creates
-			// nothing (see TestApplyDDL_RefusesNamespaceTooLongBeforeFirstUse).
+			// The name makes the mapping invalid, also where the migration
+			// creates nothing (see TestApplyDDL_RefusesNamespaceTooLongBeforeFirstUse).
 			name:    "drop",
 			event:   bson.D{{"operationType", Drop}, {"ns", ns("a", tooLong)}},
 			wantErr: "is 256 bytes long, the limit is 255",
@@ -223,8 +223,8 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 }
 
 // Under a failing resolution a rename out of the scope writes only at its old
-// name, which drops the run's copy: an excluded destination too long for the
-// target is neither checked nor gated.
+// name, which drops the migration's copy: an excluded destination too long
+// for the target is neither checked nor gated.
 func TestApplyDDL_RenameOutOfScopeIgnoresExcludedDestinationLength(t *testing.T) {
 	t.Parallel()
 
@@ -263,7 +263,7 @@ func TestApplyDDL_RenameOutOfScopeIgnoresExcludedDestinationLength(t *testing.T)
 	assert.Equal(t, eventTS, status.CheckpointOpTime)
 	assert.Equal(t, [][]string{{"a"}}, cat.mappingChecks)
 	assert.Equal(t, 1, cat.useDatabaseCalls)
-	assert.Equal(t, 1, cat.dropCollectionCalls, "the run's copy is dropped")
+	assert.Equal(t, 1, cat.dropCollectionCalls, "the migration's copy is dropped")
 	assert.Equal(t, "c", cat.dropCollectionColl)
 	assert.Zero(t, cat.renameCalls)
 }

@@ -160,7 +160,7 @@ func TestInstanceDefaultRole(t *testing.T) {
 
 	role, term := m.currentRole()
 	assert.Equal(t, RoleStandby, role, "default role should be STANDBY")
-	assert.Equal(t, Term(0), term, "default term should be 0")
+	assert.Equal(t, Term(0), term, "default lease term should be 0")
 }
 
 func TestSetRoleRoundTrip(t *testing.T) {
@@ -187,7 +187,7 @@ func TestSetRoleReportsTransition(t *testing.T) {
 
 	assert.True(t, m.SetRole(RoleActive, 1), "STANDBY->ACTIVE is a transition")
 	assert.False(t, m.SetRole(RoleActive, 1), "a renewal is not")
-	assert.False(t, m.SetRole(RoleActive, 2), "nor is a new term while ACTIVE; the role is what transitions")
+	assert.False(t, m.SetRole(RoleActive, 2), "nor is a new lease term while ACTIVE; the role is what transitions")
 	assert.True(t, m.SetRole(RoleStandby, 2), "ACTIVE->STANDBY is a transition")
 }
 

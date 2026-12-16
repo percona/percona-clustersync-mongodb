@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stop and remove the HA group containers. The clusters are left running.
+# Stop and remove the PCSM group containers. The clusters are left running.
 #
 # Usage: ./hack/ha/stop.sh
 
@@ -16,4 +16,4 @@ export PCSM_TARGET_URI="${PCSM_TARGET_URI:-}"
 
 docker compose -f "$COMPOSE" down --remove-orphans
 
-echo "HA group stopped."
+echo "PCSM group stopped."

@@ -466,7 +466,7 @@ type startOutcome struct {
 	code     int
 	response []byte
 	// checkpoints are the checkpoints sent to the target: the start
-	// checkpoint and any the launched run saved after it.
+	// checkpoint and any the launched migration saved after it.
 	checkpoints []bson.Raw
 	// launched reports whether the clone began.
 	launched bool
@@ -583,7 +583,7 @@ func TestHandleStartRefusesMalformedNamespaceMapping(t *testing.T) {
 	}
 }
 
-// A body that holds the mapping more than once would start the run with
+// A body that holds the mapping more than once would start the migration with
 // whichever came last, or with none. It is refused as malformed, under every
 // spelling the decoder reads the field from.
 func TestHandleStartRefusesRepeatedNamespaceMapping(t *testing.T) {
@@ -722,7 +722,7 @@ func TestHandleStartAndStatusNamespaceMapping(t *testing.T) {
 			if tt.want == nil {
 				assert.Nil(t, out.mapping)
 				for _, checkpoint := range out.checkpoints {
-					assert.True(t, checkpoint.Lookup("nsMapping").IsZero(), "a run without a mapping must not save one")
+					assert.True(t, checkpoint.Lookup("nsMapping").IsZero(), "a migration without a mapping must not save one")
 				}
 				assert.NotContains(t, status, "namespaceMapping")
 

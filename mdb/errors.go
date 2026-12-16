@@ -212,7 +212,7 @@ func IsTransient(err error) bool {
 // IsChunkMigrationTransient extends IsTransient with Interrupted (11601), which
 // MigrationSourceManager returns for a move torn down before completion. It is
 // scoped to moveChunk retries only: globally, Interrupted is also what killOp
-// returns, and the replication bulk-write loop retries transient errors without
+// returns, and the change replication bulk-write loop retries transient errors without
 // bound. CallbackCanceled (90) is deliberately absent: the destination manager
 // sets it only on its internal critical-section promise, after the sole waiter
 // has already returned, so it never reaches a moveChunk client.

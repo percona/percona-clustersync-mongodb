@@ -41,7 +41,7 @@ An interrupted clone requires a new `/start` to re-clone. Wait for
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/status` | GET | Pipeline status |
-| `/start` | POST | Start with optional namespace filters, namespace mapping, collision resolution, clone/repl tuning, and write concern |
+| `/start` | POST | Start with optional namespace filters, namespace mapping, collision resolution, clone and change replication tuning, and write concern |
 | `/pause` | POST | Accept a pause of running change replication, not an in-flight clone |
 | `/resume` | POST | Resume paused change replication or eligible explicit failure recovery |
 | `/finalize` | POST | Wait for change replication to stop, then schedule catalog finalization |
@@ -76,8 +76,9 @@ HA role checks and the optional response envelope are documented in
 | `finalization.completedAt` | time | Finalization completion, when available |
 | `finalization.unsuccessfulIndexes[]` | array | Reports with `namespace`, optional [`targetNamespace`](#namespace-mapping), `indexName`, `type` (`failed`, `incomplete`, `inconsistent`), optional `keys`, and `reason` |
 
-Idle status omits initial-sync, optime, and finalization objects while numeric
-counters remain zero. Optime is absent until there is a last replicated time.
+Idle status omits the initial-sync, `lastReplicatedOpTime`, and finalization
+objects while numeric counters remain zero. `lastReplicatedOpTime` is absent
+until there is a last replicated time.
 Finalization is absent until requested; empty index reports are omitted.
 Recovered finalized state retains completion, but not finalization timestamps
 or unsuccessful-index reports.
@@ -405,14 +406,14 @@ The target user's roles are listed in
 | Namespace collision at the start, before the clone | Clean up the target or pick another resolution, then a new `/start` |
 | Namespace collision during change replication | Remove the occupied target database (`failDbs`) or collection (`failColls`), then `pcsm resume --from-failure`; the failed event is replayed |
 | `failColls`: collision on the migration's own empty collection after a crash between its create and the next checkpoint | Drop that collection, then `pcsm resume --from-failure` |
-| Rename into scope | A new migration: stop every instance, run `pcsm reset`, clean the target, then `pcsm start`. `/start` is rejected for a migration whose clone finished, and a resume replays the rename |
+| Rename into scope | A new migration: stop every PCSM instance, run `pcsm reset`, clean the target, then `pcsm start`. `/start` is rejected for a migration whose clone finished, and a resume replays the rename |
 | Replayed rename with a partial or vanished outcome | The same as a rename into scope |
 | Mapping collision at the start, before the clone | A new `/start` with a namespace filter or mapping that separates the two source databases |
-| Mapping collision during change replication | The migration can't continue: `pcsm resume --from-failure` replays the same event and fails again, and a new `/start` is refused for a migration whose clone finished. Stop every instance and run the full reset ([Resets and upgrades](../ha/README.md#resets-and-upgrades)), then start with a namespace filter or mapping that separates the two source databases. Handle the data the first migration left on the target as for any fresh start: clean it up, or start with `dropDbs` or `dropColls` |
+| Mapping collision during change replication | The migration can't continue: `pcsm resume --from-failure` replays the same event and fails again, and a new `/start` is refused for a migration whose clone finished. Stop every PCSM instance and run the full reset ([Resets and upgrades](../ha/README.md#resets-and-upgrades)), then start with a namespace filter or mapping that separates the two source databases. Handle the data the first migration left on the target as for any fresh start: clean it up, or start with `dropDbs` or `dropColls` |
 | Target namespace too long, before the clone | A new `/start` with a namespace filter that excludes the collection, or a shorter target name |
 | Target namespace too long, during change replication | The migration can't continue, as for a mapping collision during change replication: run the full reset, then start with a namespace filter that excludes the collection, or a shorter target name |
 | `Unauthorized` on `dropDatabase` | Grant the action, then a new `/start` (start check) or `pcsm resume --from-failure` (change replication) |
-| Restore refuses a `failColls` collection claim with no UUID or view definition (a corrupted or edited checkpoint); every instance relinquishes the lease | A new migration: stop every instance, run `pcsm reset`, clean the target, then `pcsm start` |
+| Restore refuses a `failColls` collection claim with no UUID or view definition (a corrupted or edited checkpoint); every instance relinquishes the lease | A new migration: stop every PCSM instance, run `pcsm reset`, clean the target, then `pcsm start` |
 
 ### Operating condition
 

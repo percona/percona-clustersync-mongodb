@@ -11,9 +11,9 @@ Score 6; retained below the creation threshold for the distinct operator-tooling
 | Shared shell helpers | `util` | Compose, mongosh, replica-set init, and readiness helpers |
 | Start replica sets | `rs/run.sh` | Source `rs0` and target `rs1` |
 | Start sharded clusters | `sh/run.sh` | Config servers, shards, mongos, variable shard counts |
-| Start PCSM HA group | `ha/run.sh` | Three PCSM instances attached to an existing cluster network |
+| Start a PCSM group | `ha/run.sh` | Three PCSM instances attached to an existing cluster network |
 | Run PCSM failover drill | `ha/kill-active.sh` | Active-instance termination and restart behavior |
-| Inspect HA roles | `ha/status-group.sh` | Port, instance, role, state, and term |
+| Inspect HA roles | `ha/status-group.sh` | Port, instance, role, state, and lease term |
 | Clean environments | `cleanup.sh` | Ordered removal of PCSM, RS, sharded, and HA resources |
 | Run metrics stack | `metrics/` | Prometheus and Grafana compose/config |
 | Ad hoc MongoDB tools | `*.py` | Change streams, write monitoring, data load/compare |
@@ -34,7 +34,7 @@ Score 6; retained below the creation threshold for the distinct operator-tooling
 
 - Never remove a cluster network before stopping PCSM HA containers attached to it.
 - Never use host port `29017` from inside the target mongos container.
-- Never reset target state while an old HA group is still running.
+- Never reset target state while an old PCSM group is still running.
 - Never raise shard counts beyond the three configured service/port slots.
 
 <!-- End of init-deep baseline. -->

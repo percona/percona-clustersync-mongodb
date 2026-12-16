@@ -20,7 +20,7 @@ import (
 // instance would. An interrupted clone therefore needs a new /start.
 type tenure struct {
 	term     ha.Term
-	ctx      context.Context //nolint:containedctx // the epoch is the tenure's identity; see server.tenure
+	ctx      context.Context //nolint:containedctx // the tenure context is the tenure's identity; see server.tenure
 	cancel   context.CancelFunc
 	pipeline *pcsm.PCSM
 	// ready is closed once the pipeline is restored and checkpointing runs;
@@ -69,7 +69,7 @@ func (s *server) observeHolding(ctx context.Context, o ha.Holding) {
 
 		if o.Held {
 			lg.With(log.Int64("tenureTerm", int64(s.tenure.term))).
-				Warn("Instance role: STANDBY (lease held at another term than the tenure's)")
+				Warn("Instance role: STANDBY (lease held at another lease term than the tenure's)")
 		} else {
 			lg.Info("Instance role: STANDBY (lease lost)")
 		}
@@ -94,7 +94,7 @@ func (s *server) observeHolding(ctx context.Context, o ha.Holding) {
 			lg.With(log.Int64("minTerm", int64(s.minTerm))).
 				Info("Lease term advanced for a new tenure; the next renewal opens it")
 		default:
-			lg.Debug("Lease no longer owned; nothing to advance")
+			lg.Debug("Lease no longer held; nothing to advance")
 		}
 
 		s.publishRole()
@@ -129,8 +129,8 @@ func (s *server) publishRole() {
 	s.instance.SetRole(role, s.term)
 }
 
-// openTenure opens a tenure at term with a new pipeline and launches its
-// work. The caller holds mu.
+// openTenure opens a tenure at the given lease term with a new pipeline and
+// launches its work. The caller holds mu.
 func (s *server) openTenure(ctx context.Context, term ha.Term, lg log.Logger) {
 	tctx, cancel := context.WithCancel(ctx)
 	t := &tenure{
@@ -253,11 +253,11 @@ func (s *server) endTenure(ctx context.Context, lg log.Logger) {
 }
 
 // onCheckpointLost handles the end of tenure t's fence or checkpoint writer:
-// a write of t's term was fenced by a newer term, or returned an error that
-// the writer treats as unsettled. Either way no further write of t's term may
-// be issued, so t is over. A report for a tenure that already ended ends
-// nothing: the current tenure opened above t's term and fenced the
-// checkpoint for itself.
+// a write of t's lease term was fenced by a newer lease term, or returned an
+// error that the writer treats as unsettled. Either way no further write of
+// t's lease term may be issued, so t is over. A report for a tenure that
+// already ended ends nothing: the current tenure opened above t's lease term
+// and fenced the checkpoint for itself.
 func (s *server) onCheckpointLost(ctx context.Context, t *tenure, err error) {
 	lg := log.New("ha:role").With(log.Int64("term", int64(t.term)))
 
@@ -271,7 +271,7 @@ func (s *server) onCheckpointLost(ctx context.Context, t *tenure, err error) {
 	}
 
 	if errors.Is(err, errCheckpointFenced) {
-		lg.Info("Instance role: STANDBY (demoted: checkpoint fenced by a newer term)")
+		lg.Info("Instance role: STANDBY (demoted: checkpoint fenced by a newer lease term)")
 	} else {
 		lg.Error(err, "Instance role: STANDBY (checkpoint write outcome unknown)")
 	}

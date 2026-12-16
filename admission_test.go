@@ -48,7 +48,7 @@ func mockTarget(t *testing.T, n int) *mongo.Client {
 }
 
 // TestRestoreReportsMissingCheckpoint pins that a fence on an absent document
-// creates it, at the tenure's term, and restores nothing.
+// creates it, at the tenure's lease term, and restores nothing.
 func TestRestoreReportsMissingCheckpoint(t *testing.T) {
 	t.Parallel()
 
@@ -67,7 +67,7 @@ func TestRestoreReportsMissingCheckpoint(t *testing.T) {
 }
 
 // TestRestoreRefusesCheckpointOfNewerTerm pins that a tenure never restores a
-// checkpoint a newer term fenced: the fence matches nothing, the bootstrap
+// checkpoint a newer lease term fenced: the fence matches nothing, the bootstrap
 // collides with the document, and the fence matches nothing again, before
 // any pipeline state changes.
 func TestRestoreRefusesCheckpointOfNewerTerm(t *testing.T) {

@@ -91,7 +91,7 @@ func TestReportedFrontier(t *testing.T) {
 
 			assert.Equal(t, tt.want, pool.ReportedFrontier())
 			assert.False(t, pool.ReportedFrontier().Before(pool.Checkpoint()),
-				"reporting never trails the resume floor")
+				"reporting never trails the pool checkpoint")
 		})
 	}
 }

@@ -101,7 +101,7 @@ func checkFinalizationCheckpoint(t *testing.T, ack bool) {
 	require.NoError(t, tn.pipeline.Finalize(pcsm.WithEpoch(ctx, tn.ctx)),
 		"finalize should still acknowledge scheduling")
 	synctest.Wait()
-	require.Len(t, issued, 1, "the finalized snapshot must be pending")
+	require.Len(t, issued, 1, "the finalized checkpoint must be pending")
 
 	before := tn.pipeline.Status(ctx)
 	require.Equal(t, pcsm.State(pcsm.StateFinalizing), before.State, "finalized leaked before checkpoint acknowledgment")

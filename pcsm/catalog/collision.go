@@ -232,7 +232,7 @@ func (c *Catalog) saveRecord(ctx context.Context, p databasePair) error {
 		delete(c.targetDBs, p.target)
 		c.lock.Unlock()
 
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "save record of target database %q", p.target)}
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "save claim on target database %q", p.target)}
 	}
 
 	return nil
@@ -263,7 +263,7 @@ func (c *Catalog) dropOccupiedDatabase(ctx context.Context, p databasePair) erro
 func (c *Catalog) releaseDatabase(ctx context.Context, p databasePair) error {
 	err := c.port.dropDatabase(ctx, p.target)
 	if err != nil {
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "release target database %q", p.target)}
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "disown target database %q", p.target)}
 	}
 
 	c.lock.Lock()
@@ -271,7 +271,7 @@ func (c *Catalog) releaseDatabase(ctx context.Context, p databasePair) error {
 	delete(c.targetDBs, p.target)
 	c.lock.Unlock()
 
-	log.Ctx(ctx).Infof("Target database %q dropped and released", p.target)
+	log.Ctx(ctx).Infof("Target database %q dropped and disowned", p.target)
 
 	return nil
 }
@@ -290,7 +290,7 @@ func (c *Catalog) releaseDatabaseRecord(ctx context.Context, p databasePair) boo
 
 	delete(c.Databases, p.source)
 	delete(c.targetDBs, p.target)
-	log.Ctx(ctx).Infof("Target database %q released", p.target)
+	log.Ctx(ctx).Infof("Target database %q disowned", p.target)
 
 	return true
 }

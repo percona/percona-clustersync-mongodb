@@ -94,13 +94,13 @@ func TestTargetClaimsClass(t *testing.T) {
 		pair   databasePair
 		want   claimClass
 	}{
-		{"nil record", nil, databasePair{"a", "b"}, claimNone},
-		{"other target recorded", targetClaims{"c": "a"}, databasePair{"a", "b"}, claimNone},
-		{"recorded for the source", targetClaims{"b": "a"}, databasePair{"a", "b"}, claimSame},
-		{"unmapped, recorded for itself", targetClaims{"a": "a"}, databasePair{"a", "a"}, claimSame},
-		{"recorded for another source", targetClaims{"b": "a"}, databasePair{"b", "b"}, claimOther},
+		{"nil claims", nil, databasePair{"a", "b"}, claimNone},
+		{"other target claimed", targetClaims{"c": "a"}, databasePair{"a", "b"}, claimNone},
+		{"claimed for the source", targetClaims{"b": "a"}, databasePair{"a", "b"}, claimSame},
+		{"unmapped, claimed for itself", targetClaims{"a": "a"}, databasePair{"a", "a"}, claimSame},
+		{"claimed for another source", targetClaims{"b": "a"}, databasePair{"b", "b"}, claimOther},
 		{"mapped onto another's target", targetClaims{"b": "b"}, databasePair{"a", "b"}, claimOther},
-		// The record is keyed by target: the source name of a pair is never
+		// The claims are keyed by target: the source name of a pair is never
 		// looked up as a key.
 		{"source name is another target", targetClaims{"a": "x"}, databasePair{"a", "b"}, claimNone},
 		// Names compare exactly; case-only variants are left to the server.
@@ -134,7 +134,7 @@ func TestTargetClaimsAcquisitionConflict(t *testing.T) {
 			&MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
 		},
 		{
-			"two sources, one target, no record",
+			"two sources, one target, no claims",
 			nil,
 			[]databasePair{{"a", "b"}, {"b", "b"}},
 			&MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
@@ -146,23 +146,23 @@ func TestTargetClaimsAcquisitionConflict(t *testing.T) {
 			&MappingCollisionError{Owner: "b", Claimant: "a", Target: "b"},
 		},
 		{"one source twice", nil, []databasePair{{"a", "b"}, {"a", "b"}}, nil},
-		{"one recorded source twice", targetClaims{"b": "a"}, []databasePair{{"a", "b"}, {"a", "b"}}, nil},
+		{"one claimed source twice", targetClaims{"b": "a"}, []databasePair{{"a", "b"}, {"a", "b"}}, nil},
 		{"chain a=b,b=c", nil, []databasePair{{"a", "b"}, {"b", "c"}}, nil},
-		{"chain with its records", targetClaims{"b": "a", "c": "b"}, []databasePair{{"a", "b"}, {"b", "c"}}, nil},
+		{"chain with its claims", targetClaims{"b": "a", "c": "b"}, []databasePair{{"a", "b"}, {"b", "c"}}, nil},
 		{
-			"second pair against the record",
+			"second pair against the claims",
 			targetClaims{"b": "a"},
 			[]databasePair{{"a", "b"}, {"b", "b"}},
 			&MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
 		},
 		{
-			"first conflict in pair order wins",
+			"first collision in pair order wins",
 			targetClaims{"c": "x"},
 			[]databasePair{{"a", "b"}, {"b", "b"}, {"y", "c"}},
 			&MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
 		},
 		{
-			"record conflict of an earlier pair wins",
+			"claim collision of an earlier pair wins",
 			targetClaims{"c": "x"},
 			[]databasePair{{"y", "c"}, {"a", "b"}, {"b", "b"}},
 			&MappingCollisionError{Owner: "x", Claimant: "y", Target: "c"},
@@ -182,7 +182,7 @@ func TestTargetClaimsAcquisitionConflict(t *testing.T) {
 				assert.True(t, collides)
 				assert.Equal(t, *tt.want, got)
 			}
-			assert.Equal(t, before, tt.record, "the decision must not change the record")
+			assert.Equal(t, before, tt.record, "the decision must not change the claims")
 		})
 	}
 }
@@ -211,10 +211,10 @@ func TestTargetClaimsPreparationConflict(t *testing.T) {
 			[]databasePair{{"a", "a"}, {"x", "z"}, {"y", "z"}},
 			&MappingCollisionError{Owner: "x", Claimant: "y", Target: "z"},
 		},
-		// A preparation discards earlier records, so they decide nothing.
-		{"earlier record for another source", targetClaims{"b": "a"}, []databasePair{{"b", "b"}}, nil},
+		// A preparation discards earlier claims, so they decide nothing.
+		{"earlier claim for another source", targetClaims{"b": "a"}, []databasePair{{"b", "b"}}, nil},
 		{
-			"earlier record does not hide a collision among the pairs",
+			"earlier claim does not hide a collision among the pairs",
 			targetClaims{"b": "a"},
 			[]databasePair{{"a", "b"}, {"b", "b"}},
 			&MappingCollisionError{Owner: "a", Claimant: "b", Target: "b"},
@@ -239,13 +239,13 @@ func TestTargetClaimsPreparationConflict(t *testing.T) {
 // sourceDropAction names what a source dropDatabase does. The catalog decides
 // it in [Catalog.ApplySourceDropDatabase] and the collision policy; a test
 // tells the actions apart by what the target is sent and by what is left of
-// the record and of the catalog entries.
+// the claims and of the catalog entries.
 type sourceDropAction int
 
 const (
 	// The first five send nothing and change nothing. They differ in why:
 	// the target database belongs to another source database, the drop is
-	// stale, the database is not recorded, the drop is hidden inside the
+	// stale, the database is not claimed, the drop is hidden inside the
 	// clone window, or dropColls has nothing to do.
 	sourceDropOtherSource sourceDropAction = iota
 	sourceDropStale
@@ -256,11 +256,11 @@ const (
 	// and removes the entries of the source database.
 	sourceDropCollections
 	// sourceDropCollectionsThenRelease does the same, then removes the
-	// record.
+	// claim.
 	sourceDropCollectionsThenRelease
-	// sourceDropReleaseRecord removes the record and sends nothing.
+	// sourceDropReleaseRecord removes the claim and sends nothing.
 	sourceDropReleaseRecord
-	// sourceDropRelease drops the target database and removes the record
+	// sourceDropRelease drops the target database and removes the claim
 	// and the entries.
 	sourceDropRelease
 )
@@ -413,8 +413,8 @@ func TestApplySourceDropDatabaseAction(t *testing.T) {
 	}
 }
 
-// A drop of a source database whose target database is recorded for another
-// source database never sends a command and never changes the record or the
+// A drop of a source database whose target database is claimed for another
+// source database never sends a command and never changes the claims or the
 // entries.
 func TestApplySourceDropDatabaseOfOtherSourceNeverActs(t *testing.T) {
 	t.Parallel()

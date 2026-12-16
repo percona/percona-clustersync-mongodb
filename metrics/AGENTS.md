@@ -13,7 +13,7 @@ Score 6; retained below the creation threshold for the telemetry schema contract
 | Track change replication work | `metrics.go:IncEventsRead`, `AddEventsApplied` | Source-read versus target-applied counters |
 | Observe queue pressure | `metrics.go:SetRepl*QueueSize` | Reader, worker input, and sealed-bulk queue gauges |
 | Observe bulk flushes | `metrics.go:ObserveReplWorkerFlush*` | Batch-size and duration histograms |
-| Report HA state | `metrics.go:SetHARoleAndTerm`, `SetHAInfo` | Role/term gauges and identity metadata |
+| Report HA state | `metrics.go:SetHARoleAndTerm`, `SetHAInfo` | Role/lease term gauges and identity metadata |
 | Update dashboard consumers | `../hack/metrics/grafana-board.json` | Shipped visualization of metric names |
 
 ## CONVENTIONS
@@ -23,7 +23,7 @@ Score 6; retained below the creation threshold for the telemetry schema contract
 - Collectors are package-level instances; `Init` attaches those instances to the supplied registerer.
 - `Init` also registers Go and process collectors; process metrics use the application namespace.
 - Copy batch durations are latest-value gauges; change replication flush durations are histograms.
-- Durations are seconds, sizes are bytes, and lag is measured in logical seconds.
+- Durations are seconds, sizes are bytes, and migration lag is measured in logical seconds.
 - Reader-to-dispatcher, worker input, and pending sealed-bulk queues are separate measurements.
 - Worker applied-event counters are separate from the aggregate applied counter; do not substitute queue depth or flush batch size for completed operations.
 - `ha_active` is 1 or 0; `ha_info` publishes a constant 1 with identity labels.

@@ -85,7 +85,7 @@ func requireRecoverRefused(t *testing.T, wantErr string, fields ...bson.E) error
 	target, targetSent := silentClient(t)
 	cln := &mockCloner{}
 	rpl := &mockReplicator{}
-	oldErr := errors.New("previous run error")
+	oldErr := errors.New("previous migration error")
 
 	p := New(t.Context(), source, target, mdb.ServerVersion{}, false, false)
 	p.state = StateFailed
@@ -111,8 +111,8 @@ func requireRecoverRefused(t *testing.T, wantErr string, fields ...bson.E) error
 	assert.Nil(t, p.catalog)
 	assert.Equal(t, catalog.CollisionDropCollections, p.settings.nsCollisionResolution)
 	assert.Nil(t, p.settings.resolver.Mapping())
-	assert.Nil(t, p.runExec, "a run was admitted")
-	assert.Nil(t, p.runDone, "a run was launched")
+	assert.Nil(t, p.runExec, "an execution was admitted")
+	assert.Nil(t, p.runDone, "an execution was launched")
 	assert.Zero(t, stateChanges.Load(), "a state change was published")
 	assert.Zero(t, sourceSent.Load(), "the source received a command")
 	assert.Zero(t, targetSent.Load(), "the target received a command")
@@ -217,8 +217,8 @@ func TestStartRefusesNamespaceMappingBeforeSaving(t *testing.T) {
 				assert.Equal(t, State(StateIdle), p.Status(t.Context()).State)
 				assert.False(t, p.startPending)
 				assert.Nil(t, p.catalog)
-				assert.Nil(t, p.runExec, "a run was admitted")
-				assert.Nil(t, p.runDone, "a run was launched")
+				assert.Nil(t, p.runExec, "an execution was admitted")
+				assert.Nil(t, p.runDone, "an execution was launched")
 
 				data, err := p.Checkpoint(t.Context())
 				require.NoError(t, err)
@@ -254,13 +254,13 @@ func TestStartStoresNamespaceMapping(t *testing.T) {
 			t.Parallel()
 
 			_, err := startCheckpoint(t, opts).LookupErr("nsMapping")
-			require.ErrorIs(t, err, bsoncore.ErrElementNotFound, "a run without a mapping stores none")
+			require.ErrorIs(t, err, bsoncore.ErrElementNotFound, "a migration without a mapping stores none")
 		})
 	}
 }
 
-// The settings never share the caller's map: the writer may install the run
-// after the caller has stopped waiting and reused it.
+// The settings never share the caller's map: the writer may install the
+// migration after the caller has stopped waiting and reused it.
 func TestRunSettingsCopyNamespaceMapping(t *testing.T) {
 	t.Parallel()
 
@@ -277,8 +277,8 @@ func TestRunSettingsCopyNamespaceMapping(t *testing.T) {
 	assert.Equal(t, map[string]string{"a": "b"}, settings.resolver.Mapping())
 }
 
-// A restored run keeps its mapping: its components resolve by it, its status
-// shows a copy of it and its next checkpoint carries it on.
+// A restored migration keeps its mapping: its components resolve by it, its
+// status shows a copy of it and its next checkpoint carries it on.
 func TestRecoverKeepsNamespaceMapping(t *testing.T) {
 	t.Parallel()
 
@@ -294,7 +294,7 @@ func TestRecoverKeepsNamespaceMapping(t *testing.T) {
 	require.NoError(t, err)
 	requireSameMappingAndRecords(t, checkpointDocument(t, StatePaused, stored, records), got)
 
-	// A failed run's status is complete before the source is queried.
+	// A failed migration's status is complete before the source is queried.
 	failed := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
 	require.NoError(t, failed.Recover(t.Context(),
 		checkpointDocument(t, StateFailed, stored, records, bson.E{Key: "error", Value: "boom"})))
@@ -302,10 +302,10 @@ func TestRecoverKeepsNamespaceMapping(t *testing.T) {
 	status := failed.Status(t.Context())
 	assert.Equal(t, want, status.NamespaceMapping)
 	status.NamespaceMapping["a"] = "changed"
-	assert.Equal(t, want, failed.Status(t.Context()).NamespaceMapping, "the status shares the run's mapping")
+	assert.Equal(t, want, failed.Status(t.Context()).NamespaceMapping, "the status shares the migration's mapping")
 }
 
-// A checkpoint without the field is one of a run without a mapping, as
+// A checkpoint without the field is one of a migration without a mapping, as
 // every checkpoint written before the mapping existed is.
 func TestRecoverWithoutNamespaceMapping(t *testing.T) {
 	t.Parallel()
@@ -335,7 +335,7 @@ func TestRecoverWithoutNamespaceMapping(t *testing.T) {
 }
 
 // A stored mapping that cannot be read as written, or is unsafe to route by,
-// refuses the restore: the run must never go on without its mapping.
+// refuses the restore: the migration must never go on without its mapping.
 func TestRecoverRefusesNamespaceMapping(t *testing.T) {
 	t.Parallel()
 
@@ -416,15 +416,15 @@ func requireFieldCount(t *testing.T, doc bson.Raw, key string, count int) {
 
 // A document can hold a key twice, and a decoder keeps one of the two values.
 // A checkpoint that stores the mapping, the catalog, the target database
-// records or one of their entries twice is refused: the restored run would be
+// claims or one of them twice is refused: the restored migration would be
 // routed by whichever value came last. No writer stores such a checkpoint.
 func TestRecoverRefusesRepeatedRoutingState(t *testing.T) {
 	t.Parallel()
 
 	mapped := bson.E{Key: "nsMapping", Value: bson.D{{"a", "b"}}}
 	recorded := bson.E{Key: "catalog", Value: storedCatalog(bson.D{{"b", "a"}}, "a")}
-	// twice returns a catalog checkpoint document that holds its records
-	// twice.
+	// twice returns a catalog checkpoint document that holds its target
+	// database claims twice.
 	twice := func(first, second bson.D) bson.D {
 		return append(storedCatalog(first, "a"), bson.E{Key: "targetDatabases", Value: second})
 	}
@@ -471,7 +471,7 @@ func TestRecoverRefusesRepeatedRoutingState(t *testing.T) {
 			wantErr:  `recover: field "nsMapping" is repeated`,
 		},
 		{
-			name:     "catalog twice, the second without records",
+			name:     "catalog twice, the second without claims",
 			fields:   []bson.E{mapped, recorded, {Key: "catalog", Value: storedCatalog(nil)}},
 			repeated: "catalog",
 			wantErr:  `recover: field "catalog" is repeated`,
@@ -504,34 +504,34 @@ func TestRecoverRefusesRepeatedRoutingState(t *testing.T) {
 			wantErr:  `recover: field "catalog" is repeated`,
 		},
 		{
-			name:      "records twice, the second empty",
+			name:      "claims twice, the second empty",
 			fields:    []bson.E{mapped, {Key: "catalog", Value: twice(bson.D{{"b", "a"}}, bson.D{})}},
 			repeated:  "targetDatabases",
 			inCatalog: true,
 			wantErr:   `catalog checkpoint: field "targetDatabases" is repeated`,
 		},
 		{
-			name:      "records twice, the same",
+			name:      "claims twice, the same",
 			fields:    []bson.E{mapped, {Key: "catalog", Value: twice(bson.D{{"b", "a"}}, bson.D{{"b", "a"}})}},
 			repeated:  "targetDatabases",
 			inCatalog: true,
 			wantErr:   `catalog checkpoint: field "targetDatabases" is repeated`,
 		},
 		{
-			name:      "records twice, no mapping",
+			name:      "claims twice, no mapping",
 			fields:    []bson.E{{Key: "catalog", Value: twice(bson.D{{"b", "a"}}, bson.D{{"a", "a"}})}},
 			repeated:  "targetDatabases",
 			inCatalog: true,
 			wantErr:   `catalog checkpoint: field "targetDatabases" is repeated`,
 		},
 		{
-			name:      "target database recorded twice",
+			name:      "target database claimed twice",
 			fields:    []bson.E{mapped, {Key: "catalog", Value: storedCatalog(bson.D{{"b", "a"}, {"b", "b"}}, "a")}},
 			inCatalog: true,
 			wantErr:   `target databases: entry "b" is repeated`,
 		},
 		{
-			name:      "target database recorded twice for one source",
+			name:      "target database claimed twice for one source",
 			fields:    []bson.E{mapped, {Key: "catalog", Value: storedCatalog(bson.D{{"b", "a"}, {"b", "a"}}, "a")}},
 			inCatalog: true,
 			wantErr:   `target databases: entry "b" is repeated`,
@@ -591,7 +591,7 @@ func TestRecoverRefusesRoutingStateUnderAnotherSpelling(t *testing.T) {
 
 	mapped := bson.E{Key: "nsMapping", Value: bson.D{{"a", "b"}}}
 	recorded := storedCatalog(bson.D{{"b", "a"}}, "a")
-	// entries returns a catalog checkpoint document that holds the records
+	// entries returns a catalog checkpoint document that holds the claims
 	// of recorded between its entries, stored under first, and second,
 	// stored under the key of the same name.
 	entries := func(first, second string, value any) bson.D {
@@ -610,13 +610,13 @@ func TestRecoverRefusesRoutingStateUnderAnotherSpelling(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:      "catalog, then Catalog without records",
+			name:      "catalog, then Catalog without claims",
 			fields:    []bson.E{mapped, {Key: "catalog", Value: recorded}, {Key: "Catalog", Value: storedCatalog(nil)}},
 			spellings: []string{"catalog", "Catalog"},
 			wantErr:   repeated,
 		},
 		{
-			name:      "Catalog without records, then catalog",
+			name:      "Catalog without claims, then catalog",
 			fields:    []bson.E{{Key: "Catalog", Value: storedCatalog(nil)}, mapped, {Key: "catalog", Value: recorded}},
 			spellings: []string{"Catalog", "catalog"},
 			wantErr:   repeated,
@@ -704,8 +704,8 @@ func TestRecoverRefusesRoutingStateUnderAnotherSpelling(t *testing.T) {
 
 // The driver reads a field whose key holds an uppercase letter from that
 // exact key only. Another spelling of nsMapping or targetDatabases is a key
-// it skips, not a second value of the field: the run restores by the field's
-// own key, whatever the other spelling holds and wherever it is stored.
+// it skips, not a second value of the field: the migration restores by the
+// field's own key, whatever the other spelling holds and wherever it is stored.
 func TestRecoverSkipsOtherSpellingsOfMixedCaseRoutingFields(t *testing.T) {
 	t.Parallel()
 
@@ -814,8 +814,8 @@ func TestCheckpointRoutingFieldSpellings(t *testing.T) {
 }
 
 // A checkpoint in the layout written before the mapping existed holds
-// neither a mapping, a collision resolution nor target database records. It
-// restores as a run without a mapping.
+// neither a mapping, a collision resolution nor target database claims. It
+// restores as a migration without a mapping.
 func TestRecoverCheckpointWithoutRoutingFields(t *testing.T) {
 	t.Parallel()
 
@@ -941,90 +941,90 @@ func TestRecoverChecksTargetDatabaseRecords(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "no mapping, record of a mapped pair",
+			name:    "no mapping, claim of a mapped pair",
 			catalog: storedCatalog(bson.D{{"b", "a"}}),
-			wantErr: `recover catalog: target database "b" is recorded for source database "a", which resolves to "a"`,
+			wantErr: `recover catalog: target database "b" is claimed for source database "a", which resolves to "a"`,
 		},
 		{
-			name:    "no mapping, entries without records",
+			name:    "no mapping, entries without claims",
 			catalog: storedCatalog(nil, "a", "b"),
 		},
 		{
-			name:    "no mapping, identity records",
+			name:    "no mapping, identity claims",
 			catalog: storedCatalog(bson.D{{"a", "a"}}, "a", "b"),
 		},
 		{
-			name:    "mapping, mapped entry without records",
+			name:    "mapping, mapped entry without claims",
 			mapping: mapped,
 			catalog: storedCatalog(nil, "a"),
-			wantErr: `recover catalog: source database "a" has collections, but its target database "b" is not recorded`,
+			wantErr: `recover catalog: source database "a" has collections, but its target database "b" is not claimed`,
 		},
 		{
-			name:    "mapping, mapped and unmapped entries without records",
+			name:    "mapping, mapped and unmapped entries without claims",
 			mapping: mapped,
 			catalog: storedCatalog(nil, "a", "b"),
-			wantErr: `recover catalog: source database "a" has collections, but its target database "b" is not recorded`,
+			wantErr: `recover catalog: source database "a" has collections, but its target database "b" is not claimed`,
 		},
 		{
-			name:    "mapping, unmapped entry without records",
+			name:    "mapping, unmapped entry without claims",
 			mapping: mapped,
 			catalog: storedCatalog(nil, "other"),
 			wantErr: `recover catalog: source database "other" has collections, ` +
-				`but its target database "other" is not recorded`,
+				`but its target database "other" is not claimed`,
 		},
 		{
 			name:    "mapping, entry of the source the target is named after",
 			mapping: mapped,
 			catalog: storedCatalog(bson.D{{"b", "a"}}, "b"),
 			wantErr: `recover catalog: source database "b" has collections, ` +
-				`but its target database "b" is recorded for source database "a"`,
+				`but its target database "b" is claimed for source database "a"`,
 		},
 		{
-			name:    "mapping, record of the unmapped pair",
+			name:    "mapping, claim of the unmapped pair",
 			mapping: mapped,
 			catalog: storedCatalog(bson.D{{"a", "a"}}),
-			wantErr: `recover catalog: target database "a" is recorded for source database "a", which resolves to "b"`,
+			wantErr: `recover catalog: target database "a" is claimed for source database "a", which resolves to "b"`,
 		},
 		{
-			name:    "mapping, record without collections",
+			name:    "mapping, claim without collections",
 			mapping: mapped,
 			catalog: storedCatalog(bson.D{{"b", "a"}}),
 		},
 		{
-			name:    "mapping, record and its entry",
+			name:    "mapping, claim and its entry",
 			mapping: mapped,
 			catalog: storedCatalog(bson.D{{"b", "a"}}, "a"),
 		},
 		{
-			name:    "mapping, target released and taken by the source it is named after",
+			name:    "mapping, target disowned and claimed by the source it is named after",
 			mapping: mapped,
 			catalog: storedCatalog(bson.D{{"b", "b"}}, "b"),
 		},
 		{
-			name:    "mapping, binary record",
+			name:    "mapping, binary claim",
 			mapping: mapped,
 			catalog: storedCatalog(bson.D{{"b", bson.Binary{Data: []byte("a")}}}),
 			wantErr: `target databases: entry "b" is not a string`,
 		},
 		{
-			name:    "mapping, symbol record",
+			name:    "mapping, symbol claim",
 			mapping: mapped,
 			catalog: storedCatalog(bson.D{{"b", bson.Symbol("a")}}),
 			wantErr: `target databases: entry "b" is not a string`,
 		},
 		{
-			name:    "mapping, null records",
+			name:    "mapping, null claims",
 			mapping: mapped,
 			catalog: bson.D{{"catalog", bson.D{}}, {"targetDatabases", nil}},
 			wantErr: `target databases: not a document`,
 		},
 		{
-			name:    "no mapping, null records",
+			name:    "no mapping, null claims",
 			catalog: bson.D{{"catalog", bson.D{}}, {"targetDatabases", nil}},
 			wantErr: `target databases: not a document`,
 		},
 		{
-			name:    "mapping, no records and no collections",
+			name:    "mapping, no claims and no collections",
 			mapping: mapped,
 			catalog: storedCatalog(nil),
 		},

@@ -20,16 +20,16 @@ The lease term is a monotonic fencing token stored on the checkpoint document, a
 - **Fence before restore.** A tenure fences the checkpoint at its lease term in `Restore` (creating the document when absent), then restores the checkpoint the fence returned. From then on every write under an older lease term is rejected. A write a previous tenure left on the wire either landed before the fence, so the tenure restored it, or lands after and is rejected.
 - **One writer.** Within a tenure, `RunCheckpointing` serializes periodic and state-change checkpoints with the start and finalized transition saves and the saves that precede a clone's first copy write ([Starting a migration](../pcsm/README.md#starting-a-migration)) and a migration's first write into a new target database ([Namespace collisions](../pcsm/README.md#operating-condition)). Those saves' checkpoints are captured by the writer at the write, so they never replace a newer one. Both savers are installed before `Restore`, so a restored migration's first such save waits for the writer. It publishes a committed transition before capturing another checkpoint. It stops at the first fenced or unsettled write, and the tenure ends with it (`onCheckpointLost`). No later checkpoint of that lease term is ever written. Checkpoints carry no sequence number, and a write never creates the document.
 - **Level, not events.** The lease loop reports `ha.Holding` (held or not, and at which lease term) after each attempt that settles it. `observeHolding` in `tenure.go` decides role, lease term and tenure, and reconciles against the latest report.
-- **Epoch.** Every ACTIVE tenure builds a fresh `pcsm.PCSM`, restores it, and owns one epoch context. Pipeline executions, the checkpoint loop and the state-change checkpoint derive from it.
+- **Tenure context.** Every ACTIVE tenure builds a fresh `pcsm.PCSM`, restores it, and owns one tenure context. Pipeline executions, the checkpoint loop and the state-change checkpoint derive from it.
 - **Request admission.** Lifecycle requests are admitted after restore. A request that reaches a tenure still restoring waits within its own context. Otherwise the request gets 409 `not_active`. With no checkpoint, the pipeline stays idle until an explicit `/start`.
-- **Ending a tenure.** Any loss of the lease (lease lost, lease deadline passed, holding reported at another lease term) or the checkpoint writer ending cancels the epoch, joins its executions and discards the pipeline. It's never resumed. The next tenure restores from the checkpoint, the same path a restarted process takes, so an interrupted clone restores as failed and needs a new `/start`.
+- **Ending a tenure.** Any loss of the lease (lease lost, lease deadline passed, holding reported at another lease term) or the checkpoint writer ending cancels the tenure context, joins its executions and discards the pipeline. It's never resumed. The next tenure restores from the checkpoint, the same path a restarted process takes, so an interrupted clone restores as failed and needs a new `/start`.
 - **What a restore keeps.** The checkpoint carries the migration's write concern, namespace filters, [namespace mapping](../pcsm/README.md#namespace-mapping), [collision resolution](../pcsm/README.md#namespace-collisions), the migration's claims on target databases and collections, `pauseOnInitialSync` and clone and change replication tuning as requested. Tuning left on auto resolves on the instance that restores the migration, such as change replication workers from its CPU count, so run every instance on same-spec hosts.
 - **`minTerm`.** No two tenures of one process write under the same lease term. A tenure opens only at or above `minTerm`, which sits above every lease term this process already ran. Holding reported below it is raised through the holder-only `AdvanceTerm`, and the tenure opens on the next report.
 - **Containment only.** Cancellation isn't server-side fencing. A command already on the wire when the tenure ends may still apply. That includes a target `dropDatabase` sent by a [disownment](../pcsm/README.md#source-dropdatabase-and-disownment): it can land after the successor replayed the drop and rebuilt the database. This is accepted.
 
 ## Resets and upgrades
 
-The fence assumes lease terms are never reused. That holds within one reset generation, where lease, recovery and instance state are reset together (`pcsm reset`, or `--reset-state` at startup) with every instance stopped.
+The fence assumes lease terms are never reused. That holds between full resets, which clear lease, recovery and instance state together (`pcsm reset`, or `--reset-state` at startup) with every instance stopped.
 
 - A lease-only reset (`pcsm reset lease`) restarts lease terms at 1, below any surviving checkpoint's lease term, even with every instance stopped. The next instance then opens one tenure per lease term, each fenced, and climbs one lease term per two lease reports until it reaches the checkpoint's. Use the full reset instead.
 - Nothing guards a reset under running instances, by design. A running instance's tenure ends on the report at the new lease term and reopens above its `minTerm`. Another instance that takes the reset lease climbs as above. Worse, a checkpoint write still on the wire from a pre-reset tenure outranks a post-reset fence at a lower lease term and brings the cleared checkpoint back.
@@ -57,7 +57,7 @@ An older version can ignore the settings it doesn't know in a migration's checkp
 
 ### 0.9 to 0.10
 
-Stop every old server and run the full reset before upgrading. Startup rejects a legacy heartbeat younger than `StaleHeartbeatDuration` (35s) as evidence of a live pre-0.10 instance and accepts a stale marker. The full reset removes the legacy heartbeat collection. A checkpoint without a term decodes as term zero; startup does not universally reject that format.
+Stop every old server and run the full reset before upgrading. Startup rejects a legacy heartbeat younger than `StaleHeartbeatDuration` (35s) as evidence of a live pre-0.10 instance and accepts a stale marker. The full reset removes the legacy heartbeat collection. A checkpoint without a lease term decodes as lease term zero; startup does not universally reject that format.
 
 ### FCV changes
 
@@ -65,7 +65,7 @@ PCSM compares the source and target `featureCompatibilityVersion` only when a pr
 
 ## Lease TTL and failure timing
 
-`--ha-lease-ttl` / `PCSM_HA_LEASE_TTL` defaults to 10s, must be at least 10s, and is truncated to whole milliseconds. Set the same value on every instance, because the owner's value sets both its local deadline and the stored expiry.
+`--ha-lease-ttl` / `PCSM_HA_LEASE_TTL` defaults to 10s, must be at least 10s, and is truncated to whole milliseconds. Set the same value on every instance, because the lease holder's value sets both its local deadline and the stored expiry.
 
 Fixed inputs from [`../config/const.go`](../config/const.go): lease renew and instance heartbeat every 3s, `HAOperationTimeout` 5s for lease attempts, lease releases, lease term advances, and instance heartbeats, stale instance after 9s. Checkpointing defaults to every 15s plus state changes; `--recovery-checkpoint-interval` overrides the interval.
 
@@ -107,7 +107,7 @@ Every role exports these ([`../metrics/`](../metrics)):
 - **Lease Term**: ACTIVE-only `max(...)`, holding the last sample through a brief gap and skipping STANDBY's initial zero.
 - **Role Transitions**: per-instance `increase(...[$__range])`. 0 is stable, 1 is a warning, 3 or more means flapping.
 
-Replication and clone panels filter with `<metric> and on(instance) (percona_clustersync_mongodb_ha_active == 1)` so a demoted ACTIVE's frozen gauges don't render. Rate panels keep instance identity rather than summing. Old increments stay in `rate()` until the window passes them.
+Change replication and clone panels filter with `<metric> and on(instance) (percona_clustersync_mongodb_ha_active == 1)` so a demoted ACTIVE's frozen gauges don't render. Rate panels keep instance identity rather than summing. Old increments stay in `rate()` until the window passes them.
 
 Dashboard capacity lines are fixed reference thresholds, not values discovered
 from runtime queue configuration.
@@ -127,7 +127,7 @@ its managed PCSM group.
 
 ```bash
 ./hack/ha/run.sh rs --reset       # Or: ./hack/ha/run.sh sh --reset
-./hack/ha/status-group.sh         # PORT | INSTANCE_ID | HOST | ROLE | STATE | TERM
+./hack/ha/status-group.sh         # PORT | INSTANCE_ID | HOST | ROLE | STATE | LEASE_TERM
 ./hack/ha/kill-active.sh          # Hard-kill ACTIVE; restart after 5s
 ./hack/ha/kill-active.sh 15       # Override restart delay
 ./hack/ha/kill-active.sh --no-restart

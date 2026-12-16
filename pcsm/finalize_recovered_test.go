@@ -123,7 +123,7 @@ func TestFinalizeAfterFailoverSkipsCompletedPreconditions(t *testing.T) {
 	case err := <-finalized:
 		require.NoError(t, err)
 	case <-time.After(finalizeProbeTimeout):
-		require.FailNow(t, "Finalize did not resume after promotion")
+		require.FailNow(t, "Finalize did not resume after a PCSM failover")
 	}
 }
 
@@ -143,7 +143,7 @@ func TestFinalizeAfterFailoverTerminates(t *testing.T) {
 	case <-time.After(finalizeProbeTimeout):
 		require.FailNow(t, "Finalize never returned: it blocks on <-repl.Done() for a "+
 			"replicator that was recovered but never run, so that channel can "+
-			"never close and a promoted instance cannot leave 'finalizing'")
+			"never close and an instance that became ACTIVE cannot leave 'finalizing'")
 	}
 }
 
@@ -192,7 +192,7 @@ func TestFinalizeAgainAfterRecoveredFinalizationTerminates(t *testing.T) {
 	case err := <-firstFinalize:
 		require.NoError(t, err)
 	case <-time.After(finalizeProbeTimeout):
-		require.FailNow(t, "first Finalize did not return after promotion")
+		require.FailNow(t, "first Finalize did not return after a PCSM failover")
 	}
 
 	select {
@@ -238,7 +238,7 @@ func TestStatusReportsResumedFinalizeAfterFailover(t *testing.T) {
 	case err := <-finalized:
 		require.NoError(t, err)
 	case <-time.After(finalizeProbeTimeout):
-		require.FailNow(t, "Finalize did not return after promotion")
+		require.FailNow(t, "Finalize did not return after a PCSM failover")
 	}
 
 	reported := make(chan *Status, 1)

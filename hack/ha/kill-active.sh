@@ -46,14 +46,14 @@ for i in "${!PORTS[@]}"; do
         docker kill -s KILL "$c" >/dev/null
 
         if [[ "$RESTART" != "true" ]]; then
-            echo "Killed (left stopped). Watch failover: ./hack/ha/status-group.sh"
+            echo "Killed (left stopped). Watch the PCSM failover: ./hack/ha/status-group.sh"
             exit 0
         fi
 
         echo "Killed. Restarting $c in ${DELAY}s..."
         sleep "$DELAY"
         docker start "$c" >/dev/null
-        echo "Restarted $c. Watch the group: ./hack/ha/status-group.sh"
+        echo "Restarted $c. Watch the PCSM group: ./hack/ha/status-group.sh"
         exit 0
     fi
 done

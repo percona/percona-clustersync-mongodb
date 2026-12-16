@@ -248,7 +248,7 @@ func TestIsTransient_DDLWriteConcernError(t *testing.T) {
 
 // TestIsTransient_WrappedServerErrors covers the server error shapes a caller
 // sees after wrapping a driver error with project context, including the bulk
-// write exceptions the replication writers get back.
+// write exceptions the change replication writers get back.
 func TestIsTransient_WrappedServerErrors(t *testing.T) {
 	t.Parallel()
 

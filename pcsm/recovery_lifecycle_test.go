@@ -84,11 +84,11 @@ func TestRecoverIsNotOverwrittenByPreviousRun(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		// Given: demotion drained the replicator, but PCSM.run is still exiting.
+		// Given: the tenure's end drained the replicator, but PCSM.run is still exiting.
 		p, _, release := pausedPipelineWithExitingRun(t, finishedLifecycleCloner())
 		defer release()
 
-		// When: recovery is requested before the old run returns.
+		// When: recovery is requested before the old execution returns.
 		data, err := bson.Marshal(checkpoint{State: StatePaused})
 		require.NoError(t, err)
 		recovered := make(chan error, 1)
@@ -96,7 +96,7 @@ func TestRecoverIsNotOverwrittenByPreviousRun(t *testing.T) {
 		synctest.Wait()
 		select {
 		case early := <-recovered:
-			t.Fatalf("recovery returned before the previous run exited: %v", early)
+			t.Fatalf("recovery returned before the previous execution exited: %v", early)
 		default:
 		}
 
@@ -104,7 +104,7 @@ func TestRecoverIsNotOverwrittenByPreviousRun(t *testing.T) {
 		require.NoError(t, <-recovered)
 		synctest.Wait()
 
-		// Then: the old run's error cannot overwrite the recovered state.
+		// Then: the old execution's error cannot overwrite the recovered state.
 		p.lock.Lock()
 		defer p.lock.Unlock()
 		require.Equal(t, State(StatePaused), p.state)
@@ -116,7 +116,7 @@ func TestRecoverCancellationPreservesPreviousRun(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		// Given: the old run still owns the paused pipeline.
+		// Given: the old execution still owns the paused pipeline.
 		p, old, release := pausedPipelineWithExitingRun(t, finishedLifecycleCloner())
 		defer release()
 		data, err := bson.Marshal(checkpoint{State: StatePaused})
@@ -127,7 +127,7 @@ func TestRecoverCancellationPreservesPreviousRun(t *testing.T) {
 		go func() { recovered <- p.Recover(ctx, data) }()
 		synctest.Wait()
 
-		// When: recovery is canceled while joining the old run.
+		// When: recovery is canceled while joining the old execution.
 		cancel()
 		require.ErrorIs(t, <-recovered, context.Canceled)
 
@@ -154,13 +154,13 @@ func TestResumeRechecksFailureAfterPreviousRun(t *testing.T) {
 		p, old, release := pausedPipelineWithExitingRun(t, finishedLifecycleCloner())
 		defer release()
 
-		// When: an ordinary resume overlaps the old run's failure reporting.
+		// When: an ordinary resume overlaps the old execution's failure reporting.
 		resumed := make(chan error, 1)
 		go func() { resumed <- p.Resume(t.Context(), ResumeOptions{}) }()
 		synctest.Wait()
 		select {
 		case early := <-resumed:
-			t.Fatalf("resume returned before the previous run exited: %v", early)
+			t.Fatalf("resume returned before the previous execution exited: %v", early)
 		default:
 		}
 		release()
@@ -186,9 +186,9 @@ type exitingMonitorCloner struct {
 func (c *exitingMonitorCloner) attachRepl(r *drainingReplicator) { c.repl = r }
 
 func (c *exitingMonitorCloner) Status() clone.Status {
-	// Only monitorInitialSync reads the clone status after replication has
-	// resumed; every other reader runs before. Gate on that event, not on how
-	// many readers came first.
+	// Only monitorInitialSync reads the clone status after change replication
+	// has resumed; every other reader runs before. Gate on that event, not on
+	// how many readers came first.
 	if c.repl != nil && c.repl.resumed.Load() && c.gated.CompareAndSwap(false, true) {
 		close(c.observed)
 		<-c.release
@@ -255,7 +255,7 @@ func pausedPipelineWithExitingRun(t *testing.T, cln Cloner) (*PCSM, *drainingRep
 		doneObserved: make(chan struct{}),
 		tailObserved: make(chan struct{}),
 		releaseTail:  make(chan struct{}),
-		drainError:   errors.New("previous run failed during drain"),
+		drainError:   errors.New("previous execution failed during drain"),
 	}
 	old.doneCh = make(chan struct{})
 	release := sync.OnceFunc(func() { close(old.releaseTail) })

@@ -21,8 +21,8 @@ type RenameIntoScopeError struct {
 
 func (e RenameIntoScopeError) Error() string {
 	return "rename of " + e.From.String() + " to " + e.To.String() +
-		" moves a collection the run does not replicate into its scope; " +
-		"its earlier documents were never copied: start a new run"
+		" moves a collection the migration does not replicate into its scope; " +
+		"its earlier documents were never copied: start a new migration"
 }
 
 // renameKind classifies a parsed rename by the source names it carries.
@@ -35,17 +35,17 @@ func (r *Repl) renameKind(change *ChangeEvent) sel.RenameKind {
 }
 
 // leavesScope reports a rename that, under a failing resolution, only drops
-// the run's own collection under the old name: its destination is outside the
-// scope and the run writes nothing there.
+// the migration's own collection under the old name: its destination is
+// outside the scope and the migration writes nothing there.
 func (r *Repl) leavesScope(change *ChangeEvent) bool {
 	return r.catalog.CollisionResolution().Fails() && r.renameKind(change) == sel.RenameOutOfScope
 }
 
-// checkRenameIntoScope fails the run, under a failing resolution, on a rename
-// of an unselected collection onto a selected name, inside the clone window
-// too: a catalog entry or a record there is no proof the clone copied the
-// renamed collection. It parses the rename, which the dispatcher has not
-// selected, and returns false after failing the run.
+// checkRenameIntoScope fails the migration, under a failing resolution, on a
+// rename of an unselected collection onto a selected name, inside the clone
+// window too: a catalog entry or a claim there is no proof the clone copied
+// the renamed collection. It parses the rename, which the dispatcher has not
+// selected, and returns false after failing the migration.
 func (r *Repl) checkRenameIntoScope(change *ChangeEvent) bool {
 	if change.OperationType != Rename || !r.catalog.CollisionResolution().Fails() {
 		return true
@@ -70,10 +70,10 @@ func (r *Repl) checkRenameIntoScope(change *ChangeEvent) bool {
 }
 
 // applyRename applies a rename event. Under a failing resolution a rename out
-// of scope only drops the run's own copy under the old name. A replayed rename
-// the target already reflects sends nothing. done reports an outcome that
-// needs no further error classification; otherwise err goes through the DDL
-// error filter.
+// of scope only drops the migration's own copy under the old name. A replayed
+// rename the target already reflects sends nothing. done reports an outcome
+// that needs no further error classification; otherwise err goes through the
+// DDL error filter.
 func (r *Repl) applyRename(ctx context.Context, change *ChangeEvent, replay *PendingDDL) (bool, error) {
 	lg := log.Ctx(ctx)
 	event := change.Event.(RenameEvent) //nolint:forcetypeassert // DDL parsing supplied the rename body.
@@ -116,8 +116,8 @@ func (r *Repl) applyRename(ctx context.Context, change *ChangeEvent, replay *Pen
 // renameSourceMissing settles a rename whose old name the target no longer
 // lists when it is sent, against the target state saved with the pending
 // event: an attempt whose reply was lost may have applied it. Applied, the
-// catalog and records follow it; not there before either, nothing is renamed,
-// as before; anything else stops the run.
+// catalog and its claims follow it; not there before either, nothing is
+// renamed, as before; anything else fails the migration.
 func (r *Repl) renameSourceMissing(ctx context.Context, change *ChangeEvent) error {
 	r.lock.Lock()
 	pending := r.pending

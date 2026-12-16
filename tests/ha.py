@@ -85,7 +85,7 @@ class PCSMInstance:
 
     def try_status(self):
         """Return the /status body (even a STANDBY's 409 body, which carries
-        role and members), or None if unreachable/not ready."""
+        role and `group.members`), or None if unreachable/not ready."""
         try:
             _, body = self.client.raw_status()
         except Exception:  # noqa: BLE001 - any failure during startup is retryable
@@ -95,7 +95,7 @@ class PCSMInstance:
 
 
 class PCSMCluster:
-    """A group of PCSM instances sharing one source/target and one lease."""
+    """A PCSM group: instances sharing one source/target and one lease."""
 
     def __init__(self, pcsm_bin: str, source: str, target: str, ports: list[int]):
         self._bin = pcsm_bin
@@ -104,7 +104,7 @@ class PCSMCluster:
         self.instances = [PCSMInstance(pcsm_bin, source, target, p) for p in ports]
 
     def reset_state(self):
-        """Clear target-side HA + recovery state before starting the group."""
+        """Clear target-side HA + recovery state before starting the PCSM group."""
         subprocess.run(
             [self._bin, "reset", "--target", self._target],
             check=True,

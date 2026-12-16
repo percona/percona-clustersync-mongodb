@@ -7,7 +7,7 @@ scrape_configs:
     static_configs:
       # HA instances share the pcsm-metrics network with Prometheus and are
       # reached through Docker DNS because their published API ports are
-      # loopback-only. Targets show as down until the HA group starts.
+      # loopback-only. Targets show as down until the PCSM group starts.
       - targets:
           - "pcsm0:2242"
           - "pcsm1:2243"

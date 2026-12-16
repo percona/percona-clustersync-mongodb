@@ -243,7 +243,7 @@ type mockCatalog struct {
 	onUseDatabases func()
 
 	// useDatabaseCalls counts the database checks, failed ones included: one
-	// for each database of a gate call the mock has no record of. A gate
+	// for each database of a gate call the mock has not claimed. A gate
 	// call that meets a mapping collision checks none.
 	useDatabaseCalls int
 
@@ -351,7 +351,7 @@ func (m *mockCatalog) RecordedDatabases() map[string]struct{} {
 }
 
 // UseDatabases models the catalog's joint first use: the mapping collision of
-// dbs first, then a check for each database it has no record of, in order.
+// dbs first, then a check for each database it has not claimed, in order.
 func (m *mockCatalog) UseDatabases(_ context.Context, dbs ...string) error {
 	m.mappingChecks = append(m.mappingChecks, slices.Clone(dbs))
 
@@ -581,9 +581,9 @@ func TestDispatch_Invalidate_CallOrdering(t *testing.T) {
 var errAbandonedBulk = errors.New("bulk abandoned by cancellation")
 
 // TestDispatch_Invalidate_BarrierError pins that a barrier over bulks a
-// canceled run abandoned (the end of a tenure) does not fail replication, so
-// the run settles at its inclusive floor, while the same error on a live run
-// still does.
+// canceled execution abandoned (the end of a tenure) does not fail the
+// migration, so the execution settles at its inclusive resume point, while
+// the same error on a live execution still does.
 func TestDispatch_Invalidate_BarrierError(t *testing.T) {
 	t.Parallel()
 

@@ -57,7 +57,7 @@ class PCSM:
 
     def raw_status(self):
         """Get /status as (status_code, body) without raising. A STANDBY's 409
-        body still carries role and the group member list."""
+        body still carries role and the PCSM group's instances (`group.members`)."""
         res = requests.get(f"{self.uri}/status", timeout=DFL_REQ_TIMEOUT)
         return res.status_code, res.json()
 

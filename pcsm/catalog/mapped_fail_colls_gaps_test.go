@@ -16,8 +16,8 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
-// mappedFailCollsCatalog builds a failColls catalog over port for a run that
-// maps source database a to target database b.
+// mappedFailCollsCatalog builds a failColls catalog over port for a migration
+// that maps source database a to target database b.
 func mappedFailCollsCatalog(t *testing.T, port *memoryTarget) *Catalog {
 	t.Helper()
 
@@ -28,7 +28,7 @@ func mappedFailCollsCatalog(t *testing.T, port *memoryTarget) *Catalog {
 	return c
 }
 
-// The record is kept under the target namespace, and that is the name its
+// The claim is kept under the target namespace, and that is the name its
 // failed save reports: the source namespace names the decoy database.
 func TestFailColls_FailedRecordSaveNamesTheTargetNamespace(t *testing.T) {
 	t.Parallel()
@@ -39,7 +39,7 @@ func TestFailColls_FailedRecordSaveNamesTheTargetNamespace(t *testing.T) {
 	c.SetRecordSaver(func(context.Context) error {
 		saves++
 
-		assert.True(t, c.CollectionRecorded("a", "orders"), "the save holds the record")
+		assert.True(t, c.CollectionRecorded("a", "orders"), "the save holds the claim")
 
 		return errSave
 	})
@@ -49,7 +49,7 @@ func TestFailColls_FailedRecordSaveNamesTheTargetNamespace(t *testing.T) {
 	require.ErrorIs(t, err, errSave)
 	assert.Equal(t, 1, saves)
 	assert.True(t, IsTargetDatabaseError(err))
-	assert.Contains(t, err.Error(), `save record of target collection "b.orders"`)
+	assert.Contains(t, err.Error(), `save claim on target collection "b.orders"`)
 	assert.False(t, c.CollectionRecorded("a", "orders"))
 }
 
@@ -72,12 +72,13 @@ func (p *readBackFails) createCollection(ctx context.Context, ns targetNamespace
 	return err
 }
 
-// A create whose read-back failed leaves a note that the name is the run's,
-// so a retry records the collection instead of meeting it as occupied. The
-// note is kept under the target namespace. It goes with the release of its
-// target database, or the next source database of the run takes a collection
-// another writer put under the name for its own. The note of another target
-// database stays, also of one whose name begins with the released one's.
+// A create whose read-back failed leaves a note that the name is the
+// migration's, so a retry claims the collection instead of meeting it as
+// occupied. The note is kept under the target namespace. It goes with the
+// disownment of its target database, or the next source database of the
+// migration takes a collection another writer put under the name for its
+// own. The note of another target database stays, also of one whose name
+// begins with the disowned one's.
 func TestFailColls_UnreadCreateDoesNotOutliveARelease(t *testing.T) {
 	t.Parallel()
 
@@ -117,7 +118,7 @@ func TestFailColls_UnreadCreateDoesNotOutliveARelease(t *testing.T) {
 		assert.Equal(t, []string{"create b.orders"}, sends(port, "create"), "the retry created nothing")
 	})
 
-	t.Run("another source database after the release", func(t *testing.T) {
+	t.Run("another source database after the disownment", func(t *testing.T) {
 		t.Parallel()
 
 		c, port, unread := newCatalog(t)
@@ -125,7 +126,7 @@ func TestFailColls_UnreadCreateDoesNotOutliveARelease(t *testing.T) {
 		unread("b2")
 
 		// Source database a is dropped after the clone: target database b
-		// is released.
+		// is disowned.
 		require.NoError(t, c.ApplySourceDropDatabase(t.Context(), "a", true, true, false))
 		require.False(t, c.IsDatabaseRecorded("a"))
 
@@ -136,18 +137,18 @@ func TestFailColls_UnreadCreateDoesNotOutliveARelease(t *testing.T) {
 		err := c.CreateCollection(t.Context(), "b", "orders", &CreateCollectionOptions{})
 
 		assert.False(t, c.CollectionRecorded("b", "orders"),
-			"a collection the run did not create was recorded as its own")
+			"a collection the migration did not create was claimed as its own")
 		requireCollision(t, err, occupied)
 
-		// The release of target database b is none of target database b2.
+		// The disownment of target database b is none of target database b2.
 		require.NoError(t, c.CreateCollection(t.Context(), "b2", "orders", &CreateCollectionOptions{}),
-			"the release forgot the create in another target database")
+			"the disownment forgot the create in another target database")
 		assert.True(t, c.CollectionRecorded("b2", "orders"))
 	})
 }
 
 // A log line of a catalog operation names its source and its target namespace
-// once each. Replication and the clone call the catalog with a logger that
+// once each. Change replication and the clone call the catalog with a logger that
 // already carries the namespaces of the event or the task, so the catalog
 // adds neither again.
 func TestCatalogLogLineNamesTargetNamespaceOnce(t *testing.T) {

@@ -59,7 +59,7 @@ func TestStartStoresNSCollisionResolution(t *testing.T) {
 			t.Parallel()
 
 			stored, err := startCheckpoint(t, tt.opts).LookupErr("nsCollisionResolution")
-			require.NoError(t, err, "every run stores its collision resolution")
+			require.NoError(t, err, "every migration stores its collision resolution")
 			assert.Equal(t, string(tt.want), stored.StringValue())
 		})
 	}
@@ -100,7 +100,7 @@ func TestRecoverNSCollisionResolution(t *testing.T) {
 func TestStatusReportsNSCollisionResolution(t *testing.T) {
 	t.Parallel()
 
-	// A failed run's status is complete before the source is queried.
+	// A failed migration's status is complete before the source is queried.
 	data, err := bson.Marshal(checkpoint{
 		State: StateFailed, Error: "boom", NSCollisionResolution: catalog.CollisionDropDatabases,
 	})
@@ -120,7 +120,7 @@ func TestInvalidNSCollisionResolutionPreservesPipeline(t *testing.T) {
 
 			cln := &mockCloner{}
 			rpl := &mockReplicator{}
-			oldErr := errors.New("previous run error")
+			oldErr := errors.New("previous migration error")
 			p := &PCSM{
 				state: StateFailed, clone: cln, repl: rpl, err: oldErr,
 				settings: runSettings{nsCollisionResolution: catalog.CollisionDropCollections},
@@ -145,9 +145,9 @@ func TestInvalidNSCollisionResolutionPreservesPipeline(t *testing.T) {
 	}
 }
 
-// A restored run's catalog has the tenure's writer save the run before the
-// first write into a new target database. Start builds its catalog the same
-// way.
+// A restored migration's catalog has the tenure's writer save the migration
+// before the first write into a new target database. Start builds its catalog
+// the same way.
 func TestRecoverInstallsRecordSaver(t *testing.T) {
 	t.Parallel()
 
@@ -177,8 +177,8 @@ func TestRecoverInstallsRecordSaver(t *testing.T) {
 	assert.Equal(t, 1, saves)
 }
 
-// A namespace collision found while preparing the clone fails the run with
-// the clone never started, so a fresh start is admitted.
+// A namespace collision found while preparing the clone fails the migration
+// with the clone never started, so a fresh start is admitted.
 func TestRunFailsBeforeCloneCopyWhenStartFails(t *testing.T) {
 	t.Parallel()
 

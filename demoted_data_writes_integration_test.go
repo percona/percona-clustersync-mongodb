@@ -36,7 +36,7 @@ const (
 
 // startDemotedMongo starts the source and target containers. The source must
 // be a replica set to serve change streams; the target is a separate
-// standalone because replication copies into the same namespace. No TestMain
+// standalone because the migration copies into the same namespace. No TestMain
 // is possible in this package (cli_test.go already defines one), so
 // termination is left to the testcontainers reaper.
 func startDemotedMongo(ctx context.Context) (string, string, error) {
@@ -305,7 +305,7 @@ func (g *markerWriteGate) monitor() *event.CommandMonitor {
 // tenure that follows replays what the ended one abandoned.
 //
 // A target write is parked inside its CommandStarted hook, another instance
-// takes the lease (term 2), and this instance loses it. The loss must cancel
+// takes the lease (lease term 2), and this instance loses it. The loss must cancel
 // the parked write's context (the driver then fails the command before it
 // reaches the wire), end the tenure, and start no further data write. A later
 // tenure restores the checkpoint, replays from its inclusive resume point and
@@ -346,7 +346,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		sourceVer, err := mdb.Version(ctx, source)
 		require.NoError(t, err)
 
-		// Given: this instance is the ACTIVE of term 1 and is replicating.
+		// Given: this instance is the ACTIVE of lease term 1 and is replicating.
 		s := &server{
 			cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
 			sourceCluster: source,
@@ -375,9 +375,9 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 			require.FailNow(t, "no target write was issued for the source insert", "%v", ctx.Err())
 		}
 
-		// Another instance takes the lease and establishes term 2. This instance
+		// Another instance takes the lease and establishes lease term 2. This instance
 		// is now provably deposed: its own checkpoint writes are fenced.
-		// Only the term matters to the fence, and the payload is never read back
+		// Only the lease term matters to the fence, and the payload is never read back
 		// here, so the successor is a checkpoint rather than a second pipeline.
 		// A real one would clone the source, and its copy of the document below
 		// would be indistinguishable from a write by the deposed instance.
@@ -417,10 +417,10 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		count, err := targetColl.CountDocuments(ctx, bson.D{{"_id", demotedMarker}})
 		require.NoError(t, err)
 		require.Zero(t, count,
-			"a deposed ACTIVE wrote user data to the target after losing the lease to term 2")
+			"a deposed ACTIVE wrote user data to the target after losing the lease to another instance at lease term 2")
 		require.Zero(t, gate.lateStarts(), "a data write was started while demoted")
 
-		// And: holding at a later term opens a tenure with a new pipeline,
+		// And: holding at a later lease term opens a tenure with a new pipeline,
 		// restored from the stand-in successor's checkpoint, which replays the
 		// abandoned write from the inclusive resume point.
 		gate.setDemoted(false)
@@ -442,7 +442,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 	}))
 }
 
-// requireDemotedCloneDone waits until replication is running on a finished
+// requireDemotedCloneDone waits until change replication is running on a finished
 // clone, so a later source insert is applied by repl rather than copied.
 func requireDemotedCloneDone(t *testing.T, ctx context.Context, pipeline *pcsm.PCSM) {
 	t.Helper()

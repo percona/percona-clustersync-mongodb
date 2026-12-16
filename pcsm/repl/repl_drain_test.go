@@ -1,4 +1,4 @@
-package repl //nolint:testpackage // Exercises the run-owned drain and controlled bulk writer seams.
+package repl //nolint:testpackage // Exercises the execution-owned drain and controlled bulk writer seams.
 
 import (
 	"context"
@@ -83,7 +83,7 @@ func TestStopRun_FinalBarrierFailure(t *testing.T) {
 	t.Parallel()
 
 	writeErr := errors.New("final bulk failed")
-	originalErr := errors.New("earlier replication failure")
+	originalErr := errors.New("earlier change replication failure")
 	for _, prior := range []error{nil, originalErr} {
 		name := "new failure"
 		if prior != nil {
@@ -114,7 +114,7 @@ func TestStopRun_FinalBarrierFailure(t *testing.T) {
 			require.ErrorIs(t, r.Status().Err, wantErr)
 			assert.Equal(t, int64(0), r.Status().EventsApplied)
 			assert.Equal(t, event.change.ClusterTime, r.Checkpoint().CheckpointOpTime,
-				"failed first event remains an inclusive replay floor")
+				"failed first event remains the inclusive resume point")
 			assert.Contains(t, r.Checkpoint().Error, wantErr.Error())
 		})
 	}

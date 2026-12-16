@@ -303,8 +303,8 @@ func modifySends(opts *modifyOpDesc) bool {
 	return false
 }
 
-// saveCheckpoint has the run's checkpoint saved and returns once the save is
-// acknowledged. Without a saver (unit tests) nothing is saved.
+// saveCheckpoint has the migration's checkpoint saved and returns once the
+// save is acknowledged. Without a saver (unit tests) nothing is saved.
 func (r *Repl) saveCheckpoint(ctx context.Context) error {
 	r.lock.Lock()
 	save := r.saver

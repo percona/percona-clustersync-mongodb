@@ -73,7 +73,7 @@ type worker struct {
 	pendingBulkCh    chan *pendingBulk // buffered queue of sealed bulks for the writer goroutine
 	writerDone       chan struct{}     // closed when the writer goroutine exits
 	writerErr        error             // set by runWriter on failure, read after <-writerDone
-	writerAbandoned  bool              // writerErr describes run cancellation, not a recorded failure
+	writerAbandoned  bool              // writerErr describes execution cancellation, not a recorded failure
 
 	// Factory for creating fresh bulkWriters after each enqueueBulk/restart.
 	bulkQueueSize int
@@ -149,8 +149,8 @@ func newWorker(
 // It exits when pendingBulkCh is closed (normal), a write fails (error), or
 // ctx is canceled (abandon). Abandoned work is recorded in writerErr without
 // being reported: a barrier over it must not report a successful drain, and
-// the run already knows it was canceled. On exit it closes writerDone so the
-// main loop can detect it.
+// the execution already knows it was canceled. On exit it closes writerDone so
+// the main loop can detect it.
 func (w *worker) runWriter(ctx context.Context) {
 	defer close(w.writerDone)
 
@@ -169,7 +169,7 @@ func (w *worker) runWriter(ctx context.Context) {
 		size, err := pb.writer.Do(ctx, w.target)
 		if err != nil {
 			// Bulk-write exceptions may not retain the context error. Once
-			// this run is canceled, a returning write is abandonment.
+			// this execution is canceled, a returning write is abandonment.
 			if ctx.Err() != nil {
 				w.writerAbandoned = true
 				w.writerErr = errors.Wrap(ctx.Err(), "bulk write abandoned")
@@ -253,8 +253,8 @@ func (w *worker) run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			// Abandon the current and queued bulks: a canceled run must not
-			// drain to the target. The deferred stopWriter joins the writer.
+			// Abandon the current and queued bulks: a canceled execution must
+			// not drain to the target. The deferred stopWriter joins the writer.
 			lg.Debug("Worker stopped (context done)")
 
 			return
@@ -547,7 +547,7 @@ func (p *workerPool) Route(change *ChangeEvent, ns catalog.Namespace) {
 
 	// The send stays outside routeMu: a full worker queue must not hold the
 	// progress tracker's scan hostage. A worker that has exited (canceled
-	// run or writer failure) never drains its queue, so do not wait on it:
+	// execution or writer failure) never drains its queue, so do not wait on it:
 	// the timestamps above were recorded, the event is at or after the resume
 	// point, and it replays on resume.
 	select {
@@ -639,7 +639,7 @@ func (p *workerPool) ReleaseBarrier() {
 //
 // The returned timestamp is the minimum of these per-worker effective values.
 // A nil lastCommittedTS on a worker that has been routed events must never be
-// silently skipped: doing so would let the checkpoint advance past the worker's
+// silently skipped: doing so would let the resume point advance past the worker's
 // uncommitted routed events, causing silent event loss on resume.
 //
 // The scan runs under routeMu so it observes a routing-consistent pool: it is

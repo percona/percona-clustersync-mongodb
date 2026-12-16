@@ -1,6 +1,6 @@
 //go:build integration
 
-package catalog //nolint:testpackage // Integration tests inspect unexported catalog records.
+package catalog //nolint:testpackage // Integration tests inspect unexported catalog claims.
 
 import (
 	"context"
@@ -204,7 +204,7 @@ func TestUseDatabaseRuntimeListing(t *testing.T) {
 			}
 			assert.Contains(t, cat.RecordedDatabases(), db)
 			require.NoError(t, cat.UseDatabases(t.Context(), db))
-			assert.Empty(t, monitor.take(), "recorded gate sends nothing")
+			assert.Empty(t, monitor.take(), "claimed gate sends nothing")
 		})
 	}
 }
@@ -276,7 +276,7 @@ func assertTargetCommandError(t *testing.T, err error, code int32) {
 func TestDropDatabaseFailurePreservesCatalog(t *testing.T) {
 	for _, code := range []int32{26, 13} {
 		for _, release := range []bool{false, true} {
-			t.Run(fmt.Sprintf("code=%d/release=%t", code, release), func(t *testing.T) {
+			t.Run(fmt.Sprintf("code=%d/disown=%t", code, release), func(t *testing.T) {
 				client, monitor := collisionClient(t, targetMongoURI)
 				db := collisionDatabase(t, client)
 				cat := NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropDatabases, sel.Resolver{})
@@ -370,8 +370,8 @@ func TestApplySourceDropDatabaseStaleKeepsNewerData(t *testing.T) {
 	}
 }
 
-// Under fail and dropDbs the record of a database the run had not used is saved
-// before the operation's first target command, and only once.
+// Under fail and dropDbs the claim on a database the migration had not used is
+// saved before the operation's first target command, and only once.
 func TestUseDatabaseSavesRecordBeforeFirstWrite(t *testing.T) {
 	t.Parallel()
 
@@ -408,7 +408,7 @@ func TestUseDatabaseSavesRecordBeforeFirstWrite(t *testing.T) {
 	}
 }
 
-// A failed save sends no write and forgets the record, so a retry checks and
+// A failed save sends no write and forgets the claim, so a retry checks and
 // saves again.
 func TestUseDatabaseFailedSaveForgetsRecord(t *testing.T) {
 	t.Parallel()

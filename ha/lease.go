@@ -144,7 +144,7 @@ func (m *Instance) report(o Holding, observe Observer) {
 //
 // Two steps, because MongoDB forbids $expr in an upsert predicate:
 //  1. Take/renew an existing lease with a non-upsert update whose server-clock
-//     $expr filter is "I own it OR it has expired".
+//     $expr filter is "I hold it OR it has expired".
 //  2. If nothing matched, bootstrap with an insert. Insert (not upsert) is
 //     deliberate: a duplicate-key error is how a losing contender is detected,
 //     without overwriting the current holder's lease.
@@ -209,14 +209,14 @@ func (m *Instance) tryInsertLease(ctx context.Context) error {
 	return err //nolint:wrapcheck // caller inspects for duplicate-key
 }
 
-// tryTakeOrRenewExisting updates an existing lease when this instance owns it
+// tryTakeOrRenewExisting updates an existing lease when this instance holds it
 // or it has expired (per the server clock). matched=false means the lease is
 // absent or held by another instance; the caller disambiguates. A match
 // renews the lease for the same instance ID or acquires it for a different one.
 func (m *Instance) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bool, error) {
 	ttlMS := m.leaseTTL.Milliseconds()
 
-	// isRenew is true when this instance already owns the lease in the pre-image.
+	// isRenew is true when this instance already holds the lease in the pre-image.
 	isRenew := bson.D{{"$eq", bson.A{"$" + fieldInstanceID, m.instanceID}}}
 
 	pipeline := mongo.Pipeline{
@@ -240,7 +240,7 @@ func (m *Instance) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bo
 		}}},
 	}
 
-	// Filter without upsert may use $expr/$$NOW: take when we own it or it expired.
+	// Filter without upsert may use $expr/$$NOW: take when we hold it or it expired.
 	filter := bson.D{{"_id", LeaseID}, {"$expr", bson.D{{"$or", bson.A{
 		bson.D{{"$eq", bson.A{"$" + fieldInstanceID, m.instanceID}}},
 		bson.D{{"$lte", bson.A{"$" + fieldExpiresAt, aggNow}}},
@@ -282,7 +282,7 @@ func (m *Instance) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bo
 	return leaseAttempt{Acquired: true, Term: updatedLease.Term}, true, nil
 }
 
-// releaseLease expires the lease (only if this instance still owns it) so a
+// releaseLease expires the lease (only if this instance still holds it) so a
 // STANDBY can become ACTIVE without waiting for the TTL.
 func (m *Instance) releaseLease(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, config.HAOperationTimeout)
@@ -309,9 +309,9 @@ func (m *Instance) releaseLease(ctx context.Context) error {
 // new lease term. A lease held by another instance is
 // left untouched.
 //
-// It gives a new ACTIVE tenure a term no earlier tenure used: a renewal after
-// a loss keeps the term when nobody else took the lease in between, which
-// would otherwise let two tenures write under one term.
+// It gives a new ACTIVE tenure a lease term no earlier tenure used: a renewal
+// after a loss keeps the lease term when nobody else took the lease in
+// between, which would otherwise let two tenures write under one lease term.
 func (m *Instance) AdvanceTerm(ctx context.Context, to Term) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, config.HAOperationTimeout)
 	defer cancel()

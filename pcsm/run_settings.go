@@ -184,7 +184,7 @@ const (
 // unmarshalCheckpoint reads a stored checkpoint. One that holds the namespace
 // mapping or the catalog more than once is refused before anything is decoded
 // from it: the driver keeps the last value of a repeated field, so the migration
-// would restore with whichever mapping or target database records came last.
+// would restore with whichever mapping or target database claims came last.
 // A field is repeated under every key the driver reads into it, which for the
 // catalog includes "Catalog" (see [mdb.RepeatedStructField]). No writer
 // stores such a checkpoint.

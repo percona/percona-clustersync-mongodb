@@ -1,6 +1,6 @@
 //go:build integration
 
-package catalog //nolint:testpackage // Integration tests inspect unexported catalog records.
+package catalog //nolint:testpackage // Integration tests inspect unexported catalog claims.
 
 import (
 	"context"
@@ -114,7 +114,7 @@ func TestPrepareDatabasesMappingCollision(t *testing.T) {
 	}
 }
 
-// Target b is recorded for source a; the first use for source b must fail
+// Target b is claimed for source a; the first use for source b must fail
 // before any command.
 func TestUseDatabaseMappingCollision(t *testing.T) {
 	t.Parallel()
@@ -142,7 +142,7 @@ func TestUseDatabaseMappingCollision(t *testing.T) {
 }
 
 // Occupied is judged on the resolved target database: under mapping a=b the
-// database named like the source is not the run's and is never touched.
+// database named like the source is not the migration's and is never touched.
 func TestOccupiedTargetUnderMapping(t *testing.T) {
 	t.Parallel()
 
@@ -296,8 +296,8 @@ func TestOneOccupiedDatabaseUnderMapping(t *testing.T) {
 	}
 }
 
-// A send names a database the run has not used yet, then a distinct one whose
-// target database is recorded for another source database. The collision of
+// A send names a database the migration has not used yet, then a distinct one
+// whose target database is claimed for another source database. The collision of
 // the second is found before the first is acquired: acquiring them one after
 // the other would list the first, and fail on it or drop it, before the
 // second is seen.
@@ -418,8 +418,8 @@ func TestPrepareDatabasesMappingChain(t *testing.T) {
 	}
 }
 
-// A record from an earlier preparation is discarded, not consulted: with the
-// old record {b: a}, an inventory holding only b is no mapping collision and
+// A claim from an earlier preparation is discarded, not consulted: with the
+// old claim {b: a}, an inventory holding only b is no mapping collision and
 // target b is judged as on the base.
 func TestPrepareDatabasesDiscardsEarlierMappedRecord(t *testing.T) {
 	t.Parallel()
@@ -462,7 +462,7 @@ func TestPrepareDatabasesDiscardsEarlierMappedRecord(t *testing.T) {
 					require.ErrorAs(t, err, &collision)
 					assert.Equal(t, []string{b}, collision.Databases)
 					assert.Equal(t, []string{"listDatabases"}, names)
-					assert.Empty(t, cat.RecordedDatabases(), "the earlier record is discarded")
+					assert.Empty(t, cat.RecordedDatabases(), "the earlier claim is discarded")
 					target.assertSentinel(t, b)
 
 					return
@@ -483,7 +483,7 @@ func TestPrepareDatabasesDiscardsEarlierMappedRecord(t *testing.T) {
 	}
 }
 
-// A failed save removes the record under its target key, so the retry checks
+// A failed save removes the claim under its target key, so the retry checks
 // and saves again.
 func TestUseDatabaseFailedSaveForgetsMappedRecord(t *testing.T) {
 	t.Parallel()
@@ -499,7 +499,7 @@ func TestUseDatabaseFailedSaveForgetsMappedRecord(t *testing.T) {
 	cat.SetRecordSaver(func(context.Context) error {
 		saves++
 		assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases,
-			"the save must hold the record, keyed by target database")
+			"the save must hold the claim, keyed by target database")
 
 		return saveErr
 	})
@@ -508,7 +508,7 @@ func TestUseDatabaseFailedSaveForgetsMappedRecord(t *testing.T) {
 
 	require.ErrorIs(t, err, errWriterGone)
 	assert.True(t, IsTargetDatabaseError(err))
-	assert.Nil(t, collisionCheckpoint(t, cat), "no record may stay for the target key")
+	assert.Nil(t, collisionCheckpoint(t, cat), "no claim may stay for the target key")
 	assert.Empty(t, cat.RecordedDatabases())
 	assert.False(t, cat.IsDatabaseRecorded(a))
 

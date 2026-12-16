@@ -209,7 +209,7 @@ func newVersionCmd() *cobra.Command {
 func newStatusCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
-		Short: "Get the status of the replication process",
+		Short: "Get the status of the migration",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return NewClient(cfg.Port).Status(cmd.Context())
 		},
@@ -224,7 +224,7 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "start",
-		Short: "Start Cluster Replication",
+		Short: "Start a migration",
 		// A value after a list flag is a separate argument: without this,
 		// "--namespace-mapping a=b c=d" would start a migration that maps a only.
 		Args: cobra.NoArgs,
@@ -336,15 +336,15 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 
 	cmd.Flags().Bool("pause-on-initial-sync", false, "")
 	cmd.Flags().String("target-write-concern", "majority",
-		"Write concern for clone and replication data writes (majority or a positive integer)")
+		"Write concern for clone and change replication data writes (majority or a positive integer)")
 	cmd.Flags().MarkHidden("pause-on-initial-sync") //nolint:errcheck
 
 	cmd.Flags().StringSlice("include-namespaces", nil,
-		"Namespaces to include in the replication (e.g. db1.collection1,db2.collection2)")
+		"Namespaces to include in the migration (e.g. db1.collection1,db2.collection2)")
 	cmd.Flags().StringSlice("exclude-namespaces", nil,
-		"Namespaces to exclude from the replication (e.g. db3.collection3,db4.*)")
+		"Namespaces to exclude from the migration (e.g. db3.collection3,db4.*)")
 	cmd.Flags().String("ns-collision-resolution", string(catalog.CollisionFailDatabases),
-		"What to do when the target already holds a namespace the run is about to write into: "+
+		"What to do when the target already holds a namespace the migration is about to write into: "+
 			"failDbs (fail on an existing database), failColls (fail on an existing collection or view), "+
 			"dropDbs (drop the database) or dropColls (drop each collection before creating it)")
 	// StringArray, not StringSlice: StringSlice turns an empty occurrence into
@@ -370,9 +370,9 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 		"Skip chunk pre-splitting of sharded collections on the target (keeps the native chunk layout)")
 
 	cmd.Flags().Int("repl-num-workers", 0,
-		"Number of replication workers (0 = auto)")
+		"Number of change replication workers (0 = auto)")
 	cmd.Flags().Int("repl-change-stream-batch-size", 0,
-		fmt.Sprintf("Change stream batch size for replication (default: %d)",
+		fmt.Sprintf("Change stream batch size for change replication (default: %d)",
 			config.ChangeStreamBatchSize))
 	cmd.Flags().Int("repl-event-queue-size", 0,
 		fmt.Sprintf("Event queue size between change stream reader and dispatcher (default: %d)",
@@ -399,7 +399,7 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 func newFinalizeCmd(cfg *config.Config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "finalize",
-		Short: "Finalize Cluster Replication",
+		Short: "Finalize the migration",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return NewClient(cfg.Port).Finalize(cmd.Context())
 		},
@@ -411,7 +411,7 @@ func newFinalizeCmd(cfg *config.Config) *cobra.Command {
 func newPauseCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
 		Use:   "pause",
-		Short: "Pause Cluster Replication",
+		Short: "Pause change replication",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return NewClient(cfg.Port).Pause(cmd.Context())
 		},
@@ -421,7 +421,7 @@ func newPauseCmd(cfg *config.Config) *cobra.Command {
 func newResumeCmd(cfg *config.Config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "resume",
-		Short: "Resume Cluster Replication",
+		Short: "Resume change replication",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			fromFailure, _ := cmd.Flags().GetBool("from-failure")
 
@@ -489,8 +489,8 @@ func newResetLeaseCmd(cfg *config.Config) *cobra.Command {
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		Short:  "Reset HA lease state",
-		Long: "Delete the HA lease document only. Lease terms restart at 1, below the term of a " +
-			"surviving checkpoint, so the next instance opens one fenced tenure per term until it " +
+		Long: "Delete the HA lease document only. Lease terms restart at 1, below the lease term of a " +
+			"surviving checkpoint, so the next instance opens one fenced tenure per lease term until it " +
 			"reaches the checkpoint's. Use 'pcsm reset' to reset the lease and recovery state " +
 			"together. Stop every instance before running either.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -610,7 +610,7 @@ func resetState(ctx context.Context, cfg *config.Config) error {
 		return errors.Wrap(err, "delete instances")
 	}
 
-	// Part of the 0.9.0 -> 0.10.0 migration; startup separately refuses to run
+	// Part of the 0.9.0 -> 0.10.0 version change; startup separately refuses to run
 	// against a live 0.9 instance via checkNoLegacyInstance.
 	err = dropLegacyHeartbeat(ctx, target)
 	if err != nil {
@@ -748,7 +748,7 @@ type server struct {
 	term ha.Term
 	// minTerm is the lowest lease term a new tenure may open at: above every lease term a
 	// tenure of this process ran at, so no two tenures ever write under one
-	// term. Holding below it is advanced through the lease instead of acted
+	// lease term. Holding below it is advanced through the lease instead of acted
 	// on.
 	minTerm ha.Term
 }
@@ -826,7 +826,7 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 	}
 
 	if crossVersion {
-		lg.Infof("Cross-version replication: source %s → target %s", sourceVersion, targetVersion)
+		lg.Infof("Cross-version migration: source %s → target %s", sourceVersion, targetVersion)
 	}
 
 	if srcHello == nil {
@@ -855,7 +855,7 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 	lg.Infof("FCV: source %s, target %s", sourceFCV, targetFCV)
 
 	if sourceFCV.Compare(targetFCV) < 0 {
-		lg.Warnf("Source FCV %[1]s is lower than target FCV %[2]s: reversing the replication "+
+		lg.Warnf("Source FCV %[1]s is lower than target FCV %[2]s: a migration in the other "+
 			"direction (target to source) will not be possible unless the source FCV is raised to %[2]s",
 			sourceFCV, targetFCV)
 	}
@@ -1476,7 +1476,7 @@ type ResponseEnvelope struct {
 // buildEnvelope assembles the response envelope from instance state and the
 // live instance list. It returns nil unless more than one live instance is
 // observed, so a single-instance deployment keeps responses byte-identical to
-// the pre-HA API. Pessimistic by design: an instance-read error or a group
+// the pre-HA API. Pessimistic by design: an instance-read error or a PCSM group
 // momentarily observed as a single instance also omits the envelope, so clients
 // must treat it as optional.
 func (s *server) buildEnvelope(ctx context.Context) *ResponseEnvelope {
@@ -1624,9 +1624,9 @@ type startRequest struct {
 	// PauseOnInitialSync indicates whether to pause after the initial sync.
 	PauseOnInitialSync bool `json:"pauseOnInitialSync,omitempty"`
 
-	// IncludeNamespaces are the namespaces to include in the replication.
+	// IncludeNamespaces are the namespaces to include in the migration.
 	IncludeNamespaces []string `json:"includeNamespaces,omitempty"`
-	// ExcludeNamespaces are the namespaces to exclude from the replication.
+	// ExcludeNamespaces are the namespaces to exclude from the migration.
 	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`
 	// NSCollisionResolution is what the migration does on a namespace collision:
 	// failDbs (also when omitted), failColls, dropDbs or dropColls.
@@ -1650,9 +1650,9 @@ type startRequest struct {
 	// CloneSkipPresplit indicates whether to skip target chunk pre-splitting.
 	CloneSkipPresplit *bool `json:"cloneSkipPresplit,omitempty"`
 
-	// ReplNumWorkers is the number of replication workers.
+	// ReplNumWorkers is the number of change replication workers.
 	ReplNumWorkers *int `json:"replNumWorkers,omitempty"`
-	// ReplChangeStreamBatchSize is the change stream batch size for replication.
+	// ReplChangeStreamBatchSize is the change stream batch size for change replication.
 	ReplChangeStreamBatchSize *int `json:"replChangeStreamBatchSize,omitempty"`
 	// ReplEventQueueSize is the event queue size between change stream reader and dispatcher.
 	ReplEventQueueSize *int `json:"replEventQueueSize,omitempty"`
@@ -1908,12 +1908,12 @@ type statusResponse struct {
 	// Err is the error message if the operation failed.
 	Err string `json:"error,omitempty"`
 
-	// State is the current state of the replication.
+	// State is the current state of the migration.
 	State pcsm.State `json:"state"`
 	// Info provides additional information about the current state.
 	Info string `json:"info,omitempty"`
 
-	// LagTimeSeconds is the current lag time in logical seconds.
+	// LagTimeSeconds is the current migration lag in logical seconds.
 	LagTimeSeconds int64 `json:"lagTimeSeconds"`
 	// EventsRead is the number of events read from the source. Not counting tick events.
 	EventsRead int64 `json:"eventsRead"`
@@ -1943,7 +1943,7 @@ type lastReplicatedOpTime struct {
 
 // statusInitialSyncResponse represents the initial sync status in the /status response.
 type statusInitialSyncResponse struct {
-	// LagTimeSeconds is the lag time in logical seconds until the initial sync completed.
+	// LagTimeSeconds is the migration lag in logical seconds until the initial sync completed.
 	LagTimeSeconds int64 `json:"lagTimeSeconds,omitempty"`
 
 	// EstimatedCloneSizeBytes is the estimated total size of the clone in bytes.
@@ -1969,7 +1969,7 @@ type statusFinalizationResponse struct {
 	CompletedAt *time.Time `json:"completedAt,omitempty"`
 
 	// UnsuccessfulIndexes lists indexes that did not complete cleanly during
-	// replication and were not recovered during finalize. Empty until the
+	// the migration and were not recovered during finalize. Empty until the
 	// finalize stage completes.
 	UnsuccessfulIndexes []unsuccessfulIndexResponse `json:"unsuccessfulIndexes,omitempty"`
 }
@@ -2122,28 +2122,28 @@ func NewClient(port int) PCSMClient {
 	return PCSMClient{port: port}
 }
 
-// Status sends a request to get the status of the cluster replication.
+// Status sends a request to get the status of the migration.
 // It always prints the full JSON response.
 func (c PCSMClient) Status(ctx context.Context) error {
 	return doStatusRequest(ctx, c.port)
 }
 
-// Start sends a request to start the cluster replication.
+// Start sends a request to start a migration.
 func (c PCSMClient) Start(ctx context.Context, req startRequest) error {
 	return doClientRequest[startResponse](ctx, c.port, http.MethodPost, "start", req)
 }
 
-// Finalize sends a request to finalize the cluster replication.
+// Finalize sends a request to finalize the migration.
 func (c PCSMClient) Finalize(ctx context.Context) error {
 	return doClientRequest[finalizeResponse](ctx, c.port, http.MethodPost, "finalize", nil)
 }
 
-// Pause sends a request to pause the cluster replication.
+// Pause sends a request to pause change replication.
 func (c PCSMClient) Pause(ctx context.Context) error {
 	return doClientRequest[pauseResponse](ctx, c.port, http.MethodPost, "pause", nil)
 }
 
-// Resume sends a request to resume the cluster replication.
+// Resume sends a request to resume change replication.
 func (c PCSMClient) Resume(ctx context.Context, req resumeRequest) error {
 	return doClientRequest[resumeResponse](ctx, c.port, http.MethodPost, "resume", req)
 }

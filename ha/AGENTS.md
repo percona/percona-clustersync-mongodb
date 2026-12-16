@@ -11,7 +11,7 @@ Score 8; distinct election domain. Owns instance liveness, leases, lease holding
 | HA data model | `ha.go` | `Role`, `Term`, `InstanceInfo`, `Lease` |
 | Instance lifecycle | `instance.go` | `JoinGroup`, heartbeat, `SetRole`, liveness queries |
 | Election | `lease.go` | Acquire/renew, bootstrap, deadline, holding, `AdvanceTerm` |
-| Tenure controller | `../tenure.go` | `observeHolding`, `minTerm`, epoch, admission |
+| Tenure controller | `../tenure.go` | `observeHolding`, `minTerm`, tenure context, admission |
 | Checkpoint fence | `../recovery.go` | `Restore` fence, `RunCheckpointing`, checkpoint contract |
 | Timing constants | `../config/const.go` | Renew, heartbeat, `HAOperationTimeout`, default TTL |
 | Unit tests | `lease_test.go`, `instance_test.go` | Attempt outcomes and holding reports |
@@ -23,7 +23,7 @@ Score 8; distinct election domain. Owns instance liveness, leases, lease holding
 - Lease holding is a level reported after every attempt that settles it.
 - Canceled attempts report nothing. Failed attempts report nothing while held within the deadline, and report lost past it or when not held.
 - Expiry uses server time (`$$NOW`); bootstrap timestamps remain provisional until a server-clock renewal.
-- `AdvanceTerm` uses `$max` and works only for the current owner.
+- `AdvanceTerm` uses `$max` and works only for the current lease holder.
 - Lease attempts, lease release, lease term advance, and heartbeat use `HAOperationTimeout`. Instance reads, instance removal, and reset helpers inherit caller/client deadlines.
 - `Release` stops competing for shutdown; `RelinquishLease` gives up the lease and keeps the loop.
 
@@ -31,7 +31,7 @@ Score 8; distinct election domain. Owns instance liveness, leases, lease holding
 
 - Never decide a role inside `ha`; report holding and let the observer derive it.
 - Never upsert during bootstrap or retry duplicate-key acquisition as a service failure.
-- Never decrement or reuse a fencing term after another instance acquires the lease.
+- Never decrement or reuse a lease term after another instance acquires the lease.
 - Never count renewals as role transitions; `SetRole` increments only on a role change.
 
 <!-- End of init-deep baseline. -->

@@ -395,7 +395,7 @@ func (cm *CopyManager) copyCollection(
 		go segmenter.handleNanIDDoc(session)
 	}
 
-	log.Ctx(ctx).Infof("Starting collection copy: %s.%s", namespace.Database, namespace.Collection)
+	log.Ctx(ctx).Infof("Copying collection %s.%s", namespace.Database, namespace.Collection)
 
 	//nolint:contextcheck // The dispatcher inherits this collection's context through session.ctx.
 	go cm.runReadDispatcher(session, nextSegment, progressUpdateCh)

@@ -16,8 +16,8 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// countSaves makes the run of f count every save it asks for from here on: a
-// database or collection record of the catalog, and a checkpoint of the
+// countSaves makes the migration of f count every save it asks for from here
+// on: a database or collection claim of the catalog, and a checkpoint of the
 // dispatcher, which is how a DDL event is saved as pending and as applied.
 func (f *mappedFixture) countSaves() *atomic.Int32 {
 	var saves atomic.Int32
@@ -38,24 +38,24 @@ func (f *mappedFixture) countSaves() *atomic.Int32 {
 // occupied one. An event that creates nothing on the target still has its
 // database checked before its command is sent. When such an event names a
 // namespace the mapped target name makes too long for the target, nothing the
-// run replicates can live under that name: the run fails on the event before
-// any command addresses the target database, as it does on a create of the
-// name, and the occupied target database is as it was. Nothing is saved for
-// the event, and the target database named like the source database, the
-// decoy, is as it was too.
+// migration replicates can live under that name: the migration fails on the
+// event before any command addresses the target database, as it does on a
+// create of the name, and the occupied target database is as it was. Nothing
+// is saved for the event, and the target database named like the source
+// database, the decoy, is as it was too.
 //
 // The collection comes into the namespace filter by a rename the filter
-// hides by its old name, so the run has no record of the target database
-// when the event arrives.
+// hides by its old name, so the migration has not claimed the target
+// database when the event arrives.
 func testMappedFirstUseTooLong(ctx context.Context, t *testing.T, newCase mappedFactory) {
 	t.Helper()
 
 	for _, tt := range []struct {
 		name string
 		// setup brings the collection into the filter by a rename the filter
-		// hides, which the run must pass; event makes the source event the
-		// run must stop at. long is the collection name that is one byte too
-		// long on the target.
+		// hides, which change replication must pass; event makes the source
+		// event change replication must stop at. long is the collection name
+		// that is one byte too long on the target.
 		setup func(f *mappedFixture, long string)
 		event func(f *mappedFixture, long string)
 	}{
@@ -95,10 +95,10 @@ func testMappedFirstUseTooLong(ctx context.Context, t *testing.T, newCase mapped
 			saves := f.countSaves()
 			from := f.mark(ctx, "started")
 
-			// The hidden rename is none of the run's: it passes, and nothing
-			// is sent for it.
+			// The hidden rename is none of the migration's: it passes, and
+			// nothing is sent for it.
 			tt.setup(f, long)
-			require.True(t, f.settle(ctx, "setup"), "the run stopped at the hidden rename: %v", f.r.Status().Err)
+			require.True(t, f.settle(ctx, "setup"), "change replication stopped at the hidden rename: %v", f.r.Status().Err)
 			require.Empty(t, addressing(f.window(from, f.commands()), f.b), "the hidden rename addressed target %s", f.b)
 
 			// The marker is applied once every save of the events before it
@@ -113,22 +113,22 @@ func testMappedFirstUseTooLong(ctx context.Context, t *testing.T, newCase mapped
 			require.NotContains(t, schemaCommands(sent), wireCommand{Name: "dropDatabase", Database: f.b},
 				"the occupied target database was dropped for a namespace the target can't hold")
 			require.Equal(t, occupied, f.data(ctx, f.b))
-			require.False(t, running, "the run passed an event that names a namespace the target can't hold")
+			require.False(t, running, "change replication passed an event that names a namespace the target can't hold")
 			require.ErrorContains(t, f.r.Status().Err, fmt.Sprintf("is %d bytes long, the limit is %d",
 				sel.MaxNamespaceBytes+1, sel.MaxNamespaceBytes))
 			require.Empty(t, addressing(sent, f.b), "a command addressed target %s", f.b)
-			require.Equal(t, saved, saves.Load(), "a record or the refused event was saved")
+			require.Equal(t, saved, saves.Load(), "a claim or the refused event was saved")
 			require.Empty(t, addressing(sent, f.a), "a command addressed the decoy")
 			require.Equal(t, decoy, f.data(ctx, f.a))
 		})
 	}
 }
 
-// A collection the run created by a write alone has no catalog entry. A
-// rename of it onto a name too long for the target is refused like any other
-// event naming one, also in a database the run already uses: the target is
-// not read for it, and it is neither saved as pending nor sent for the server
-// to refuse.
+// A collection the migration created by a write alone has no catalog entry.
+// A rename of it onto a name too long for the target is refused like any
+// other event naming one, also in a database the migration already uses: the
+// target is not read for it, and it is neither saved as pending nor sent for
+// the server to refuse.
 func testMappedRenameOfWriteCreatedTooLong(ctx context.Context, t *testing.T, newCase mappedFactory) {
 	t.Helper()
 
@@ -148,7 +148,7 @@ func testMappedRenameOfWriteCreatedTooLong(ctx context.Context, t *testing.T, ne
 		f.mark(ctx, "started")
 
 		// The rename into the filter is skipped; the write creates target
-		// b.short and records the database.
+		// b.short and claims the database.
 		f.rename(ctx, f.a, "hidden", f.a, "short")
 		f.insert(ctx, f.source, f.a, "short", "written")
 		require.True(t, f.settle(ctx, "written"), "%v", f.r.Status().Err)
@@ -166,7 +166,7 @@ func testMappedRenameOfWriteCreatedTooLong(ctx context.Context, t *testing.T, ne
 		sent := f.window(from, f.commands())
 		require.Empty(t, schemaCommands(addressing(sent, f.b)),
 			"a rename onto a name the target can't hold was sent")
-		require.False(t, running, "the run passed an event that names a namespace the target can't hold")
+		require.False(t, running, "change replication passed an event that names a namespace the target can't hold")
 		require.ErrorContains(t, f.r.Status().Err, fmt.Sprintf("is %d bytes long, the limit is %d",
 			sel.MaxNamespaceBytes+1, sel.MaxNamespaceBytes))
 		require.Empty(t, addressing(sent, f.b), "target %s was read for a refused rename", f.b)
@@ -181,9 +181,9 @@ func testMappedRenameOfWriteCreatedTooLong(ctx context.Context, t *testing.T, ne
 // is sent, and under dropDbs a check drops an occupied target database. When
 // the two resolve to one target database the event is a mapping collision:
 // it must be found before either database is checked, so nothing is listed,
-// dropped or recorded for the first one. The same holds when one of them
-// collides with a target database the run already uses for another source
-// database.
+// dropped or claimed for the first one. The same holds when one of them
+// collides with a target database the migration already uses for another
+// source database.
 //
 // No replica set emits this event (see testMappedCrossDatabaseRename); the
 // dispatcher is given it directly.
@@ -263,7 +263,7 @@ func testMappedRenameEndpointsCheckedTogether(ctx context.Context, t *testing.T,
 			out := dispatch(t, f, from, to)
 
 			require.Empty(t, out.sent, "the rename sent a command")
-			require.Zero(t, out.recordSaves, "a database record was saved")
+			require.Zero(t, out.recordSaves, "a database claim was saved")
 			require.Zero(t, out.checkpointSaves, "the rename was saved as pending")
 			require.Equal(t, owned, f.data(ctx, f.b))
 			require.Equal(t, decoy, f.data(ctx, f.a))
@@ -273,9 +273,9 @@ func testMappedRenameEndpointsCheckedTogether(ctx context.Context, t *testing.T,
 		})
 	}
 
-	// The second database of the event collides with the record, not with
+	// The second database of the event collides with the claim, not with
 	// the first one: target database b is source database a's by an earlier
-	// use. The first database is one the run has not used, and occupied.
+	// use. The first database is one the migration has not used, and occupied.
 	t.Run("rename_endpoints_dropDbs_fresh_onto_owned", func(t *testing.T) {
 		f := newCase(t, catalog.CollisionDropDatabases)
 		f.filter(nil, nil)
@@ -290,7 +290,7 @@ func testMappedRenameEndpointsCheckedTogether(ctx context.Context, t *testing.T,
 		out := dispatch(t, f, fresh, f.b, f.a, f.control)
 
 		require.Empty(t, out.sent, "the rename sent a command")
-		require.Zero(t, out.recordSaves, "a database record was saved")
+		require.Zero(t, out.recordSaves, "a database claim was saved")
 		require.Zero(t, out.checkpointSaves, "the rename was saved as pending")
 		require.Equal(t, occupied, f.data(ctx, fresh))
 		require.Equal(t, owned, f.data(ctx, f.b))
@@ -312,8 +312,8 @@ func TestRepl_MappedFirstUseTooLongIntegration(t *testing.T) {
 	})
 }
 
-// A namespace too long for the target, in a database the run already uses,
-// as the destination of a rename the catalog knows nothing of.
+// A namespace too long for the target, in a database the migration already
+// uses, as the destination of a rename the catalog knows nothing of.
 //
 //nolint:tparallel // The cases share one source: see withMappedClusters.
 func TestRepl_MappedWriteCreatedTooLongIntegration(t *testing.T) {

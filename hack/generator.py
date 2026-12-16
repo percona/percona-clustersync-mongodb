@@ -4,7 +4,7 @@ PCSM Write Generator
 
 Generates a continuous stream of inserts to MongoDB at a configurable rate.
 Deterministic and reproducible - same config produces identical operation sequence.
-Useful for measuring PCSM replication performance.
+Useful for measuring PCSM change replication performance.
 
 Usage:
     export MONGO_URI="mongodb://localhost:27017"

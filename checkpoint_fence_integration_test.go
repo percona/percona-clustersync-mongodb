@@ -20,7 +20,7 @@ import (
 
 // A tenure whose fence finds the checkpoint fenced at a newer lease term ends
 // without restoring anything, and the lease the instance still holds is
-// advanced above the tenure's term for the tenure that follows.
+// advanced above the tenure's lease term for the tenure that follows.
 //
 //nolint:paralleltest // The recovery integration suite shares one checkpoint document.
 func TestTenureFencedByNewerCheckpointEnds(t *testing.T) {
@@ -42,7 +42,7 @@ func TestTenureFencedByNewerCheckpointEnds(t *testing.T) {
 	require.ErrorIs(t, Restore(ctx, target, other, 5, "pcsm-other"), errNoCheckpoint)
 	require.NoError(t, DoCheckpoint(ctx, target, other, 5, "pcsm-other"))
 
-	// And: this instance takes the lease, at term 1. Its checkpoint fences go
+	// And: this instance takes the lease, at lease term 1. Its checkpoint fences go
 	// through a client that holds the first one until the tenure is captured.
 	monitor, release := holdFirstFence(t, nil)
 	claiming, err := mongo.Connect(options.Client().ApplyURI(recoveryMongo(t)).SetMonitor(monitor))
@@ -66,7 +66,7 @@ func TestTenureFencedByNewerCheckpointEnds(t *testing.T) {
 	// rejected by the stored lease term.
 	instance.FirstLeaseTick(ctx, observe)
 	fenced := currentTenure(s)
-	require.NotNil(t, fenced, "holding at term 1 must open a tenure")
+	require.NotNil(t, fenced, "holding at lease term 1 must open a tenure")
 	require.Equal(t, ha.Term(1), fenced.term)
 	release()
 
@@ -95,7 +95,7 @@ func TestTenureFencedByNewerCheckpointEnds(t *testing.T) {
 	require.Equal(t, ha.Term(2), lease.Term, "the lease term must move above the fenced tenure's")
 }
 
-// The fence orders a write of the ended tenure's term that is still on the
+// The fence orders a write of the ended tenure's lease term that is still on the
 // wire. The write is the newest checkpoint of its lease term, since the writer that
 // issued it never issued another: landing before the fence, it is the
 // checkpoint the next tenure restores; landing after it, it is rejected. Either
@@ -151,16 +151,16 @@ func TestFenceOrdersLateWriteOfEndedTerm(t *testing.T) {
 				require.NoError(t, DoCheckpoint(ctx, target, late, 1, "pcsm-old"))
 			}
 
-			// When: the tenure at term 2 fences the checkpoint and restores it.
+			// When: the tenure at lease term 2 fences the checkpoint and restores it.
 			next := pcsm.New(ctx, target, target, mdb.ServerVersion{}, false, false)
 			require.NoError(t, Restore(ctx, target, next, 2, "pcsm-new"))
 
 			if !tt.landsBefore {
 				require.ErrorIs(t, DoCheckpoint(ctx, target, late, 1, "pcsm-old"), errCheckpointFenced,
-					"a write of the ended term landing after the fence must be rejected")
+					"a write of the ended lease term landing after the fence must be rejected")
 			}
 
-			// Then: the stored checkpoint is what the tenure at term 2 restored.
+			// Then: the stored checkpoint is what the tenure at lease term 2 restored.
 			require.Equal(t, tt.wantState, next.Status(ctx).State)
 			require.Equal(t, string(tt.wantState), storedState())
 			cp := readCheckpoint(t, ctx, target)

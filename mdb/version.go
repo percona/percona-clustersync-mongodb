@@ -110,7 +110,7 @@ var ErrDowngrade = errors.New("downgrade not supported") //nolint:gochecknogloba
 
 // CheckVersionCompat validates source and target MongoDB major versions.
 // Returns ErrDowngrade if source major > target major (downgrade).
-// Returns true if source major < target major (lower-to-higher replication).
+// Returns true if source major < target major (a lower-to-higher migration).
 func CheckVersionCompat(source, target ServerVersion) (bool, error) {
 	if source.Major() > target.Major() {
 		return false, errors.Wrapf(ErrDowngrade, "source %s > target %s", source, target)
@@ -309,7 +309,7 @@ type FCVDowngradeError struct {
 }
 
 func (e FCVDowngradeError) Error() string {
-	return fmt.Sprintf("source FCV %s is higher than target FCV %s; replication is not supported",
+	return fmt.Sprintf("source FCV %s is higher than target FCV %s; a migration between them is not supported",
 		e.Source, e.Target)
 }
 

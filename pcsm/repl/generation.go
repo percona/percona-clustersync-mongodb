@@ -20,7 +20,7 @@ type UnknownGenerationError struct {
 
 func (e UnknownGenerationError) Error() string {
 	return "source " + string(e.Op) + " on " + e.Namespace.String() +
-		" belongs to a collection the run never created or copied"
+		" belongs to a collection the migration never created or copied"
 }
 
 // generation says how an event that names a collection by source UUID
@@ -35,9 +35,9 @@ const (
 	// inventory.
 	generationSkipped
 	// generationUnknown: after the clone window, an event of a source UUID
-	// the run never saw, under a failing resolution. The run stops if the
-	// event would write to the target, after the target database check, so
-	// an occupied database is reported as the collision it is.
+	// the migration never saw, under a failing resolution. The migration
+	// fails if the event would write to the target, after the target database
+	// check, so an occupied database is reported as the collision it is.
 	generationUnknown
 )
 
@@ -214,8 +214,8 @@ func (r *Repl) adoptMovedGeneration(ctx context.Context, change *ChangeEvent) (b
 }
 
 // adoptMovedDMLGeneration runs adoptMovedGeneration for a DML event behind a
-// worker barrier. It returns false as its second value when the run must
-// stop.
+// worker barrier. It returns false as its second value when the execution
+// must stop.
 func (r *Repl) adoptMovedDMLGeneration(ctx context.Context, change *ChangeEvent) (bool, bool) {
 	defer r.pool.ReleaseBarrier()
 

@@ -35,7 +35,7 @@ func TestLateWriteOfEndedTermCannotRegressTheFencedCheckpoint(t *testing.T) {
 	defer cancel()
 	require.NoError(t, recoveryColl(target).Drop(ctx))
 
-	// Given: the tenure at term 7 fenced the checkpoint and saved a
+	// Given: the tenure at lease term 7 fenced the checkpoint and saved a
 	// finalizing checkpoint.
 	pipeline := pcsm.New(ctx, target, target, mdb.ServerVersion{}, false, false)
 	recoverFrom := func(state pcsm.State) {
@@ -91,7 +91,7 @@ func TestLateWriteOfEndedTermCannotRegressTheFencedCheckpoint(t *testing.T) {
 	select {
 	case <-captured:
 	case <-ctx.Done():
-		require.FailNow(t, "checkpoint snapshot was not captured", "%v", ctx.Err())
+		require.FailNow(t, "checkpoint was not captured", "%v", ctx.Err())
 	}
 
 	s := &server{
@@ -102,7 +102,7 @@ func TestLateWriteOfEndedTermCannotRegressTheFencedCheckpoint(t *testing.T) {
 	}
 	defer closeTenure(ctx, s)
 
-	// When: holding at term 8 opens a tenure, which fences the document
+	// When: holding at lease term 8 opens a tenure, which fences the document
 	// and restores the finalizing checkpoint, and the held write then reaches
 	// the server.
 	s.observeHolding(ctx, ha.Holding{Held: true, Term: 8})
@@ -126,5 +126,5 @@ func TestLateWriteOfEndedTermCannotRegressTheFencedCheckpoint(t *testing.T) {
 	restarted := pcsm.New(ctx, target, target, mdb.ServerVersion{}, false, false)
 	require.NoError(t, Restore(ctx, target, restarted, 9, "pcsm-new"))
 	require.Equal(t, pcsm.State(pcsm.StateFinalizing), restarted.Status(ctx).State,
-		"a late write of the ended term replaced the restored state")
+		"a late write of the ended lease term replaced the restored state")
 }

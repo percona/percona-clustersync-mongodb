@@ -24,9 +24,9 @@ func populated(dbs ...string) map[string]databaseCatalog {
 	return entries
 }
 
-// The target database records are read as they were written or not at all:
-// a null or a value of another type must never become "no records" or a
-// string the run did not store.
+// The target database claims are read as they were written or not at all:
+// a null or a value of another type must never become "no claims" or a
+// string the migration did not store.
 func TestCheckpointDecodesTargetDatabases(t *testing.T) {
 	t.Parallel()
 
@@ -67,7 +67,7 @@ func TestCheckpointDecodesTargetDatabases(t *testing.T) {
 				doc = append(doc, bson.E{Key: "targetDatabases", Value: tt.records})
 			}
 
-			// A checkpoint is decoded on its own and as a field of the run's.
+			// A checkpoint is decoded on its own and as a field of the migration's.
 			alone, err := bson.Marshal(doc)
 			require.NoError(t, err)
 			nested, err := bson.Marshal(bson.D{{"catalog", doc}})
@@ -100,9 +100,9 @@ func TestCheckpointDecodesTargetDatabases(t *testing.T) {
 	}
 }
 
-// A checkpoint that holds its target database records twice is refused, on
-// its own and as a field of the run's: a decoder keeps the records stored
-// last, whatever the first ones were. Nothing of it is decoded.
+// A checkpoint that holds its target database claims twice is refused, on
+// its own and as a field of the migration's: a decoder keeps the claims
+// stored last, whatever the first ones were. Nothing of it is decoded.
 func TestCheckpointRefusesRepeatedTargetDatabases(t *testing.T) {
 	t.Parallel()
 
@@ -154,7 +154,7 @@ func TestCheckpointRefusesRepeatedTargetDatabases(t *testing.T) {
 }
 
 // A checkpoint that holds its entries twice is refused like one that holds
-// its records twice. The driver reads the entries, whose key is lowercase,
+// its claims twice. The driver reads the entries, whose key is lowercase,
 // from every key that lowercases to it, so "Catalog" beside "catalog" is the
 // entries stored twice.
 func TestCheckpointRefusesRepeatedEntries(t *testing.T) {
@@ -183,9 +183,9 @@ func TestCheckpointRefusesRepeatedEntries(t *testing.T) {
 			t.Parallel()
 
 			for name, doc := range map[string]bson.D{
-				"around the records": {{tt.first, tt.firstValue}, records, {tt.second, tt.secondValue}},
-				"before the records": {{tt.first, tt.firstValue}, {tt.second, tt.secondValue}, records},
-				"without records":    {{tt.first, tt.firstValue}, {tt.second, tt.secondValue}},
+				"around the claims": {{tt.first, tt.firstValue}, records, {tt.second, tt.secondValue}},
+				"before the claims": {{tt.first, tt.firstValue}, {tt.second, tt.secondValue}, records},
+				"without claims":    {{tt.first, tt.firstValue}, {tt.second, tt.secondValue}},
 			} {
 				alone, err := bson.Marshal(doc)
 				require.NoError(t, err, name)
@@ -213,12 +213,12 @@ func TestCheckpointRefusesRepeatedEntries(t *testing.T) {
 	}
 }
 
-// The repeated-field check reads a key into the entries or the records
+// The repeated-field check reads a key into the entries or the claims
 // exactly when the driver decodes it into that field of the stored
 // checkpoint: each spelling is decoded on its own and checked beside the
-// field's own key. The records' key holds an uppercase letter, so the driver
+// field's own key. The claims' key holds an uppercase letter, so the driver
 // reads no other spelling of it: such a key is skipped, and the checkpoint
-// keeps the records stored under the key itself.
+// keeps the claims stored under the key itself.
 func TestCheckpointFieldSpellings(t *testing.T) {
 	t.Parallel()
 
@@ -253,7 +253,7 @@ func TestCheckpointFieldSpellings(t *testing.T) {
 			require.NoError(t, bson.Unmarshal(alone, &stored))
 			assert.Equal(t, tt.field == catalogField, stored.Catalog != nil, "the driver's decoding of the entries")
 			assert.Equal(t, tt.field == targetDatabasesField, !stored.TargetDatabases.IsZero(),
-				"the driver's decoding of the records")
+				"the driver's decoding of the claims")
 
 			for name, doc := range map[string]bson.D{
 				"after":  {{"catalog", entries}, {"targetDatabases", records}, {tt.spelling, bson.D{}}},
@@ -335,7 +335,7 @@ func TestCheckpointRoundTrip(t *testing.T) {
 		assert.Equal(t, fields.Type().Field(i).Name, stored.Field(i).Name)
 	}
 
-	// The field refused when repeated is the one the records are written and
+	// The field refused when repeated is the one the claims are written and
 	// read under.
 	for _, typ := range []reflect.Type{fields.Type(), stored} {
 		field, ok := typ.FieldByName("TargetDatabases")
@@ -353,8 +353,8 @@ func TestCheckpointRoundTrip(t *testing.T) {
 	assert.Equal(t, in, out)
 }
 
-// Recover installs a checkpoint only when its records agree with the run's
-// resolver. One that contradicts it leaves the catalog empty.
+// Recover installs a checkpoint only when its claims agree with the
+// migration's resolver. One that contradicts it leaves the catalog empty.
 func TestRecoverChecksClaims(t *testing.T) {
 	t.Parallel()
 
@@ -370,83 +370,83 @@ func TestRecoverChecksClaims(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:     "no mapping, record of a mapped pair",
+			name:     "no mapping, claim of a mapped pair",
 			resolver: unmapped,
 			cp:       Checkpoint{TargetDatabases: map[string]string{"b": "a"}},
-			wantErr:  `target database "b" is recorded for source database "a", which resolves to "a"`,
+			wantErr:  `target database "b" is claimed for source database "a", which resolves to "a"`,
 		},
 		{
 			name:     "no mapping, first contradiction in sorted order",
 			resolver: unmapped,
 			cp:       Checkpoint{TargetDatabases: map[string]string{"z": "y", "a": "a", "m": "n"}},
-			wantErr:  `target database "m" is recorded for source database "n", which resolves to "n"`,
+			wantErr:  `target database "m" is claimed for source database "n", which resolves to "n"`,
 		},
 		{
-			name:     "no mapping, entries without records",
+			name:     "no mapping, entries without claims",
 			resolver: unmapped,
 			cp:       Checkpoint{Catalog: populated("a", "b")},
 		},
 		{
-			name:     "no mapping, entries with some records",
+			name:     "no mapping, entries with some claims",
 			resolver: unmapped,
 			cp:       Checkpoint{Catalog: populated("a", "b"), TargetDatabases: map[string]string{"a": "a"}},
 		},
 		{
-			name:     "no mapping, record without collections",
+			name:     "no mapping, claim without collections",
 			resolver: unmapped,
 			cp:       Checkpoint{TargetDatabases: map[string]string{"a": "a"}},
 		},
 		{
-			name:     "mapping, mapped entry without records",
+			name:     "mapping, mapped entry without claims",
 			resolver: mapped,
 			cp:       Checkpoint{Catalog: populated("a")},
-			wantErr:  `source database "a" has collections, but its target database "b" is not recorded`,
+			wantErr:  `source database "a" has collections, but its target database "b" is not claimed`,
 		},
 		{
-			name:     "mapping, mapped and unmapped entries without records",
+			name:     "mapping, mapped and unmapped entries without claims",
 			resolver: mapped,
 			cp:       Checkpoint{Catalog: populated("a", "b")},
-			wantErr:  `source database "a" has collections, but its target database "b" is not recorded`,
+			wantErr:  `source database "a" has collections, but its target database "b" is not claimed`,
 		},
 		{
-			name:     "mapping, unmapped entry without its record",
+			name:     "mapping, unmapped entry without its claim",
 			resolver: mapped,
 			cp:       Checkpoint{Catalog: populated("a", "other"), TargetDatabases: map[string]string{"b": "a"}},
-			wantErr:  `source database "other" has collections, but its target database "other" is not recorded`,
+			wantErr:  `source database "other" has collections, but its target database "other" is not claimed`,
 		},
 		{
 			name:     "mapping, entry of the source the target is named after",
 			resolver: mapped,
 			cp:       Checkpoint{Catalog: populated("b"), TargetDatabases: map[string]string{"b": "a"}},
-			wantErr: `source database "b" has collections, but its target database "b" is recorded ` +
+			wantErr: `source database "b" has collections, but its target database "b" is claimed ` +
 				`for source database "a"`,
 		},
 		{
-			name:     "mapping, entry of the mapped source under the other's record",
+			name:     "mapping, entry of the mapped source under the other's claim",
 			resolver: mapped,
 			cp:       Checkpoint{Catalog: populated("a"), TargetDatabases: map[string]string{"b": "b"}},
-			wantErr: `source database "a" has collections, but its target database "b" is recorded ` +
+			wantErr: `source database "a" has collections, but its target database "b" is claimed ` +
 				`for source database "b"`,
 		},
 		{
-			name:     "mapping, record of the unmapped pair",
+			name:     "mapping, claim of the unmapped pair",
 			resolver: mapped,
 			cp:       Checkpoint{TargetDatabases: map[string]string{"a": "a"}},
-			wantErr:  `target database "a" is recorded for source database "a", which resolves to "b"`,
+			wantErr:  `target database "a" is claimed for source database "a", which resolves to "b"`,
 		},
 		{
-			name:     "mapping, record contradicts before an entry does",
+			name:     "mapping, claim contradicts before an entry does",
 			resolver: mapped,
 			cp:       Checkpoint{Catalog: populated("a"), TargetDatabases: map[string]string{"x": "a"}},
-			wantErr:  `target database "x" is recorded for source database "a", which resolves to "b"`,
+			wantErr:  `target database "x" is claimed for source database "a", which resolves to "b"`,
 		},
 		{
-			name:     "mapping, record without collections",
+			name:     "mapping, claim without collections",
 			resolver: mapped,
 			cp:       Checkpoint{TargetDatabases: map[string]string{"b": "a"}},
 		},
 		{
-			name:     "mapping, record and an entry without collections",
+			name:     "mapping, claim and an entry without collections",
 			resolver: mapped,
 			cp: Checkpoint{
 				Catalog:         map[string]databaseCatalog{"a": {}, "other": {Collections: map[string]collectionCatalog{}}},
@@ -454,7 +454,7 @@ func TestRecoverChecksClaims(t *testing.T) {
 			},
 		},
 		{
-			name:     "mapping, records and their entries",
+			name:     "mapping, claims and their entries",
 			resolver: mapped,
 			cp: Checkpoint{
 				Catalog:         populated("a", "other"),
@@ -462,7 +462,7 @@ func TestRecoverChecksClaims(t *testing.T) {
 			},
 		},
 		{
-			name:     "mapping, target released and taken by the source it is named after",
+			name:     "mapping, target disowned and taken by the source it is named after",
 			resolver: mapped,
 			cp:       Checkpoint{Catalog: populated("b"), TargetDatabases: map[string]string{"b": "b"}},
 		},
@@ -472,13 +472,13 @@ func TestRecoverChecksClaims(t *testing.T) {
 			cp:       Checkpoint{},
 		},
 		{
-			name:     "identity mapping, entry without records",
+			name:     "identity mapping, entry without claims",
 			resolver: identity,
 			cp:       Checkpoint{Catalog: populated("a")},
-			wantErr:  `source database "a" has collections, but its target database "a" is not recorded`,
+			wantErr:  `source database "a" has collections, but its target database "a" is not claimed`,
 		},
 		{
-			name:     "identity mapping, record and its entry",
+			name:     "identity mapping, claim and its entry",
 			resolver: identity,
 			cp:       Checkpoint{Catalog: populated("a"), TargetDatabases: map[string]string{"a": "a"}},
 		},
@@ -491,7 +491,7 @@ func TestRecoverChecksClaims(t *testing.T) {
 
 			if tt.wantErr == "" {
 				require.NoError(t, err)
-				// A checkpoint without entries or records leaves the empty maps.
+				// A checkpoint without entries or claims leaves the empty maps.
 				if len(tt.cp.Catalog) == 0 {
 					assert.Empty(t, cat.Databases)
 				} else {
@@ -508,7 +508,7 @@ func TestRecoverChecksClaims(t *testing.T) {
 
 			require.EqualError(t, err, tt.wantErr)
 			assert.Empty(t, cat.Databases, "a refused checkpoint installed collections")
-			assert.Empty(t, cat.targetDBs, "a refused checkpoint installed records")
+			assert.Empty(t, cat.targetDBs, "a refused checkpoint installed claims")
 			assert.Nil(t, collisionCheckpoint(t, cat))
 
 			// The catalog is still the empty one a sound checkpoint restores into.

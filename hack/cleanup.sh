@@ -4,7 +4,7 @@
 #
 # Usage: ./cleanup.sh [ENV...]
 #   (no args)  Clean all (pcsm-ha, rs, sh, sh-ha)
-#   pcsm-ha    PCSM HA instance group (hack/ha) only
+#   pcsm-ha    PCSM group (hack/ha) only
 #   rs         Replica set only
 #   sh         Sharded cluster only (3→2 shards, project: s1)
 #   sh-ha      Sharded cluster HA only
@@ -65,7 +65,7 @@ cleanup_env() {
 for env in "${ENVS_TO_CLEAN[@]}"; do
     case $env in
         pcsm-ha)
-            # PCSM HA group (hack/ha). The compose file references external env
+            # PCSM group (hack/ha). The compose file references external env
             # vars; supply placeholders so `down` can parse it. No volumes.
             if [[ -f "$SCRIPT_DIR/ha/compose.yml" ]]; then
                 echo "Cleaning pcsm-ha..."

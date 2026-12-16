@@ -80,7 +80,7 @@ type Status struct {
 	// TotalLagTimeSeconds is the migration lag in logical seconds, measured
 	// from the last replicated time or, before it exists, the clone's start.
 	TotalLagTimeSeconds int64
-	// InitialSyncLagTimeSeconds is the lag time during the initial sync.
+	// InitialSyncLagTimeSeconds is the migration lag during the initial sync.
 	InitialSyncLagTimeSeconds int64
 	// InitialSyncCompleted indicates if the initial sync is completed.
 	InitialSyncCompleted bool
@@ -130,7 +130,7 @@ type catalogFinalizer interface {
 
 // ErrNotActive indicates that the execution's parent context has been canceled.
 // A request admitted under an ended tenure must not launch work.
-var ErrNotActive = errors.New("instance is no longer active for this request's epoch")
+var ErrNotActive = errors.New("instance is no longer active for this request's tenure")
 
 type epochKey struct{}
 
@@ -432,18 +432,20 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 	}
 
 	if cp.State == StateRunning {
-		// The clone is not resumable. If it was interrupted mid-flight
-		// (started but not finished), fail with a clear reason. Recovery is a
-		// fresh /start, which re-clones from scratch.
+		// The clone is not resumable. If the checkpoint shows it started but
+		// not finished, fail with a clear reason: the copy may even have
+		// finished without its completion being saved. Recovery is a fresh
+		// /start, which clones again.
 		if interruptedClone {
 			err := errors.New(
-				"clone interrupted by failover and is not resumable; " +
-					"start a new run to re-clone from scratch",
+				"clone interrupted before its completion was checkpointed and is not resumable; " +
+					"start a new migration to clone again; under failDbs or failColls, " +
+					"what this clone copied counts as occupied",
 			)
 			p.state = StateFailed
 			p.err = err
 
-			log.New("pcsm").Error(err, "Cluster Replication has failed")
+			log.New("pcsm").Error(err, "Migration has failed")
 
 			go p.onStateChanged(StateFailed)
 
@@ -583,12 +585,13 @@ type StartOptions struct {
 	Repl repl.Options
 }
 
-// lockAfterRun returns with p.lock held on success. A stopped run may still be
-// reporting failure or exiting its monitors; let it finish before validating
-// the next transition. A recorded component failure also joins here, even
-// before run publishes its final state. Healthy active states are rejected by
-// the caller. Resume and Recover join a pending pause; Start rejects it without
-// waiting because it admits none of the states that pause can settle into.
+// lockAfterRun returns with p.lock held on success. A stopped execution may
+// still be reporting failure or exiting its monitors; let it finish before
+// validating the next transition. A recorded component failure also joins
+// here, even before run publishes its final state. Healthy active states are
+// rejected by the caller. Resume and Recover join a pending pause; Start
+// rejects it without waiting because it admits none of the states that pause
+// can settle into.
 func (p *PCSM) lockAfterRun(ctx context.Context, joinPause bool) error {
 	p.lock.Lock()
 
@@ -608,12 +611,13 @@ func (p *PCSM) lockAfterRun(ctx context.Context, joinPause bool) error {
 
 		select {
 		case <-ctx.Done():
-			return errors.Wrap(ctx.Err(), "wait for previous run")
+			return errors.Wrap(ctx.Err(), "wait for previous execution")
 		case <-done:
 		}
 
 		p.lock.Lock()
-		// Another caller may have started a run while the lock was released.
+		// Another caller may have started an execution while the lock was
+		// released.
 	}
 
 	return nil
@@ -658,7 +662,8 @@ func (p *PCSM) admitExecution(
 }
 
 // startRun launches an admitted execution after the caller prepared its state.
-// The caller holds p.lock and has joined any previous run through lockAfterRun.
+// The caller holds p.lock and has joined any previous execution through
+// lockAfterRun.
 func (p *PCSM) startRun(execCtx context.Context, execution *execHandle) {
 	done := execution.done
 	p.runDone = done
@@ -674,7 +679,7 @@ func (p *PCSM) startRun(execCtx context.Context, execution *execHandle) {
 			// discarded, so only a completed operator pause settles here.
 			p.state = StatePaused
 			go p.onStateChanged(StatePaused)
-			log.New("pcsm").Info("Cluster Replication paused")
+			log.New("pcsm").Info("Change replication paused")
 		}
 
 		p.execMu.Lock()
@@ -699,10 +704,10 @@ func (p *PCSM) notifyStateChanged(state State) {
 }
 
 // Stop ends the work of a pipeline whose ACTIVE tenure is over: it cancels
-// the current run and finalizer and joins them. The state is left as it was
-// and nothing is persisted; the pipeline is discarded afterwards, and the next
-// tenure restores a new one from the checkpoint. Lifecycle requests of the
-// ended tenure cannot launch new work.
+// the current execution and finalizer and joins them. The state is left as it
+// was and nothing is persisted; the pipeline is discarded afterwards, and the
+// next tenure restores a new one from the checkpoint. Lifecycle requests of
+// the ended tenure cannot launch new work.
 //
 // Cancellation never waits for a lock: the handles are read under execMu and
 // released before the join. On ctx expiry before the join completes it returns
@@ -742,7 +747,7 @@ func (p *PCSM) setFailed(err error) {
 	go p.onStateChanged(StateFailed)
 	p.lock.Unlock()
 
-	log.New("pcsm").Error(err, "Cluster Replication has failed")
+	log.New("pcsm").Error(err, "Migration has failed")
 }
 
 // run executes the clone, then change replication and its monitors.
@@ -756,7 +761,7 @@ func (p *PCSM) run(ctx context.Context) {
 
 	lg := log.New("pcsm")
 
-	lg.Info("Starting Cluster Replication")
+	lg.Info("Starting pipeline execution")
 
 	cloneStatus, ok := p.runClone(ctx)
 	if !ok {
@@ -934,7 +939,7 @@ func (p *PCSM) pauseOnInitialSyncOnce(ctx context.Context, lg log.Logger) {
 
 	p.pauseOnInitialSync = false
 
-	log.New("pcsm").Info("Cluster Replication pause accepted")
+	log.New("pcsm").Info("Change replication pause accepted")
 }
 
 func (p *PCSM) monitorLagTime(ctx context.Context) {
@@ -975,7 +980,7 @@ func (p *PCSM) monitorLagTime(ctx context.Context) {
 
 		now := time.Now()
 		if now.Sub(lastPrintAt) >= config.PrintLagTimeInterval {
-			lg.Infof("Lag Time: %d", lagTime)
+			lg.Infof("Migration lag: %d", lagTime)
 			lastPrintAt = now
 		}
 	}
@@ -993,12 +998,12 @@ func (p *PCSM) Pause(ctx context.Context) error {
 
 	err := p.doPause(ctx)
 	if err != nil {
-		log.New("pcsm").Error(err, "Pause Cluster Replication")
+		log.New("pcsm").Error(err, "Pause change replication")
 
 		return err
 	}
 
-	log.New("pcsm").Info("Cluster Replication pause accepted")
+	log.New("pcsm").Info("Change replication pause accepted")
 
 	return nil
 }
@@ -1023,7 +1028,7 @@ func (p *PCSM) doPause(ctx context.Context) error {
 	if err != nil {
 		p.state = StateRunning
 
-		return errors.Wrap(err, "pause replication")
+		return errors.Wrap(err, "pause change replication")
 	}
 
 	go p.onStateChanged(StatePausing)
@@ -1058,12 +1063,12 @@ func (p *PCSM) Resume(ctx context.Context, options ResumeOptions) error {
 
 	err = p.doResume(parent, options.ResumeFromFailure)
 	if err != nil {
-		log.New("pcsm").Error(err, "Resume Cluster Replication")
+		log.New("pcsm").Error(err, "Resume change replication")
 
 		return err
 	}
 
-	log.New("pcsm").Info("Cluster Replication resumed")
+	log.New("pcsm").Info("Change replication resume accepted")
 
 	return nil
 }
@@ -1072,11 +1077,11 @@ func (p *PCSM) doResume(parent context.Context, fromFailure bool) error {
 	replStatus := p.repl.Status()
 
 	if !replStatus.IsStarted() && !fromFailure {
-		return errors.New("cannot resume: replication is not started or not resuming from failure")
+		return errors.New("cannot resume: change replication is not started or not resuming from failure")
 	}
 
 	if !replStatus.IsPaused() && fromFailure {
-		return errors.New("cannot resume: replication is not paused or not resuming from failure")
+		return errors.New("cannot resume: change replication is not paused or not resuming from failure")
 	}
 
 	execCtx, execution, err := p.admitExecution(parent, &p.runExec)
@@ -1165,7 +1170,7 @@ func (p *PCSM) Finalize(ctx context.Context) error {
 		return errors.Wrap(ctx.Err(), "wait for pause before finalization")
 	}
 	if p.runDone != done || p.repl != rpl {
-		return errors.New("cannot finalize: replication execution changed")
+		return errors.New("cannot finalize: pipeline execution changed")
 	}
 	if p.finalizeActive || p.finalizeStatus != finalizeStatus {
 		return errors.New("finalization is already in progress or has completed")

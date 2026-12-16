@@ -125,7 +125,7 @@ func TestPauseHTTPReportsDrainingUntilTargetWriteCompletes(t *testing.T) {
 			}
 		}
 
-		// Given: a replication write is held before reaching the target.
+		// Given: a change replication write is held before reaching the target.
 		idleFinalize := request(http.MethodPost, "/finalize")
 		require.False(t, idleFinalize.Ok)
 		require.Contains(t, idleFinalize.Err, "clone is not completed")

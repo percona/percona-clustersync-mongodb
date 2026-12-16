@@ -124,7 +124,7 @@ func TestStop_JoinsAdmittedExecutionBeforeLaunch(t *testing.T) {
 }
 
 type checkedEpoch struct {
-	context.Context //nolint:containedctx // Wraps the real epoch to synchronize its first error observation.
+	context.Context //nolint:containedctx // Wraps the real tenure context to synchronize its first error observation.
 
 	once    sync.Once
 	checked chan struct{}
@@ -157,7 +157,7 @@ func TestRecover_RefusedAdmissionPreservesPipeline(t *testing.T) {
 		result := make(chan error, 1)
 		go func() { result <- p.Recover(WithEpoch(ctx, gate), data) }()
 
-		awaitEvent(ctx, t, gate.checked, "recovery did not check the live epoch")
+		awaitEvent(ctx, t, gate.checked, "recovery did not check the live tenure context")
 		cancel()
 		require.NoError(t, p.Stop(ctx))
 		release()

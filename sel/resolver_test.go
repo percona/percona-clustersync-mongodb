@@ -625,7 +625,7 @@ func assertResolverCase(t *testing.T, build resolverConstructor, prefix string, 
 		assert.Equal(t, tt.mapping, resolver.Mapping())
 	}
 
-	// A mapping never changes which namespaces a run selects.
+	// A mapping never changes which namespaces a migration selects.
 	filter := sel.MakeFilter(tt.include, tt.exclude)
 
 	for _, db := range []string{"a", "b", "c", "q"} {
@@ -749,7 +749,7 @@ func TestResolverRestoreCharacters(t *testing.T) {
 	}
 }
 
-// TestResolverRestoreAcceptsAdmitted proves that a run admitted by
+// TestResolverRestoreAcceptsAdmitted proves that a migration admitted by
 // [sel.NewResolver] restores: restore gives the same resolver for every
 // admitted row.
 func TestResolverRestoreAcceptsAdmitted(t *testing.T) {

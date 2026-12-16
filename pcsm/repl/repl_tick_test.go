@@ -70,7 +70,7 @@ func (*scriptedChangeCursor) ID() int64 { return 1 }
 // blockingCursor yields the same event forever. With nobody consuming, the
 // drain fills the queue and parks in the send. Without a selectable send the
 // cancellation is never observed; the goroutine and the cursor behind it leak
-// once per failed run.
+// once per failed execution.
 type blockingCursor struct {
 	event  bson.Raw
 	parked chan struct{}
@@ -218,7 +218,7 @@ func TestApplyTick_ReportsProgressOnlyWhenPoolIdle(t *testing.T) {
 	commitRoutedEvent(t, pool.workers[0])
 	r.applyTick(tick, routed)
 	assert.Equal(t, tick, r.Status().LastReplicatedOpTime, "idle pool may apply the scanned frontier")
-	assert.Equal(t, start, r.Status().CheckpointOpTime, "ticks never advance the resume checkpoint")
+	assert.Equal(t, start, r.Status().CheckpointOpTime, "ticks never advance the resume point")
 
 	r.applyTick(start, routed)
 	assert.Equal(t, tick, r.Status().LastReplicatedOpTime, "older ticks cannot regress reported progress")
@@ -277,7 +277,7 @@ func TestPoolIdle_EqualTimestampEventStillQueued(t *testing.T) {
 	assert.True(t, pool.Idle())
 	r.applyTick(tick, shared)
 	assert.Equal(t, tick, r.Status().LastReplicatedOpTime, "both commits done: tick applies")
-	assert.Equal(t, start, r.Status().CheckpointOpTime, "ticks never advance the resume checkpoint")
+	assert.Equal(t, start, r.Status().CheckpointOpTime, "ticks never advance the resume point")
 }
 
 func TestPoolIdle_WriterFailureNeverReportsIdle(t *testing.T) {

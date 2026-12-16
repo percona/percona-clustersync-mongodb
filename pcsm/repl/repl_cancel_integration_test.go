@@ -1,6 +1,6 @@
 //go:build integration
 
-package repl //nolint:testpackage // Integration tests exercise unexported replication internals.
+package repl //nolint:testpackage // Integration tests exercise unexported change replication internals.
 
 import (
 	"bytes"
@@ -28,7 +28,7 @@ const (
 
 // targetWriteGate parks the first target data write carrying the marker inside
 // its CommandStarted hook until that write's own context is canceled (the
-// fence under test) or the gate is released (failure bound), and signals a
+// cutoff under test) or the gate is released (failure bound), and signals a
 // later succeeded data write carrying the marker.
 type targetWriteGate struct {
 	marker  []byte
@@ -142,9 +142,9 @@ func awaitSignal[T any](ctx context.Context, t *testing.T, ch <-chan T, msg stri
 }
 
 // TestRepl_CancelSuspendsAtFloorAndResumeReplays pins the repl half of the
-// fence: canceling the run context ends a parked target write before it
-// reaches the wire, the run settles paused at its inclusive floor with no
-// error, and Resume replays the abandoned event exactly once.
+// data-write cutoff: canceling the execution's context ends a parked target write before
+// it reaches the wire, the execution settles paused at its inclusive resume
+// point with no error, and Resume replays the abandoned event exactly once.
 //
 //nolint:paralleltest // MongoDB testcontainers are serialized to avoid Docker resource contention.
 func TestRepl_CancelSuspendsAtFloorAndResumeReplays(t *testing.T) {
@@ -175,12 +175,12 @@ func TestRepl_CancelSuspendsAtFloorAndResumeReplays(t *testing.T) {
 		require.NoError(t, err)
 		awaitSignal(ctx, t, gate.armed, "the marker write was never issued to the target")
 
-		// When: the run is canceled while the write is parked.
+		// When: the execution is canceled while the write is parked.
 		cancelRun()
-		awaitSignal(ctx, t, done, "the run did not stop after cancellation")
+		awaitSignal(ctx, t, done, "the execution did not stop after cancellation")
 
-		// Then: the parked write was ended by its own context, the run settled
-		// paused with no error, and nothing landed on the target.
+		// Then: the parked write was ended by its own context, the execution
+		// settled paused with no error, and nothing landed on the target.
 		select {
 		case byCancel := <-gate.parkedEnd:
 			require.True(t, byCancel, "cancellation did not reach the parked write's context")
@@ -197,23 +197,24 @@ func TestRepl_CancelSuspendsAtFloorAndResumeReplays(t *testing.T) {
 		targetColl := target.Database(cancelTestDB).Collection(cancelTestColl)
 		count, err := targetColl.CountDocuments(ctx, bson.D{{Key: "_id", Value: cancelTestMarker}})
 		require.NoError(t, err)
-		require.Zero(t, count, "a canceled run drained its abandoned write to the target")
+		require.Zero(t, count, "a canceled execution drained its abandoned write to the target")
 
 		require.ErrorContains(t, r.Pause(ctx), "already paused")
 
-		// And: resuming replays from the inclusive floor and the write lands once.
+		// And: resuming replays from the inclusive resume point and the write
+		// lands once.
 		resumeCtx, cancelResume := context.WithCancel(ctx)
 		defer cancelResume()
 		require.NoError(t, r.Resume(resumeCtx, bson.Timestamp{}))
 		resumedDone := r.Done()
 
-		awaitSignal(ctx, t, gate.succeeded, "the resumed run never replayed the marker write")
+		awaitSignal(ctx, t, gate.succeeded, "the resumed execution never replayed the marker write")
 		count, err = targetColl.CountDocuments(ctx, bson.D{{Key: "_id", Value: cancelTestMarker}})
 		require.NoError(t, err)
 		require.Equal(t, int64(1), count, "resume did not replay the abandoned write exactly once")
 
 		cancelResume()
-		awaitSignal(ctx, t, resumedDone, "the resumed run did not stop after cancellation")
+		awaitSignal(ctx, t, resumedDone, "the resumed execution did not stop after cancellation")
 		resumedStatus := r.Status()
 		require.True(t, resumedStatus.IsPaused())
 		require.NoError(t, resumedStatus.Err)

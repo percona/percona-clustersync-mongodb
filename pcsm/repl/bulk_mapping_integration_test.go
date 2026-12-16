@@ -20,7 +20,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-// mappedResolver returns the resolver of a run that selects source database
+// mappedResolver returns the resolver of a migration that selects source database
 // src only and replicates it into dst.
 func mappedResolver(t *testing.T) sel.Resolver {
 	t.Helper()
@@ -325,8 +325,8 @@ func TestClientBulkWrite_MappedRepairIntegration(t *testing.T) {
 	})
 }
 
-// mappedRecoveryFixture is a run restored with the record that target
-// database dst is used for source database src, under mapping src=dst.
+// mappedRecoveryFixture is a migration restored with the claim on target
+// database dst for source database src, under mapping src=dst.
 type mappedRecoveryFixture struct {
 	t                         *testing.T
 	sourceAdmin, targetAdmin  *mongo.Client
@@ -366,12 +366,13 @@ func newMappedRecoveryFixture(
 	}
 
 	// The source database named like the target database is not selected, and
-	// the target database named like the source database is not the run's.
+	// the target database named like the source database is not the
+	// migration's.
 	seedCluster(ctx, t, f.sourceAdmin, map[string][]bson.M{"dst.c": f.sourceDecoy})
 	seedCluster(ctx, t, f.targetAdmin, map[string][]bson.M{"src.c": f.targetDecoys})
-	// Both collections exist before the run starts, so the only event to
-	// replay is the insert: no create event recreates the target collection.
-	// The catalog creates the target one below.
+	// Both collections exist before change replication starts, so the only
+	// event to replay is the insert: no create event recreates the target
+	// collection. The catalog creates the target one below.
 	require.NoError(t, f.sourceAdmin.Database("src").CreateCollection(ctx, "c"))
 
 	f.cat = catalog.NewCatalog(f.source, f.target, f.ver, catalog.CollisionFailDatabases, mappedResolver(t))
@@ -380,9 +381,10 @@ func newMappedRecoveryFixture(
 
 	// The catalog holds src.c the way the clone copied it: as dst.c on the
 	// target, under its source UUID. Without the entry the insert is an event
-	// of a collection the run never created or copied, and failDbs stops on
-	// it. The create goes through the run's client, so the record of what
-	// the run sent starts with it: it addresses dst and checks no database.
+	// of a collection the migration never created or copied, and failDbs
+	// stops on it. The create goes through the migration's target client, so
+	// the record of what the migration sent starts with it: it addresses dst
+	// and checks no database.
 	require.NoError(t, f.cat.CreateCollection(ctx, "src", "c", &catalog.CreateCollectionOptions{}))
 	spec, err := mdb.GetCollectionSpec(ctx, f.sourceAdmin, "src", "c")
 	require.NoError(t, err)
@@ -406,7 +408,8 @@ func (f *mappedRecoveryFixture) anchor(ctx context.Context) bson.Timestamp {
 }
 
 // applied inserts a document into source src.c and waits until the target
-// stream shows it in dst.c, then pauses the run and checks what it sent.
+// stream shows it in dst.c, then pauses change replication and checks what it
+// sent.
 func (f *mappedRecoveryFixture) applied(parent context.Context, r *Repl) {
 	f.t.Helper()
 
@@ -427,7 +430,7 @@ func (f *mappedRecoveryFixture) applied(parent context.Context, r *Repl) {
 	}))
 
 	require.NoError(f.t, r.Pause(parent))
-	awaitSignal(parent, f.t, r.Done(), "replication did not pause")
+	awaitSignal(parent, f.t, r.Done(), "change replication did not pause")
 	require.NoError(f.t, r.Status().Err)
 
 	// The insert for src.c is in dst.c; the target database named like the
@@ -441,8 +444,8 @@ func (f *mappedRecoveryFixture) applied(parent context.Context, r *Repl) {
 	writes := 0
 
 	for _, cmd := range sent {
-		// The record says src uses dst: the database is not acquired again.
-		require.NotEqual(f.t, "listDatabases", cmd.Name, "the recorded database was checked again")
+		// The claim says src uses dst: the database is not acquired again.
+		require.NotEqual(f.t, "listDatabases", cmd.Name, "the claimed database was checked again")
 		require.NotEqual(f.t, "src", cmd.Database, "%s addressed target database src", cmd.Name)
 
 		switch cmd.Name {
@@ -466,9 +469,9 @@ func (f *mappedRecoveryFixture) applied(parent context.Context, r *Repl) {
 	}
 }
 
-// A run restored with record {dst: src} applies an insert for src.c into
-// dst.c without acquiring the database again, whether replication starts or
-// resumes.
+// A migration restored with the claim {dst: src} applies an insert for src.c
+// into dst.c without acquiring the database again, whether change
+// replication starts or resumes.
 //
 //nolint:paralleltest // One source/target container pair shared by serial subtests.
 func TestRepl_MappedRecoveryIntegration(t *testing.T) {
@@ -483,7 +486,7 @@ func TestRepl_MappedRecoveryIntegration(t *testing.T) {
 			runCtx, cancel := context.WithCancel(ctx)
 			t.Cleanup(func() {
 				cancel()
-				awaitSignal(ctx, t, r.Done(), "replication cleanup did not finish")
+				awaitSignal(ctx, t, r.Done(), "change replication cleanup did not finish")
 			})
 
 			require.NoError(t, r.Start(runCtx, f.anchor(ctx), bson.Timestamp{}))
@@ -502,7 +505,7 @@ func TestRepl_MappedRecoveryIntegration(t *testing.T) {
 			runCtx, cancel := context.WithCancel(ctx)
 			t.Cleanup(func() {
 				cancel()
-				awaitSignal(ctx, t, r.Done(), "resumed replication did not stop")
+				awaitSignal(ctx, t, r.Done(), "resumed change replication did not stop")
 			})
 
 			require.NoError(t, r.Resume(runCtx, bson.Timestamp{}))

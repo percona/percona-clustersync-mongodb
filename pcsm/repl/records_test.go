@@ -20,8 +20,8 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// Count full record snapshots at the catalog boundary to guard DDL's O(1)
-// reconciliation contract.
+// Count full copies of the database claims at the catalog boundary to guard
+// DDL's O(1) reconciliation contract.
 type snapshotCountingCatalog struct {
 	*catalog.Catalog
 
@@ -76,7 +76,7 @@ func TestRecordedDatabaseReleaseAndReuse(t *testing.T) {
 	require.NoError(t, parseEventHeader(raw, &drop.EventHeader))
 
 	require.True(t, r.applyDDL(t.Context(), drop))
-	require.Empty(t, r.recordedAt, "release must remove the old stamp")
+	require.Empty(t, r.recordedAt, "disownment must remove the old stamp")
 	require.False(t, cat.IsDatabaseRecorded("shop"))
 
 	require.True(t, r.useDatabase(t.Context(), "shop", bson.Timestamp{T: 30}))
@@ -88,7 +88,7 @@ func TestRecordedDatabaseReleaseAndReuse(t *testing.T) {
 	require.True(t, r.applyDDL(t.Context(), drop))
 	assert.True(t, cat.IsDatabaseRecorded("shop"))
 	assert.Equal(t, map[string]bson.Timestamp{"shop": {T: 30}}, r.recordedAt)
-	assert.Zero(t, cat.snapshots, "gates and DDL must never copy the full record")
+	assert.Zero(t, cat.snapshots, "gates and DDL must never copy the full set of claims")
 }
 
 func TestRecordedDatabasesCrossDatabaseRename(t *testing.T) {
@@ -138,7 +138,7 @@ func TestRecordedDatabasesCrossDatabaseRename(t *testing.T) {
 			require.True(t, r.applyDDL(t.Context(), change))
 
 			assert.Equal(t, tt.want, r.recordedAt)
-			assert.True(t, cat.IsDatabaseRecorded("shop"), "rename retains the source record")
+			assert.True(t, cat.IsDatabaseRecorded("shop"), "rename retains the source claim")
 			assert.True(t, cat.IsDatabaseRecorded("archive"))
 			assert.Zero(t, cat.snapshots, "DDL must query only the affected names")
 		})
@@ -147,7 +147,7 @@ func TestRecordedDatabasesCrossDatabaseRename(t *testing.T) {
 
 // Under mapping a=b with target b used for source a, a dropDatabase of source
 // b resolves to target b as well. Replaying it before, at and after the clone
-// finish timestamp must send nothing to the target, keep the record and the
+// finish timestamp must send nothing to the target, keep the claim and the
 // stamps, and let replay continue.
 func TestDropDatabaseOfOtherSourceSendsNothing(t *testing.T) {
 	t.Parallel()

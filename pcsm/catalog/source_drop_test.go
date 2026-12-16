@@ -142,7 +142,7 @@ func TestApplySourceDropDatabase(t *testing.T) {
 	} {
 		for _, selected := range []bool{false, true} {
 			for _, stale := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/recorded=%t/afterClone=%t/selected=%t/stale=%t",
+				t.Run(fmt.Sprintf("%s/claimed=%t/afterClone=%t/selected=%t/stale=%t",
 					tt.resolution, tt.recorded, tt.afterClone, selected, stale), func(t *testing.T) {
 					t.Parallel()
 
@@ -274,7 +274,7 @@ func TestApplySourceDropDatabaseReleasesMappedTarget(t *testing.T) {
 				require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "a", selected, true, false))
 
 				assert.Equal(t, []sentCommand{{"dropDatabase", "b"}}, sent.all())
-				assert.Nil(t, collisionCheckpoint(t, cat), "record b and catalog entry a must both be removed")
+				assert.Nil(t, collisionCheckpoint(t, cat), "claim b and catalog entry a must both be removed")
 				assert.False(t, cat.IsDatabaseRecorded("a"))
 				assert.False(t, cat.CollectionExists("a", "orders"))
 			})
@@ -298,7 +298,7 @@ func TestApplySourceDropDatabaseDropCollsMappedRelease(t *testing.T) {
 		require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "a", false, true, false))
 
 		assert.Empty(t, sent.all())
-		assert.Nil(t, collisionCheckpoint(t, cat), "the record must be released")
+		assert.Nil(t, collisionCheckpoint(t, cat), "the target database must be disowned")
 		assert.False(t, cat.IsDatabaseRecorded("a"))
 	})
 

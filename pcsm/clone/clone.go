@@ -337,7 +337,7 @@ func (c *Clone) Start(ctx context.Context) error {
 		}
 	}
 
-	log.New("clone").Info("Starting Data Clone")
+	log.New("clone").Info("Starting clone")
 
 	go c.runToCompletion(ctx)
 
@@ -378,7 +378,7 @@ func (c *Clone) runToCompletion(ctx context.Context) {
 
 	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		lg.With(log.Elapsed(time.Since(c.startTime)), log.Size(c.copiedSize.Load())).
-			Info("Data Clone canceled with its tenure")
+			Info("Clone canceled with its tenure")
 
 		return
 	}
@@ -392,14 +392,14 @@ func (c *Clone) runToCompletion(ctx context.Context) {
 
 	if err != nil {
 		lg.With(log.Elapsed(elapsed)).
-			Errorf(err, "Data Clone has failed: %s in %s",
+			Errorf(err, "Clone has failed: %s in %s",
 				humanize.Bytes(c.copiedSize.Load()), elapsed.Round(time.Second))
 
 		return
 	}
 
 	lg.With(log.Elapsed(elapsed), log.Size(c.copiedSize.Load())).
-		Infof("Data Clone completed: %s in %s",
+		Infof("Clone completed: %s in %s",
 			humanize.Bytes(c.copiedSize.Load()), elapsed.Round(time.Second))
 }
 
@@ -825,7 +825,7 @@ func (c *Clone) doCollectionClone(
 	c.lock.Unlock()
 
 	lg.With(log.Count(nsSize.Count), log.Size(nsSize.Size)).
-		Debugf("Starting %q collection clone: %d documents (%s)",
+		Debugf("Starting %q collection clone: %d documents (%s)", // QA matches this line
 			ns, nsSize.Count, humanize.Bytes(nsSize.Size))
 
 	startedAt = time.Now()

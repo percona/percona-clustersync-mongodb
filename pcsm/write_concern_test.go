@@ -70,7 +70,7 @@ func TestInvalidTargetWriteConcernPreservesPipeline(t *testing.T) {
 			t.Parallel()
 			cln := &mockCloner{}
 			rpl := &mockReplicator{}
-			oldErr := errors.New("previous run error")
+			oldErr := errors.New("previous migration error")
 			oldSettings := runSettings{writeConcern: &writeconcern.WriteConcern{W: 2}, nsInclude: []string{"old.*"}}
 			p := &PCSM{state: StateFailed, clone: cln, repl: rpl, err: oldErr, settings: oldSettings}
 

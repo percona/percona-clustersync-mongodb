@@ -23,7 +23,7 @@ import (
 )
 
 // commandLog records the writes the controller issues, in command order: the
-// terms of its checkpoint fences and of its checkpoint saves, and the lease
+// lease terms of its checkpoint fences and of its checkpoint saves, and the lease
 // updates.
 type commandLog struct {
 	mu          sync.Mutex
@@ -149,9 +149,9 @@ func currentTenure(s *server) *tenure {
 
 // TestHoldingDrivesTenures pins the controller against the holding
 // levels the lease loop reports: holding opens a tenure that fences the
-// checkpoint at its term, restores it and checkpoints under that term; the
-// same holding again is a renewal; holding at another term ends the
-// tenure, and the next report of it opens one at that term; and a lost lease
+// checkpoint at its lease term, restores it and checkpoints under that lease term; the
+// same holding again is a renewal; holding at another lease term ends the
+// tenure, and the next report of it opens one at that lease term; and a lost lease
 // ends the tenure.
 func TestHoldingDrivesTenures(t *testing.T) {
 	t.Parallel()
@@ -163,7 +163,7 @@ func TestHoldingDrivesTenures(t *testing.T) {
 		var log commandLog
 		record := failedRecord(t, 2)
 		// Responses in command order: the fence and first checkpoint of the
-		// tenure at term 3, then those of the tenure at term 4.
+		// tenure at lease term 3, then those of the tenure at lease term 4.
 		target := mockedTarget(t, log.monitor(), claimed(record), claimed(record), claimed(record), claimed(record))
 		t.Cleanup(func() { require.NoError(t, target.Disconnect(t.Context())) })
 
@@ -173,11 +173,11 @@ func TestHoldingDrivesTenures(t *testing.T) {
 			instance:      &ha.Instance{},
 		}
 
-		// When: the lease is held at term 3.
+		// When: the lease is held at lease term 3.
 		s.observeHolding(ctx, ha.Holding{Held: true, Term: 3})
 		synctest.Wait()
 
-		// Then: a tenure at term 3 fenced the checkpoint, restored it, and is
+		// Then: a tenure at lease term 3 fenced the checkpoint, restored it, and is
 		// open for requests and advertised.
 		first := currentTenure(s)
 		require.NotNil(t, first)
@@ -188,18 +188,18 @@ func TestHoldingDrivesTenures(t *testing.T) {
 		role, term := s.instance.CurrentRole()
 		require.Equal(t, ha.RoleActive, role)
 		require.Equal(t, ha.Term(3), term)
-		require.Equal(t, ha.Term(4), s.minTerm, "the next tenure must open above this one's term")
+		require.Equal(t, ha.Term(4), s.minTerm, "the next tenure must open above this one's lease term")
 
 		// And: the same holding again is a renewal.
 		s.observeHolding(ctx, ha.Holding{Held: true, Term: 3})
 		require.Same(t, first, currentTenure(s))
 
-		// And: its writer checkpoints under term 3.
+		// And: its writer checkpoints under lease term 3.
 		time.Sleep(time.Second)
 		synctest.Wait()
 		require.Equal(t, []int64{3}, log.checkpointTerms())
 
-		// When: the lease is held at term 4 while the tenure at 3 is open.
+		// When: the lease is held at lease term 4 while the tenure at 3 is open.
 		s.observeHolding(ctx, ha.Holding{Held: true, Term: 4})
 
 		// Then: the tenure at 3 is over, and the report that ended it opened
@@ -210,7 +210,7 @@ func TestHoldingDrivesTenures(t *testing.T) {
 		require.Equal(t, ha.RoleStandby, role)
 		require.Equal(t, ha.Term(4), term)
 
-		// When: the next report still holds the lease at term 4.
+		// When: the next report still holds the lease at lease term 4.
 		s.observeHolding(ctx, ha.Holding{Held: true, Term: 4})
 		synctest.Wait()
 
@@ -232,7 +232,7 @@ func TestHoldingDrivesTenures(t *testing.T) {
 		// When: the lease is lost.
 		s.observeHolding(ctx, ha.Holding{})
 
-		// Then: no tenure, STANDBY at the last term held.
+		// Then: no tenure, STANDBY at the last lease term held.
 		require.Nil(t, currentTenure(s))
 		require.ErrorIs(t, second.ctx.Err(), context.Canceled)
 		role, term = s.instance.CurrentRole()
@@ -242,9 +242,9 @@ func TestHoldingDrivesTenures(t *testing.T) {
 }
 
 // TestRejectedFenceEndsTenure pins a tenure whose fence finds the checkpoint
-// fenced at a newer term: it ends without restoring anything, and the
+// fenced at a newer lease term: it ends without restoring anything, and the
 // instance stays STANDBY while the lease it still holds is advanced above the
-// tenure's term, by a holder-only write, for the tenure that follows. The
+// tenure's lease term, by a holder-only write, for the tenure that follows. The
 // driver is mocked and the clock is virtual, so no tick is waited for.
 func TestRejectedFenceEndsTenure(t *testing.T) {
 	t.Parallel()
@@ -265,7 +265,7 @@ func TestRejectedFenceEndsTenure(t *testing.T) {
 			{"expiresAt", time.Now().Add(config.LeaseTTL)},
 		}
 		// Responses in command order: join, leave, then the fence of the
-		// tenure at term 1: the gated update matches nothing, the bootstrap
+		// tenure at lease term 1: the gated update matches nothing, the bootstrap
 		// insert collides with the existing document, and the update matches
 		// nothing again; then the lease term advance. The fence is held until
 		// the tenure that issues it is captured.
@@ -300,7 +300,7 @@ func TestRejectedFenceEndsTenure(t *testing.T) {
 		synctest.Wait()
 
 		// Then: the tenure ended without restoring, the role is STANDBY, and
-		// the next tenure must open above term 1.
+		// the next tenure must open above lease term 1.
 		require.Nil(t, currentTenure(s), "a tenure fenced by the checkpoint must end")
 		require.ErrorIs(t, stale.ctx.Err(), context.Canceled)
 		require.Equal(t, pcsm.State(pcsm.StateIdle), stale.pipeline.Status(ctx).State)
@@ -310,14 +310,14 @@ func TestRejectedFenceEndsTenure(t *testing.T) {
 		require.Equal(t, ha.Term(2), s.minTerm)
 		require.Empty(t, log.leases())
 
-		// When: the next attempt still reports the lease held at term 1.
+		// When: the next attempt still reports the lease held at lease term 1.
 		s.observeHolding(ctx, ha.Holding{Held: true, Term: 1})
 
 		// Then: the lease term is advanced, by a holder-only write, and
 		// nothing opens.
 		require.Nil(t, currentTenure(s))
 		advances := log.leases()
-		require.Len(t, advances, 1, "exactly one lease write advances the term")
+		require.Len(t, advances, 1, "exactly one lease write advances the lease term")
 		require.Contains(t, advances[0], `"$max"`)
 		require.Contains(t, advances[0], `"instanceId": "`+instanceID+`"`)
 		role, _ = instance.CurrentRole()
@@ -327,7 +327,7 @@ func TestRejectedFenceEndsTenure(t *testing.T) {
 
 // TestUnsettledCheckpointWriteEndsTenure pins that a checkpoint write whose
 // outcome the server did not settle ends the tenure: its writer never issues
-// another write under that term, and the next tenure must open above it.
+// another write under that lease term, and the next tenure must open above it.
 func TestUnsettledCheckpointWriteEndsTenure(t *testing.T) {
 	t.Parallel()
 
@@ -337,7 +337,7 @@ func TestUnsettledCheckpointWriteEndsTenure(t *testing.T) {
 
 		var log commandLog
 		record := failedRecord(t, 1)
-		// Responses in command order: the fence of the tenure at term 2, then
+		// Responses in command order: the fence of the tenure at lease term 2, then
 		// its first checkpoint, which the server fails without a verdict.
 		target := mockedTarget(t, log.monitor(), claimed(record),
 			bson.D{{"ok", 0}, {"code", 1}, {"errmsg", "InternalError"}})
@@ -349,7 +349,7 @@ func TestUnsettledCheckpointWriteEndsTenure(t *testing.T) {
 			instance:      &ha.Instance{},
 		}
 
-		// Given: a tenure at term 2 is open.
+		// Given: a tenure at lease term 2 is open.
 		s.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
 		synctest.Wait()
 		tn := currentTenure(s)
@@ -368,7 +368,7 @@ func TestUnsettledCheckpointWriteEndsTenure(t *testing.T) {
 		require.Equal(t, ha.RoleStandby, role)
 		require.Equal(t, ha.Term(3), s.minTerm)
 
-		// And: no further write of term 2 is ever issued.
+		// And: no further write of lease term 2 is ever issued.
 		time.Sleep(time.Second)
 		synctest.Wait()
 		require.Equal(t, []int64{2}, log.checkpointTerms())
@@ -396,7 +396,7 @@ func TestLostCheckpointOfEndedTenureIsIgnored(t *testing.T) {
 			instance:      &ha.Instance{},
 		}
 
-		// Given: a tenure at term 3 ended and one at term 4 is current.
+		// Given: a tenure at lease term 3 ended and one at lease term 4 is current.
 		s.observeHolding(ctx, ha.Holding{Held: true, Term: 3})
 		synctest.Wait()
 		ended := currentTenure(s)

@@ -225,7 +225,7 @@ func (m *Instance) run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			lg.Info("Membership heartbeat canceled")
+			lg.Info("Instance heartbeat canceled")
 
 			return
 

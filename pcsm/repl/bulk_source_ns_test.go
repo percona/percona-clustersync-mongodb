@@ -51,7 +51,7 @@ const everyDatabase = "*"
 
 // wireGuard is the guard a command carried: the collectionUUID it must find
 // under its name and, for a rename, its dropTarget. A failColls command
-// guards a name the run recorded with them.
+// guards a name the migration claimed with them.
 type wireGuard struct {
 	Command    wireCommand
 	UUID       *bson.Binary
@@ -140,7 +140,7 @@ func addressing(sent []wireCommand, db string) []wireCommand {
 
 // probes reports whether cmd is a listDatabases that asks the target about
 // database db. It is sent to admin and names the database in its filter only:
-// the check of a target database the run has no record of sends one that
+// the check of a target database the migration has not claimed sends one that
 // names it alone. One whose filter names no database asks about every
 // database.
 func probes(cmd wireCommand, db string) bool {

@@ -17,7 +17,7 @@ type IndexUnsuccessfulType string
 const (
 	// IndexFailed means the index failed to create on the target cluster.
 	IndexFailed IndexUnsuccessfulType = "failed"
-	// IndexIncomplete means the index was being built on the source when replication observed it.
+	// IndexIncomplete means the index was seen building on the source.
 	IndexIncomplete IndexUnsuccessfulType = "incomplete"
 	// IndexInconsistent means the index was inconsistent across shards on the source cluster.
 	IndexInconsistent IndexUnsuccessfulType = "inconsistent"
@@ -29,7 +29,7 @@ const (
 	finalizeReasonSourceIndexInconsistent = "index is missing on one or more source shards"
 )
 
-// UnsuccessfulIndex describes an index that did not complete cleanly during replication
+// UnsuccessfulIndex describes an index that did not complete cleanly during the migration
 // and was not recovered during finalize.
 type UnsuccessfulIndex struct {
 	// Namespace is the source namespace of the index.
@@ -44,12 +44,13 @@ type UnsuccessfulIndex struct {
 }
 
 // finalizeUnsuccessfulIndexes finalizes indexes that were unsuccessful during
-// replication. Failed entries are recreated from their stored specs. Other
+// the migration. Failed entries are recreated from their stored specs. Other
 // entries are recreated from their current source specs only after current
 // source state confirms that they are complete and consistent.
 //
-// The source checks and recreate are not atomic: replication is paused, but
-// source DDL is not fenced, so the current-source-state decision is best-effort.
+// The source checks and recreate are not atomic: change replication is
+// paused, but source DDL is not blocked, so the current-source-state decision
+// is best-effort.
 func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []finalizeTarget) []UnsuccessfulIndex {
 	lg := log.Ctx(ctx)
 	lg.Info("Finalizing unsuccessful indexes")
@@ -168,7 +169,7 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 			lg.Infof("Index %s on %s.%s is valid on source, trying to recreate it",
 				index.Name, db, coll)
 		} else {
-			lg.Infof("Index %s on %s.%s failed to create during replication, trying to recreate it",
+			lg.Infof("Index %s on %s.%s failed to create during the migration, trying to recreate it",
 				index.Name, db, coll)
 		}
 
@@ -183,7 +184,7 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 			return errors.Wrapf(err, "recreate index %s.%s.%s", db, coll, index.Name)
 		}
 
-		//nolint:forbidigo // Finalize retries existing catalog indexes without acquiring records.
+		//nolint:forbidigo // Finalize retries existing catalog indexes without acquiring claims.
 		err := mdb.RunWithRetry(ctx, recreate, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 		if err != nil {
 			lg.Warnf("Failed to recreate unsuccessful index %s on %s.%s: %v",
@@ -202,7 +203,7 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 
 		lg.Infof("Recreated index %s on %s.%s", index.Name, db, coll)
 
-		// Replication is paused and finalize is the sole catalog writer here;
+		// Change replication is paused and finalize is the sole catalog writer here;
 		// checkpoint callers may hold the catalog read lock while marshaling.
 		// MongoDB I/O above remains outside this write lock.
 		c.lock.Lock()

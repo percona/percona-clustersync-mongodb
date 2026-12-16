@@ -245,13 +245,14 @@ def _check_clone_target_outage(t: Testing):
 
 @pytest.mark.timeout(180)
 def test_target_outage_shorter_than_lease_ttl(t: Testing):
-    """An outage shorter than the lease TTL must not demote the instance."""
+    """An outage shorter than the lease TTL must not end the ACTIVE tenure."""
     _check_target_outage(t, outage_secs=SHORT_OUTAGE_SECS, expected_transitions=0)
 
 
 @pytest.mark.timeout(180)
 def test_target_outage_longer_than_lease_ttl(t: Testing):
-    """An outage longer than the lease TTL demotes; the next tenure restores from the checkpoint."""
+    """An outage longer than the lease TTL ends the ACTIVE tenure; the next tenure
+    restores from the checkpoint."""
     _check_target_outage(t, outage_secs=LONG_OUTAGE_SECS, expected_transitions=2)
 
 
@@ -259,12 +260,12 @@ def test_target_outage_longer_than_lease_ttl(t: Testing):
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("managed_pcsm_args", [["--ha-lease-ttl=60s"]], indirect=True)
 def test_clone_target_outage_with_raised_lease_ttl(t: Testing, managed_pcsm_args):
-    """A 15s target outage during cloning completes without restarting the run."""
+    """A 15s target outage during cloning completes without restarting the pipeline."""
     _check_clone_target_outage(t)
 
 
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("managed_pcsm_args", [["--ha-lease-ttl=60s"]], indirect=True)
 def test_repl_target_outage_with_raised_lease_ttl(t: Testing, managed_pcsm_args):
-    """A 15s target outage during replication keeps the ACTIVE tenure."""
+    """A 15s target outage during change replication keeps the ACTIVE tenure."""
     _check_target_outage(t, outage_secs=LONG_OUTAGE_SECS, expected_transitions=0)

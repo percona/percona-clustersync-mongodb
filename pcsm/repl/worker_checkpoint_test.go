@@ -62,7 +62,7 @@ func TestCheckpoint_DoesNotAdvancePastFailedWorker(t *testing.T) {
 	assert.False(t, cp.After(tsFail),
 		"Checkpoint must not advance past the failed worker's routed "+
 			"timestamp. Got cp=%v, T_fail=%v. Bug: workerPool.Checkpoint "+
-			"silently ignores nil lastCommitedTS, so the resume checkpoint advances "+
+			"silently ignores nil lastCommitedTS, so the resume point advances "+
 			"past T_fail and PCSM silently drops every change-stream event "+
 			"in (T_fail, cp) on resume.", cp, tsFail)
 }

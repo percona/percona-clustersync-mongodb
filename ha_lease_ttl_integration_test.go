@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Exercise the lease loop, tenure and real replication together.
+package main //nolint:testpackage // Exercise the lease loop, tenure and real change replication together.
 
 import (
 	"context"

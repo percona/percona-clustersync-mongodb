@@ -257,7 +257,7 @@ const (
 // UnmarshalBSONValue reads a checkpoint. The rules it is read by are those of
 // stored migration state in mdb; the fields they apply to are named here.
 //
-// A checkpoint that holds the entries or the records more than once is
+// A checkpoint that holds the entries or the claims more than once is
 // refused before anything is decoded from it: the driver would otherwise
 // combine the values of a repeated field or replace one with another, so the
 // migration would restore with a mix of them or with whichever came last. A field
@@ -332,7 +332,7 @@ func (c *Catalog) Checkpoint() *Checkpoint {
 }
 
 // Recover restores the catalog from a checkpoint. It installs nothing from a
-// checkpoint that holds a collection record without a guard (see
+// checkpoint that holds a collection claim without a guard (see
 // [checkCollectionRecords]) or that contradicts the migration's resolver (see
 // [Catalog.checkClaims]).
 func (c *Catalog) Recover(cp *Checkpoint) error {
@@ -369,17 +369,17 @@ func (c *Catalog) Recover(cp *Checkpoint) error {
 }
 
 // checkCollectionRecords refuses stored failColls claims a migration never writes:
-// a key that isn't db.coll, or a record without exactly one guard. Restoring
+// a key that isn't db.coll, or a claim without exactly one guard. Restoring
 // one would let a destructive command go out unguarded.
 func checkCollectionRecords(records map[string]CollectionRecord) error {
 	for key, rec := range records {
 		db, coll, ok := strings.Cut(key, ".")
 		if !ok || db == "" || coll == "" {
-			return errors.Errorf("target collection record %q: not a db.coll name", key)
+			return errors.Errorf("target collection claim %q: not a db.coll name", key)
 		}
 
 		if !rec.identified() {
-			return errors.Errorf("target collection record %q: no collection UUID or view definition to guard it", key)
+			return errors.Errorf("target collection claim %q: no collection UUID or view definition to guard it", key)
 		}
 	}
 
@@ -409,7 +409,7 @@ func (c *Catalog) checkClaims(cp *Checkpoint) error {
 
 		resolved := c.targetDatabase(source)
 		if resolved != target {
-			return errors.Errorf("target database %q is recorded for source database %q, which resolves to %q",
+			return errors.Errorf("target database %q is claimed for source database %q, which resolves to %q",
 				target, source, resolved)
 		}
 	}
@@ -428,10 +428,10 @@ func (c *Catalog) checkClaims(cp *Checkpoint) error {
 		switch records.class(p) {
 		case claimSame:
 		case claimNone:
-			return errors.Errorf("source database %q has collections, but its target database %q is not recorded",
+			return errors.Errorf("source database %q has collections, but its target database %q is not claimed",
 				p.source, p.target)
 		case claimOther:
-			return errors.Errorf("source database %q has collections, but its target database %q is recorded "+
+			return errors.Errorf("source database %q has collections, but its target database %q is claimed "+
 				"for source database %q", p.source, p.target, records[p.target])
 		}
 	}
@@ -622,7 +622,7 @@ func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
 // dropDatabaseCollections drops every collection of the target database of p
 // and removes the catalog entry of its source database. It does not ask
 // whose the target database is: its caller, [Catalog.ApplySourceDropDatabase],
-// has decided that by the record.
+// has decided that by the claims.
 func (c *Catalog) dropDatabaseCollections(ctx context.Context, p databasePair) error {
 	lg := log.Ctx(ctx)
 
@@ -642,7 +642,7 @@ func (c *Catalog) dropDatabaseCollections(ctx context.Context, p databasePair) e
 				return errors.Wrapf(err, "drop namespace %s.%s", p.target, coll)
 			}
 
-			//nolint:forbidigo // Legacy source database drops do not acquire a database record.
+			//nolint:forbidigo // Legacy source database drops do not acquire a database claim.
 			err := mdb.RunWithRetry(grpCtx, drop, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 			if err != nil {
 				return err //nolint:wrapcheck // The send closure wraps the command error.
@@ -745,7 +745,7 @@ func (c *Catalog) CreateIndexes(
 
 	ns := Namespace{Database: db, Collection: coll}
 
-	// createIndexes creates a collection implicitly: a failColls run makes
+	// createIndexes creates a collection implicitly: a failColls migration makes
 	// the name its own first.
 	err := c.ClaimCollection(ctx, ns, false)
 	if err != nil {
@@ -979,8 +979,8 @@ func (c *Catalog) ModifyView(ctx context.Context, db, view, viewOn string, pipel
 // viewReflects reports whether the target of source namespace ns already holds
 // the view definition a collMod to viewOn and pipeline would produce.
 // Only a replayed or retried collMod may find its own outcome there; on a
-// first delivery the recorded definition is required. A collMod keeps the
-// collation, so the recorded one must hold too.
+// first delivery the claim's definition is required. A collMod keeps the
+// collation, so the claim's collation must hold too.
 func (c *Catalog) viewReflects(ctx context.Context, ns Namespace, viewOn string, pipeline any) (bool, error) {
 	if !isReplay(ctx) {
 		return false, nil
@@ -1291,7 +1291,7 @@ func (c *Catalog) CollectionExists(db, coll string) bool {
 }
 
 // CollectionAddedAt returns the source cluster time the clone captured right
-// before it copied db.coll; zero for a collection replication created.
+// before it copied db.coll; zero for a collection change replication created.
 func (c *Catalog) CollectionAddedAt(db, coll string) bson.Timestamp {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
@@ -1575,7 +1575,7 @@ func (c *Catalog) doModifyIndexOption(
 		return errors.Wrapf(err, "modify index %s.%s.%s: %s", db, coll, indexName, propName)
 	}
 
-	//nolint:forbidigo // Finalize operates on existing catalog entries without acquiring records.
+	//nolint:forbidigo // Finalize operates on existing catalog entries without acquiring claims.
 	err := mdb.RunWithRetry(ctx, modify, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if mdb.IsNamespaceNotFound(err) {
 		c.nsLogger(ctx, db, coll).With(log.NS(db, coll)).Warn(err.Error())
@@ -1650,7 +1650,7 @@ func (c *Catalog) dropAndRecreateIndex(
 		)
 	}
 
-	//nolint:forbidigo // Finalize recreates the existing index without acquiring a record.
+	//nolint:forbidigo // Finalize recreates the existing index without acquiring a claim.
 	err = mdb.RunWithRetry(ctx, recreate, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return err //nolint:wrapcheck // The send closure wraps the command error.
@@ -1877,8 +1877,8 @@ func (c *Catalog) ShardCollection(
 ) error {
 	ns := Namespace{Database: db, Collection: coll}
 
-	// shardCollection creates an absent collection: a failColls run makes the
-	// name its own first.
+	// shardCollection creates an absent collection: a failColls migration
+	// makes the name its own first.
 	err := c.ClaimCollection(ctx, ns, false)
 	if err != nil {
 		return err
@@ -1986,9 +1986,9 @@ func (p databasePair) targetIndexSpec(spec *mdb.IndexSpecification, coll string)
 // nsLogger returns the context's logger for an operation on collection coll
 // of source database db. It names the target namespace as targetNs when db
 // has another name on the target. Only a path that starts inside the catalog
-// with a bare logger, finalize, uses it, with ns: an entry point replication
-// or the clone calls logs through the context's logger, which its caller
-// scoped to the namespace once.
+// with a bare logger, finalize, uses it, with ns: an entry point change
+// replication or the clone calls logs through the context's logger, which its
+// caller scoped to the namespace once.
 func (c *Catalog) nsLogger(ctx context.Context, db, coll string) log.Logger {
 	return c.pair(db).withTargetNS(log.Ctx(ctx), coll)
 }

@@ -122,9 +122,9 @@ func (t *memoryTarget) newUUID() *bson.Binary {
 	return uuidOf(t.nextUUID)
 }
 
-// state and put take the target name as the [Namespace] a test of a run
-// without a mapping names both sides by. A test of a mapped run names the
-// target itself, with stateAt and putAt, as the port's own methods do.
+// state and put take the target name as the [Namespace] a test of a migration
+// without a mapping names both sides by. A test of a mapped migration names
+// the target itself, with stateAt and putAt, as the port's own methods do.
 func (t *memoryTarget) state(ns Namespace) (mdb.NamespaceState, bool) {
 	return t.stateAt(targetNamespace{db: ns.Database, coll: ns.Collection})
 }
@@ -295,18 +295,18 @@ func TestAdmit_PolicyByTargetState(t *testing.T) {
 
 	for _, tt := range []struct {
 		resolution CollisionResolution
-		state      string // target database "absent", "occupied" or "recorded" by the run
+		state      string // target database "absent", "occupied" or "claimed" by the migration
 		want       outcome
 	}{
 		{CollisionFailDatabases, "absent", outcome{recorded: true, saved: true}},
 		{CollisionFailDatabases, "occupied", outcome{collision: true}},
-		{CollisionFailDatabases, "recorded", outcome{recorded: true}},
+		{CollisionFailDatabases, "claimed", outcome{recorded: true}},
 		{CollisionDropDatabases, "absent", outcome{recorded: true, saved: true}},
 		{CollisionDropDatabases, "occupied", outcome{drops: []string{"dropDatabase shop"}, recorded: true, saved: true}},
-		{CollisionDropDatabases, "recorded", outcome{recorded: true}},
+		{CollisionDropDatabases, "claimed", outcome{recorded: true}},
 		{CollisionDropCollections, "absent", outcome{recorded: true}},
 		{CollisionDropCollections, "occupied", outcome{recorded: true}},
-		{CollisionDropCollections, "recorded", outcome{recorded: true}},
+		{CollisionDropCollections, "claimed", outcome{recorded: true}},
 	} {
 		t.Run(fmt.Sprintf("%s/%s", tt.resolution, tt.state), func(t *testing.T) {
 			t.Parallel()
@@ -316,7 +316,7 @@ func TestAdmit_PolicyByTargetState(t *testing.T) {
 				port = newMemoryTarget("shop")
 			}
 			c := newPortCatalog(tt.resolution, port)
-			if tt.state == "recorded" {
+			if tt.state == "claimed" {
 				require.NoError(t, c.recordPairs(c.pair("shop")))
 			}
 			saves := 0
@@ -337,8 +337,8 @@ func TestAdmit_PolicyByTargetState(t *testing.T) {
 			}
 			assert.Equal(t, tt.want.drops, port.drops())
 			assert.Equal(t, tt.want.recorded, c.IsDatabaseRecorded("shop"))
-			assert.Equal(t, tt.want.saved, saves == 1, "the record is saved before the first write")
-			if tt.state == "recorded" || tt.resolution == CollisionDropCollections {
+			assert.Equal(t, tt.want.saved, saves == 1, "the claim is saved before the first write")
+			if tt.state == "claimed" || tt.resolution == CollisionDropCollections {
 				assert.Empty(t, port.sent, "nothing to read from the target")
 			}
 		})
@@ -364,7 +364,7 @@ func TestAdmit_FailuresAreNeverSkippable(t *testing.T) {
 			p.dbs["shop"] = nil
 			p.dropErr = errDrop
 		}, nil, errDrop},
-		{"record save fails", CollisionFailDatabases, func(*memoryTarget) {}, errSave, errSave},
+		{"claim save fails", CollisionFailDatabases, func(*memoryTarget) {}, errSave, errSave},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -377,7 +377,7 @@ func TestAdmit_FailuresAreNeverSkippable(t *testing.T) {
 			err := c.UseDatabases(t.Context(), "shop")
 			require.True(t, IsTargetDatabaseError(err), "every admission failure is final: %v", err)
 			require.ErrorIs(t, err, tt.cause)
-			assert.False(t, c.IsDatabaseRecorded("shop"), "a failed admission leaves no record to act on")
+			assert.False(t, c.IsDatabaseRecorded("shop"), "a failed admission leaves no claim to act on")
 		})
 	}
 }
@@ -399,8 +399,8 @@ func TestAdmit_UnknownResolutionAdmitsNothing(t *testing.T) {
 }
 
 // UseDatabases classifies the databases of one operation together, against
-// each other and the record, before it admits the first: a mapping collision
-// lists, drops, records and saves nothing, also for a database named before
+// each other and the claims, before it admits the first: a mapping collision
+// lists, drops, claims and saves nothing, also for a database named before
 // the colliding one, whose target database is occupied.
 func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 	t.Parallel()
@@ -409,15 +409,15 @@ func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 		name   string
 		record targetClaims
 		dbs    []string
-		// admitted is the databases a successful call lists, records and
-		// saves under failDbs and dropDbs, and records under the others.
+		// admitted is the databases a successful call lists, claims and
+		// saves under failDbs and dropDbs, and claims under the others.
 		admitted []string
 		wantErr  string
 	}{
 		{name: "fresh databases that resolve apart", dbs: []string{"a", "c"}, admitted: []string{"a", "c"}},
 		{name: "one database twice", dbs: []string{"a", "a"}, admitted: []string{"a"}},
 		{
-			name: "the record, its own", record: targetClaims{"b": "a"}, dbs: []string{"a", "c"},
+			name: "the claims, its own", record: targetClaims{"b": "a"}, dbs: []string{"a", "c"},
 			admitted: []string{"c"},
 		},
 		{
@@ -429,11 +429,11 @@ func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 			wantErr: `mapping collision: source databases "b" and "a" both resolve to target database "b"`,
 		},
 		{
-			name: "the record, after a fresh database", record: targetClaims{"b": "a"}, dbs: []string{"c", "b"},
+			name: "the claims, after a fresh database", record: targetClaims{"b": "a"}, dbs: []string{"c", "b"},
 			wantErr: `mapping collision: source databases "a" and "b" both resolve to target database "b"`,
 		},
 		{
-			name: "the record, before a fresh database", record: targetClaims{"b": "a"}, dbs: []string{"b", "c"},
+			name: "the claims, before a fresh database", record: targetClaims{"b": "a"}, dbs: []string{"b", "c"},
 			wantErr: `mapping collision: source databases "a" and "b" both resolve to target database "b"`,
 		},
 	} {
@@ -473,8 +473,8 @@ func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 					var mapping MappingCollisionError
 					require.ErrorAs(t, err, &mapping)
 					assert.Empty(t, port.sent, "the target was listed or dropped")
-					assert.Zero(t, saves, "a record was saved")
-					assert.Equal(t, want, c.targetDBs, "the record changed")
+					assert.Zero(t, saves, "a claim was saved")
+					assert.Equal(t, want, c.targetDBs, "the claims changed")
 
 					return
 				}
@@ -489,10 +489,10 @@ func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 
 				if resolution == CollisionFailDatabases || resolution == CollisionDropDatabases {
 					assert.Equal(t, slices.Repeat([]string{"listDatabases"}, len(tt.admitted)), port.sent)
-					assert.Equal(t, len(tt.admitted), saves, "each new record is saved")
+					assert.Equal(t, len(tt.admitted), saves, "each new claim is saved")
 				} else {
 					assert.Empty(t, port.sent, "nothing to read from the target")
-					assert.Zero(t, saves, "the record is not saved")
+					assert.Zero(t, saves, "the claim is not saved")
 				}
 			})
 		}
@@ -500,7 +500,7 @@ func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 }
 
 // UseDatabases is not transactional: a failure of a later database that is
-// no mapping collision leaves an earlier one recorded and saved.
+// no mapping collision leaves an earlier one claimed and saved.
 func TestUseDatabases_LaterFailureKeepsEarlierDatabase(t *testing.T) {
 	t.Parallel()
 
@@ -541,7 +541,7 @@ func TestUseDatabases_LaterFailureKeepsEarlierDatabase(t *testing.T) {
 			sent: []string{"listDatabases", "listDatabases", "dropDatabase second"}, saves: 1,
 		},
 		{
-			name: "record save fails", resolution: CollisionFailDatabases,
+			name: "claim save fails", resolution: CollisionFailDatabases,
 			setup:   func(*memoryTarget) {},
 			saveErr: errSave,
 			check: func(t *testing.T, err error) {
@@ -558,7 +558,7 @@ func TestUseDatabases_LaterFailureKeepsEarlierDatabase(t *testing.T) {
 			tt.setup(port)
 			c := newPortCatalog(tt.resolution, port)
 
-			// saved holds the records each save found.
+			// saved holds the claims each save found.
 			var saved []map[string]struct{}
 
 			c.SetRecordSaver(func(context.Context) error {
@@ -580,7 +580,7 @@ func TestUseDatabases_LaterFailureKeepsEarlierDatabase(t *testing.T) {
 			require.Len(t, saved, tt.saves)
 			assert.Equal(t, map[string]struct{}{"first": {}}, saved[0], "the first database is saved on its own")
 			assert.Equal(t, map[string]struct{}{"first": {}}, c.RecordedDatabases(),
-				"the first database stays recorded, the failed one is not")
+				"the first database stays claimed, the failed one is not")
 		})
 	}
 }
@@ -607,7 +607,7 @@ func TestPrepareDatabases_PolicyJudgesEveryCloneDatabase(t *testing.T) {
 				var collision NamespaceCollisionError
 				require.ErrorAs(t, err, &collision)
 				assert.Equal(t, tt.collision, collision.Databases, "one error names every occupied database")
-				assert.Empty(t, c.RecordedDatabases(), "a collision records nothing")
+				assert.Empty(t, c.RecordedDatabases(), "a collision claims nothing")
 
 				return
 			}

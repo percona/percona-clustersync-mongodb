@@ -141,7 +141,7 @@ func TestRestoreFencesAndCheckpointWrites(t *testing.T) {
 
 	rec := staticRecoverable{data: []byte{0x05, 0x00, 0x00, 0x00, 0x00}}
 
-	// The first fence creates the document at term 1, fenced by that tenure,
+	// The first fence creates the document at lease term 1, fenced by that tenure,
 	// with nothing to restore.
 	require.ErrorIs(t, Restore(ctx, client, rec, 1, "pcsm-a"), errNoCheckpoint)
 	cp := readCheckpoint(t, ctx, client)
@@ -210,9 +210,9 @@ func TestDoCheckpointFencedByNewerTerm(t *testing.T) {
 }
 
 // TestRestoreBootstrapCollision pins that losing the bootstrap insert to
-// another fencing tenure is settled by the stored term, not by the collision: an
-// older term's late bootstrap does not depose this fencing tenure, which still
-// fences the document; a newer term fences.
+// another fencing tenure is settled by the stored lease term, not by the collision: an
+// older lease term's late bootstrap does not depose this fencing tenure, which still
+// fences the document; a newer lease term fences.
 //
 //nolint:paralleltest // the cases share the suite's single checkpoint document
 func TestRestoreBootstrapCollision(t *testing.T) {
@@ -221,8 +221,8 @@ func TestRestoreBootstrapCollision(t *testing.T) {
 		otherTerm  int64
 		wantFenced bool
 	}{
-		{name: "older term is not a fence", otherTerm: 1},
-		{name: "newer term fences", otherTerm: 3, wantFenced: true},
+		{name: "older lease term is not a fence", otherTerm: 1},
+		{name: "newer lease term fences", otherTerm: 3, wantFenced: true},
 	}
 
 	for _, tt := range tests {
@@ -236,7 +236,7 @@ func TestRestoreBootstrapCollision(t *testing.T) {
 			rec := staticRecoverable{data: []byte{0x05, 0x00, 0x00, 0x00, 0x00}}
 
 			// The other fencing tenure creates the document after this fencing tenure's
-			// term-gated update found none and before its bootstrap insert
+			// lease-term-gated update found none and before its bootstrap insert
 			// reaches the server.
 			var raced atomic.Bool
 			var otherErr error
@@ -269,7 +269,7 @@ func TestRestoreBootstrapCollision(t *testing.T) {
 				return
 			}
 
-			require.ErrorIs(t, err, errNoCheckpoint, "an older-term collision must not read as deposed")
+			require.ErrorIs(t, err, errNoCheckpoint, "an older-lease-term collision must not read as deposed")
 			assert.Equal(t, int64(2), cp.Term)
 			assert.Equal(t, "pcsm-self", cp.InstanceID)
 		})

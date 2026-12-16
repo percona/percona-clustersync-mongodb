@@ -23,7 +23,7 @@ var (
 	// errCheckpointFenced is returned when a checkpoint fence or write is
 	// rejected because the document is fenced at a newer lease term. It prevents
 	// an ended tenure from replacing a newer tenure's checkpoint.
-	errCheckpointFenced = errors.New("checkpoint fenced by newer term")
+	errCheckpointFenced = errors.New("checkpoint fenced by newer lease term")
 	// errNoCheckpoint is returned by Restore when the fenced checkpoint holds
 	// no saved migration state: the tenure's fresh pipeline stays idle, for a /start.
 	errNoCheckpoint = errors.New("no checkpoint to restore")
@@ -89,23 +89,23 @@ func ownedAt(term int64) bson.D {
 	}}}
 }
 
-// Restore fences the checkpoint for a tenure at term and recovers rec from
-// the saved migration state it holds. The fence stamps the document with term, creating it
+// Restore fences the checkpoint for a tenure at the given lease term and recovers
+// rec from the saved migration state it holds. The fence stamps the document with term, creating it
 // when absent, before anything is restored: from then on every write of an
-// older term is fenced, so a write a previous tenure left on the wire either
+// older lease term is fenced, so a write a previous tenure left on the wire either
 // landed before the fence, and is available to restore, or is rejected. A
-// document fenced at a newer term rejects the fence (errCheckpointFenced); a
+// document fenced at a newer lease term rejects the fence (errCheckpointFenced); a
 // fenced document without saved migration state is errNoCheckpoint, and the tenure's
 // fresh pipeline stays idle, for a /start.
 func Restore(ctx context.Context, m *mongo.Client, rec Recoverable, term int64, instanceID string) error {
 	lg := log.New("recovery").With(log.Int64("term", term))
 
-	lg.Infof("Claiming Recovery Data for %q", recoveryID)
+	lg.Infof("Fencing Recovery Data for %q", recoveryID)
 
 	cp, err := fenceCheckpoint(ctx, recoveryCollection(m), term, instanceID)
 	if err != nil {
 		if errors.Is(err, errCheckpointFenced) {
-			lg.Warn("Recovery Data is owned by a newer term")
+			lg.Warn("Recovery Data is fenced at a newer lease term")
 		}
 
 		return err
@@ -131,10 +131,10 @@ func Restore(ctx context.Context, m *mongo.Client, rec Recoverable, term int64, 
 
 // fenceCheckpoint stamps the checkpoint document with term and returns it as
 // stamped. Two steps, because MongoDB forbids $expr in an upsert predicate: a
-// term-gated update, then a bootstrap insert when no document exists. The
-// insert is not an upsert: a duplicate key is how a document created
-// meanwhile is detected, which by itself says nothing about its term (an
-// older term's late bootstrap must not read as a newer holder), so the gated
+// lease-term-gated update, then a bootstrap insert when no document exists.
+// The insert is not an upsert: a duplicate key is how a document created
+// meanwhile is detected, which by itself says nothing about its lease term (an
+// older lease term's late bootstrap must not read as a newer holder), so the gated
 // update decides once more. Matching nothing then means the document is fenced
 // at a newer lease term: errCheckpointFenced.
 func fenceCheckpoint(ctx context.Context, coll *mongo.Collection, term int64, instanceID string) (checkpoint, error) {
@@ -180,8 +180,8 @@ func fenceCheckpoint(ctx context.Context, coll *mongo.Collection, term int64, in
 // write's outcome is known: the first write that is fenced, or whose error is
 // treated as unsettled (every other error is, whether or not the write could
 // have applied), ends the writer and is returned, so no later checkpoint of
-// this term is ever written and a write still on the wire can only be the
-// newest of the term. The tenure ends with its writer. A canceled ctx returns
+// this lease term is ever written and a write still on the wire can only be
+// the newest of the lease term. The tenure ends with its writer. A canceled ctx returns
 // nil.
 //
 // Driver retries belong to the same logical write and may succeed without
@@ -241,7 +241,7 @@ func RunCheckpointing(
 }
 
 // DoCheckpoint persists the current checkpoint, stamped with term. The write
-// is fenced: a document fenced at a newer term rejects it with
+// is fenced: a document fenced at a newer lease term rejects it with
 // errCheckpointFenced. Any other error is treated as an unsettled outcome:
 // the write may still apply.
 //
@@ -260,7 +260,7 @@ func logCheckpointResult(lg log.Logger, err error) {
 
 	case errors.Is(err, errCheckpointFenced):
 		// Expected for a tenure fenced by a newer lease term.
-		lg.Debug("Checkpoint fenced by a newer term")
+		lg.Debug("Checkpoint fenced by a newer lease term")
 
 	case errors.Is(err, errNoRecoveryData), errors.Is(err, context.Canceled):
 		// Nothing to persist yet, or shutting down.
@@ -284,7 +284,7 @@ func doCheckpoint(ctx context.Context, m *mongo.Client, rec Recoverable, term in
 
 func saveCheckpoint(ctx context.Context, m *mongo.Client, term int64, instanceID string, data []byte) error {
 	// The document exists: the tenure fenced it in Restore. One that matches
-	// nothing is fenced at a newer term now (or is gone, which only a reset
+	// nothing is fenced at a newer lease term now (or is gone, which only a reset
 	// under a running instance produces); either way this tenure no longer
 	// can write the checkpoint. Store data as bson.Raw so it lands as an embedded
 	// document (inspectable in the shell) rather than BSON Binary.

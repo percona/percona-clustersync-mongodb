@@ -76,7 +76,7 @@ func TestLeaseSingleAcquirer(t *testing.T) {
 	att, err := m.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	assert.True(t, att.Acquired, "the only instance should win the lease")
-	assert.Equal(t, Term(1), att.Term, "first acquisition should be term 1")
+	assert.Equal(t, Term(1), att.Term, "first acquisition should be lease term 1")
 
 	lease := readLease(t, ctx, client)
 	assert.Equal(t, "pcsm-solo", lease.InstanceID)
@@ -104,8 +104,8 @@ func TestLeaseRenewKeepsTerm(t *testing.T) {
 	for range 3 {
 		att, err = m.tryAcquireOrRenew(ctx)
 		require.NoError(t, err)
-		assert.True(t, att.Acquired, "owner should keep renewing")
-		assert.Equal(t, Term(1), att.Term, "renewal must not bump the term")
+		assert.True(t, att.Acquired, "the holder should keep renewing")
+		assert.Equal(t, Term(1), att.Term, "renewal must not bump the lease term")
 	}
 
 	latest := readLease(t, ctx, client)
@@ -152,8 +152,8 @@ func TestLeaseMixedTTLStoredExpiry(t *testing.T) {
 		holder  time.Duration
 		standby time.Duration
 	}{
-		{name: "long owner short standby", holder: time.Minute, standby: 10 * time.Second},
-		{name: "short owner long standby", holder: 10 * time.Second, standby: time.Minute},
+		{name: "long holder short standby", holder: time.Minute, standby: 10 * time.Second},
+		{name: "short holder long standby", holder: 10 * time.Second, standby: time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), tc.holder+15*time.Second)
@@ -215,7 +215,7 @@ func TestAdvanceTermOnlyForHolder(t *testing.T) {
 
 	advanced, err = other.AdvanceTerm(ctx, 5)
 	require.NoError(t, err)
-	assert.False(t, advanced, "a non-owner must not advance the lease")
+	assert.False(t, advanced, "a non-holder must not advance the lease")
 	assert.Equal(t, Term(1), readLease(t, ctx, client).Term)
 
 	advanced, err = holder.AdvanceTerm(ctx, 5)
@@ -225,13 +225,13 @@ func TestAdvanceTermOnlyForHolder(t *testing.T) {
 
 	advanced, err = holder.AdvanceTerm(ctx, 3)
 	require.NoError(t, err)
-	assert.True(t, advanced, "already at or past the floor still counts as owned at that term")
-	assert.Equal(t, Term(5), readLease(t, ctx, client).Term, "the term never goes backwards")
+	assert.True(t, advanced, "already at or past the floor still counts as held at that lease term")
+	assert.Equal(t, Term(5), readLease(t, ctx, client).Term, "the lease term never goes backwards")
 
 	att, err = holder.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	assert.True(t, att.Acquired)
-	assert.Equal(t, Term(5), att.Term, "the owner renews at the advanced term")
+	assert.Equal(t, Term(5), att.Term, "the holder renews at the advanced lease term")
 }
 
 func TestLeaseContentionExactlyOneActive(t *testing.T) {
@@ -257,7 +257,7 @@ func TestLeaseContentionExactlyOneActive(t *testing.T) {
 	assert.Equal(t, 1, winners, "exactly one contender should hold the lease")
 
 	lease := readLease(t, ctx, client)
-	assert.Equal(t, Term(1), lease.Term, "a single contested acquisition is term 1")
+	assert.Equal(t, Term(1), lease.Term, "a single contested acquisition is lease term 1")
 }
 
 func TestLeaseFailoverBumpsTerm(t *testing.T) {
@@ -287,7 +287,7 @@ func TestLeaseFailoverBumpsTerm(t *testing.T) {
 	att, err = standby.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	assert.True(t, att.Acquired, "standby should win after the lease expires")
-	assert.Equal(t, Term(2), att.Term, "failover must bump the term")
+	assert.Equal(t, Term(2), att.Term, "a PCSM failover must bump the lease term")
 
 	lease := readLease(t, ctx, client)
 	assert.Equal(t, "pcsm-standby", lease.InstanceID)
@@ -323,7 +323,7 @@ func TestLeaseLosingContenderDoesNotAcquire(t *testing.T) {
 
 	cleanLease(t, ctx, client)
 
-	// Another instance owns an unexpired lease.
+	// Another instance holds an unexpired lease.
 	holder := newLeaseInstanceForTest(t, ctx, client, "pcsm-owner")
 	att, err := holder.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
@@ -342,7 +342,7 @@ func TestLeaseLosingContenderDoesNotAcquire(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, att.Acquired, "a losing contender must report not-acquired")
 
-	// The owner still holds the lease.
+	// The holder keeps the lease.
 	lease := readLease(t, ctx, client)
 	assert.Equal(t, "pcsm-owner", lease.InstanceID)
 }
@@ -360,6 +360,6 @@ func TestLeaseFirstTickReportsHolding(t *testing.T) {
 	var reports []Holding
 	m.FirstLeaseTick(ctx, func(o Holding) { reports = append(reports, o) })
 
-	assert.Equal(t, []Holding{{Held: true, Term: 1}}, reports, "the sole instance holds the lease at term 1")
+	assert.Equal(t, []Holding{{Held: true, Term: 1}}, reports, "the sole instance holds the lease at lease term 1")
 	assert.True(t, m.held)
 }

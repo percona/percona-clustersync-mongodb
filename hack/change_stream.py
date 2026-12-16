@@ -3,7 +3,7 @@
 PCSM Change Stream Watcher
 
 Watches MongoDB change stream and prints events in a compact JSON format.
-Useful for debugging and monitoring replication.
+Useful for debugging and monitoring change replication.
 
 Usage:
     export MONGO_URI="mongodb://localhost:27017"

@@ -22,12 +22,13 @@ func (w *wireCommands) guarded() []wireGuard {
 	return slices.Clone(w.guards)
 }
 
-// A mapped failColls run crashes after a rename inside source database a
-// landed on the target, with only its pending save acknowledged. The run
-// restored from that save replays the rename against what the target holds:
-// it sends no second rename, and the record follows the rename under the
-// target namespace, with the target UUID. The target database named like the
-// source database, which holds collections of both names, stays as it was.
+// A mapped failColls migration crashes after a rename inside source database
+// a landed on the target, with only its pending save acknowledged. The
+// migration restored from that save replays the rename against what the
+// target holds: it sends no second rename, and the claim follows the rename
+// under the target namespace, with the target UUID. The target database named
+// like the source database, which holds collections of both names, stays as
+// it was.
 //
 //nolint:tparallel // The case shares one source: see withMappedClusters.
 func TestRepl_MappedFailCollsRenameReplayIntegration(t *testing.T) {
@@ -43,7 +44,7 @@ func TestRepl_MappedFailCollsRenameReplayIntegration(t *testing.T) {
 
 			f.copyCollection(ctx, "c", bson.D{{Key: "_id", Value: "one"}}, bson.D{{Key: "_id", Value: "two"}})
 			copied := f.checkpoint().TargetCollections[f.b+".c"]
-			require.NotNil(t, copied.UUID, "the copy is recorded under its target namespace")
+			require.NotNil(t, copied.UUID, "the copy is claimed under its target namespace")
 
 			want := map[string][]bson.M{"d": {{"_id": "one"}, {"_id": "two"}}}
 			snapshots := &snapshotLog{}
@@ -61,8 +62,8 @@ func TestRepl_MappedFailCollsRenameReplayIntegration(t *testing.T) {
 			require.Equal(t, want, f.data(ctx, f.b))
 			require.Equal(t, decoy, f.data(ctx, f.a))
 
-			// The rename was guarded by the recorded UUID, and its destination,
-			// which the run has no record of, by dropTarget false.
+			// The rename was guarded by the claim's UUID, and its destination,
+			// which the migration has not claimed, by dropTarget false.
 			var renames []wireGuard
 
 			for _, guard := range f.sent.guarded() {
@@ -83,9 +84,10 @@ func TestRepl_MappedFailCollsRenameReplayIntegration(t *testing.T) {
 				return p != nil && p.Op == Rename && p.DB == f.a && p.Coll == "c"
 			})
 			require.True(t, ok, "the rename was never saved as pending")
-			require.Contains(t, saved.cat.TargetCollections, f.b+".c", "the pending save holds the record of b.c")
+			require.Contains(t, saved.cat.TargetCollections, f.b+".c", "the pending save holds the claim on b.c")
 
-			// The process crashes; a fresh catalog and run restore the pending save.
+			// The process crashes; a fresh catalog and change replication
+			// restore the pending save.
 			f.cat = catalog.NewCatalog(f.source, f.target, f.sourceVer, f.resolution, f.resolver)
 			require.NoError(t, f.cat.Recover(saved.cat))
 			f.r = f.newRepl()
@@ -100,7 +102,7 @@ func TestRepl_MappedFailCollsRenameReplayIntegration(t *testing.T) {
 
 			sent := f.window(from, to)
 			require.Empty(t, addressing(sent, f.a), "commands addressed target database %s", f.a)
-			require.Empty(t, f.sent.guarded()[guardsFrom:], "the restored run sent a guarded command")
+			require.Empty(t, f.sent.guarded()[guardsFrom:], "the restored migration sent a guarded command")
 
 			for _, cmd := range sent {
 				require.NotEqual(t, "renameCollection", cmd.Name, "the replayed rename was sent again")
@@ -115,7 +117,7 @@ func TestRepl_MappedFailCollsRenameReplayIntegration(t *testing.T) {
 
 			records := f.checkpoint().TargetCollections
 			require.NotContains(t, records, f.b+".c")
-			require.Equal(t, specs[0].UUID, records[f.b+".d"].UUID, "the record holds the target UUID")
+			require.Equal(t, specs[0].UUID, records[f.b+".d"].UUID, "the claim holds the target UUID")
 			require.Equal(t, copied.UUID, records[f.b+".d"].UUID)
 			require.NoError(t, f.r.Status().Err)
 		})

@@ -60,9 +60,9 @@ Refs unmeasured: reference centrality not measured with LSP/ast-grep.
 | `startRequest`                                  | struct      | `main.go`                  | unmeasured | `/start` body; pointer fields = omitted vs zero                       |
 | `Restore`                                       | func        | `recovery.go`              | unmeasured | Fence checkpoint at lease term, then recover                          |
 | `RunCheckpointing` / `observeHolding`           | func/method | `recovery.go`, `tenure.go` | unmeasured | Single writer / lifecycle controller                                  |
-| `openTenure` / `endTenure` / `onCheckpointLost` | method      | `tenure.go`                | unmeasured | ACTIVE epoch; `minTerm = term+1`                                      |
+| `openTenure` / `endTenure` / `onCheckpointLost` | method      | `tenure.go`                | unmeasured | ACTIVE tenure; `minTerm = term+1`                                     |
 | `mdb.CheckVersionCompat`                        | func        | `mdb/version.go`           | unmeasured | Source major must not exceed target; FCV check: `GetFCV`/`CheckFCVCompat` |
-| `Instance.SetRole`                              | method      | `ha/instance.go`           | unmeasured | Role/term gauges, transition counter                                  |
+| `Instance.SetRole`                              | method      | `ha/instance.go`           | unmeasured | Role/lease term gauges, transition counter                            |
 | `errors.Wrap*`                                  | func        | `errors/errors.go`         | unmeasured | Project error wrapping                                                |
 | `util.CtxWithTimeout`                           | func        | `util/context.go`          | unmeasured | Bounded op; nil parent -> Background                                  |
 

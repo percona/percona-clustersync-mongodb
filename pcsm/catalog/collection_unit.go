@@ -179,7 +179,7 @@ func (c *Catalog) listNamespace(ctx context.Context, ns Namespace) (mdb.Namespac
 	return states[target.coll], nil
 }
 
-// holdsRecord reports whether state is what rec recorded.
+// holdsRecord reports whether state is what claim rec identifies.
 func holdsRecord(state mdb.NamespaceState, rec CollectionRecord) bool {
 	if !state.Exists {
 		return false
@@ -382,7 +382,7 @@ func (c *Catalog) saveCollectionRecord(ctx context.Context, ns Namespace) error 
 	if err != nil {
 		c.deleteCollectionRecord(ns)
 
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "save record of target collection %q", c.targetNS(ns))}
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "save claim on target collection %q", c.targetNS(ns))}
 	}
 
 	return nil
@@ -622,7 +622,7 @@ func (c *Catalog) renameAcrossDatabases(
 			return &TargetDatabaseError{Err: errors.Wrapf(err, "rename %s to %s", from, to)}
 		}
 
-		// The destination's record stays until the rename succeeded: a
+		// The destination's claim stays until the rename succeeded: a
 		// pending replay judges the destination against it.
 		err = c.sendOwnedDrop(ctx, to, toRec)
 		if err != nil {
@@ -719,7 +719,7 @@ func (c *Catalog) dropOwnedDatabase(ctx context.Context, p databasePair, release
 	c.lock.Unlock()
 
 	if !release {
-		log.Ctx(ctx).Infof("Collections of database %q created by the run have been dropped", p.source)
+		log.Ctx(ctx).Infof("Collections of database %q created by the migration have been dropped", p.source)
 
 		return nil
 	}
@@ -738,7 +738,7 @@ func (c *Catalog) dropOwnedDatabase(ctx context.Context, p databasePair, release
 	}
 	c.lock.Unlock()
 
-	log.Ctx(ctx).Infof("Collections of target database %q created by the run dropped and released", p.target)
+	log.Ctx(ctx).Infof("Collections of target database %q created by the migration dropped and disowned", p.target)
 
 	return nil
 }

@@ -585,7 +585,7 @@ func TestStatus_ReportsComponentFailureBeforeRunStops(t *testing.T) {
 			wantErr: "clone: component failed while stopping",
 		},
 		{
-			name: "replication failure", state: StateRunning, replErr: cause,
+			name: "change replication failure", state: StateRunning, replErr: cause,
 			wantErr: "change replication: component failed while stopping",
 		},
 		{

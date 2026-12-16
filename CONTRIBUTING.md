@@ -11,7 +11,7 @@ Welcome to Percona ClusterSync for MongoDB!
 
 We're glad that you would like to become a Percona community member and participate in keeping open source open.
 
-Percona ClusterSync for MongoDB (PCSM) is a tool for cloning and replicating data between MongoDB clusters. It supports both replica sets and sharded clusters, handling initial data cloning followed by continuous change replication.
+Percona ClusterSync for MongoDB (PCSM) is a tool for cloning and replicating data between MongoDB clusters. It supports both replica sets and sharded clusters, handling a clone followed by continuous change replication.
 
 You can contribute in one of the following ways:
 
@@ -117,9 +117,9 @@ default. Runtime version compatibility compares binary major versions only: the
 source major must not exceed the target major. PCSM also compares
 `featureCompatibilityVersion` at startup and refuses to start if the source FCV
 is higher than the target FCV, or if either side has an FCV change in progress.
-A source FCV lower than the target's only logs a warning, since a reversal of the
-migration would not be possible. Acceptance outside the CI matrix is
-not validation.
+A source FCV lower than the target's only logs a warning: a later migration from
+the target back to the source would be refused. Acceptance outside the CI matrix
+is not validation.
 
 Reading the FCV needs extra privileges. Replica sets need the `getParameter`
 cluster action (`clusterMonitor`, `backup`, `restore`, `clusterAdmin`, `root`).

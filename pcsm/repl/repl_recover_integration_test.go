@@ -1,6 +1,6 @@
 //go:build integration
 
-package repl //nolint:testpackage // Integration tests exercise unexported replication internals.
+package repl //nolint:testpackage // Integration tests exercise unexported change replication internals.
 
 import (
 	"context"
@@ -68,7 +68,7 @@ func TestRepl_Recover_keepsReportedFrontierForInterruptedRun(t *testing.T) {
 		require.True(t, status.IsPaused())
 		require.Equal(t, cp.CheckpointOpTime, status.CheckpointOpTime)
 		require.Equal(t, cp.LastReplicatedOpTime, status.LastReplicatedOpTime,
-			"a restore must not move reported progress back to the resume floor")
+			"a restore must not move reported progress back to the resume point")
 
 		trailing := NewRepl(client, client,
 			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections, sel.Resolver{}),
@@ -79,6 +79,6 @@ func TestRepl_Recover_keepsReportedFrontierForInterruptedRun(t *testing.T) {
 			CheckpointOpTime:     checkpointOpTime,
 		}))
 		require.Equal(t, checkpointOpTime, trailing.Status().LastReplicatedOpTime,
-			"reported progress never trails the resume floor")
+			"reported progress never trails the resume point")
 	})
 }

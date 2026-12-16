@@ -7,10 +7,10 @@ set -uo pipefail
 
 PORTS=(2242 2243 2244)
 
-fmt="%-7s %-28s %-12s %-9s %-11s %-5s\n"
+fmt="%-7s %-28s %-12s %-9s %-11s %-10s\n"
 
 # shellcheck disable=SC2059
-printf "$fmt" "PORT" "INSTANCE_ID" "HOST" "ROLE" "STATE" "TERM"
+printf "$fmt" "PORT" "INSTANCE_ID" "HOST" "ROLE" "STATE" "LEASE_TERM"
 
 for port in "${PORTS[@]}"; do
     body=$(curl -s --max-time 2 "http://localhost:${port}/status" 2>/dev/null || true)

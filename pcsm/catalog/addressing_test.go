@@ -113,7 +113,7 @@ func TestAdminCommandsNameResolvedTarget(t *testing.T) {
 			assert.Equal(t, tt.wantB+".items", commands[3].Lookup("renameCollection").StringValue())
 			assert.Equal(t, tt.wantB+".kept", commands[3].Lookup("to").StringValue())
 
-			// The record is keyed by target database, its values are source
+			// The claims are keyed by target database, their values are source
 			// databases.
 			assert.Equal(t, map[string]string{tt.wantA: "a", tt.wantB: "b"}, collisionCheckpoint(t, cat).TargetDatabases)
 		})
@@ -260,7 +260,7 @@ func TestPairTargetNSForReport(t *testing.T) {
 }
 
 // A target namespace is shown as a [Namespace] of the same names is, in the
-// text of an error and of a log line. The key of its record is not what is
+// text of an error and of a log line. The key of its claim is not what is
 // shown: without a collection it keeps the dot.
 func TestTargetNamespace(t *testing.T) {
 	t.Parallel()

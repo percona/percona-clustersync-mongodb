@@ -339,7 +339,7 @@ func TestStatusCommandStates(t *testing.T) {
 			expectedInOutput: []string{`"ok": true`, `"state": "idle"`},
 		},
 		{
-			name:             "running state with lag",
+			name:             "running state with migration lag",
 			response:         mockResponse{Ok: true, State: "running", LagTimeSeconds: 10},
 			expectedInOutput: []string{`"ok": true`, `"state": "running"`, `"lagTimeSeconds": 10`},
 		},

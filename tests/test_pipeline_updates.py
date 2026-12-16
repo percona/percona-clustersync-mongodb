@@ -171,9 +171,9 @@ def _assert_docs_equal(src_doc, dst_doc, ns):
 def _wait_for_target_doc(target, db, coll_name, doc_id, timeout=30):
     """Poll target until the document appears or timeout.
 
-    On some MongoDB versions (notably 6.0 sharded clusters), the optime-based
-    synchronization barrier in wait_for_current_optime() may return before the
-    change stream events have been fully flushed to the target. This polling
+    On some MongoDB versions (notably 6.0 sharded clusters), the synchronization
+    barrier in wait_for_current_optime(), based on the last replicated time, may
+    return before the change stream events have been fully flushed to the target. This polling
     loop provides a reliable data-level verification.
     """
     for _ in range(timeout * 2):

@@ -402,6 +402,6 @@ func TestCloneStart_FailCollsChecksOnlyInventoryNames(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, n, "another writer's collection is never touched")
 	for _, coll := range []string{"orders", "items", "fresh"} {
-		assert.True(t, cat.CollectionRecorded(db, coll), "the clone records what it created")
+		assert.True(t, cat.CollectionRecorded(db, coll), "the clone claims what it created")
 	}
 }

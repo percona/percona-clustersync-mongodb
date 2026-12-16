@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Restore a mapped run through the real server controller.
+package main //nolint:testpackage // Restore a mapped migration through the real server controller.
 
 import (
 	"context"
@@ -143,22 +143,22 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 			record := data.Lookup("catalog", "targetCollections", dstDB+"."+coll)
 			if resolution == catalog.CollisionFailCollections {
 				doc, ok := record.DocumentOK()
-				require.True(c, ok, "no record of %s.%s under its target namespace", dstDB, coll)
+				require.True(c, ok, "no claim on %s.%s under its target namespace", dstDB, coll)
 				subtype, uuid, ok := doc.Lookup("uuid").BinaryOK()
-				require.True(c, ok, "the record of %s.%s holds no UUID", dstDB, coll)
+				require.True(c, ok, "the claim on %s.%s holds no UUID", dstDB, coll)
 				require.Equal(c, bson.TypeBinaryUUID, subtype)
 				specs, err := mapped.Database().ListCollectionSpecifications(ctx, bson.D{{"name", coll}})
 				require.NoError(c, err)
 				require.Len(c, specs, 1)
-				require.Equal(c, specs[0].UUID.Data, uuid, "the record does not hold the target collection's UUID")
+				require.Equal(c, specs[0].UUID.Data, uuid, "the claim does not hold the target collection's UUID")
 				require.True(c, data.Lookup("catalog", "targetCollections", srcDB+"."+coll).IsZero(),
-					"a record under the source namespace")
+					"a claim under the source namespace")
 			} else {
 				require.True(c, record.IsZero())
 			}
 		}, arrival, tick)
 	}
-	// failOver opens a tenure at lease term term on a new server, which restores a new
+	// failOver opens a tenure at the given lease term on a new server, which restores a new
 	// pipeline from the saved checkpoint.
 	failOver := func(term ha.Term) (*server, *tenure) {
 		t.Helper()

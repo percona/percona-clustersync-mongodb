@@ -53,7 +53,7 @@ func TestEventLogLinesNameTargetNamespace(t *testing.T) {
 			want:    map[string]any{"ns": "src.c"},
 		},
 		{
-			name:    "another database of a mapped run",
+			name:    "another database of a mapped migration",
 			mapping: map[string]string{"src": "dst"},
 			ns:      catalog.Namespace{Database: "other", Collection: "c"},
 			want:    map[string]any{"ns": "other.c"},

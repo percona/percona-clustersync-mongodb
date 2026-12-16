@@ -24,9 +24,9 @@ func storedCheckpoint(t *testing.T, doc bson.D) *Checkpoint {
 	return &cp
 }
 
-// A failColls record is the guard of every destructive command on its
-// collection: the recorded UUID, or for a view its recorded definition. A
-// stored record that holds neither, or both, must not be restored: a drop of
+// A failColls claim is the guard of every destructive command on its
+// collection: the UUID it holds, or for a view the definition it holds. A
+// stored claim that holds neither, or both, must not be restored: a drop of
 // its name would be sent without a guard, against whatever the target holds
 // there. Nothing of a refused checkpoint is installed.
 func TestRecoverRefusesCollectionRecordWithoutIdentity(t *testing.T) {
@@ -37,7 +37,7 @@ func TestRecoverRefusesCollectionRecordWithoutIdentity(t *testing.T) {
 	generic := bson.Binary{Subtype: bson.TypeBinaryGeneric, Data: make([]byte, uuidLength)}
 
 	for name, entry := range map[string]bson.E{
-		"empty record":          {"shop.orders", bson.D{}},
+		"empty claim":           {"shop.orders", bson.D{}},
 		"view without a viewOn": {"shop.orders", bson.D{{"view", bson.D{}}}},
 		"short UUID":            {"shop.orders", bson.D{{"uuid", short}}},
 		"generic binary":        {"shop.orders", bson.D{{"uuid", generic}}},
@@ -63,14 +63,14 @@ func TestRecoverRefusesCollectionRecordWithoutIdentity(t *testing.T) {
 			err := c.Recover(cp)
 
 			if err == nil {
-				// What the restored record then allows.
+				// What the restored claim then allows.
 				dropErr := c.DropCollection(t.Context(), "shop", "orders")
 				held, exists := port.state(shopOrders)
 				assert.True(t, exists && sameUUID(held.UUID, foreign.UUID),
 					"the collection of another writer was dropped (drop error: %v, sent: %v)", dropErr, port.sent)
 			}
 
-			require.Error(t, err, "a record with no single identity was restored")
+			require.Error(t, err, "a claim with no single identity was restored")
 			assert.Empty(t, c.Databases, "nothing of a refused checkpoint is installed")
 			assert.False(t, c.IsDatabaseRecorded("shop"))
 			assert.Empty(t, port.sent)
@@ -113,9 +113,9 @@ func TestRecoverRestoresIdentifiedCollectionRecords(t *testing.T) {
 	}
 }
 
-// The run's own create is followed by a read of what the target lists under
-// the name. A listing with neither a UUID nor a view definition gives the run
-// nothing to guard with: it must be a collision, not a record.
+// The migration's own create is followed by a read of what the target lists
+// under the name. A listing with neither a UUID nor a view definition gives
+// the migration nothing to guard with: it must be a collision, not a claim.
 func TestFailColls_CreateRecordsNothingWithoutIdentity(t *testing.T) {
 	t.Parallel()
 
@@ -128,12 +128,12 @@ func TestFailColls_CreateRecordsNothingWithoutIdentity(t *testing.T) {
 
 	err := c.recordCreated(t.Context(), shopOrders)
 
-	assert.False(t, c.CollectionRecorded("shop", "orders"), "a record with no identity was made")
+	assert.False(t, c.CollectionRecorded("shop", "orders"), "a claim with no identity was made")
 	requireCollision(t, err, shopOrders)
 }
 
 // A create whose read-back finds a name with no identity read the target: the
-// name isn't the run's, and a retry must not adopt whatever holds it then.
+// name isn't the migration's, and a retry must not adopt whatever holds it then.
 func TestFailColls_CreateMeetingNoIdentityIsNotRetriedAsOwn(t *testing.T) {
 	t.Parallel()
 

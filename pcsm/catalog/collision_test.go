@@ -1,4 +1,4 @@
-package catalog //nolint:testpackage // Tests unexported catalog records and checkpoint state.
+package catalog //nolint:testpackage // Tests unexported catalog claims and checkpoint state.
 
 import (
 	"context"
@@ -121,7 +121,7 @@ func TestIsCollisionError(t *testing.T) {
 }
 
 // databaseWrites is one send that writes into each of source databases dbs:
-// every database gets the check before the run's first write into it
+// every database gets the check before the migration's first write into it
 // ([Catalog.UseDatabases]).
 func databaseWrites(dbs ...string) []Namespace {
 	nss := make([]Namespace, len(dbs))
@@ -164,7 +164,7 @@ func TestCatalogCheckpointRecordsWithoutCollections(t *testing.T) {
 	restored := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFailDatabases, sel.Resolver{})
 	require.NoError(t, restored.Recover(cp))
 	assert.Equal(t, map[string]struct{}{"shop": {}}, restored.RecordedDatabases())
-	require.NoError(t, restored.UseDatabases(t.Context(), "shop"), "recorded path must need no client")
+	require.NoError(t, restored.UseDatabases(t.Context(), "shop"), "claimed path must need no client")
 	assert.Equal(t, cp, collisionCheckpoint(t, restored))
 }
 
@@ -212,7 +212,7 @@ func TestShardCollectionBookkeepingWithoutCatalogEntry(t *testing.T) {
 	assert.Equal(t, map[string]string{"shop": "shop"}, cp.TargetDatabases)
 }
 
-// The record is keyed by target database and holds the source database; the
+// The claims are keyed by target database and hold the source database; the
 // catalog's interface speaks in source databases.
 func TestRecordedDatabasesAreSourceDatabases(t *testing.T) {
 	t.Parallel()
@@ -309,39 +309,39 @@ func TestMappingCollisionOnAcquisition(t *testing.T) {
 
 	for _, tt := range []struct {
 		name string
-		// recorded tells whether target b is recorded for a beforehand.
+		// recorded tells whether target b is claimed for a beforehand.
 		recorded bool
 		acquire  func(t *testing.T, cat *Catalog) error
 	}{
-		{"UseDatabases against the record", true, func(t *testing.T, cat *Catalog) error {
+		{"UseDatabases against the claim", true, func(t *testing.T, cat *Catalog) error {
 			t.Helper()
 
 			return cat.UseDatabases(t.Context(), "b")
 		}},
-		{"gated send against the record", true, func(t *testing.T, cat *Catalog) error {
+		{"gated send against the claim", true, func(t *testing.T, cat *Catalog) error {
 			t.Helper()
 
 			return cat.DropCollection(t.Context(), "b", "orders")
 		}},
-		{"CreateIndexes against the record", true, func(t *testing.T, cat *Catalog) error {
+		{"CreateIndexes against the claim", true, func(t *testing.T, cat *Catalog) error {
 			t.Helper()
 
 			return cat.CreateIndexes(t.Context(), "b", "orders",
 				[]*mdb.IndexSpecification{{Name: "value_1", KeysDocument: keys, Version: 2}})
 		}},
-		{"rename onto the record", true, func(t *testing.T, cat *Catalog) error {
+		{"rename onto the claim", true, func(t *testing.T, cat *Catalog) error {
 			t.Helper()
 
 			return cat.Rename(t.Context(), "a", "orders", "b", "orders")
 		}},
-		// The first endpoint is a database the run has not used yet: it is
+		// The first endpoint is a database the migration has not used yet: it is
 		// not acquired before the collision of the second one is found.
-		{"rename from a fresh database onto the record", true, func(t *testing.T, cat *Catalog) error {
+		{"rename from a fresh database onto the claim", true, func(t *testing.T, cat *Catalog) error {
 			t.Helper()
 
 			return cat.Rename(t.Context(), "fresh", "orders", "b", "orders")
 		}},
-		{"fresh first source of one send against the record", true, func(t *testing.T, cat *Catalog) error {
+		{"fresh first source of one send against the claim", true, func(t *testing.T, cat *Catalog) error {
 			t.Helper()
 
 			return cat.runAdmitted(t.Context(), databaseWrites("fresh", "b"),
@@ -351,7 +351,7 @@ func TestMappingCollisionOnAcquisition(t *testing.T) {
 					return nil
 				})
 		}},
-		{"two unrecorded sources of one send", false, func(t *testing.T, cat *Catalog) error {
+		{"two unclaimed sources of one send", false, func(t *testing.T, cat *Catalog) error {
 			t.Helper()
 
 			return cat.runAdmitted(t.Context(), databaseWrites("a", "b"), func(context.Context, []*mongo.Database) error {
@@ -360,7 +360,7 @@ func TestMappingCollisionOnAcquisition(t *testing.T) {
 				return nil
 			})
 		}},
-		{"rename between two unrecorded sources", false, func(t *testing.T, cat *Catalog) error {
+		{"rename between two unclaimed sources", false, func(t *testing.T, cat *Catalog) error {
 			t.Helper()
 
 			return cat.Rename(t.Context(), "a", "orders", "b", "orders")
@@ -408,25 +408,25 @@ func TestMappingCollisionOnAcquisition(t *testing.T) {
 	}
 }
 
-// The record of a target database is never taken from another source
-// database, also when the conflict appears between the check and the commit.
+// The claim on a target database is never taken from another source
+// database, also when the collision appears between the check and the commit.
 func TestRecordPairsRefusesAnotherSourcesTarget(t *testing.T) {
 	t.Parallel()
 
 	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	require.NoError(t, cat.recordPairs(databasePair{source: "a", target: "b"}))
-	require.NoError(t, cat.recordPairs(databasePair{source: "a", target: "b"}), "recording again is a no-op")
+	require.NoError(t, cat.recordPairs(databasePair{source: "a", target: "b"}), "claiming again is a no-op")
 
 	err := cat.recordPairs(databasePair{source: "x", target: "y"}, databasePair{source: "b", target: "b"})
 
 	require.EqualError(t, err, `mapping collision: source databases "a" and "b" both resolve to target database "b"`)
 	assert.True(t, IsTargetDatabaseError(err))
 	assert.Equal(t, map[string]string{"b": "a"}, collisionCheckpoint(t, cat).TargetDatabases,
-		"a refused commit records none of its pairs")
+		"a refused commit claims none of its pairs")
 }
 
 // A mapping collision among the databases of a preparation is found before
-// the earlier records are discarded or anything is sent.
+// the earlier claims are discarded or anything is sent.
 func TestPrepareDatabasesMappingCollisionKeepsEverything(t *testing.T) {
 	t.Parallel()
 

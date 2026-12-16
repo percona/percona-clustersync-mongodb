@@ -2,8 +2,8 @@
 """Multi-instance HA E2E tests.
 
 Marked slow: skipped by default, run with `pytest tests/test_ha.py --runslow`.
-Requires TEST_PCSM_BIN and running clusters. Spins up its own 3-instance group
-and suspends the session-managed PCSM so it does not compete for the lease.
+Requires TEST_PCSM_BIN and running clusters. Spins up its own 3-instance PCSM
+group and suspends the session-managed PCSM so it does not compete for the lease.
 """
 
 import os
@@ -37,9 +37,9 @@ def ha_cluster(
     source_uri_str,
     target_uri_str,
     suspend_managed_pcsm,  # noqa: ARG001 - stops the singleton PCSM for these tests
-    drop_all_database,  # noqa: ARG001 - ordering dep: wipe runs before the group starts
+    drop_all_database,  # noqa: ARG001 - ordering dep: wipe runs before the PCSM group starts
 ):
-    """A fresh 3-instance HA group per test, torn down afterwards."""
+    """A fresh 3-instance PCSM group per test, torn down afterwards."""
     cluster = PCSMCluster(pcsm_bin, source_uri_str, target_uri_str, HA_PORTS)
     cluster.start()
     try:
@@ -89,7 +89,7 @@ def _wait_source_target_count(source, target, db, coll, timeout=60):
 
 @pytest.mark.timeout(120)
 def test_single_active_invariant(ha_cluster: PCSMCluster):
-    """Exactly one ACTIVE across the group, preserved across a failover."""
+    """Exactly one ACTIVE across the PCSM group, preserved across a PCSM failover."""
     active1 = ha_cluster.active()
     assert len(ha_cluster.standbys()) == len(HA_PORTS) - 1
 
@@ -119,7 +119,7 @@ def test_standby_rejects_writes(ha_cluster: PCSMCluster):
 @pytest.mark.timeout(120)
 def test_standby_status_rejected(ha_cluster: PCSMCluster):
     """GET /status on a STANDBY returns 409; the body still carries role and
-    the group member list."""
+    the PCSM group's instances (`group.members`)."""
     standbys = ha_cluster.standbys()
     assert standbys, "expected at least one STANDBY"
 
@@ -132,7 +132,7 @@ def test_standby_status_rejected(ha_cluster: PCSMCluster):
 
 @pytest.mark.timeout(600)
 def test_failover_data_integrity(ha_cluster: PCSMCluster, source_conn, target_conn):
-    """Data survives repeated ACTIVE crashes during replication: stream writes
+    """Data survives repeated ACTIVE crashes during change replication: stream writes
     while killing/restarting the ACTIVE, then finalize and compare source and
     target."""
     db, coll = "ha_db", "events"
@@ -284,8 +284,8 @@ def test_failover_fail_colls_keeps_foreign_sibling(
 
 
 def _assert_active_running(cluster, timeout=15):
-    """Assert the current ACTIVE reaches state 'running', catching a promoted
-    instance that stays idle because it could not resume the previous run."""
+    """Assert the current ACTIVE reaches state 'running', catching an instance
+    that became ACTIVE but stays idle because it could not resume the migration."""
     active = cluster.active()
     deadline = time.monotonic() + timeout
     state = None
@@ -296,7 +296,7 @@ def _assert_active_running(cluster, timeout=15):
             if state == "running":
                 return
         time.sleep(0.5)
-    raise AssertionError(f"promoted ACTIVE on port {active.port} not running: state={state}")
+    raise AssertionError(f"new ACTIVE on port {active.port} not running: state={state}")
 
 
 def _wait_initial_sync(inst, timeout=60):
@@ -375,11 +375,11 @@ def _wait_state(inst, state, timeout=60):
 @pytest.mark.timeout(600)
 def test_failover_during_clone(ha_cluster: PCSMCluster, source_conn, target_conn):
     """ACTIVE killed mid-clone: since the clone is not resumable, the
-    promoted STANDBY must land in a clean `failed` state with an explanatory
+    STANDBY that becomes ACTIVE must land in a clean `failed` state with an explanatory
     error (not a silent auto-resume), and the operator must be able to recover
     with a fresh /start that re-clones from scratch to a consistent target.
 
-    Before the Option-B implementation this fails twice: the promoted ACTIVE
+    Before the Option-B implementation this fails twice: the new ACTIVE
     reaches `failed` with an *empty* error (nil-wrap bug), and the recovery
     /start is rejected, leaving no path to a synced target."""
     db, colls = "ha_clone_db", ["c0", "c1", "c2", "c3"]
@@ -396,20 +396,20 @@ def test_failover_during_clone(ha_cluster: PCSMCluster, source_conn, target_conn
 
     _wait_mid_clone(active)
     # Capture the in-flight clone in a checkpoint before killing, so the
-    # promoted instance restores an interrupted clone.
+    # new ACTIVE restores an interrupted clone.
     _wait_clone_checkpointed(target_conn)
 
     # Crash the ACTIVE mid-clone (SIGKILL: no lease release, no graceful stop).
     ha_cluster.kill_active()
     ha_cluster.wait_for_single_active()
 
-    # The promoted ACTIVE must surface a clean, explanatory failure rather than
+    # The new ACTIVE must surface a clean, explanatory failure rather than
     # silently resuming an unresumable clone.
     promoted = ha_cluster.active()
     status = _wait_state(promoted, PCSM.State.FAILED)
     # The reason is in `error`; `info` is only the static "Failed" label.
     error = status.get("error") or ""
-    assert error.strip(), f"promoted ACTIVE failed with an empty error: {status}"
+    assert error.strip(), f"new ACTIVE failed with an empty error: {status}"
     assert "clone" in error.lower(), f"unexpected failure reason: {error}"
 
     # Recovery: a fresh /start must be accepted and re-clone from scratch.
