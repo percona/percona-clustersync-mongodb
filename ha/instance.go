@@ -18,7 +18,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/metrics"
 )
 
-// InstanceOptions configures this instance's participation in the set.
+// InstanceOptions configures this instance's participation in the PCSM group.
 type InstanceOptions struct {
 	// InstanceID uniquely identifies this PCSM process. If empty, a random
 	// UUID is generated.
@@ -30,13 +30,13 @@ type InstanceOptions struct {
 	Port int
 	// PCSMVersion is the build version reported in the liveness document.
 	PCSMVersion string
-	// Group is the logical name of the active-standby group this instance joins.
+	// Group is an advisory label for the PCSM group this instance joins.
 	Group string
 	// LeaseTTL is the lease validity duration. Zero uses config.LeaseTTL.
 	LeaseTTL time.Duration
 }
 
-// Instance is this instance's participation in the HA set. It owns the
+// Instance is this instance's participation in the PCSM group. It owns the
 // instance identity, refreshes the instance's liveness document on a timer so
 // other instances can discover it and detect liveness, and runs the lease
 // loop that reports holding to its observer. The role it advertises is the
@@ -56,7 +56,7 @@ type Instance struct {
 	mu sync.Mutex
 	// leaseCancel cancels the lease loop started by RunLease.
 	leaseCancel context.CancelFunc
-	// role and term are the advertised role and term; see SetRole.
+	// role and term are the advertised role and lease term; see SetRole.
 	role Role
 	term Term
 
@@ -141,8 +141,8 @@ func (m *Instance) Group() string { return m.group }
 // LeaseTTL returns the effective lease validity duration, in whole milliseconds.
 func (m *Instance) LeaseTTL() time.Duration { return m.leaseTTL }
 
-// SetRole publishes the advertised role and term: to the liveness document,
-// through an immediate heartbeat, and to the HA gauges, under the lock so the
+// SetRole updates the advertised role and lease term, signals a heartbeat to
+// publish them in the liveness document, and updates the HA gauges under the lock so the
 // gauges never report a transition out of the order it was recorded. It
 // returns true when the role changed, which is what the transition counter
 // counts. The observer of lease holding is the only caller that decides
@@ -168,7 +168,7 @@ func (m *Instance) SetRole(role Role, term Term) bool {
 	return transitioned
 }
 
-// CurrentRole returns the role and term this instance currently advertises.
+// CurrentRole returns the role and lease term this instance currently advertises.
 func (m *Instance) CurrentRole() (Role, Term) {
 	return m.currentRole()
 }
@@ -204,7 +204,7 @@ func (m *Instance) Release(ctx context.Context) error {
 // RelinquishLease gives up the lease (if held) without stopping the lease
 // loop, so the instance keeps competing. Use it when an instance cannot
 // currently act as ACTIVE (e.g. failed to restore after becoming ACTIVE) but should
-// remain a viable standby. The next attempt reports the resulting holding.
+// remain a viable STANDBY. The next attempt reports the resulting holding.
 func (m *Instance) RelinquishLease(ctx context.Context) error {
 	return m.releaseLease(ctx)
 }
@@ -280,7 +280,7 @@ func (m *Instance) beat(ctx context.Context) error {
 }
 
 // Stop cancels the refresh loop and removes this instance's liveness document,
-// leaving the set.
+// leaving the PCSM group.
 func (m *Instance) Stop(ctx context.Context) error {
 	if m.cancel != nil {
 		m.cancel()

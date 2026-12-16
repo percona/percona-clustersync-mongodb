@@ -33,25 +33,25 @@ func pairsOf(sourceDBs []string, resolve func(sourceDB string) databasePair) []d
 	return pairs
 }
 
-// claimClass says, by the record, whose the target database of a pair is.
+// claimClass classifies the claim on a pair's target database.
 type claimClass int
 
 const (
-	// claimNone means the record does not hold the target database.
+	// claimNone means the target database is not claimed.
 	claimNone claimClass = iota
-	// claimSame means the target database is recorded for the pair's source
+	// claimSame means the target database is claimed for the pair's source
 	// database.
 	claimSame
-	// claimOther means the target database is recorded for another source
+	// claimOther means the target database is claimed for another source
 	// database.
 	claimOther
 )
 
-// MappingCollisionError reports two source databases of the run that resolve
-// to one target database at the same time. It fails the run under every
+// MappingCollisionError reports two source databases of the migration that resolve
+// to one target database at the same time. It fails the migration under every
 // collision resolution.
 type MappingCollisionError struct {
-	// Owner is the source database the target database is recorded for, or
+	// Owner is the source database the target database is claimed for, or
 	// the one named first when both are named by one operation.
 	Owner string
 	// Claimant is the source database that was about to use the target
@@ -66,13 +66,13 @@ func (e MappingCollisionError) Error() string {
 		`" both resolve to target database "` + e.Target + `"`
 }
 
-// targetClaims is the record of which source database each target database
-// is used for, keyed by target database. It decides every question of target
-// database claims and nothing else: it reads no MongoDB and takes no lock,
-// so its caller holds the catalog lock while it reads the record.
+// targetClaims maps each claimed target database to its source database.
+// It decides every question of target database claims and nothing else:
+// it reads no MongoDB and takes no lock, so its caller holds the catalog lock
+// while it reads the claims.
 type targetClaims map[string]string
 
-// class classifies p by the record.
+// class classifies p by the claims.
 func (o targetClaims) class(p databasePair) claimClass {
 	owner, recorded := o[p.target]
 
@@ -87,7 +87,7 @@ func (o targetClaims) class(p databasePair) claimClass {
 }
 
 // acquisitionConflict returns the first mapping collision among the pairs one
-// operation is about to use: a pair whose target database is recorded for
+// operation is about to use: a pair whose target database is claimed for
 // another source database, or two pairs with one target database and
 // different source databases.
 func (o targetClaims) acquisitionConflict(pairs []databasePair) (MappingCollisionError, bool) {
@@ -95,15 +95,15 @@ func (o targetClaims) acquisitionConflict(pairs []databasePair) (MappingCollisio
 }
 
 // preparationConflict returns the first mapping collision among the pairs of
-// a preparation. It does not read the record: a preparation discards every
-// earlier record, so only the pairs themselves can collide.
+// a preparation. It does not read existing claims: a preparation discards every
+// earlier claim, so only the pairs themselves can collide.
 func (targetClaims) preparationConflict(pairs []databasePair) (MappingCollisionError, bool) {
 	return firstConflict(nil, pairs)
 }
 
 // firstConflict walks pairs in order and returns the first one whose target
-// database belongs to another source database, by record or by an earlier
-// pair.
+// database is claimed for another source database, by an existing claim or an
+// earlier pair.
 func firstConflict(record targetClaims, pairs []databasePair) (MappingCollisionError, bool) {
 	claimed := make(targetClaims, len(pairs))
 

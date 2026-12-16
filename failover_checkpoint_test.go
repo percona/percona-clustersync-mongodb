@@ -291,8 +291,8 @@ func TestRejectedFenceEndsTenure(t *testing.T) {
 			instance:      instance,
 		}
 
-		// When: the lease is held at term 1 while the checkpoint is owned by a
-		// newer term.
+		// When: the lease is held at lease term 1 while the checkpoint is fenced
+		// at a newer lease term.
 		s.observeHolding(ctx, ha.Holding{Held: true, Term: 1})
 		stale := currentTenure(s)
 		require.NotNil(t, stale)

@@ -328,8 +328,8 @@ func TestStop_InterruptedFinalizeIsNotCompletedAndRunsAgain(t *testing.T) {
 	}))
 }
 
-// TestFinalize_RefusesWhenEpochDiesDuringDrain pins that a /finalize whose
-// epoch ends while it waits for replication to drain starts no catalog work.
+// TestFinalize_RefusesWhenEpochDiesDuringDrain checks that /finalize starts no
+// catalog work if its tenure ends while change replication drains.
 func TestFinalize_RefusesWhenEpochDiesDuringDrain(t *testing.T) {
 	t.Parallel()
 
@@ -347,17 +347,17 @@ func TestFinalize_RefusesWhenEpochDiesDuringDrain(t *testing.T) {
 		defer endEpoch()
 		done := startRunning(ctx, t, p)
 
-		// Given: /finalize is draining replication under its epoch.
+		// Given: /finalize is waiting for change replication to drain.
 		result := make(chan error, 1)
 		go func() { result <- p.Finalize(WithEpoch(ctx, epoch)) }()
 		awaitEvent(ctx, t, rpl.pauseCalled, "finalize did not pause replication")
 
-		// When: the epoch ends before the drain completes.
+		// When: the tenure context is canceled before the drain completes.
 		endEpoch()
 		close(rpl.doneCh)
 		awaitEvent(ctx, t, done, "run did not finish after drain")
 
-		// Then: refused; no finalizer, no finalize status, state untouched.
+		// Then: the pause can complete, but finalization is refused and leaves no status.
 		select {
 		case err := <-result:
 			require.ErrorIs(t, err, ErrNotActive)
@@ -378,7 +378,7 @@ func TestFinalize_RefusesWhenEpochDiesDuringDrain(t *testing.T) {
 }
 
 // TestLaunch_RefusesDeadEpochBeforeMutatingState pins that a request admitted
-// under an epoch that has since ended is refused before any state changes.
+// under a tenure that has since ended is refused before any state changes.
 func TestLaunch_RefusesDeadEpochBeforeMutatingState(t *testing.T) {
 	t.Parallel()
 

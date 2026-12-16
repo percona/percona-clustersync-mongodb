@@ -205,9 +205,9 @@ func TestOccupiedTargetUnderMapping(t *testing.T) {
 
 // Only one of the two databases is on the target, so the name the check
 // compares decides the outcome. Occupied is the resolved target database b:
-// with only b on the target the run meets it as occupied, and with only the
-// database named like source a nothing is in the way. Target a is never
-// asked for by name, dropped or recorded.
+// with only b on the target the database-unit resolutions meet it as occupied,
+// and with only the database named like source a nothing is in the way.
+// Target a is never asked for by name, dropped or claimed.
 func TestOneOccupiedDatabaseUnderMapping(t *testing.T) {
 	t.Parallel()
 
@@ -238,15 +238,16 @@ func TestOneOccupiedDatabaseUnderMapping(t *testing.T) {
 
 					commands := target.monitor.take()
 					names := collisionCommandNames(t, commands)
-					// A preparation and a first use both ask for the resolved
-					// target database by name, never for the source's name.
+					// Database-unit resolutions ask for the resolved target
+					// database by name, never for the source's name.
 					listed := b
 					recorded, survives := true, true
 
 					switch {
 					case resolution == CollisionDropCollections || resolution == CollisionFailCollections:
-						// Neither judges a database: failColls "owns only the
-						// collections and views it creates, never a database"
+						// Neither judges a database occupied. Both claim its
+						// target name to prevent mapping collisions; failColls
+						// claims collections and views separately
 						// (pcsm/README.md, `failColls`).
 						require.NoError(t, err)
 						assert.Empty(t, names)

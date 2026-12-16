@@ -435,15 +435,8 @@ func makeTestPoolLiveWithParent(
 const barrierTimeout = 3 * time.Second
 
 // TestBarrier_WorkerDiesDuringFlush verifies that Barrier() does not deadlock
-// when a worker's flush fails inside the barrier handler (Race 1).
-//
-// Scenario:
-//  1. Events are routed to workers (both healthy and failing).
-//  2. Barrier() is called, which triggers flush on all workers.
-//  3. Worker 0's flush fails (mockBulkWriter.doErr) → worker exits run()
-//     without sending on barrierDone.
-//  4. BUG: Barrier() blocks forever on <-w.barrierDone for the dead worker.
-//  5. FIX: Barrier() should detect the dead worker and return an error.
+// when a worker's write fails while the barrier drains it (Race 1).
+// It checks that Barrier returns; the separate release test checks the error.
 func TestBarrier_WorkerDiesDuringFlush(t *testing.T) {
 	t.Parallel()
 
@@ -457,8 +450,8 @@ func TestBarrier_WorkerDiesDuringFlush(t *testing.T) {
 	pool.workers[0].routedEventCh <- makeInsertEvent("doc-0")
 	pool.workers[1].routedEventCh <- makeInsertEvent("doc-1")
 
-	// Call Barrier(). Worker 0 will drain its event, flush → fail, and exit
-	// without signaling barrierDone. On current code this deadlocks.
+	// Barrier must return whether it observes the writer failure during the
+	// drain or the worker's exit.
 	done := make(chan struct{})
 
 	go func() {
@@ -468,7 +461,7 @@ func TestBarrier_WorkerDiesDuringFlush(t *testing.T) {
 
 	select {
 	case <-done:
-		// After fix: Barrier returned (worker error propagated). Test passes.
+		// Barrier returned; this test does not inspect its error.
 	case <-time.After(barrierTimeout):
 		t.Fatal("Barrier() deadlocked: worker 0 died during barrier flush " +
 			"but Barrier blocks forever waiting on barrierDone")
@@ -476,16 +469,8 @@ func TestBarrier_WorkerDiesDuringFlush(t *testing.T) {
 }
 
 // TestBarrier_WorkerAlreadyDead verifies that Barrier() does not deadlock
-// when called after a worker has already exited (Race 2).
-//
-// Scenario:
-//  1. Worker 0's mockBulkWriter has fullAt=1, so the first event triggers
-//     Full() → flush() → fails → worker exits run().
-//  2. The error is confirmed via pool.Err().
-//  3. Barrier() is called on the pool with the dead worker.
-//  4. BUG: Barrier() blocks forever on w.barrierReq <- struct{}{} because
-//     the dead worker is not reading from barrierReq.
-//  5. FIX: Barrier() should detect the dead worker and return an error.
+// when a worker reports a write failure before the barrier request (Race 2).
+// Error delivery can precede worker exit, so the barrier must handle both.
 func TestBarrier_WorkerAlreadyDead(t *testing.T) {
 	t.Parallel()
 
@@ -494,21 +479,19 @@ func TestBarrier_WorkerAlreadyDead(t *testing.T) {
 		&mockBulkWriter{}, // worker 1: healthy
 	})
 
-	// Send one event to worker 0 → count reaches fullAt → Full() == true →
-	// flush() called in the event case → fails → worker exits.
+	// Filling worker 0's bulk queues a write that fails in its writer goroutine.
 	pool.workers[0].routedEventCh <- makeInsertEvent("doc-0")
 
 	// Wait for the worker to report its error before calling Barrier.
 	select {
 	case err := <-pool.Err():
 		require.Error(t, err)
-		// Worker 0 is confirmed dead.
+		// The write failed; the worker may still be exiting.
 	case <-time.After(barrierTimeout):
 		t.Fatal("timed out waiting for worker 0 to report error")
 	}
 
-	// Now call Barrier(). Worker 0 is dead and can't receive on barrierReq.
-	// On current code, the send blocks forever.
+	// Barrier must return even if worker 0 exits without receiving its request.
 	done := make(chan struct{})
 
 	go func() {
@@ -518,7 +501,7 @@ func TestBarrier_WorkerAlreadyDead(t *testing.T) {
 
 	select {
 	case <-done:
-		// After fix: Barrier detected dead worker via w.done, returned error.
+		// Barrier returned; this test does not inspect its error.
 	case <-time.After(barrierTimeout):
 		t.Fatal("Barrier() deadlocked: dead worker can't receive on barrierReq, " +
 			"Barrier blocks forever on send")
@@ -526,16 +509,8 @@ func TestBarrier_WorkerAlreadyDead(t *testing.T) {
 }
 
 // TestReleaseBarrier_WorkerDead verifies that ReleaseBarrier() does not
-// deadlock when a worker has exited. This mirrors the real-world sequence:
-// Barrier() detects a dead worker and returns an error, then the dispatcher
-// calls ReleaseBarrier() to unblock surviving workers before calling setFailed.
-//
-// Scenario:
-//  1. Worker 0 dies during a Barrier (flush fails).
-//  2. Barrier() returns an error (worker 0 dead, worker 1 paused on resumeCh).
-//  3. ReleaseBarrier() is called to unblock worker 1.
-//  4. BUG: ReleaseBarrier() blocks forever on dead worker 0's resumeCh.
-//  5. FIX: ReleaseBarrier() should skip dead workers via w.done select.
+// deadlock after a worker fails during a barrier. Barrier reports the error;
+// ReleaseBarrier must skip the failed worker and resume the surviving one.
 func TestReleaseBarrier_WorkerDead(t *testing.T) {
 	t.Parallel()
 

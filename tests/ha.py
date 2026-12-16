@@ -13,8 +13,8 @@ import time
 
 from pcsm import PCSM
 
-# Failover budget: default lease TTL (10s, configurable with --ha-lease-ttl)
-# plus margin for the new active to renew, recover, and publish its role.
+# PCSM failover budget: default lease TTL (10s, configurable with --ha-lease-ttl)
+# plus margin for acquisition, checkpoint restore, and role observation.
 FAILOVER_TIMEOUT = 30.0
 
 # Per-instance log directory (for post-mortem when a test fails).

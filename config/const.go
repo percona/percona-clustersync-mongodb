@@ -25,7 +25,7 @@ const (
 	// RecoveryCollection is the name of the collection used for recovery data.
 	RecoveryCollection = "checkpoints"
 	// LegacyHeartbeatCollection is the pre-0.10.0 heartbeat collection, dropped
-	// by reset as part of the 0.9.0 -> 0.10.0 migration.
+	// by reset for the 0.9.0 -> 0.10.0 version change.
 	LegacyHeartbeatCollection = "heartbeats"
 	// InstancesCollection holds one liveness/identity document per PCSM instance.
 	InstancesCollection = "instances"
@@ -33,7 +33,7 @@ const (
 	// reads it; resetting instance state drops it.
 	LegacyMembersCollection = "members"
 	// LeaseCollection holds the single HA lease document used for
-	// active-standby election and term-based fencing.
+	// ACTIVE/STANDBY election and checkpoint fencing by lease term.
 	LeaseCollection = "lease"
 )
 
@@ -64,12 +64,12 @@ const (
 	InstanceHeartbeatInterval = 3 * time.Second
 	// StaleInstanceDuration is the age after which an instance is dropped from the instance list.
 	StaleInstanceDuration = 3 * InstanceHeartbeatInterval
-	// LeaseRenewInterval is how often the active instance renews the lease.
+	// LeaseRenewInterval is how often each instance attempts to acquire or renew the lease.
 	LeaseRenewInterval = 3 * time.Second
 	// LeaseTTL is the default lease validity duration, overridable by
-	// --ha-lease-ttl / PCSM_HA_LEASE_TTL. An ACTIVE
-	// tolerates renewal errors only until this duration from its last successful
-	// attempt's start, before a STANDBY may become ACTIVE.
+	// --ha-lease-ttl / PCSM_HA_LEASE_TTL. The server adds it to $$NOW when
+	// updating the lease; the holder measures its local deadline from the
+	// start of the last successful attempt.
 	LeaseTTL = 10 * time.Second
 	// HAOperationTimeout bounds a single lease or instance liveness MongoDB operation.
 	HAOperationTimeout = 5 * time.Second
@@ -89,7 +89,7 @@ const (
 	clientCompressorZlib   = "zlib"
 )
 
-// Change stream and replication settings.
+// Change stream and change replication settings.
 const (
 	// ChangeStreamBatchSize is the batch size for MongoDB change streams.
 	// Larger values reduce getMore round-trips to the source.
@@ -110,9 +110,9 @@ const (
 	// while a bulk write is in-flight. Higher values increase throughput by
 	// allowing more pre-population but use more memory.
 	WorkerBulkQueueSize = 3
-	// InitialSyncCheckInterval is the interval for checking the initial sync status.
+	// InitialSyncCheckInterval is the interval for logging catch-up progress.
 	InitialSyncCheckInterval = 10 * time.Second
-	// PrintLagTimeInterval is the interval at which the lag time is printed to the logs.
+	// PrintLagTimeInterval is the interval for logging migration lag.
 	PrintLagTimeInterval = InitialSyncCheckInterval
 )
 
@@ -126,7 +126,7 @@ const (
 
 const (
 	// DefaultCloneNumParallelCollection defines the default number of collections
-	// to clone in parallel during initial sync or cloning operations.
+	// to clone in parallel during the initial clone.
 	DefaultCloneNumParallelCollection = 2
 
 	// AutoCloneSegmentSize enables auto segment size per collection during cloning.

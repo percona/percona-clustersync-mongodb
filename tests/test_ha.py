@@ -20,7 +20,7 @@ from pcsm import PCSM, Runner
 
 pytestmark = pytest.mark.slow
 
-# Dedicated ports for the HA group, away from the session server's 2242.
+# Dedicated ports for the PCSM group, away from the session server's 2242.
 HA_PORTS = [int(p) for p in os.getenv("TEST_PCSM_HA_PORTS", "2252,2253,2254").split(",")]
 
 
@@ -98,7 +98,7 @@ def test_single_active_invariant(ha_cluster: PCSMCluster):
 
     active2 = ha_cluster.active()
     assert active2.is_alive
-    # A different instance took over (the killed one is dead).
+    # A different PCSM instance became ACTIVE (the killed one is dead).
     assert active2.port != active1.port
 
 
@@ -112,7 +112,7 @@ def test_standby_rejects_writes(ha_cluster: PCSMCluster):
     assert code == 409, body
     assert body.get("error") == "not_active", body
     assert body.get("role") == "STANDBY", body
-    # The 409 envelope should point at the ACTIVE instance.
+    # The STANDBY rejection includes a diagnostic message.
     assert "message" in body
 
 
@@ -147,9 +147,9 @@ def test_failover_data_integrity(ha_cluster: PCSMCluster, source_conn, target_co
         for _ in range(3):
             killed = ha_cluster.kill_active()
             ha_cluster.wait_for_single_active()
-            # The new ACTIVE must actually be replicating, not sitting idle.
+            # The migration must reach running on the new ACTIVE.
             _assert_active_running(ha_cluster)
-            # Bring the killed instance back so it rejoins as STANDBY.
+            # Restart the killed process as a new PCSM instance.
             killed.start()
             ha_cluster.wait_for_single_active()
             time.sleep(2)  # let writes flow under the new ACTIVE
@@ -172,8 +172,8 @@ def test_failover_preserves_collision_resolution(
 ):
     source_conn["control"]["marker"].insert_one({"_id": "before"})
     active = ha_cluster.active()
-    # Subscribe before start, so the crash restores a replication checkpoint,
-    # rather than the pre-clone checkpoint or an unrecorded first target write.
+    # Subscribe before start to observe a checkpoint with the initial clone
+    # finished and change replication state saved before crashing the ACTIVE.
     pipeline = [
         {
             "$match": {
@@ -218,7 +218,8 @@ def test_failover_preserves_collision_resolution(
         target_conn.drop_database("shop")
         promoted.client.resume(from_failure=True)
 
-    # Workers commit independently: wait for the frontier, not for another namespace.
+    # Workers commit independently: wait for the last replicated time to reach
+    # the source marker rather than relying on another namespace's progress.
     r.wait_for_current_optime()
     testing.compare_namespace(source_conn, target_conn, "shop", "orders")
     if resolution == "dropColls":
@@ -233,7 +234,7 @@ def test_failover_fail_colls_keeps_foreign_sibling(
     ha_cluster: PCSMCluster, source_conn, target_conn
 ):
     # failColls reuses a target database next to another writer's collection.
-    # A failover must neither meet the run's own collections as occupied nor
+    # A PCSM failover must neither meet the migration's own collections as occupied nor
     # touch the sibling. The other HA tests drop the database before they
     # compare, which would hide that.
     source_conn["shop"]["orders"].insert_one({"_id": 1})
@@ -417,6 +418,6 @@ def test_failover_during_clone(ha_cluster: PCSMCluster, source_conn, target_conn
 
     promoted.client.finalize()
 
-    # The re-clone must have replaced any partial data from the interrupted run.
+    # The new initial clone must have replaced any partial data from the interrupted migration.
     t = testing.Testing(source_conn, target_conn, ha_cluster.active().client)
     t.compare_all()

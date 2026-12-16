@@ -178,7 +178,8 @@ func (cbw *clientBulkWrite) Do(ctx context.Context, m *mongo.Client) (int, error
 	return totalSize, nil
 }
 
-// doWithRetry executes bulk write operations with retry logic for duplicate key errors.
+// doWithRetry executes ordered bulk writes, repairing duplicate-key replacements
+// and recoverable delta-update errors.
 // In ordered mode, when an error occurs at index N, operations 0..N-1 are applied,
 // operation N fails, and N+1..end are never executed. This function handles operation N
 // and retries the remaining operations recursively.
@@ -489,7 +490,8 @@ func (cbw *collectionBulkWrite) Do(ctx context.Context, m *mongo.Client) (int, e
 	return int(total.Load()), nil
 }
 
-// doWithRetry executes bulk write operations for a single namespace with retry logic for duplicate key errors.
+// doWithRetry executes ordered bulk writes for one namespace, repairing
+// duplicate-key replacements, inserts missing a shard key, and recoverable delta updates.
 // In ordered mode, when an error occurs at index N, operations 0..N-1 are applied,
 // operation N fails, and N+1..end are never executed. This function handles operation N
 // and retries the remaining operations recursively.
@@ -629,9 +631,8 @@ func (cbw *collectionBulkWrite) Insert(ns catalog.Namespace, event *InsertEvent)
 		}
 	}
 
-	// we need to add shard key fields with null values to the filter for replaceOne to work
-	// for documents missing shard key fields in the fullDocument
-	// This is requered for MongodDB versions before 8.0
+	// Include nulls for missing shard key fields in the replaceOne filter,
+	// so upserts can target documents without those fields on pre-8.0 MongoDB.
 	event.DocumentKey = append(event.DocumentKey, missingShardKeys...)
 
 	m := &mongo.ReplaceOneModel{
@@ -853,7 +854,7 @@ func handleRecoverableUpdateError(
 
 // deleteTargetAfterSourceMissing performs an idempotent DeleteOne on the
 // target when the source document is missing during recoverable-update
-// recovery. See handleRecoverableUpdateError for collation gating rationale.
+// recovery. useSimpleCollation applies the same collation as the replacement path.
 // ns is the source namespace and is only logged.
 func deleteTargetAfterSourceMissing(
 	ctx context.Context,
@@ -926,7 +927,7 @@ func marshalLen(v any) int {
 
 // estimateEventBytes returns the approximate BSON byte size that an event will contribute
 // to a bulk write. Used by the worker to preflight WouldOverflow before adding to the
-// current bulk so the byte cap is honored without ever appending past it.
+// current bulk. An empty bulk may accept one event larger than the byte budget.
 func estimateEventBytes(parsed any) int {
 	switch e := parsed.(type) {
 	case InsertEvent:

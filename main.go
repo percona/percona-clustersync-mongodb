@@ -226,7 +226,7 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 		Use:   "start",
 		Short: "Start Cluster Replication",
 		// A value after a list flag is a separate argument: without this,
-		// "--namespace-mapping a=b c=d" would start a run that maps a only.
+		// "--namespace-mapping a=b c=d" would start a migration that maps a only.
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			pauseOnInitialSync, _ := cmd.Flags().GetBool("pause-on-initial-sync")
@@ -348,7 +348,7 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 			"failDbs (fail on an existing database), failColls (fail on an existing collection or view), "+
 			"dropDbs (drop the database) or dropColls (drop each collection before creating it)")
 	// StringArray, not StringSlice: StringSlice turns an empty occurrence into
-	// zero entries, which would start a run without the mapping.
+	// zero entries, which would start a migration without the mapping.
 	cmd.Flags().StringArrayVar(&namespaceMappingArgs, "namespace-mapping", nil,
 		"Source databases to write into another target database, as src=dst "+
 			"(e.g. db1=db1_copy,db2=db2_copy). Unlisted databases keep their name; "+
@@ -636,7 +636,7 @@ var errLegacyInstance = errors.New(
 )
 
 // checkNoLegacyInstance detects a live pre-0.10.0 PCSM instance on the target.
-// 0.9 checkpoints carry no term and would bypass 0.10's fence.
+// Pre-0.10 writers do not enforce the checkpoint fence.
 func checkNoLegacyInstance(ctx context.Context, target *mongo.Client) error {
 	var doc struct {
 		Time int64 `bson:"time"`
@@ -746,7 +746,7 @@ type server struct {
 	tenure *tenure
 	// term is the last lease term this instance held; advertised with the role.
 	term ha.Term
-	// minTerm is the lowest term a new tenure may open at: above every term a
+	// minTerm is the lowest lease term a new tenure may open at: above every lease term a
 	// tenure of this process ran at, so no two tenures ever write under one
 	// term. Holding below it is advanced through the lease instead of acted
 	// on.
@@ -931,8 +931,8 @@ func (s *server) logInitialRole() {
 // Close ends the ACTIVE tenure and joins its pipeline's work, releases the
 // lease (so a STANDBY can become ACTIVE promptly), leaves the PCSM group, and
 // closes the server connections. The tenure ends before the lease is released,
-// so no pipeline execution outlives the lease; a command already on the wire
-// may still apply.
+// so pipeline cancellation precedes lease release. A join cut short by ctx
+// may leave cleanup running, and a command already on the wire may still apply.
 func (s *server) Close(ctx context.Context) error {
 	s.mu.Lock()
 	s.endTenure(ctx, log.New("ha:role"))
@@ -1446,8 +1446,7 @@ type meInfo struct {
 	InstanceID string `json:"instanceId"`
 }
 
-// groupInstance is one instance in the PCSM group, as advertised in the members
-// collection.
+// groupInstance describes one live PCSM instance in the group.members response field.
 type groupInstance struct {
 	InstanceID string  `json:"instanceId"`
 	Host       string  `json:"host,omitempty"`
@@ -1455,16 +1454,15 @@ type groupInstance struct {
 	Role       ha.Role `json:"role"`
 }
 
-// groupInfo describes the HA group this instance belongs to.
+// groupInfo is the responding instance's view of its PCSM group.
 type groupInfo struct {
 	Name      string          `json:"name,omitempty"`
 	Term      ha.Term         `json:"term"`
 	Instances []groupInstance `json:"members"`
 }
 
-// ResponseEnvelope is embedded in every API response. It advertises the
-// responding instance's identity and role plus the HA group view, so an
-// operator hitting any node can see who is ACTIVE and where.
+// ResponseEnvelope advertises the responding instance's identity and role,
+// plus its view of the PCSM group.
 //
 // Embedded as a pointer so a single-instance deployment (nil envelope) omits
 // the fields entirely. Must stay exported: encoding/json cannot decode into an
@@ -1479,7 +1477,7 @@ type ResponseEnvelope struct {
 // live instance list. It returns nil unless more than one live instance is
 // observed, so a single-instance deployment keeps responses byte-identical to
 // the pre-HA API. Pessimistic by design: an instance-read error or a group
-// momentarily degraded to one node also omits the envelope, so HA consumers
+// momentarily observed as a single instance also omits the envelope, so clients
 // must treat it as optional.
 func (s *server) buildEnvelope(ctx context.Context) *ResponseEnvelope {
 	instances, err := ha.Instances(ctx, s.targetCluster)
@@ -1533,8 +1531,8 @@ func activeInstanceAddr(env *ResponseEnvelope) string {
 	return ""
 }
 
-// notActiveResponse is the HTTP 409 body returned by a non-ACTIVE instance. It
-// carries the envelope so the caller can locate the ACTIVE instance.
+// notActiveResponse is the HTTP 409 body for a request without a ready ACTIVE
+// tenure. The optional envelope can identify the advertised ACTIVE instance.
 type notActiveResponse struct {
 	Ok      bool   `json:"ok"`
 	Err     string `json:"error"`
@@ -1577,7 +1575,7 @@ func (s *server) admit(ctx context.Context, w http.ResponseWriter) (context.Cont
 }
 
 // refusedNotActive answers 409 not_active when the pipeline refused a launch
-// because the request's epoch had ended, and reports whether it did.
+// because the request's tenure had ended, and reports whether it did.
 func (s *server) refusedNotActive(ctx context.Context, w http.ResponseWriter, err error) bool {
 	if !errors.Is(err, pcsm.ErrNotActive) {
 		return false
@@ -1620,7 +1618,7 @@ func (s *server) writeNotActive(ctx context.Context, w http.ResponseWriter, role
 
 // startRequest represents the request body for the /start endpoint.
 type startRequest struct {
-	// TargetWriteConcern sets this run's data write concern; omitted means majority.
+	// TargetWriteConcern sets this migration's data write concern; omitted means majority.
 	TargetWriteConcern *string `json:"targetWriteConcern,omitempty"`
 
 	// PauseOnInitialSync indicates whether to pause after the initial sync.
@@ -1630,10 +1628,10 @@ type startRequest struct {
 	IncludeNamespaces []string `json:"includeNamespaces,omitempty"`
 	// ExcludeNamespaces are the namespaces to exclude from the replication.
 	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`
-	// NSCollisionResolution is what the run does on a namespace collision:
-	// fail (also when omitted), dropDbs or dropColls.
+	// NSCollisionResolution is what the migration does on a namespace collision:
+	// failDbs (also when omitted), failColls, dropDbs or dropColls.
 	NSCollisionResolution string `json:"nsCollisionResolution,omitempty"`
-	// NamespaceMapping maps a source database to the target database the run
+	// NamespaceMapping maps a source database to the target database the migration
 	// writes it into. Omitted or {} means no mapping; null is refused, and so
 	// is a body that holds the field more than once.
 	NamespaceMapping namespaceMapping `json:"namespaceMapping,omitempty"`
@@ -1677,7 +1675,7 @@ const namespaceMappingField = "namespaceMapping"
 
 // UnmarshalJSON decodes the /start body as the struct alone decodes, after
 // refusing one that holds the namespace mapping more than once: the decoder
-// keeps the last value of a repeated field, so the run would start with
+// keeps the last value of a repeated field, so the migration would start with
 // whichever mapping came last, or with none. The field is repeated under
 // every key the decoder reads into it: its own and any that differs from it
 // by case alone ([strings.EqualFold]), such as "NamespaceMapping".
@@ -1734,7 +1732,7 @@ type namespaceMapping map[string]string
 // UnmarshalJSON accepts only an object whose every value is a string. A null,
 // a value of another type, or an entry whose value is null or not a string is
 // an error: decoding those into a plain map would drop the mapping the caller
-// supplied and start a run without it. A name the decoder cannot represent is
+// supplied and start a migration without it. A name the decoder cannot represent is
 // an error too: it reads bytes that are not UTF-8 and an escape of a
 // surrogate without its pair as U+FFFD, which names another database. A
 // U+FFFD the caller wrote is kept. A repeated source keeps its last target.
@@ -1896,13 +1894,13 @@ func (r finalizeResponse) GetError() string { return r.Err }
 
 // statusResponse represents the response body for the /status endpoint.
 type statusResponse struct {
-	// PauseOnInitialSync indicates whether the run pauses once the initial
-	// sync completes.
+	// PauseOnInitialSync indicates whether an automatic pause on initial sync
+	// is still pending.
 	PauseOnInitialSync bool `json:"pauseOnInitialSync,omitempty"`
-	// NSCollisionResolution is the run's namespace collision resolution.
+	// NSCollisionResolution is the migration's namespace collision resolution.
 	NSCollisionResolution catalog.CollisionResolution `json:"nsCollisionResolution,omitempty"`
-	// NamespaceMapping is the run's namespace mapping, source database to
-	// target database. Omitted when the run has none.
+	// NamespaceMapping is the migration's namespace mapping, source database to
+	// target database. Omitted when the migration has none.
 	NamespaceMapping map[string]string `json:"namespaceMapping,omitempty"`
 
 	// Ok indicates if the operation was successful.
@@ -1921,7 +1919,8 @@ type statusResponse struct {
 	EventsRead int64 `json:"eventsRead"`
 	// EventsApplied is the number of events applied.
 	EventsApplied int64 `json:"eventsApplied"`
-	// LastReplicatedOpTime is the last replicated operation time.
+	// LastReplicatedOpTime is the last replicated time; a highwatermark token
+	// can advance it beyond the inclusive resume point.
 	LastReplicatedOpTime *lastReplicatedOpTime `json:"lastReplicatedOpTime,omitempty"`
 
 	// InitialSync contains the initial sync status details.

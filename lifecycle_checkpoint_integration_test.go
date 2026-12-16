@@ -89,7 +89,7 @@ func TestLifecycleCheckpointSurvivesFailover(t *testing.T) {
 	}()
 	awaitCheckpointSignal(t, ctx, saved)
 
-	// The DB has acknowledged the pre-launch snapshot, but the old writer
+	// The DB has acknowledged the pre-launch checkpoint, but the old writer
 	// has not returned from the driver and cannot have launched the clone.
 	initial := readCheckpoint(t, ctx, target)
 	require.Equal(t, pcsm.StateRunning, initial.Data.Lookup("state").StringValue())
@@ -145,9 +145,9 @@ func TestLifecycleCheckpointSurvivesFailover(t *testing.T) {
 }
 
 // A tenure that ends after the clone's first target write leaves a checkpoint
-// of the started clone, so the next tenure restores the run as an interrupted
+// of the started clone, so the next tenure restores the migration as an interrupted
 // clone. Restored from the start checkpoint, it would clone again and, with
-// fail, meet its own partial copy as an occupied database.
+// failDbs, meet its own partial copy as an occupied target database.
 func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	t.Parallel()
 
@@ -165,7 +165,7 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	cfg := &config.Config{RecoveryCheckpointInterval: time.Hour}
 
 	// The start transition and the state change that follows it are the
-	// first two snapshots. The clone prepares only after both are saved, so
+	// first two checkpoints. The clone prepares only after both are saved, so
 	// neither can hold a started clone.
 	launchSaved := make(chan struct{})
 	notifyLaunchSaved := sync.OnceFunc(func() { close(launchSaved) })
@@ -182,7 +182,7 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	})
 
 	var (
-		writes       sync.Map // request ID -> whether the snapshot holds a started clone
+		writes       sync.Map // request ID -> whether the checkpoint holds a started clone
 		launchWrites atomic.Int32
 		startedSaved atomic.Bool
 		copyAfter    atomic.Bool

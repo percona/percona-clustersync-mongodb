@@ -269,8 +269,8 @@ func TestCatalogPairsKeepPositions(t *testing.T) {
 	}
 }
 
-// A recovered record for the source database is the run's own: the check
-// before its next write lists nothing, drops nothing and saves nothing.
+// A restored claim for this source database lets its next use proceed
+// without listing, dropping, or saving anything.
 func TestUseDatabaseRecoveredRecordNeedsNothing(t *testing.T) {
 	t.Parallel()
 
@@ -296,9 +296,9 @@ func TestUseDatabaseRecoveredRecordNeedsNothing(t *testing.T) {
 	}
 }
 
-// A second source database resolving to a target database the run uses for
-// another one is a mapping collision under every resolution, dropColls
-// included, before any target command, record or save.
+// Resolving a second source database to an already claimed target database
+// is a mapping collision under every resolution, before any target command,
+// claim, or save.
 func TestMappingCollisionOnAcquisition(t *testing.T) {
 	t.Parallel()
 

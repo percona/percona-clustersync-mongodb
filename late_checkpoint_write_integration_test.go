@@ -36,7 +36,7 @@ func TestLateWriteOfEndedTermCannotRegressTheFencedCheckpoint(t *testing.T) {
 	require.NoError(t, recoveryColl(target).Drop(ctx))
 
 	// Given: the tenure at term 7 fenced the checkpoint and saved a
-	// finalizing snapshot.
+	// finalizing checkpoint.
 	pipeline := pcsm.New(ctx, target, target, mdb.ServerVersion{}, false, false)
 	recoverFrom := func(state pcsm.State) {
 		data, err := bson.Marshal(bson.D{{"state", state}})
@@ -47,7 +47,7 @@ func TestLateWriteOfEndedTermCannotRegressTheFencedCheckpoint(t *testing.T) {
 	require.ErrorIs(t, Restore(ctx, target, pipeline, 7, "pcsm-old"), errNoCheckpoint)
 	require.NoError(t, DoCheckpoint(ctx, target, pipeline, 7, "pcsm-old"))
 
-	// And: its next write, a finalized snapshot, has been captured but not
+	// And: its next write, a finalized checkpoint, has been captured but not
 	// received by the server when the tenure ends; its outcome is unknown.
 	recoverFrom(pcsm.StateFinalized)
 
@@ -103,7 +103,7 @@ func TestLateWriteOfEndedTermCannotRegressTheFencedCheckpoint(t *testing.T) {
 	defer closeTenure(ctx, s)
 
 	// When: holding at term 8 opens a tenure, which fences the document
-	// and restores the finalizing snapshot, and the held write then reaches
+	// and restores the finalizing checkpoint, and the held write then reaches
 	// the server.
 	s.observeHolding(ctx, ha.Holding{Held: true, Term: 8})
 	promoted := awaitTenure(t, ctx, s)

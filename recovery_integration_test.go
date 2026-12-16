@@ -149,13 +149,13 @@ func TestRestoreFencesAndCheckpointWrites(t *testing.T) {
 	assert.Equal(t, "pcsm-a", cp.InstanceID)
 	assert.Empty(t, cp.Data)
 
-	// A write of the fenced term saves the snapshot.
+	// A write under the fenced lease term saves the checkpoint.
 	require.NoError(t, DoCheckpoint(ctx, client, rec, 1, "pcsm-a"))
 	assert.Equal(t, int64(1), readCheckpoint(t, ctx, client).Term)
 	assert.Equal(t, bson.TypeEmbeddedDocument, dataFieldType(t, ctx, client),
 		"a write must store data as an embedded document")
 
-	// A fence at a newer term takes the document over, keeping the snapshot,
+	// A fence at a newer lease term stamps the document, keeping its saved state,
 	// and the new tenure's writes are accepted.
 	require.NoError(t, Restore(ctx, client, rec, 2, "pcsm-b"))
 	cp = readCheckpoint(t, ctx, client)
@@ -194,16 +194,16 @@ func TestDoCheckpointFencedByNewerTerm(t *testing.T) {
 
 	rec := staticRecoverable{data: []byte{0x05, 0x00, 0x00, 0x00, 0x00}}
 
-	// A new active fences the document at term 2.
+	// A new tenure fences the document at lease term 2.
 	require.ErrorIs(t, Restore(ctx, client, rec, 2, "pcsm-b"), errNoCheckpoint)
 	require.NoError(t, DoCheckpoint(ctx, client, rec, 2, "pcsm-b"))
 
-	// A deposed active still on term 1 must be fenced, on a write and on a
+	// An ended tenure still at lease term 1 must be fenced, on a write and on a
 	// fence alike.
 	require.ErrorIs(t, DoCheckpoint(ctx, client, rec, 1, "pcsm-a"), errCheckpointFenced)
 	require.ErrorIs(t, Restore(ctx, client, rec, 1, "pcsm-a"), errCheckpointFenced)
 
-	// The stored term and holder are unchanged by the fenced attempts.
+	// The stored lease term and diagnostic instance ID are unchanged by the fenced attempts.
 	cp := readCheckpoint(t, ctx, client)
 	assert.Equal(t, int64(2), cp.Term)
 	assert.Equal(t, "pcsm-b", cp.InstanceID)

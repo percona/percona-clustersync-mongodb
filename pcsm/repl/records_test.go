@@ -84,7 +84,7 @@ func TestRecordedDatabaseReleaseAndReuse(t *testing.T) {
 	require.Equal(t, map[string]bson.Timestamp{"shop": {T: 30}}, r.recordedAt,
 		"recreation gets a new stamp; later use preserves it")
 
-	// A redelivery of the old drop cannot release the new record.
+	// A redelivery of the old drop cannot disown the new claim.
 	require.True(t, r.applyDDL(t.Context(), drop))
 	assert.True(t, cat.IsDatabaseRecorded("shop"))
 	assert.Equal(t, map[string]bson.Timestamp{"shop": {T: 30}}, r.recordedAt)

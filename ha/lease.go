@@ -15,7 +15,7 @@ import (
 )
 
 // Holding is what one lease attempt established: whether this instance
-// holds the lease and, when it does, at which term. The lease loop reports it
+// holds the lease and, when it does, at which lease term. The lease loop reports it
 // after every attempt that settles it, as a level, not a transition: an
 // observer reconciles against the latest holding and never depends on
 // having seen every change. A canceled attempt, or a failed one while the
@@ -31,8 +31,8 @@ type Holding struct {
 type Observer func(Holding)
 
 // runLease tries to acquire or renew the lease on every tick and reports the
-// resulting holding, until ctx is canceled. Holding the lease grants the
-// right to be ACTIVE. MongoDB uses its server clock ($$NOW) for lease expiry.
+// resulting holding, until ctx is canceled. The observer decides whether
+// holding opens an ACTIVE tenure. MongoDB uses its server clock ($$NOW) for lease expiry.
 // A local monotonic deadline bounds how long a holder can tolerate renewal
 // errors before it reports the lease lost.
 func (m *Instance) runLease(ctx context.Context, observe Observer) {
@@ -69,8 +69,9 @@ func (m *Instance) runLease(ctx context.Context, observe Observer) {
 
 // FirstLeaseTick performs one synchronous acquire/renew attempt and reports
 // its outcome. Called once at startup, before the HTTP server serves requests,
-// so holding is settled by then: without it a fresh instance would briefly
-// report the STANDBY default and spuriously reject writes. Subsequent attempts
+// so the observer can open a tenure before requests arrive. Without it a sole
+// instance with an available lease would briefly report STANDBY and reject
+// lifecycle requests. Subsequent attempts
 // run in RunLease.
 func (m *Instance) FirstLeaseTick(ctx context.Context, observe Observer) {
 	lg := log.New("ha:lease").With(log.String("instanceId", m.instanceID))
@@ -184,8 +185,8 @@ func (m *Instance) tryAcquireOrRenew(ctx context.Context) (leaseAttempt, error) 
 	return att, nil
 }
 
-// tryInsertLease creates the lease document at term 1. A duplicate-key error
-// (returned unwrapped) means another instance owns the lease: a loss. The
+// tryInsertLease creates the lease document at lease term 1. A duplicate-key error
+// (returned unwrapped) means the lease document already exists: a loss. The
 // client-clock timestamps are provisional; the caller re-renews immediately to
 // re-stamp them with the server clock.
 func (m *Instance) tryInsertLease(ctx context.Context) error {
@@ -210,8 +211,8 @@ func (m *Instance) tryInsertLease(ctx context.Context) error {
 
 // tryTakeOrRenewExisting updates an existing lease when this instance owns it
 // or it has expired (per the server clock). matched=false means the lease is
-// absent or held by another instance; the caller disambiguates. A match is
-// always an acquisition: the pipeline sets instanceId unconditionally.
+// absent or held by another instance; the caller disambiguates. A match
+// renews the lease for the same instance ID or acquires it for a different one.
 func (m *Instance) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bool, error) {
 	ttlMS := m.leaseTTL.Milliseconds()
 
@@ -302,9 +303,10 @@ func (m *Instance) releaseLease(ctx context.Context) error {
 	return errors.Wrap(err, "release lease")
 }
 
-// AdvanceTerm raises the lease term to at least `to` while this instance owns
-// the lease, and reports whether the lease is now owned at such a term. The
-// next renewal returns the new term. A lease owned by another instance is
+// AdvanceTerm raises the lease term to at least `to` while the lease document
+// names this instance as holder, and reports whether it still does at such a
+// lease term. It does not check or renew expiry. The next renewal returns the
+// new lease term. A lease held by another instance is
 // left untouched.
 //
 // It gives a new ACTIVE tenure a term no earlier tenure used: a renewal after

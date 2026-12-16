@@ -11,18 +11,11 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/errors"
 )
 
-// TestCheckpoint_DoesNotAdvancePastFailedWorker is regression test for
-// silent-data-skip-on-resume bug. It asserts the following scenario:
-//  1. When worker's first bulk write fails, its lastCommitedTS stays nil
-//     (uninitialized — the writer goroutine never reaches w.lastCommitedTS.Store())
-//  2. workerPool.Checkpoint() silently skips that nil and returns the
-//     min over the remaining workers, which is strictly greater than the
-//     failed worker's last routed timestamp
-//
-// Together those two facts mean PCSM's deferred run() exit overwrites
-// r.lastReplicatedOpTime with a checkpoint that is past the failure point;
-// on resume, the change stream restarts there and every event in
-// (T_fail, Checkpoint) is silently dropped.
+// TestCheckpoint_DoesNotAdvancePastFailedWorker guards against skipping a
+// worker whose first bulk failed and whose lastCommittedTS is still nil.
+// The failed worker must bound the inclusive resume point even when another
+// worker committed a later event; skipping it would lose unapplied events
+// before that later timestamp on resume.
 func TestCheckpoint_DoesNotAdvancePastFailedWorker(t *testing.T) {
 	t.Parallel()
 
@@ -54,7 +47,7 @@ func TestCheckpoint_DoesNotAdvancePastFailedWorker(t *testing.T) {
 	}, barrierTimeout, 10*time.Millisecond,
 		"healthy worker should have committed up to tsGood=%v", tsGood)
 
-	// failed-on-first-bulk worker leaves lastCommitedTS uninitialized
+	// A failed first bulk leaves lastCommittedTS uninitialized.
 	failedLastTS := pool.workers[0].lastCommittedTS.Load()
 	require.Nil(t, failedLastTS,
 		"expected the failing worker's lastCommitedTS to be nil after its first bulk write failure, "+

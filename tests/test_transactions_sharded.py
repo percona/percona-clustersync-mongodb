@@ -155,10 +155,9 @@ def test_cross_shard(t: Testing):
 
         t.source["db_1"]["coll_1"].insert_one({"i": num_docs})
 
-        # Poll target until all documents are replicated. On sharded clusters with
-        # multi-shard transactions, PCSM's optime tracking (used by wait_for_current_optime)
-        # can advance past events that haven't been read from all shards yet. Polling the
-        # actual target count avoids that race.
+        # Wait for target documents rather than wait_for_current_optime().
+        # During multi-shard transactions, the last replicated time was observed
+        # to advance past events not yet read from every source shard (PCSM-240).
         t.wait_target_count("db_1", "coll_1", expected)
 
     assert t.source["db_1"]["coll_1"].count_documents({}) == expected

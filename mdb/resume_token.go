@@ -9,7 +9,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/errors"
 )
 
-// ResumeTokenTimestamp extracts the scanned timestamp from a change-stream
+// ResumeTokenTimestamp extracts the cluster time encoded in a change-stream
 // resume token.
 //
 // A token's "_data" is a hex-encoded KeyString: the server's order-preserving

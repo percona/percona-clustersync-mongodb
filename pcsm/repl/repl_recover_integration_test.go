@@ -17,8 +17,8 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// A restore does not undo what reached the target: an interrupted run keeps
-// its reported frontier, which never trails the resume floor.
+// An interrupted execution restores its saved last replicated time, raised
+// to the resume point if it would otherwise trail it.
 //
 //nolint:paralleltest // MongoDB testcontainers are serialized to avoid Docker resource contention.
 func TestRepl_Recover_keepsReportedFrontierForInterruptedRun(t *testing.T) {

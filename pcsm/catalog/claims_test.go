@@ -294,8 +294,7 @@ func (a sourceDropAction) commands(target string) []sentCommand {
 	return nil
 }
 
-// releases reports whether the action removes the record of the target
-// database.
+// releases reports whether the action disowns the target database.
 func (a sourceDropAction) releases() bool {
 	return a == sourceDropCollectionsThenRelease || a == sourceDropReleaseRecord || a == sourceDropRelease
 }

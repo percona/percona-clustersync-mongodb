@@ -7,10 +7,10 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
 )
 
-// runOptions is what a run was started with, persisted in the checkpoint so a
-// restore keeps it: pauseOnInitialSync and the clone and repl tuning as
-// requested. Zero values stay auto, so the instance that restores the run
-// resolves them for its own host instead of inheriting another host's NumCPU.
+// runOptions persists the pending pauseOnInitialSync and the requested initial
+// clone and change replication tuning. Zero values stay auto, so the instance
+// that restores the migration resolves them for its own host instead of
+// inheriting another host's NumCPU.
 // Write concern and namespace filters are stored next to it.
 type runOptions struct {
 	PauseOnInitialSync bool            `bson:"pauseOnInitialSync,omitempty"`

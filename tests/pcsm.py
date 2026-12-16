@@ -222,9 +222,8 @@ class Runner:
         if state["state"] in (PCSM.State.PAUSING, PCSM.State.PAUSED):
             if state["initialSync"]["cloneCompleted"]:
                 self.pcsm.resume()
-                # After resuming, wait briefly to ensure the replication stream is fully active
-                # before attempting to sync to current optime. This prevents race conditions
-                # where wait_for_current_optime() is called before the change stream starts.
+                # Allow time for change replication to restart before waiting for
+                # the last replicated time; this delay does not confirm readiness.
                 time.sleep(0.5)
                 state = self.pcsm.status()
 
@@ -236,15 +235,15 @@ class Runner:
                 # Refresh state after initial sync completes
                 state = self.pcsm.status()
 
-                # For CLONE phase: if initial sync completed, PCSM has caught up and might
-                # not be actively processing new oplogs. Skip wait_for_current_optime().
-                # For APPLY/MANUAL phase: always wait to ensure real-time operations are replicated.
+                # CLONE requests pause on initial sync, so it skips the source marker
+                # after clone and catch-up complete. APPLY/MANUAL waits for the
+                # last replicated time to reach a fresh source marker.
                 skip_wait = self.phase == self.Phase.CLONE and state["initialSync"]["completed"]
 
                 if not skip_wait:
                     self.wait_for_current_optime()
                 else:
-                    # CLONE phase with initial sync done - just ensure metadata is visible
+                    # Allow extra time for target metadata visibility after initial sync.
                     for retry in range(6):
                         self.target.admin.command("ping")
                         time.sleep(min(0.05 * (2**retry), 0.2))
@@ -289,9 +288,8 @@ class Runner:
         for _ in range(self.wait_timeout * 2):
             last_applied = self.last_applied_op
             if curr_optime <= last_applied:
-                # Even though PCSM has processed the oplog entry, MongoDB metadata updates
-                # (like collection/database creation) may not be immediately visible to other
-                # connections. Poll the target with exponential backoff to ensure visibility.
+                # Last replicated time reached the source marker. Allow extra time
+                # for target metadata visibility; ping checks connectivity, not metadata.
                 for retry in range(12):
                     self.target.admin.command("ping")
                     time.sleep(min(0.05 * (2**retry), 0.5))

@@ -192,10 +192,8 @@ func TestLeaseMixedTTLStoredExpiry(t *testing.T) {
 	}
 }
 
-// A lease that fell behind the checkpoint's fencing term is repaired by its
-// holder only: a non-holder must not move another instance's term, the holder
-// raises it to the requested floor, never lowers it, and renews at the new
-// term afterwards.
+// AdvanceTerm changes the lease term only for the holder. It can raise the
+// lease term but not lower it, and renewal preserves the new value.
 func TestAdvanceTermOnlyForHolder(t *testing.T) {
 	ctx := t.Context()
 	client := connectToMongoDB(t)
@@ -277,13 +275,13 @@ func TestLeaseFailoverBumpsTerm(t *testing.T) {
 	require.True(t, att.Acquired)
 	require.Equal(t, Term(1), att.Term)
 
-	// While the active's lease is valid, the STANDBY cannot become ACTIVE.
+	// While the holder's lease is valid, the contender cannot acquire it.
 	att, err = standby.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	require.False(t, att.Acquired, "standby must not win while the lease is valid")
 
-	// Simulate the active dying: force the lease to expire, then the standby
-	// wins with an incremented term.
+	// Simulate the holder dying: force the lease to expire, then the contender
+	// acquires it with an incremented lease term.
 	forceExpireLease(t, ctx, client)
 
 	att, err = standby.tryAcquireOrRenew(ctx)

@@ -95,7 +95,7 @@ type worker struct {
 	eventsApplied atomic.Int64
 }
 
-// newWorker creates a new replication worker. Its bulk writers resolve the
+// newWorker creates a new change replication worker. Its bulk writers resolve the
 // target database of every operation with resolver.
 func newWorker(
 	id int,
@@ -224,7 +224,7 @@ func (w *worker) restartWriter(ctx context.Context) {
 	go w.runWriter(ctx)
 }
 
-// run is the main loop for the worker. It processes events from eventC,
+// run is the main loop for the worker. It processes events from routedEventCh,
 // batches them, and enqueues bulks to the async writer on buffer full, time interval,
 // or barrier signal.
 func (w *worker) run(ctx context.Context) {
@@ -348,8 +348,7 @@ func (w *worker) run(ctx context.Context) {
 // Returns a non-nil error if parsing fails, which is reported to the main loop.
 //
 // If adding the parsed event would push the current bulk past config.MaxWriteBatchSizeBytes,
-// the current bulk is enqueued first so the byte budget is honored without ever appending
-// past it.
+// the current bulk is enqueued first. An empty bulk may accept one oversized event.
 func (w *worker) addToCurrentBulk(event *routedEvent) error {
 	parsed, err := parseDMLEvent(event.change.RawData, event.change.OperationType)
 	if err != nil {
@@ -462,7 +461,7 @@ func (w *worker) drainRoutedEvents() bool {
 	}
 }
 
-// workerPool manages parallel replication workers.
+// workerPool manages parallel change replication workers.
 type workerPool struct {
 	workers    []*worker
 	numWorkers int
@@ -472,9 +471,9 @@ type workerPool struct {
 	// worker imposes no constraint from lastRoutedTS == nil, so a scan that
 	// interleaves with a routing burst can skip a worker that just received
 	// its first event and take a newer worker's first routed timestamp as
-	// the floor. The floor is monotone once published, so that skip would
+	// the resume point. The resume point is monotone once published, so that skip would
 	// be silent event loss on resume. Route only ever runs on the
-	// dispatcher; the lock is uncontended except during the 500ms scan.
+	// dispatcher; progress scans can take the lock concurrently.
 	routeMu sync.Mutex
 
 	target *mongo.Client
@@ -550,7 +549,7 @@ func (p *workerPool) Route(change *ChangeEvent, ns catalog.Namespace) {
 	// progress tracker's scan hostage. A worker that has exited (canceled
 	// run or writer failure) never drains its queue, so do not wait on it:
 	// the timestamps above were recorded, the event is at or after the resume
-	// floor, and it replays on resume.
+	// point, and it replays on resume.
 	select {
 	case w.routedEventCh <- &routedEvent{change: change, ns: ns}:
 	case <-w.done:
@@ -599,7 +598,7 @@ func (p *workerPool) Barrier() error {
 // ReleaseBarrier: the barrier proved those events applied, so such a worker
 // imposes no constraint on Checkpoint until it is routed again. Without this
 // an idle worker keeps its last commit, older than everything routed after
-// the barrier, and pins the resume floor below the barrier's event.
+// the barrier, and pins the resume point below the barrier's event.
 func (p *workerPool) ForgetDrained() {
 	p.routeMu.Lock()
 	defer p.routeMu.Unlock()
@@ -627,15 +626,15 @@ func (p *workerPool) ReleaseBarrier() {
 	}
 }
 
-// Checkpoint returns the minimum safe resume timestamp across all workers.
+// Checkpoint returns the inclusive resume point across all workers.
 // For each worker:
 //   - If the worker was never routed an event (lastRoutedTS == nil), it
 //     imposes no constraint and is skipped.
 //   - If the worker was routed events but has not committed any
 //     (lastCommittedTS == nil, e.g. its first bulk write failed), the safe
-//     resume floor is the first routed event. startAtOperationTime is
+//     resume point is the first routed event. startAtOperationTime is
 //     inclusive, so the event is replayed without requiring an older oplog
-//     timestamp.
+//     timestamp. Events sharing that timestamp may still need replay.
 //   - Otherwise the worker's committed lastCommittedTS is used.
 //
 // The returned timestamp is the minimum of these per-worker effective values.
@@ -684,13 +683,13 @@ func (p *workerPool) Checkpoint() bson.Timestamp {
 	return minTS
 }
 
-// ReportedFrontier returns the inclusive frontier that may be reported as
-// replicated: every routed event strictly before it has committed. It differs
+// ReportedFrontier returns a bound for the last replicated time:
+// every routed event strictly before it has committed. It differs
 // from Checkpoint in one way: a fully drained worker (committed == routed)
 // imposes no constraint, so a worker that finished its share early cannot
 // freeze reporting while the others apply their backlog. When every routed
-// worker has drained, the frontier is the newest committed timestamp. Zero
-// when nothing has been routed. It is never used as the resume floor.
+// worker has drained, the bound is the newest committed timestamp. Zero
+// when nothing has been routed. It is never used as the resume point.
 //
 // Runs under routeMu. Per worker, the committed count is read before
 // lastCommittedTS: runWriter stores the timestamp and then adds the count, so
@@ -744,17 +743,16 @@ func (p *workerPool) ReportedFrontier() bson.Timestamp {
 // Idle returns true when every worker has committed (flushed) every event
 // routed to it.
 //
-// This differs from Checkpoint which returns the MIN committed timestamp
-// across all workers (useful for crash recovery). Idle compares exact event
+// Checkpoint returns a timestamp bound, using the first routed timestamp
+// for a worker with no commit. Idle instead compares exact event
 // counts instead of timestamps: distinct events can share a clusterTime, so
 // a committed timestamp equal to the last routed one does not prove the
 // queue is empty. A worker whose bulk failed never converges, which keeps
 // the pool non-idle until the failure is handled.
 //
 // The scan runs under routeMu for the same reason Checkpoint does: a worker
-// routed mid-scan must not be counted as caught up. Today every caller is on
-// the dispatcher goroutine, so the lock is uncontended; it is here so the next
-// off-dispatcher caller does not reintroduce the Checkpoint race.
+// routed mid-scan must not be counted as caught up. Dispatcher calls can still
+// contend with the independent progress tracker's scans.
 func (p *workerPool) Idle() bool {
 	p.routeMu.Lock()
 	defer p.routeMu.Unlock()

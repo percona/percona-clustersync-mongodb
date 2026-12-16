@@ -9,7 +9,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-// failFinalization fails the run on a finalize error that is not an index
+// failFinalization fails the migration on a finalization error that is not an index
 // outcome: a namespace collision or a failed guard on the target. Finalize is
 // not complete; an interrupted finalization is not a failure.
 //

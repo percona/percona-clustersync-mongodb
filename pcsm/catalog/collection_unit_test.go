@@ -457,8 +457,8 @@ func TestFailColls_SourceDropDatabase(t *testing.T) {
 	})
 }
 
-// A release drops every owned collection first: a failure keeps every record,
-// so a replay judges each name against the set the release began with.
+// Under failColls, disownment waits for every guarded drop to succeed. A
+// failure keeps all claims so a replay checks the original set of names.
 func TestFailColls_FailedReleaseKeepsItsRecords(t *testing.T) {
 	t.Parallel()
 
@@ -488,7 +488,7 @@ func TestFailColls_RenameAcrossDatabasesChecksTheOldName(t *testing.T) {
 	assert.Empty(t, sends(port, "renameCollection"))
 }
 
-// A create whose UUID read failed is the run's own on the retry.
+// A retry can claim a collection the migration created before its UUID read failed.
 func TestFailColls_CreateRetriedAfterAFailedRead(t *testing.T) {
 	t.Parallel()
 

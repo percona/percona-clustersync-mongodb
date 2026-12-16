@@ -57,8 +57,8 @@ def test_lag_reporting_during_resume_backlog(t: Testing):
         backlog_samples = 0
         t.pcsm.resume()
 
-        # Use one status response for both the counter and the frontier. No
-        # sleeps: every sample while catch-up is in progress is checked.
+        # Use one status response for both the counter and the last replicated time.
+        # No sleeps: every sample while the resume backlog drains is checked.
         while time.monotonic() < deadline:
             status = t.pcsm.status()
             assert status["state"] == PCSM.State.RUNNING, status
@@ -158,7 +158,7 @@ def test_lag_frontier_advances_during_catchup_barrier(t: Testing):
                 f"reported={reported}, lagTimeSeconds={status['lagTimeSeconds']}"
             )
             # Elapsed time is the behavior under test: sample the frozen
-            # frontier window at the same cadence as its 500ms progress timer.
+            # last replicated time at the same cadence as its 500ms progress timer.
             time.sleep(0.5)
         else:
             pytest.fail(f"backlog did not catch up within 90s; last status: {status}")
@@ -209,7 +209,8 @@ class _FrozenWindow:
         if optime != self.optime:
             self.optime, self.applied, self.since = optime, applied, sampled_at
 
-        # Flat applied samples remain in the window; only a frontier change resets its start.
+        # Flat applied samples remain in the window; only a change in last replicated time
+        # resets its start.
         if applied > self.applied and (duration := sampled_at - self.since) >= 3:
             return (
                 f"lastReplicatedOpTime stood still at {self.optime} for "
@@ -295,7 +296,7 @@ def test_lag_frontier_not_pinned_by_drained_worker(t: Testing):
             if hot_applied > 0 and reported > cold_op_time:
                 moved_past_cold = True
             # Full-timestamp bound: worker 1 commits in stream order, so the
-            # frontier cannot pass the acknowledged batch its progress sits in.
+            # last replicated time cannot pass the acknowledged batch its progress sits in.
             batch_index = min(len(batch_op_times) - 1, hot_applied // batch_size)
             assert reported <= batch_op_times[batch_index], (
                 "replication frontier ran ahead: "
@@ -304,7 +305,7 @@ def test_lag_frontier_not_pinned_by_drained_worker(t: Testing):
                 f"lagTimeSeconds={status['lagTimeSeconds']}"
             )
             # Elapsed time is the behavior under test: sample the frozen
-            # frontier window at the same cadence as its 500ms progress timer.
+            # last replicated time at the same cadence as its 500ms progress timer.
             time.sleep(0.5)
         else:
             pytest.fail(f"backlog did not catch up within 90s; last status: {status}")

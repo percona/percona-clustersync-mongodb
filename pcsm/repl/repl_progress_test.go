@@ -113,8 +113,8 @@ func TestTrackPoolProgress(t *testing.T) {
 
 // Promoted from the PCSM-383 review reproduction. Worker 0 drains after one
 // event at 101.1 and never receives another; worker 1 keeps committing its
-// backlog. The resume floor must stay at 101.1 (worker 0 still bounds it),
-// but reporting must follow worker 1's commits.
+// backlog. The resume point must stay at 101.1 (worker 0 still bounds it),
+// but the last replicated time must follow worker 1's commits.
 func TestTrackPoolProgress_DrainedWorkerDoesNotFreezeReporting(t *testing.T) {
 	t.Parallel()
 
@@ -161,10 +161,10 @@ func TestTrackPoolProgress_DrainedWorkerDoesNotFreezeReporting(t *testing.T) {
 		"the drained worker keeps pinning Checkpoint's minimum; lifting it is the linked ticket's scope")
 }
 
-// A reconnect reopens inclusively from the checkpoint. Newer routed writes can
-// commit and lift the floor past an already-applied DDL before the redelivered
-// copy reaches the dispatcher; re-applying a drop there would discard those
-// writes. The guard must drop the redelivered DDL on every topology.
+// An event strictly before the current resume point must be skipped on every
+// topology. This injects an older drop after a newer write commits; applying
+// that drop would discard the write. It tests the replay guard directly, not
+// watchWithRetry, which reopens after the last queued token.
 func TestShouldSkipReplay_RedeliveredDropBehindNewerCommits(t *testing.T) {
 	t.Parallel()
 

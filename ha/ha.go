@@ -1,10 +1,10 @@
-// Package ha provides active-standby high availability for PCSM during the
-// replication phase. Multiple PCSM instances connect to the same target; one
-// holds a MongoDB-backed lease and is ACTIVE while the rest stay STANDBY and
-// become ACTIVE in a PCSM failover. The lease loop reports the holding each attempt
-// established to one observer, which derives the role from it. The lease term
-// is stamped on checkpoint writes as a fencing token: a checkpoint owned by a
-// newer term rejects the writes of every older term, whatever the lease says
+// Package ha provides ACTIVE/STANDBY high availability for PCSM migrations.
+// Multiple PCSM instances connect to the same target and compete for one
+// MongoDB-backed lease. The lease loop reports the holding each attempt
+// established to one observer, which opens and ends tenures and derives the
+// advertised role. Holding the lease alone does not mean a tenure is open.
+// The lease term is stamped on checkpoint writes as a fencing token: a checkpoint
+// fenced at a newer lease term rejects writes under older lease terms, whatever the lease says
 // at that moment. Data writes are not fenced: cancellation contains them, and
 // a command already on the wire may still apply.
 package ha
@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// Role is the HA role of a PCSM instance within a set.
+// Role is the HA role of a PCSM instance within a PCSM group.
 type Role string
 
 // Term is the monotonic lease term. It grows across acquisitions and doubles as
@@ -21,9 +21,9 @@ type Role string
 type Term int64
 
 const (
-	// RoleActive indicates the instance currently holds the lease and performs replication.
+	// RoleActive indicates the instance has an open tenure, including while restoring or idle.
 	RoleActive Role = "ACTIVE"
-	// RoleStandby indicates the instance is passive and ready to become ACTIVE in a PCSM failover.
+	// RoleStandby indicates the instance has no open tenure and can become ACTIVE in a PCSM failover.
 	RoleStandby Role = "STANDBY"
 )
 
@@ -68,9 +68,9 @@ type InstanceInfo struct {
 	LastHeartbeat time.Time `bson:"lastHeartbeat"`
 }
 
-// Lease is the single lease document used for election and term-based fencing.
-// The active instance renews ExpiresAt on a timer; a STANDBY may become ACTIVE once
-// ExpiresAt has passed (per the server clock).
+// Lease is the single lease document used for election. Its lease term orders
+// checkpoint fences and writes. The holder renews ExpiresAt on a timer;
+// another instance may acquire the lease once ExpiresAt has passed (per the server clock).
 // InstanceID is checked when renewing or releasing the lease, unlike the
 // diagnostic instanceId in a checkpoint. Group is an advisory label, not an
 // election boundary: all instances using this lease document compete together.

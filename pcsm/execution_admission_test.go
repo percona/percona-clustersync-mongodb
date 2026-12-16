@@ -59,7 +59,7 @@ func TestExecution_RefusesAdmissionAfterTeardown(t *testing.T) {
 				defer release()
 				result := make(chan error, 1)
 
-				// Status blocks after the epoch check but before execution registration.
+				// Status blocks after the tenure context check but before execution registration.
 				go func() {
 					request := WithEpoch(ctx, epoch)
 					if operation == "resume" {

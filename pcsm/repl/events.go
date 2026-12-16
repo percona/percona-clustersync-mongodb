@@ -94,13 +94,12 @@ const (
 type InvalidateEvent struct {
 	// OperationType is the type of operation that the change notification reports.
 	//
-	// Returns a value of create for these change events.
+	// Its value is invalidate for this event.
 	OperationType OperationType `bson:"operationType"`
 
 	// ID is a BSON object which serves as an identifier for the change stream event.
 	//
-	// This value is used as the resumeToken for the resumeAfter parameter when resuming a change
-	// stream. The _id object has the following form: `{ "_data" : <BinData|hex string> }`
+	// PCSM uses it with startAfter to reopen after the invalidate.
 	ID bson.Raw `bson:"_id"`
 
 	// ClusterTime is the timestamp from the oplog entry associated with the event.
@@ -131,7 +130,7 @@ type InvalidateEvent struct {
 type EventHeader struct {
 	// OperationType is the type of operation that the change notification reports.
 	//
-	// Returns a value of create for these change events.
+	// Its value identifies the event kind, such as insert, rename or invalidate.
 	OperationType OperationType `bson:"operationType"`
 
 	// Namespace is the namespace (database and/or collection) affected by the event.
@@ -157,8 +156,8 @@ type EventHeader struct {
 
 	// ID is a BSON object which serves as an identifier for the change stream event.
 	//
-	// This value is used as the resumeToken for the resumeAfter parameter when resuming a change
-	// stream. The _id object has the following form: `{ "_data" : <BinData|hex string> }`
+	// PCSM uses it with startAfter when reopening after a queued event or
+	// resuming from a saved token.
 	ID bson.Raw `bson:"_id"`
 
 	// ClusterTime is the timestamp from the oplog entry associated with the event.

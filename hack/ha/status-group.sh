@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Print the HA group state: one row per instance from its /status envelope.
+# Print the PCSM group state: one row per instance from its /status envelope.
 #
 # Usage: ./hack/ha/status-group.sh
 
@@ -26,7 +26,7 @@ for port in "${PORTS[@]}"; do
     state=$(jq -r '.state // "-"' <<<"$body" 2>/dev/null || echo "-")
     term=$(jq -r '.group.term // "-"' <<<"$body" 2>/dev/null || echo "-")
 
-    # This instance's host is the member entry whose instanceId matches me.
+    # This instance's host is the group.members entry whose instanceId matches me.
     host=$(jq -r --arg id "$id" '(.group.members[]? | select(.instanceId == $id) | .host) // "-"' \
         <<<"$body" 2>/dev/null || echo "-")
 

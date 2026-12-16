@@ -151,8 +151,8 @@ const (
 )
 
 // ErrAmbiguousRename is returned for a replayed rename whose outcome the
-// target cannot prove: partial, or neither name present. Both arise only from
-// a crash inside the rename, and guessing is how data was lost.
+// target cannot prove from its saved pre-state and current listings. A
+// partial cross-database rename is one such outcome; guessing can lose data.
 var ErrAmbiguousRename = errors.New("replayed rename has an ambiguous outcome on the target")
 
 // judgeRename compares the target now with the pre-state saved before the
@@ -211,11 +211,11 @@ func describeState(s mdb.NamespaceState) string {
 	}
 }
 
-// ddlTargetDatabases returns the target databases a parsed DDL event sends a
-// command to, and whether it sends anything at all. A command's databases
-// are checked before the event is saved, so no record save runs while the
-// event is being applied. A source dropDatabase is checked by its own release
-// rules and gates nothing.
+// ddlTargetDatabases returns the source database names whose resolved target
+// databases a parsed DDL event may send a command to, and whether it may send
+// anything at all. A command's databases are checked before the event is saved,
+// so no claim save runs while the event is being applied. A source dropDatabase
+// follows its own disownment rules and gates nothing.
 func (r *Repl) ddlTargetDatabases(change *ChangeEvent) ([]string, bool) {
 	db := change.Namespace.Database
 

@@ -267,7 +267,7 @@ func TestSetRoleConcurrent(t *testing.T) {
 	wg.Wait()
 	close(done)
 
-	// Final state must be a valid ACTIVE role (term is one of the writers' values).
+	// Every concurrent writer advertises ACTIVE, so the final advertised role is ACTIVE.
 	role, _ := m.currentRole()
 	assert.Equal(t, RoleActive, role)
 }

@@ -9,7 +9,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm"
 )
 
-// tenure is one ACTIVE epoch of this process: the lease term it opened at, the
+// tenure is one period of this process as ACTIVE: the lease term it opened at, the
 // context every execution of it derives from, and the pipeline built for it.
 // A tenure ends as a whole, on any loss of the lease or when its checkpoint
 // writer ends, and nothing of it is reused: the next tenure builds a new
@@ -46,12 +46,12 @@ func (s *server) holdingObserver(ctx context.Context) ha.Observer {
 
 // observeHolding reconciles the lifecycle with the holding the lease loop
 // reports. The report is a level, not a transition: a tenure open at the
-// reported term is a renewal and nothing happens; any other open tenure ends;
-// holding at an acceptable term with no tenure open opens one. A report
+// reported lease term is a renewal and nothing happens; any other open tenure ends;
+// holding at an acceptable lease term with no tenure open opens one. A report
 // that ended a tenure opens nothing itself: ending one joins its work, and
 // the report may be older than the lease by then, so the next report, a
 // fresh level, decides. Holding below minTerm is advanced through the lease
-// instead, so the tenure that follows gets a term no earlier one used.
+// instead, so the tenure that follows gets a lease term no earlier tenure of this process used.
 func (s *server) observeHolding(ctx context.Context, o ha.Holding) {
 	lg := log.New("ha:role").With(log.Int64("term", int64(o.Term)))
 
@@ -114,7 +114,7 @@ func (s *server) observeHolding(ctx context.Context, o ha.Holding) {
 }
 
 // publishRole advertises the role the lifecycle derived, ACTIVE while a
-// tenure is open, with the last term held, when either differs from what is
+// tenure is open, with the last lease term held, when either differs from what is
 // advertised. The caller holds mu.
 func (s *server) publishRole() {
 	role := ha.RoleStandby
@@ -177,7 +177,7 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 		}
 	})
 
-	// Installed before Restore too: a restored run checkpoints before its
+	// Installed before Restore too: a restored migration checkpoints before its
 	// clone's first copy write and before its first write into a new target
 	// database, and a save submitted before the writer starts waits for it, or
 	// for the end of the tenure.
@@ -221,7 +221,7 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 	close(t.ready)
 }
 
-// endTenure ends the current tenure, if any: it cancels the epoch, advertises
+// endTenure ends the current tenure, if any: it cancels the tenure context, advertises
 // STANDBY, then joins the goroutine that opened the tenure and the pipeline's
 // executions, and drops the pipeline. Cancellation contains a deposed
 // instance's writes; a command already on the wire may still apply. The
@@ -229,7 +229,7 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 // so no replacement opens before the join. Cancellation makes the join short
 // except where a component finishes its own cleanup on a bounded context of
 // its own; a join cut short by ctx is logged, and the tenure is over either
-// way, since every execution derives from the canceled epoch.
+// way, since every execution derives from the canceled tenure context.
 func (s *server) endTenure(ctx context.Context, lg log.Logger) {
 	t := s.tenure
 	if t == nil {
@@ -280,7 +280,7 @@ func (s *server) onCheckpointLost(ctx context.Context, t *tenure, err error) {
 }
 
 // relinquish ends tenure t, while it is still current, and gives the lease up
-// so another instance, or this one at a later term, can become ACTIVE.
+// so another instance, or this one at a later lease term, can become ACTIVE.
 func (s *server) relinquish(ctx context.Context, t *tenure) {
 	lg := log.New("ha:role").With(log.Int64("term", int64(t.term)))
 

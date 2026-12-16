@@ -18,14 +18,14 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// runSettings is what a run keeps from its start to its end: the target
+// runSettings is what a migration keeps from its start to its end: the target
 // data-write concern, the namespace lists, the resolver built from them and
 // from the namespace mapping, the collision resolution and the requested
 // clone and repl tuning. Start admits them from the request (newRunSettings)
 // and Recover decodes them from the checkpoint (checkpoint.settings);
-// newComponents builds the run's components from them. The checkpoint stores
+// newComponents builds the migration's components from them. The checkpoint stores
 // the namespace lists and the mapping, never the resolver, which is the only
-// holder of the mapping. pauseOnInitialSync is not one of them: the run
+// holder of the mapping. pauseOnInitialSync is not one of them: the migration
 // clears it once it pauses.
 type runSettings struct {
 	writeConcern          *writeconcern.WriteConcern
@@ -41,10 +41,10 @@ type runSettings struct {
 }
 
 // newRunSettings admits the settings of a start request. A rule only a new
-// run must pass belongs here, not in checkpoint.settings: a run restores,
+// migration must pass belongs here, not in checkpoint.settings: a migration restores,
 // finalized or failed too, without passing such a rule again, and the start
 // checks of the namespace mapping are such rules. The namespace lists are
-// copied, and the resolver copies the mapping: the writer may install the run
+// copied, and the resolver copies the mapping: the writer may install the migration
 // after the caller has stopped waiting.
 func newRunSettings(opts *StartOptions) (runSettings, error) {
 	wc, err := config.ParseTargetWriteConcern(opts.TargetWriteConcern)
@@ -81,10 +81,11 @@ func newRunSettings(opts *StartOptions) (runSettings, error) {
 	return s, nil
 }
 
-// scopeOptions are the options of the scope of a run under resolution. Under
+// scopeOptions are the options of the scope of a migration under resolution. Under
 // a failing resolution a server temporary collection is in scope when its
-// database has a selected collection: $out into a selected collection under
-// an exact include renames it inside the scope instead of into it.
+// database can hold a selected collection, unless its name is explicitly
+// excluded: $out into a selected collection under an exact include renames it
+// inside the scope instead of into it.
 func scopeOptions(resolution catalog.CollisionResolution) []sel.ScopeOption {
 	if resolution.Fails() {
 		return []sel.ScopeOption{sel.WithServerTemporaryCollections()}
@@ -93,12 +94,12 @@ func scopeOptions(resolution catalog.CollisionResolution) []sel.ScopeOption {
 	return nil
 }
 
-// settings decodes the settings the checkpointed run was started with. The
+// settings decodes the settings the checkpointed migration was started with. The
 // write concern and the collision resolution are parsed as at start: their
 // rules are the same for both. A checkpoint written before options were
 // persisted restores auto tuning. A stored namespace mapping is checked for
 // what makes it unsafe to route by, not for the rules of a start; one that
-// cannot be read as written is an error, never a run without a mapping.
+// cannot be read as written is an error, never a migration without a mapping.
 func (cp *checkpoint) settings() (runSettings, error) {
 	wc, err := config.ParseTargetWriteConcern(cp.TargetWriteConcern)
 	if err != nil {
@@ -136,10 +137,10 @@ func (cp *checkpoint) settings() (runSettings, error) {
 	}, nil
 }
 
-// checkpoint returns a checkpoint of a run with these settings in state,
+// checkpoint returns a checkpoint of a migration with these settings in state,
 // without component progress. A majority write concern is not stored, and
 // neither is the zero settings' nil one. It is the only writer of the
-// namespace mapping, so every checkpoint of a mapped run holds it.
+// namespace mapping, so every checkpoint of a mapped migration holds it.
 func (s *runSettings) checkpoint(state State, pauseOnInitialSync bool) *checkpoint {
 	cp := &checkpoint{
 		NSInclude:             s.nsInclude,
@@ -173,7 +174,7 @@ func encodeNSMapping(mapping map[string]string) bson.RawValue {
 	return bson.RawValue{Type: bson.TypeEmbeddedDocument, Value: doc.Build()}
 }
 
-// Keys of the checkpoint fields the run is routed by. A stored checkpoint
+// Keys of the checkpoint fields the migration is routed by. A stored checkpoint
 // must hold each at most once (see [unmarshalCheckpoint]).
 const (
 	nsMappingField = "nsMapping"
@@ -182,7 +183,7 @@ const (
 
 // unmarshalCheckpoint reads a stored checkpoint. One that holds the namespace
 // mapping or the catalog more than once is refused before anything is decoded
-// from it: the driver keeps the last value of a repeated field, so the run
+// from it: the driver keeps the last value of a repeated field, so the migration
 // would restore with whichever mapping or target database records came last.
 // A field is repeated under every key the driver reads into it, which for the
 // catalog includes "Catalog" (see [mdb.RepeatedStructField]). No writer
@@ -204,7 +205,7 @@ func unmarshalCheckpoint(data []byte, cp *checkpoint) error {
 // was written or not at all (see [mdb.DecodeStringMap]). An absent field is
 // no mapping, an empty map. A present one must be a document of strings that
 // holds each source database once: a mapping that is lost or altered sends
-// the run's writes and drops to another database.
+// the migration's writes and drops to another database.
 func decodeNSMapping(stored bson.RawValue) (map[string]string, error) {
 	mapping, err := mdb.DecodeStringMap(stored)
 	if err != nil {

@@ -9,8 +9,8 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-// UnknownGenerationError stops a run under a failing collision resolution:
-// after the clone window, an event of a collection whose source UUID the run
+// UnknownGenerationError stops a migration under a failing collision resolution:
+// after the clone window, an event of a collection whose source UUID the migration
 // never saw. Its name alone may belong to another collection, and acting on
 // it is how documents of one generation reached another.
 type UnknownGenerationError struct {
@@ -54,7 +54,7 @@ func lookupGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) (catalog.Nam
 	return ns, ok
 }
 
-// inCloneWindow reports whether change happened before the clone finished:
+// inCloneWindow reports whether change happened at or before the clone finished:
 // it can be older than what the clone copied.
 func (r *Repl) inCloneWindow(change *ChangeEvent) bool {
 	return !change.ClusterTime.After(r.cloneFinishTS)
@@ -179,8 +179,8 @@ func (r *Repl) renameSuperseded(change *ChangeEvent, current catalog.Namespace) 
 // catalog holds under a UUID: matchDDLGeneration acts on it.
 //
 // The caller holds a worker barrier: every event before this one is applied.
-// The resume floor moves to this event before the catalog takes its UUID, so
-// a snapshot holding the new UUID replays nothing of the previous one.
+// The resume point moves to this event before the catalog takes its UUID, so
+// a checkpoint holding the new UUID replays no earlier event of the previous one.
 func (r *Repl) adoptMovedGeneration(ctx context.Context, change *ChangeEvent) (bool, error) {
 	db, coll := change.Namespace.Database, change.Namespace.Collection
 
@@ -249,7 +249,7 @@ func unknownGeneration(change *ChangeEvent) error {
 		"match source generation")
 }
 
-// matchDMLGeneration resolves the target namespace of a DML event by its
+// matchDMLGeneration resolves the source namespace of a DML event by its
 // source UUID (see [Repl.matchDDLGeneration]). An event without a UUID, which
 // DML on MongoDB 6.0+ always carries, keeps its own name.
 func (r *Repl) matchDMLGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) (catalog.Namespace, generation) {

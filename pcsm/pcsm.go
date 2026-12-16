@@ -1,15 +1,6 @@
 /*
-Package pcsm provides functionality for cloning and replicating data between MongoDB clusters.
-
-This package includes the following main components:
-
-  - PCSM: Manages the overall replication process, including cloning and change replication.
-
-  - Clone: Handles the cloning of data from a source MongoDB cluster to a target MongoDB cluster.
-
-  - Repl: Handles the replication of changes from a source MongoDB cluster to a target MongoDB cluster.
-
-  - Catalog: Manages collections and indexes in the target MongoDB cluster.
+Package pcsm coordinates initial sync, change replication and finalization
+of a migration between MongoDB clusters.
 */
 package pcsm
 
@@ -54,7 +45,7 @@ const (
 
 type OnStateChangedFunc func(newState State)
 
-// Cloner defines the interface for the clone component.
+// Cloner defines the interface for the initial clone component.
 type Cloner interface {
 	Start(ctx context.Context) error
 	Done() <-chan struct{}
@@ -64,7 +55,7 @@ type Cloner interface {
 	ResetError()
 }
 
-// Replicator defines the interface for the replication component.
+// Replicator defines the interface for the change replication component.
 type Replicator interface {
 	Start(ctx context.Context, startAt, cloneFinishTS bson.Timestamp) error
 	Pause(ctx context.Context) error
@@ -74,8 +65,8 @@ type Replicator interface {
 	Checkpoint() *repl.Checkpoint
 	Recover(ctx context.Context, cp *repl.Checkpoint) error
 	ResetError()
-	// SnapshotHeld reports a DDL event being sent, during which no snapshot
-	// of the run may be taken.
+	// SnapshotHeld reports a DDL event being sent, during which no checkpoint
+	// of the migration may be captured.
 	SnapshotHeld() bool
 }
 
@@ -86,24 +77,25 @@ type Status struct {
 	// Error is the error message if the operation failed.
 	Error error
 
-	// TotalLagTimeSeconds is the current lag time in logical seconds between source and target clusters.
+	// TotalLagTimeSeconds is the migration lag in logical seconds, measured
+	// from the last replicated time or, before it exists, the initial clone's start.
 	TotalLagTimeSeconds int64
 	// InitialSyncLagTimeSeconds is the lag time during the initial sync.
 	InitialSyncLagTimeSeconds int64
 	// InitialSyncCompleted indicates if the initial sync is completed.
 	InitialSyncCompleted bool
-	// PauseOnInitialSync indicates whether the run pauses once the initial
+	// PauseOnInitialSync indicates whether the migration pauses once the initial
 	// sync completes.
 	PauseOnInitialSync bool
-	// NSCollisionResolution is the run's namespace collision resolution.
+	// NSCollisionResolution is the migration's namespace collision resolution.
 	NSCollisionResolution catalog.CollisionResolution
-	// NamespaceMapping is the run's namespace mapping, source database to
-	// target database. It is a copy, nil when the run has no mapping.
+	// NamespaceMapping is the migration's namespace mapping, source database to
+	// target database. It is a copy, nil when the migration has no mapping.
 	NamespaceMapping map[string]string
 
-	// Repl is the status of the replication process.
+	// Repl is the status of change replication.
 	Repl repl.Status
-	// Clone is the status of the cloning process.
+	// Clone is the status of the initial clone.
 	Clone clone.Status
 	// FinalizeStatus is the status of the finalize stage.
 	// It is non-nil once /finalize has been triggered (states: finalizing, finalized,
@@ -111,12 +103,12 @@ type Status struct {
 	FinalizeStatus *FinalizeStatus
 }
 
-// FinalizeStatus describes the progress of a finalize run.
+// FinalizeStatus describes the progress of a finalization attempt.
 //
 // While finalize is in flight (state == finalizing) Completed is false and
 // CompletedAt is zero. When finalize completes successfully (state == finalized)
 // Completed is true, CompletedAt is set, and UnsuccessfulIndexes is populated
-// from the catalog.
+// from the catalog. Restoring a finalized checkpoint retains only Completed.
 type FinalizeStatus struct {
 	// Completed indicates whether the finalize stage has finished successfully.
 	Completed bool
@@ -136,17 +128,15 @@ type catalogFinalizer interface {
 	Finalize(ctx context.Context) ([]catalog.UnsuccessfulIndex, error)
 }
 
-// ErrNotActive is returned by Start, Resume, Recover and Finalize when the
-// ACTIVE epoch the request was admitted under has ended: the instance is no
-// longer ACTIVE for that tenure and must not launch work.
+// ErrNotActive indicates that the execution's parent context has been canceled.
+// A request admitted under an ended tenure must not launch work.
 var ErrNotActive = errors.New("instance is no longer active for this request's epoch")
 
 type epochKey struct{}
 
-// WithEpoch returns a ctx carrying epoch, the context of the ACTIVE tenure the
-// caller was admitted under. Work launched from that ctx derives from epoch,
-// so canceling the epoch ends it, and a launch is refused once the epoch is
-// canceled. The ctx itself keeps bounding the call and its waits.
+// WithEpoch attaches the ACTIVE tenure's context to the request. New work
+// derives from the tenure context, while ctx still bounds the call and its
+// waits. Canceling the tenure context stops its work and prevents new launches.
 func WithEpoch(ctx, epoch context.Context) context.Context {
 	return context.WithValue(ctx, epochKey{}, epoch)
 }
@@ -157,7 +147,7 @@ type execHandle struct {
 	done   chan struct{}
 }
 
-// PCSM manages the replication process.
+// PCSM manages a migration's pipeline within one ACTIVE tenure.
 type PCSM struct {
 	lifecycleCtx context.Context //nolint:containedctx // Lifecycle context for background operations
 
@@ -179,9 +169,9 @@ type PCSM struct {
 
 	state State // Current state of the PCSM
 
-	catalog   *catalog.Catalog // Catalog for managing collections and indexes
-	clone     Cloner           // Clone process
-	repl      Replicator       // Replication process
+	catalog   *catalog.Catalog
+	clone     Cloner
+	repl      Replicator
 	finalizer catalogFinalizer // Test seam for startFinalize; nil means catalog
 
 	// finalizeStatus tracks finalize-stage state. Nil until /finalize is triggered.
@@ -191,8 +181,8 @@ type PCSM struct {
 
 	err error
 
-	// runDone covers run and its monitors, not just the replication workers.
-	// Component replacement and reuse must wait for this ownership to end.
+	// runDone covers run and its monitors, not just the change replication workers.
+	// Component replacement and reuse must wait for the whole execution to end.
 	// Retain the closed channel as the identity of the latest execution.
 	runDone chan struct{}
 	lock    sync.Mutex
@@ -229,13 +219,13 @@ type checkpoint struct {
 	TargetWriteConcern string   `bson:"targetWriteConcern,omitempty"`
 	NSInclude          []string `bson:"nsInclude,omitempty"`
 	NSExclude          []string `bson:"nsExclude,omitempty"`
-	// NSMapping is the run's namespace mapping, a document of source database
-	// to target database, absent when the run has none. Only
+	// NSMapping is the migration's namespace mapping, a document of source database
+	// to target database, absent when the migration has none. Only
 	// runSettings.checkpoint writes it. It is kept raw so that
 	// checkpoint.settings can tell an absent field from one that is not a
 	// document of strings.
 	NSMapping bson.RawValue `bson:"nsMapping,omitempty"`
-	// NSCollisionResolution is stored by every run, the default included.
+	// NSCollisionResolution is stored by every migration, the default included.
 	NSCollisionResolution catalog.CollisionResolution `bson:"nsCollisionResolution"`
 	// Options is absent in a checkpoint written before it was persisted.
 	Options *runOptions `bson:"options,omitempty"`
@@ -250,8 +240,8 @@ type checkpoint struct {
 	Error string `bson:"error,omitempty"`
 }
 
-// Checkpoint captures the pipeline state as one snapshot. It returns nil
-// while idle.
+// Checkpoint serializes the pipeline state for the checkpoint writer.
+// It returns nil while idle or while a DDL event is being sent.
 func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -259,10 +249,9 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 	return p.checkpointLocked(p.state)
 }
 
-// newComponents builds the run's catalog, clone and repl from s. The
-// catalog's target database checks save a checkpoint of the run after
-// recording a database the run had not used, before the first write into it.
-// The clone saves one after it starts, before its first copy write.
+// newComponents builds the migration's catalog, initial clone and change
+// replication components from s. It installs checkpoint savers for catalog
+// claims, the initial clone's start and DDL replay.
 // The clone and repl resolve auto tuning in place, so each gets its own copy.
 func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *repl.Repl) {
 	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, s.nsCollisionResolution, s.resolver)
@@ -288,9 +277,9 @@ func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *r
 // writer: nothing was saved, so nothing that waits for the save may be sent.
 var errNoCheckpointWriter = errors.New("no checkpoint writer")
 
-// saveCheckpoint has the tenure's writer save the run's snapshot as of the
+// saveCheckpoint has the tenure's writer save the migration's checkpoint as of the
 // write and returns once the writer acknowledges it. The writer captures the
-// snapshot, so one built here cannot overwrite a newer state, such as a pause
+// checkpoint, so one built here cannot overwrite a newer state, such as a pause
 // accepted meanwhile. Without a writer it fails: a caller acts only on an
 // acknowledged save.
 func (p *PCSM) saveCheckpoint(ctx context.Context) error {
@@ -317,8 +306,8 @@ func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
 	defer p.catalog.UnlockWrite()
 
 	// While a DDL event is being sent the catalog can already reflect it and
-	// the replication checkpoint still has it pending: no snapshot then. A
-	// periodic write skips it; the event's own save follows.
+	// the change replication checkpoint still has it pending: no checkpoint
+	// then. A periodic write skips it; the event's own save follows.
 	if p.repl.SnapshotHeld() {
 		return nil, nil
 	}
@@ -570,7 +559,7 @@ func copyFinalizeStatus(fs *FinalizeStatus) *FinalizeStatus {
 	return &out
 }
 
-// StartOptions represents the options for starting the PCSM.
+// StartOptions represents the options for starting a migration.
 type StartOptions struct {
 	// TargetWriteConcern selects the data-write acknowledgement; empty means majority.
 	TargetWriteConcern string
@@ -580,17 +569,17 @@ type StartOptions struct {
 	IncludeNamespaces []string
 	// ExcludeNamespaces are the namespaces to exclude.
 	ExcludeNamespaces []string
-	// NSCollisionResolution is what the run does on a namespace collision;
+	// NSCollisionResolution is what the migration does on a namespace collision;
 	// empty means [catalog.CollisionFailDatabases].
 	NSCollisionResolution catalog.CollisionResolution
 	// NamespaceMapping maps a source database to the target database it is
 	// replicated into; a database without an entry keeps its name. It is
-	// checked when the run starts and cannot change during the run.
+	// checked when the migration starts and cannot change during the migration.
 	NamespaceMapping map[string]string
 
-	// Clone contains clone tuning options.
+	// Clone contains initial clone tuning options.
 	Clone clone.Options
-	// Repl contains replication behavior options.
+	// Repl contains change replication options.
 	Repl repl.Options
 }
 
@@ -630,9 +619,9 @@ func (p *PCSM) lockAfterRun(ctx context.Context, joinPause bool) error {
 	return nil
 }
 
-// executionParent returns the context new work derives from: the epoch
+// executionParent returns the context new work derives from: the ACTIVE tenure context
 // carried by ctx when there is one, otherwise the lifecycle context. A
-// canceled epoch is refused with ErrNotActive, before any state changes.
+// canceled tenure context is refused with ErrNotActive, before any state changes.
 func (p *PCSM) executionParent(ctx context.Context) (context.Context, error) {
 	epoch, ok := ctx.Value(epochKey{}).(context.Context)
 	if !ok || epoch == nil {
@@ -646,7 +635,7 @@ func (p *PCSM) executionParent(ctx context.Context) (context.Context, error) {
 	return epoch, nil
 }
 
-// admitExecution checks the epoch and publishes ownership atomically with
+// admitExecution checks the parent context and registers the handle atomically with
 // Stop's handle read. The caller holds p.lock and must launch the execution
 // after preparing its state, with no fallible work left after admission.
 // Stop can cancel and join this handle even before its goroutine is launched.
@@ -713,7 +702,7 @@ func (p *PCSM) notifyStateChanged(state State) {
 // the current run and finalizer and joins them. The state is left as it was
 // and nothing is persisted; the pipeline is discarded afterwards, and the next
 // tenure restores a new one from the checkpoint. Lifecycle requests of the
-// ended tenure are refused by their epoch.
+// ended tenure cannot launch new work.
 //
 // Cancellation never waits for a lock: the handles are read under execMu and
 // released before the join. On ctx expiry before the join completes it returns
@@ -756,7 +745,7 @@ func (p *PCSM) setFailed(err error) {
 	log.New("pcsm").Error(err, "Cluster Replication has failed")
 }
 
-// run executes the cluster replication.
+// run executes the initial clone, then change replication and its monitors.
 func (p *PCSM) run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	var monitors sync.WaitGroup
@@ -793,11 +782,11 @@ func (p *PCSM) run(ctx context.Context) {
 }
 
 // runClone runs the initial clone when it has not finished and reports
-// whether replication may start. A clone ended by the cancellation of the
+// whether change replication may start. A clone ended by the cancellation of the
 // tenure is not a failure: the pipeline is discarded with the tenure.
 //
-// Start checks target databases before copying, so a namespace collision
-// leaves the clone unstarted and a new /start admitted.
+// The clone's Start checks target namespaces before copying, so a namespace
+// collision leaves the clone unstarted and a new /start admitted.
 func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 	cloneStatus := p.clone.Status()
 	if cloneStatus.IsFinished() {
@@ -826,9 +815,10 @@ func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 		return cloneStatus, false
 	}
 
-	// Persist the completed clone and its records before replication starts,
-	// and wait for the acknowledgment: a restore must never take the clone for
-	// an interrupted one, nor replay catch-up against an earlier catalog.
+	// Persist the completed initial clone and its claims before change
+	// replication starts, and wait for the acknowledgment: a restore must never
+	// take the clone for an interrupted one, nor replay catch-up against an
+	// earlier catalog.
 	err = p.saveCheckpoint(ctx)
 	switch {
 	case errors.Is(err, errNoCheckpointWriter):
@@ -922,11 +912,9 @@ func (p *PCSM) monitorInitialSync(ctx context.Context) {
 	}
 }
 
-// pauseOnInitialSyncOnce pauses a run started with pauseOnInitialSync. The
-// flag is cleared with the pause, under one lock, so the checkpoint of the
-// pause records it as done: a restored run can find the initial sync
-// incomplete again, since ticks don't move the resume checkpoint, and must not
-// pause twice.
+// pauseOnInitialSyncOnce pauses a migration started with pauseOnInitialSync. The
+// flag is cleared once the pause is accepted, under the same lock, so a
+// checkpoint that records that pause does not request another one on restore.
 func (p *PCSM) pauseOnInitialSyncOnce(ctx context.Context, lg log.Logger) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -993,8 +981,8 @@ func (p *PCSM) monitorLagTime(ctx context.Context) {
 	}
 }
 
-// Pause accepts a request to pause replication. StatePaused is published only
-// after the execution and its monitors have stopped.
+// Pause accepts a request to pause change replication. For a live pause,
+// StatePaused is published only after the execution and its monitors have stopped.
 func (p *PCSM) Pause(ctx context.Context) error {
 	p.lock.Lock()
 	defer p.lock.Unlock()
@@ -1047,7 +1035,7 @@ type ResumeOptions struct {
 	ResumeFromFailure bool
 }
 
-// Resume resumes the replication process.
+// Resume resumes change replication.
 func (p *PCSM) Resume(ctx context.Context, options ResumeOptions) error {
 	err := p.lockAfterRun(ctx, true)
 	if err != nil {
@@ -1105,7 +1093,7 @@ func (p *PCSM) doResume(parent context.Context, fromFailure bool) error {
 	return nil
 }
 
-// Finalize finalizes the replication process.
+// Finalize waits for change replication to stop, then schedules catalog finalization.
 func (p *PCSM) Finalize(ctx context.Context) error {
 	parent, err := p.executionParent(ctx)
 	if err != nil {
@@ -1168,8 +1156,8 @@ func (p *PCSM) Finalize(ctx context.Context) error {
 		p.lock.Lock()
 	}
 
-	// The drain may have ended because the epoch was canceled: an instance
-	// that lost the lease meanwhile must not start catalog work.
+	// The drain may have ended because the tenure context was canceled.
+	// An ended tenure must not start catalog work.
 	if parent.Err() != nil {
 		return ErrNotActive
 	}

@@ -14,12 +14,13 @@ type MongoLogSink struct {
 
 var _ options.LogSink = MongoLogSink{}
 
-// MongoLogger returns a logSink for MongoDB logging.
+// MongoLogger returns a MongoLogSink using the logger in ctx.
 func MongoLogger(ctx context.Context) MongoLogSink {
 	return MongoLogSink{zerolog.Ctx(ctx)}
 }
 
-// Info logs an info level message with additional key-value pairs.
+// Info logs a driver informational message at debug level, retaining the
+// driver's numeric level and additional key-value pairs.
 func (s MongoLogSink) Info(level int, message string, keysAndValues ...any) {
 	s.zl.Debug().Int("level", level).Fields(keysAndValues).Msg(message)
 }

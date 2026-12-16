@@ -42,7 +42,7 @@ var (
 
 const labelWorker = "worker"
 
-// Replication pipeline metrics.
+// Change replication pipeline metrics.
 var (
 	//nolint:gochecknoglobals
 	replEventQueueSize = prometheus.NewGauge(prometheus.GaugeOpts{
@@ -254,12 +254,12 @@ func AddEventsApplied(v int) {
 	eventsAppliedTotal.Add(float64(v))
 }
 
-// SetLagTimeSeconds sets the lag time in seconds gauge.
+// SetLagTimeSeconds sets the migration lag gauge in logical seconds.
 func SetLagTimeSeconds(v uint32) {
 	lagTimeSeconds.Set(float64(v))
 }
 
-// SetInitialSyncLagTimeSeconds sets the initial sync lag time in seconds gauge.
+// SetInitialSyncLagTimeSeconds sets the remaining catch-up lag gauge in logical seconds.
 func SetInitialSyncLagTimeSeconds(v uint32) {
 	intialSyncLagTimeSeconds.Set(float64(v))
 }
@@ -294,7 +294,7 @@ func SetReplWorkerBulkQueueSize(worker string, v int) {
 	replWorkerBulkQueueSize.WithLabelValues(worker).Set(float64(v))
 }
 
-// SetHARoleAndTerm sets the HA role and term gauges for this instance.
+// SetHARoleAndTerm sets the HA role and lease term gauges for this PCSM instance.
 func SetHARoleAndTerm(active bool, term int64) {
 	if active {
 		haActive.Set(1)

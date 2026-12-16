@@ -8,10 +8,11 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-// nameClaims gives each clone task its target name alone. A collection
-// renamed during the clone can resolve to a name another task is copying; the
-// later task waits for the earlier one, then works on the run's own copy
-// through the catalog's guarded commands.
+// nameClaims serializes clone tasks by source namespace while they write
+// their target copies. A rename can move a collection onto a name another
+// task is copying; the later task waits for the earlier one, then works on
+// the migration's own copy through the catalog. These process-local holds
+// are separate from the catalog's checkpointed claims.
 type nameClaims struct {
 	mu   sync.Mutex
 	held map[string]chan struct{}

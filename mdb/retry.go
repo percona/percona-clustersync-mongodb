@@ -11,13 +11,13 @@ import (
 const (
 	// DefaultRetryInterval is the default interval for retrying transient errors.
 	DefaultRetryInterval = 5 * time.Second
-	// DefaultMaxRetries is the default maximum number of retries for transient errors.
+	// DefaultMaxRetries is the default maximum number of attempts for transient errors.
 	DefaultMaxRetries = 3
 )
 
 // RunWithRetry executes the provided function with retry logic for transient errors.
-// It retries the function up to maxRetries times,
-// with an exponential backoff starting from retryInterval.
+// It makes at most maxRetries attempts, with exponential backoff starting
+// from retryInterval between attempts.
 func RunWithRetry(
 	ctx context.Context,
 	fn func(context.Context) error,

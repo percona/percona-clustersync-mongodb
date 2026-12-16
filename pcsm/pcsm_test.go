@@ -413,8 +413,8 @@ func TestRecover(t *testing.T) {
 		t.Parallel()
 
 		// A running checkpoint with a started-but-unfinished clone means the
-		// clone was interrupted by a PCSM failover. Recover must fail instead of
-		// resuming.
+		// clone was interrupted by a restart or PCSM failover. Recover returns
+		// successfully but restores the migration as failed instead of resuming.
 		cp := checkpoint{
 			State: StateRunning,
 			Clone: &clone.Checkpoint{
@@ -514,9 +514,8 @@ func TestRecover(t *testing.T) {
 		assert.Nil(t, p.finalizeStatus)
 	})
 
-	// Note: Recovery from StateRunning triggers doResume() which spawns run() goroutine.
-	// This requires real MongoDB clients to function properly. The goroutine will exit
-	// gracefully when the mocks don't behave like real clients. This path is tested via E2E.
+	// Recover launches run for StateRunning unless the initial clone was
+	// interrupted; that case restores as failed without launching work.
 }
 
 func TestSetOnStateChanged(t *testing.T) {

@@ -108,10 +108,8 @@ func TestStatusReportsPauseOnInitialSync(t *testing.T) {
 	assert.True(t, p.Status(t.Context()).PauseOnInitialSync)
 }
 
-// The pause on initial sync happens once. The checkpoint written for the pause
-// records it as done: a restored run can find the initial sync incomplete again,
-// since ticks don't move the persisted resume checkpoint, and must not pause
-// a second time.
+// The checkpoint for the initial-sync pause clears the pending pause option,
+// so restoring that checkpoint does not request another pause.
 func TestPauseOnInitialSyncPausesOnce(t *testing.T) {
 	t.Parallel()
 
@@ -140,7 +138,7 @@ func TestPauseOnInitialSyncPausesOnce(t *testing.T) {
 			close(monitorDone)
 		}()
 		synctest.Wait()
-		r.lastOp.Store(2) // the frontier passes the clone's finish
+		r.lastOp.Store(2) // last replicated time passes the initial clone's finish
 		<-monitorDone
 		synctest.Wait()
 

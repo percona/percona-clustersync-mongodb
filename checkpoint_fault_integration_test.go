@@ -171,7 +171,7 @@ func TestCheckpointDriverRetryKeepsTenure(t *testing.T) {
 	awaitCheckpointSignal(t, ctx, saved)
 
 	// Then: two wire attempts are one logical retryable write, and the
-	// writer saves another snapshot and the tenure still admits requests.
+	// writer saves another checkpoint and the tenure still admits requests.
 	mu.Lock()
 	attempts := append([]bson.Raw(nil), writes...)
 	mu.Unlock()
@@ -265,7 +265,7 @@ func TestCheckpointOperationTimeoutEndsLiveTenure(t *testing.T) {
 
 // lostClaimDialer consumes the real server response for one monitored request
 // before returning EOF to the driver. The fence has applied, but Restore never
-// receives its snapshot. Other wire messages, including handshakes, pass through.
+// receives its checkpoint. Other wire messages, including handshakes, pass through.
 type lostClaimDialer struct {
 	request atomic.Int64
 	dropped atomic.Bool
@@ -353,7 +353,7 @@ func TestLostFenceResponseDoesNotRestoreAndHigherTermRecovers(t *testing.T) {
 	release()
 	awaitCheckpointSignal(t, ctx, lost.ctx.Done())
 
-	// Then: no snapshot was restored and no request can use this tenure.
+	// Then: no checkpoint was restored and no request can use this tenure.
 	require.True(t, fault.dropped.Load())
 	require.Nil(t, currentTenure(s))
 	require.False(t, lost.isReady())
@@ -373,7 +373,7 @@ func TestLostFenceResponseDoesNotRestoreAndHigherTermRecovers(t *testing.T) {
 	require.Equal(t, int64(2), cp.Term, "the lost response must follow an applied fence")
 	require.Equal(t, "failed", cp.Data.Lookup("state").StringValue())
 
-	// A higher term fences the same snapshot and opens a fresh pipeline.
+	// A higher lease term fences the same checkpoint and opens a fresh pipeline.
 	s.observeHolding(ctx, ha.Holding{Held: true, Term: 3})
 	recovered := awaitTenure(t, ctx, s)
 	require.NotSame(t, lost.pipeline, recovered.pipeline)

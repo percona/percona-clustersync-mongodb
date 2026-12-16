@@ -613,7 +613,7 @@ def test_pcsm_110_rename_during_clone_and_repl(t: Testing):
         r.start()
         r.wait_for_state(PCSM.State.RUNNING)
 
-        time.sleep(1)  # ensure actual clone has started
+        time.sleep(1)  # allow time for the initial clone to start; not a readiness check
 
         for ns in testing.list_all_namespaces(t.source):
             t.source.admin.command({"renameCollection": ns, "to": ns + "_renamed"})
@@ -730,7 +730,7 @@ def test_drop_database_with_namespace_mapping(t: Testing, phase: Runner.Phase, r
     t.target["db_1"]["coll_1"].insert_one({"_id": "decoy"})
     decoy = testing.database_contents(t.target, "db_1")
 
-    # In the CLONE phase the source drop is made before the run starts: the case then
+    # In the CLONE phase the source drop is made before the migration starts: the case then
     # proves the clone neither copies the dropped database nor touches the decoy, not that
     # a replicated drop addresses dst_1.
     options = {"namespace_mapping": ns_mapping, "ns_collision_resolution": resolution}
@@ -743,14 +743,14 @@ def test_drop_database_with_namespace_mapping(t: Testing, phase: Runner.Phase, r
             pipeline=[{"$match": {"i": {"$gte": 0}}}],
         )
         if phase == Runner.Phase.APPLY:
-            # The run must have written into dst_1 for the drop to remove something.
+            # The migration must have written into dst_1 for the drop to remove something.
             t.wait_target_count("dst_1", "coll_1", 1)
         t.source.drop_database("db_1")
 
     if resolution == "failColls":
-        # failColls never sends dropDatabase: the run's collection and view in dst_1 are
+        # failColls never sends dropDatabase: the migration's collection and view in dst_1 are
         # dropped by their guards, and a system.views the view left keeps dst_1 listed
-        # (pcsm/README.md, "Source `dropDatabase` and release").
+        # (pcsm/README.md, "Source `dropDatabase` and disownment").
         assert list(testing.list_collections(t.target, "dst_1")) == []
         leftover = {"dst_1"} & set(t.target.list_database_names())
         t.compare_all(db_map=ns_mapping, decoys={"db_1"} | leftover)

@@ -10,11 +10,11 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// RenameIntoScopeError stops a run under a failing collision resolution: a
-// collection the run does not replicate was renamed onto a name it does. The
-// documents written before the rename were never copied, and nothing records
-// which collection the clone copied, so the run cannot tell whether they are
-// on the target. Recovery is a new run.
+// RenameIntoScopeError stops a migration under a failing collision resolution:
+// a collection outside its scope was renamed onto an in-scope name. Documents
+// written before the rename may never have been copied, and the migration
+// cannot prove that the clone copied them under the selected name.
+// Recovery requires a new migration.
 type RenameIntoScopeError struct {
 	From, To catalog.Namespace
 }

@@ -29,8 +29,8 @@ func (r *mutableRecoverable) Checkpoint(context.Context) ([]byte, error) {
 
 func (r *mutableRecoverable) Recover(context.Context, []byte) error { return nil }
 
-// A pause accepted after the record save was submitted, but before the writer
-// reaches it, is in the snapshot written: the save cannot overwrite a newer
+// A state change after a checkpoint save was submitted, but before the writer
+// reaches it, is in the checkpoint written: the save cannot overwrite a newer
 // state with an older one.
 func TestCurrentCheckpointIsCapturedAtTheWrite(t *testing.T) {
 	t.Parallel()

@@ -9,8 +9,8 @@ import (
 
 type transitionCheckpoint struct {
 	data []byte
-	// capture, when set, replaces data: the writer captures the snapshot at
-	// the write, so it is never older than a snapshot written before it.
+	// capture, when set, replaces data: the writer captures the checkpoint at
+	// the write, so it is never older than a checkpoint written before it.
 	capture  func(context.Context) ([]byte, error)
 	canceled <-chan struct{}
 	settle   func(saved bool) error
@@ -18,7 +18,7 @@ type transitionCheckpoint struct {
 }
 
 // transitionCheckpoints uses an unbuffered handoff: if the caller exits
-// before handing off, the writer cannot have accepted its snapshot.
+// before handing off, the writer cannot have accepted its checkpoint.
 type transitionCheckpoints struct {
 	requests chan transitionCheckpoint
 	stopped  chan struct{}
@@ -37,11 +37,11 @@ func (c transitionCheckpoints) submit(
 	return c.submitRequest(ctx, transitionCheckpoint{data: data, settle: settle})
 }
 
-// current returns a saver that has the writer save rec's snapshot as of the
-// write and waits for the outcome like submit. Unlike a transition snapshot,
+// current returns a saver that has the writer save rec's checkpoint as of the
+// write and waits for the outcome like submit. Unlike a transition checkpoint,
 // which is built before it is published, this one may be overtaken by a
 // concurrent state change, such as an accepted pause; capturing it on the
-// writer keeps it from overwriting a newer snapshot already written.
+// writer keeps it from overwriting a newer checkpoint already written.
 func (c transitionCheckpoints) current(rec Recoverable) pcsm.CheckpointSaver {
 	return func(ctx context.Context) error {
 		return c.submitRequest(ctx, transitionCheckpoint{
@@ -105,7 +105,7 @@ func (r transitionCheckpoint) save(ctx context.Context, persist func(context.Con
 			err = errNoRecoveryData
 		}
 		if err != nil {
-			// Nothing was written. As for a periodic snapshot, a failed
+			// Nothing was written. As for a periodic checkpoint, a failed
 			// capture ends the writer; no data only skips the write.
 			r.result <- errors.Join(err, r.settle(false))
 
@@ -116,7 +116,7 @@ func (r transitionCheckpoint) save(ctx context.Context, persist func(context.Con
 	err := persist(ctx, data)
 	switch {
 	case err == nil:
-		// Publish before the writer can take its next periodic snapshot.
+		// Publish before the writer can take its next periodic checkpoint.
 		// If publication fails, stop rather than overwrite a committed transition.
 		err = r.settle(true)
 		r.result <- err

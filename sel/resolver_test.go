@@ -469,8 +469,8 @@ func admissionCharacterCases() []resolverCase {
 	return characterCases(portableForbidden+"*", portableForbidden+"*"+platformForbidden)
 }
 
-// restoreCharacterCases: restore refuses only what is not a database name on
-// any platform, for source keys and targets alike.
+// restoreCharacterCases applies the portable forbidden-character checks to
+// source keys and targets alike; admission-only characters remain accepted.
 func restoreCharacterCases() []resolverCase {
 	return characterCases(portableForbidden, portableForbidden)
 }

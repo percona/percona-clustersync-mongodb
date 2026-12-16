@@ -80,11 +80,11 @@ func (f *mappedFixture) listed(ctx context.Context, db, name string) listedNames
 }
 
 // Under dropColls a source dropDatabase the filter hides, after the clone
-// window, releases the target database once the catalog holds no collection
-// of the dropped source database. The release sends nothing, and the catalog
+// window, disowns the target database once the catalog holds no collection
+// of the dropped source database. The disownment sends nothing, and the catalog
 // knows neither a view nor a collection the run created by a write alone, so
 // the target database can still hold them. The next source database of the
-// run finds them as it finds any other content of a dropColls target
+// migration finds them as it finds any other content of a dropColls target
 // database: a name it creates is dropped first, anything else stays.
 //
 // Each case also holds the target database named like source database a, the
@@ -116,7 +116,7 @@ func testMappedHandoffUnderDropColls(ctx context.Context, t *testing.T, newCase 
 		started := f.mark(ctx, "started")
 
 		// The filter names only a.v, so it hides the dropDatabase: the
-		// release sends nothing.
+		// disownment sends nothing.
 		require.NoError(t, f.source.Database(f.a).Drop(ctx))
 		require.True(t, f.settle(ctx, "dropped"), "%v", f.r.Status().Err)
 
@@ -165,7 +165,7 @@ func testMappedHandoffUnderDropColls(ctx context.Context, t *testing.T, newCase 
 		require.True(t, f.settle(ctx, "dropped"), "%v", f.r.Status().Err)
 
 		// The rename is the only schema command: the drops of a.archive and
-		// of the database are hidden, and the release sends nothing.
+		// of the database are hidden, and the disownment sends nothing.
 		dropped := f.commands()
 		require.Equal(t, []wireCommand{renameOf(f.b, "orders", f.b, "archive")},
 			schemaCommands(addressing(f.window(started, dropped), f.b)))
@@ -224,8 +224,8 @@ func testMappedHandoffUnderDropColls(ctx context.Context, t *testing.T, newCase 
 	})
 }
 
-// What a dropColls release leaves in the target database, and how the next
-// source database of the run meets it.
+// What a dropColls disownment leaves in the target database, and how the next
+// source database of the migration meets it.
 //
 //nolint:tparallel // The cases share one source: see withMappedClusters.
 func TestRepl_MappedHandoffIntegration(t *testing.T) {

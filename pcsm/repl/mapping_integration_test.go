@@ -312,20 +312,10 @@ func (f *mappedFixture) window(from, to int) []wireCommand {
 // applied. On a target without client bulk write the collection writer sends
 // the namespaces of one bulk concurrently (collectionBulkWrite.Do), so the
 // marker can land while an earlier write of another namespace of its bulk is
-// not sent yet. The barrier is the run's resume floor. With the one worker
-// of the run, the floor reaches the cluster time of a routed event in three
-// ways, and each means every bulk up to that event has returned: the writer
-// stores the time of a bulk's last event after the bulk's Do returned, for
-// all its namespaces; a DDL and a first-use check advance the floor behind a
-// worker barrier; the dispatcher passes a skipped event only while the pool
-// is idle. A client bulk write is one ordered command, and Do joins the
-// commands of a collection bulk, so this holds for both writers.
-//
-// The floor is inclusive: before the worker's first commit it is the time
-// of the first routed event, applied or not. So mark waits for both: the
-// marker on a target stream of the fixture's client, which is the marker
-// applied, then the floor at the marker's source cluster time, which is
-// every event before it applied.
+// not sent yet. Wait for the marker on the target stream and for the
+// inclusive resume point to reach the marker's source cluster time. The
+// resume point establishes that events at earlier timestamps were handled,
+// not that every event at the marker's timestamp was applied.
 func (f *mappedFixture) mark(parent context.Context, id string) int {
 	f.t.Helper()
 
@@ -355,7 +345,7 @@ func (f *mappedFixture) mark(parent context.Context, id string) int {
 		require.True(f.t, applied.Next(ctx), "marker %q not replicated: stream=%v repl=%v",
 			id, applied.Err(), f.r.Status().Err)
 
-		// The run's progress tracker moves the floor on its own ticker.
+		// The progress tracker advances the resume point on its own ticker.
 		poll := time.NewTicker(10 * time.Millisecond)
 		defer poll.Stop()
 
@@ -363,7 +353,7 @@ func (f *mappedFixture) mark(parent context.Context, id string) int {
 			select {
 			case <-poll.C:
 			case <-f.r.Done():
-				// A stopped run has moved the floor for the last time.
+				// Once the execution stops, the resume point cannot advance.
 				status := f.r.Status()
 				require.False(f.t, status.CheckpointOpTime.Before(f.marked),
 					"the run stopped before it passed marker %q at %v: floor=%v repl=%v",
@@ -793,9 +783,9 @@ func testMappedDDLReplay(ctx context.Context, t *testing.T, newCase mappedFactor
 					schemaCommands(sent))
 				require.Empty(t, f.data(ctx, f.b))
 			case catalog.CollisionFailCollections:
-				// "Guarded drops of the run's own collections and views in it;
-				// releases them" (pcsm/README.md, "Source `dropDatabase` and
-				// release"): the foreign sentinel stays.
+				// failColls drops only the migration's claimed collections and
+				// views, then disowns them and the database (pcsm/README.md,
+				// "Source `dropDatabase` and disownment"): the foreign sentinel stays.
 				require.Equal(t, []wireCommand{dropOf(f.b, "keep")}, schemaCommands(sent))
 				require.Equal(t, map[string][]bson.M{"sentinel": {{"_id": "foreign"}}}, f.data(ctx, f.b))
 			default:
@@ -1200,7 +1190,7 @@ func testMappedCompetingDML(ctx context.Context, t *testing.T, newCase mappedFac
 }
 
 // Case 5: source database a is dropped after the clone window, which
-// releases target database b, and source database b then takes it. A run
+// disowns target database b, and source database b then claims it. A migration
 // restored from the checkpoint the new owner's first use saved meets the drop
 // of a again.
 //
@@ -1258,7 +1248,7 @@ func testMappedReleaseAndReuse(ctx context.Context, t *testing.T, newCase mapped
 			to := f.mark(ctx, "reused")
 			f.pause(ctx)
 
-			// The drop of a.c, the release of target b by a real
+			// The drop of a.c, the disownment of target b by a real
 			// dropDatabase, then the create of b.c by the new owner.
 			require.Equal(t, []wireCommand{
 				dropOf(f.b, "c"), {Name: "dropDatabase", Database: f.b}, dropOf(f.b, "c"), createOf(f.b, "c"),
@@ -1266,7 +1256,7 @@ func testMappedReleaseAndReuse(ctx context.Context, t *testing.T, newCase mapped
 			require.Equal(t, map[string][]bson.M{"c": {{"_id": "new"}}}, f.data(ctx, f.b))
 			f.owner(f.b)
 
-			// This probe is expected. The release removed the record of
+			// This probe is expected. The disownment removed the claim on
 			// target database b, so the new owner's first use asks the
 			// target once whether it holds b, after the dropDatabase and
 			// before the create.
@@ -1275,7 +1265,7 @@ func testMappedReleaseAndReuse(ctx context.Context, t *testing.T, newCase mapped
 			require.Equal(t, []wireCommand{{Name: "dropDatabase", Database: f.b}, probeOf(f.b), dropOf(f.b, "c")},
 				reused[1:4])
 
-			// The checkpoint of the new owner's acquisition holds its record
+			// The checkpoint of the new claim holds its record
 			// and resumes at the old drop, inclusive.
 			mu.Lock()
 			require.Equal(t, 1, saves)

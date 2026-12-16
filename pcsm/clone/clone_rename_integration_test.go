@@ -236,7 +236,7 @@ func TestClone_MappedRenameTooLongFailsBeforeCopying(t *testing.T) {
 }
 
 // TestClone_RenameOutOfScopeDuringClone renames a selected collection to a
-// name outside the run's scope while the clone is copying it. A failing
+// name outside the migration's scope while the clone is copying it. A failing
 // resolution resolves the new name like any other: it drops the copy and
 // clones nothing outside the scope. dropColls follows the rename as before.
 //

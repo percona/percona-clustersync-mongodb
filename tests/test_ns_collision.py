@@ -86,7 +86,7 @@ def test_collision_runtime_create_and_resume_from_failure(t: Testing, resolution
     t.compare_all()
 
 
-# The run ends failed after its clone finished, which only a reset recovers:
+# The migration ends failed after its initial clone finished, which requires a full reset:
 # it runs on a server of its own, stopped afterwards.
 @pytest.mark.parametrize("managed_pcsm_args", [[]], indirect=True)
 def test_collision_runtime_rename_into_scope_fails(t: Testing, managed_pcsm_args):  # noqa: ARG001
@@ -110,7 +110,7 @@ def test_collision_runtime_rename_into_scope_fails(t: Testing, managed_pcsm_args
     assert list(t.target["shop"]["orders"].find()) == [foreign]
 
     # The document renamed in from the excluded name was never copied. Resuming
-    # replays the same rename and fails again: only a new run recovers.
+    # replays the same rename and fails again: recovery requires a new migration.
     assert t.pcsm.resume(from_failure=True)["ok"]
     r.wait_for_state(PCSM.State.FAILED)
     _, status = t.pcsm.raw_status()
@@ -202,8 +202,8 @@ def test_mapping_collision_at_start_fails_before_any_write(t: Testing, resolutio
     t.compare_all(db_map=separated)
 
 
-# The run ends failed for good: it cannot be resumed and a new start is refused. It runs on
-# its own server, so the session server never sees it.
+# The failed migration cannot continue: resume replays the mapping collision, and
+# a new start requires a full reset. Its separate server isolates the session server.
 @pytest.mark.parametrize("managed_pcsm_args", [[]], indirect=True, ids=["own-server"])
 @pytest.mark.parametrize("resolution", ["failDbs", "failColls", "dropDbs", "dropColls"])
 def test_mapping_collision_during_replication_fails_and_cannot_resume(
@@ -247,7 +247,7 @@ def test_mapping_collision_during_replication_fails_and_cannot_resume(
     assert t.pcsm.resume(from_failure=True)["ok"]
     assert_failed_with_owner_data_intact()
 
-    # The clone finished, so a new start is refused too: the run is over.
+    # The initial clone finished, so a new start is refused until a full reset.
     with pytest.raises(PCSMServerError):
         t.pcsm.start()
 
@@ -289,7 +289,7 @@ def test_collision_rename_out_of_scope(t: Testing, resolution: str):
         t.wait_target_count("control", "marker", 1)
 
     if resolution in ("failDbs", "failColls"):
-        # The run drops its own copy and writes nothing outside its scope.
+        # The migration drops its own copy and writes nothing at the rename's new name.
         assert t.target["shop"].list_collection_names() == []
     else:
         assert t.target["shop"].list_collection_names() == ["archive"]

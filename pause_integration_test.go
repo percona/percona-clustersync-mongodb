@@ -48,7 +48,7 @@ func TestPauseHTTPReportsDrainingUntilTargetWriteCompletes(t *testing.T) {
 		}
 
 		// Observe the change-stream request, rather than guessing when clone hands
-		// over to replication. The stream opens at the clone's inclusive start.
+		// over to change replication. The stream opens at the start of the clone window, inclusive.
 		watching := make(chan struct{})
 		markWatching := sync.OnceFunc(func() { close(watching) })
 		source := connect(sourceURI, &event.CommandMonitor{
@@ -69,8 +69,8 @@ func TestPauseHTTPReportsDrainingUntilTargetWriteCompletes(t *testing.T) {
 		epoch, endEpoch := context.WithCancel(ctx)
 		defer endEpoch()
 		pipeline := pcsm.New(epoch, source, target, sourceVer, false, false)
-		// No tenure writer here: acknowledge the run's saves without
-		// persisting them, as the transition saver left unset does.
+		// This fixture has no tenure checkpoint writer. Acknowledge checkpoint
+		// requests without persisting them so the test can exercise the drain.
 		pipeline.SetCheckpointSaver(func(context.Context) error { return nil })
 		t.Cleanup(func() {
 			gate.releaseAll()

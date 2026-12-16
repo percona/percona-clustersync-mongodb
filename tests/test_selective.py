@@ -151,7 +151,7 @@ def test_create_collection_with_include_and_namespace_mapping(
     """The filter matches source names; selected collections land in the mapped database."""
     ns_mapping = {"db_0": "dst_0", "db_1": "dst_1"}
 
-    # Target databases named like the mapped source databases are out of scope: the run
+    # Target databases named like the mapped source databases are out of scope: the migration
     # writes into dst_0 and dst_1 and must leave these alone.
     t.target["db_0"]["coll_0"].insert_one({"_id": "decoy"})
     t.target["db_1"]["coll_1"].insert_one({"_id": "decoy"})

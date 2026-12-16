@@ -25,12 +25,12 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-// mappingStopTimeout bounds the join of a run a refused restore must not
-// have launched.
+// mappingStopTimeout bounds the join if a refused restore accidentally
+// launches an execution.
 const mappingStopTimeout = 10 * time.Second
 
 // silentClient returns a client on the driver's mock deployment, which
-// answers no command, and the count of the commands sent to it. A run
+// answers no command, and the count of the commands sent to it. An execution
 // launched on it by mistake fails instead of dereferencing a nil client.
 func silentClient(t *testing.T) (*mongo.Client, *atomic.Int32) {
 	t.Helper()
@@ -64,7 +64,7 @@ func storedCatalog(records any, populated ...string) bson.D {
 	return doc
 }
 
-// checkpointDocument returns the checkpoint of a run in state with the given
+// checkpointDocument returns the checkpoint of a migration in state with the given
 // fields.
 func checkpointDocument(t *testing.T, state State, fields ...bson.E) []byte {
 	t.Helper()
@@ -75,12 +75,9 @@ func checkpointDocument(t *testing.T, state State, fields ...bson.E) []byte {
 	return data
 }
 
-// requireRecoverRefused restores the checkpoint of a running run with the
-// given fields into a pipeline that holds a failed earlier run. Recover must
-// return wantErr and leave that pipeline as it was: its state, components,
-// error and settings, with no run launched and no command sent to either
-// cluster. A restore that went through would launch the run. It returns the
-// error.
+// requireRecoverRefused checks that restoring a running migration fails
+// without changing the existing failed migration, launching an execution,
+// or sending commands to either cluster. It returns the restore error.
 func requireRecoverRefused(t *testing.T, wantErr string, fields ...bson.E) error {
 	t.Helper()
 
@@ -124,7 +121,7 @@ func requireRecoverRefused(t *testing.T, wantErr string, fields ...bson.E) error
 }
 
 // requireSameMappingAndRecords requires two checkpoints to hold the same
-// namespace mapping, byte for byte, the same target database records and
+// namespace mapping, byte for byte, the same target database claims and
 // collections in the same source databases.
 func requireSameMappingAndRecords(t *testing.T, want, got []byte) {
 	t.Helper()
@@ -161,7 +158,7 @@ func requireSameMappingAndRecords(t *testing.T, want, got []byte) {
 	assert.Equal(t, wantCollections, gotCollections)
 }
 
-// requireRecovered restores the checkpoint of a paused run with the given
+// requireRecovered restores the checkpoint of a paused migration with the given
 // fields into a new pipeline and returns it.
 func requireRecovered(t *testing.T, fields ...bson.E) *PCSM {
 	t.Helper()
@@ -859,9 +856,8 @@ func TestCheckpointRoutingFieldKeys(t *testing.T) {
 	}
 }
 
-// The checkpoint a start saves for a mapped run holds the mapping once and no
-// target database record yet. A PCSM failover that finds only this checkpoint
-// restores the run with the mapping.
+// The start checkpoint holds the namespace mapping once and no target database
+// claims. Restoring it retains the mapping even though there is no catalog state.
 func TestRecoverStartSnapshotWithNamespaceMapping(t *testing.T) {
 	t.Parallel()
 
@@ -872,7 +868,7 @@ func TestRecoverStartSnapshotWithNamespaceMapping(t *testing.T) {
 	requireFieldCount(t, snapshot, "catalog", 0)
 	require.Equal(t, StateRunning, snapshot.Lookup("state").StringValue())
 
-	// The restored run is launched: on clusters that answer no command it
+	// The restored migration starts an execution. On clients that answer no command it
 	// fails instead of dereferencing a nil client.
 	source, _ := silentClient(t)
 	target, _ := silentClient(t)
@@ -887,7 +883,7 @@ func TestRecoverStartSnapshotWithNamespaceMapping(t *testing.T) {
 
 	require.NoError(t, p.Recover(t.Context(), snapshot))
 
-	// The run is joined before the pipeline is read.
+	// Join the execution before inspecting the pipeline.
 	require.NoError(t, stop())
 	assert.Equal(t, mapping, p.settings.resolver.Mapping())
 	assert.Equal(t, "b", p.settings.resolver.Target("a"))
@@ -899,8 +895,7 @@ func TestRecoverStartSnapshotWithNamespaceMapping(t *testing.T) {
 		"the next checkpoint carries the mapping on")
 }
 
-// The rules only a new run must pass are not checked again: a run that was
-// admitted stays restorable.
+// Restore does not apply the admission-only mapping checks.
 func TestRecoverSkipsStartOnlyMappingChecks(t *testing.T) {
 	t.Parallel()
 
@@ -930,9 +925,8 @@ func TestRecoverSkipsStartOnlyMappingChecks(t *testing.T) {
 	}
 }
 
-// The restored target database records must agree with the restored mapping.
-// A checkpoint that contradicts it refuses the restore instead of running
-// with a database the run would meet as another's or as unused.
+// Restore refuses a checkpoint whose target database claims contradict its
+// namespace mapping rather than starting with inconsistent claims.
 func TestRecoverChecksTargetDatabaseRecords(t *testing.T) {
 	t.Parallel()
 

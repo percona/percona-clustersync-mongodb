@@ -18,13 +18,13 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-// A run started with a namespace mapping keeps it for as long as it lives: on
+// A migration started with a namespace mapping keeps it for as long as it lives: on
 // the pipeline that started it across a pause, and on every pipeline a later
 // tenure restores from the saved checkpoint, whether that one restores the
-// run as running or as paused. Each time, a document inserted into the source
+// migration as running or as paused. Each time, a document inserted into the source
 // afterwards arrives in the resolved target database. The target holds a
 // database with the source database's name too: a pipeline that lost the
-// mapping would write there. Under failColls the record of the collection is
+// mapping would write there. Under failColls the claim on the collection is
 // saved, and restored, under its target namespace.
 func TestMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T) {
 	t.Parallel()
@@ -57,8 +57,8 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 		tick    = 50 * time.Millisecond
 	)
 	mapping := map[string]string{srcDB: dstDB}
-	// Checkpoints are saved on state changes and by the run's own saves only,
-	// so the test decides which checkpoint a PCSM failover restores.
+	// The periodic checkpoint interval exceeds the test deadline, so only
+	// state-change and explicit saves determine what a PCSM failover restores.
 	cfg := &config.Config{RecoveryCheckpointInterval: time.Hour}
 	sourceVer, err := mdb.Version(ctx, source)
 	require.NoError(t, err)
@@ -123,9 +123,9 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 		}, arrival, tick)
 	}
 	// requireSaved requires the saved checkpoint, which the next tenure
-	// restores, to be one of the mapped run in state: its mapping, its
-	// collection under the source name and its target database recorded for
-	// the source database.
+	// restores, to contain the mapped migration in state: its mapping, its
+	// catalog under the source name, its claim on the target database for the
+	// source database and, under failColls, its claim on the target collection.
 	requireSaved := func(state pcsm.State) {
 		t.Helper()
 
@@ -158,7 +158,7 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 			}
 		}, arrival, tick)
 	}
-	// failOver opens a tenure at term on a new server, which restores a new
+	// failOver opens a tenure at lease term term on a new server, which restores a new
 	// pipeline from the saved checkpoint.
 	failOver := func(term ha.Term) (*server, *tenure) {
 		t.Helper()
@@ -173,7 +173,7 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 		return s, awaitTenure(t, ctx, s)
 	}
 
-	// Given a mapped run that finished its clone and replicates.
+	// Given a mapped migration that finished its clone and replicates.
 	first, started := failOver(1)
 	require.NoError(t, started.pipeline.Start(pcsm.WithEpoch(ctx, started.ctx), &pcsm.StartOptions{
 		IncludeNamespaces:     []string{srcDB + ".*"},
@@ -227,7 +227,7 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 
 	// Then every later checkpoint still holds the mapping, and the target
 	// database holds every document: each was waited for above, and a
-	// restored run that applies one again replaces it in place.
+	// restored migration that applies one again replaces it in place.
 	requireSaved(pcsm.StateRunning)
 	requireArrived(resumed.pipeline,
 		"cloned", "after-clone", "while-paused", "after-resume", "after-restore", "after-restored-resume")

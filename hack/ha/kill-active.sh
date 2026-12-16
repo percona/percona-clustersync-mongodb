@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Failover drill: find the ACTIVE instance and hard-kill its container so a
-# standby has to take over, then (by default) restart it after a short delay so
-# it rejoins the group. The restarted container is a fresh process (new
-# instanceId) and comes back as STANDBY (or re-wins after the lease expires).
+# PCSM failover drill: find the ACTIVE instance and hard-kill its container,
+# then (by default) restart it after a short delay. The restarted container
+# is a fresh PCSM instance (new instanceId) that can compete for the lease.
 #
 # Usage: ./hack/ha/kill-active.sh [SECONDS] [--no-restart]
 #   SECONDS       delay before restarting the killed instance (default 5)
 #   --no-restart  leave the instance stopped
 #
-# Takeover can wait up to the lease TTL, 10s by default: a short delay (< TTL)
-# means the killed instance may return before its lease expires; a longer delay
-# lets a standby take over first. Both are valid drills.
+# PCSM failover waits for lease expiry (10s after the last renewal by default),
+# then acquisition and checkpoint restore. A short restart delay can return the
+# killed container before another instance becomes ACTIVE; even a longer delay
+# does not guarantee a PCSM failover. The script does not wait for or verify one.
 
 set -euo pipefail
 

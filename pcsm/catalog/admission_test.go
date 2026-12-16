@@ -621,9 +621,9 @@ func TestPrepareDatabases_PolicyJudgesEveryCloneDatabase(t *testing.T) {
 	}
 }
 
-// A rename replaces its destination only when the destination is the run's:
-// under failDbs a name in a database the run already uses. Otherwise an
-// existing destination is a collision, whatever the namespace lists say.
+// Under failDbs a rename can replace its destination only in a target database
+// the migration already claims; an existing destination elsewhere is a
+// namespace collision. Both dropping resolutions allow replacement.
 func TestRename_ReplacesDestinationOnlyWhenTheRunsOwn(t *testing.T) {
 	t.Parallel()
 

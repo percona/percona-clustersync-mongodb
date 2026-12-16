@@ -152,7 +152,7 @@ func demotedContainerURI(ctx context.Context, container testcontainers.Container
 
 // markerWriteGate parks the first target data write that carries marker
 // inside its CommandStarted hook. The hook returns when the write's own
-// context is canceled (the fence under test) or, as a failure bound only,
+// context is canceled (the containment under test) or, as a failure bound only,
 // when the gate is released. It also records how the parked command finished
 // and whether any data write was started while the instance was demoted.
 type markerWriteGate struct {
@@ -230,7 +230,7 @@ func isDataWrite(cmd *event.CommandStartedEvent) bool {
 // monitor parks the first enabled data write carrying the marker. The driver
 // invokes these callbacks synchronously on the operation's goroutine and
 // passes the operation's own context to Started, so the hook can observe the
-// cancellation that the fence is supposed to deliver. Signal sends never
+// cancellation that ending the tenure must deliver. Signal sends never
 // block: every channel is buffered and written at most once per event.
 func (g *markerWriteGate) monitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
@@ -308,8 +308,8 @@ func (g *markerWriteGate) monitor() *event.CommandMonitor {
 // takes the lease (term 2), and this instance loses it. The loss must cancel
 // the parked write's context (the driver then fails the command before it
 // reaches the wire), end the tenure, and start no further data write. A later
-// tenure restores the checkpoint, resumes from its inclusive floor and the
-// write lands exactly once.
+// tenure restores the checkpoint, replays from its inclusive resume point and
+// leaves one target document. Writes already on the wire are not fenced.
 //
 //nolint:paralleltest // Drives one pipeline against a shared source and target.
 func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
@@ -422,7 +422,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 
 		// And: holding at a later term opens a tenure with a new pipeline,
 		// restored from the stand-in successor's checkpoint, which replays the
-		// abandoned write from the inclusive checkpoint floor.
+		// abandoned write from the inclusive resume point.
 		gate.setDemoted(false)
 		s.observeHolding(ctx, ha.Holding{Held: true, Term: 3})
 		second := awaitTenure(t, ctx, s)

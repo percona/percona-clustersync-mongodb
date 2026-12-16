@@ -201,9 +201,9 @@ func TestApplySourceDropDatabaseReleasesEmptyHiddenRecord(t *testing.T) {
 	assert.False(t, cat.IsDatabaseRecorded("shop"))
 }
 
-// A source dropDatabase whose resolved target database the run uses for
+// A source dropDatabase whose resolved target database the migration claims for
 // another source database must not touch that database. Under mapping a=b
-// with target b recorded for a, a drop of source b resolves to target b too.
+// with target b claimed for a, a drop of source b resolves to target b too.
 func TestApplySourceDropDatabaseOfOtherSourceSendsNothing(t *testing.T) {
 	t.Parallel()
 
@@ -252,8 +252,8 @@ func TestApplySourceDropDatabaseOfOtherSourceSendsNothing(t *testing.T) {
 	}
 }
 
-// After the clone window, under fail and dropDbs, the drop of a mapped source
-// database is one real dropDatabase of its target database and a release.
+// After the clone window, under failDbs and dropDbs, the drop of a mapped source
+// database is one real dropDatabase of its target database and a disownment.
 func TestApplySourceDropDatabaseReleasesMappedTarget(t *testing.T) {
 	t.Parallel()
 
@@ -282,10 +282,10 @@ func TestApplySourceDropDatabaseReleasesMappedTarget(t *testing.T) {
 	}
 }
 
-// Under dropColls a hidden drop after the clone window releases the record of
+// Under dropColls a hidden drop after the clone window disowns the target of
 // a mapped database only when the catalog holds no collection of its source
 // database; with one left, the pair and the entry stay and the target
-// database stays taken.
+// database stays claimed.
 func TestApplySourceDropDatabaseDropCollsMappedRelease(t *testing.T) {
 	t.Parallel()
 
@@ -330,9 +330,9 @@ func TestApplySourceDropDatabaseDropCollsMappedRelease(t *testing.T) {
 	})
 }
 
-// After source a released target b, source b can use it. A redelivered drop
-// of a then reaches the catalog with no stamp to call it stale, and must not
-// touch the database that now belongs to b.
+// After the migration disowns target b for source a, source b can claim it.
+// A redelivered drop of a then reaches the catalog with no stamp to call it
+// stale, and must not touch the database now claimed for b.
 func TestApplySourceDropDatabaseRedeliveredAfterReuse(t *testing.T) {
 	t.Parallel()
 
@@ -346,7 +346,7 @@ func TestApplySourceDropDatabaseRedeliveredAfterReuse(t *testing.T) {
 					want      []sentCommand
 				)
 				// failColls and dropColls send nothing here: failColls drops only
-				// the run's own collections, of which there are none, and "No
+				// the migration's own collections, of which there are none, and "No
 				// `dropDatabase` is ever sent" (pcsm/README.md, `failColls`).
 				if resolution == CollisionFailDatabases || resolution == CollisionDropDatabases {
 					responses = []bson.D{
@@ -359,7 +359,7 @@ func TestApplySourceDropDatabaseRedeliveredAfterReuse(t *testing.T) {
 					responses...)
 				require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{"b": "a"}}))
 
-				// Release of b by a: a hidden drop after the clone window.
+				// Disownment of b for a: a hidden drop after the clone window.
 				require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "a", false, true, false))
 				require.Nil(t, collisionCheckpoint(t, cat))
 
@@ -380,9 +380,9 @@ func TestApplySourceDropDatabaseRedeliveredAfterReuse(t *testing.T) {
 	}
 }
 
-// As on the base, under dropColls a selected drop of a source database the
-// run has no record for drops every collection of the target database, which
-// under a mapping is the resolved one.
+// Under dropColls a selected drop of a source database whose target database
+// is unclaimed drops every collection of that target database. A namespace
+// mapping resolves which target database is dropped.
 func TestApplySourceDropDatabaseDropCollsUnrecordedDropsResolvedTarget(t *testing.T) {
 	t.Parallel()
 

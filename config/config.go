@@ -25,8 +25,7 @@ type Config struct {
 	Source     string `mapstructure:"source"`
 	Target     string `mapstructure:"target"`
 
-	// GroupName is the active-standby HA group this instance joins. Advisory:
-	// recorded and advertised for observability.
+	// GroupName is the advisory label advertised for this instance's PCSM group.
 	GroupName string `mapstructure:"group-name"`
 
 	// HALeaseTTL is how long the HA lease stays valid after a renewal. Zero
@@ -40,7 +39,7 @@ type Config struct {
 	UseCollectionBulkWrite bool `mapstructure:"use-collection-bulk-write"`
 
 	// TargetWriteConcern is the data write concern `pcsm start` requests for a
-	// new run. The server ignores it; a run without one uses majority.
+	// new migration. The server ignores it; a migration without one uses majority.
 	TargetWriteConcern string `mapstructure:"target-write-concern"`
 
 	Repl  ReplConfig  `mapstructure:",squash"`
@@ -66,9 +65,9 @@ type MongoDBConfig struct {
 	TargetCompressors []string      `mapstructure:"target-client-compressors"`
 }
 
-// ReplConfig holds replication operation configuration.
+// ReplConfig holds change replication configuration.
 type ReplConfig struct {
-	// NumWorkers is the number of replication workers.
+	// NumWorkers is the number of change replication workers.
 	// 0 means auto (defaults to runtime.NumCPU()).
 	NumWorkers int `mapstructure:"repl-num-workers"`
 	// ChangeStreamBatchSize is the batch size for MongoDB change streams.
@@ -92,7 +91,7 @@ type ReplConfig struct {
 	WorkerBulkQueueSize int `mapstructure:"repl-worker-bulk-queue-size"`
 }
 
-// CloneConfig holds clone operation configuration.
+// CloneConfig holds initial clone configuration.
 type CloneConfig struct {
 	// NumParallelCollections is the number of collections to clone in parallel.
 	// 0 means auto (calculated at runtime).

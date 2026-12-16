@@ -15,7 +15,7 @@ import (
 // Anything else is an error: a value that is not a document (null included),
 // an entry whose value is not a BSON string, and a key stored more than once.
 //
-// Stored run state is read this way because of what the driver (v2.8.2, its
+// Stored migration state is read this way because of what the driver (v2.8.2, its
 // map and string codecs) does when it decodes into a Go map of strings. It
 // reads a null or undefined value as a nil map. It reads an entry as a string
 // when that is a symbol, a binary of the generic or the old binary subtype,

@@ -18,7 +18,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm"
 )
 
-// A tenure whose fence finds the checkpoint fenced at a newer term ends
+// A tenure whose fence finds the checkpoint fenced at a newer lease term ends
 // without restoring anything, and the lease the instance still holds is
 // advanced above the tenure's term for the tenure that follows.
 //
@@ -34,7 +34,7 @@ func TestTenureFencedByNewerCheckpointEnds(t *testing.T) {
 	require.NoError(t, leaseColl.Drop(ctx))
 	require.NoError(t, recoveryColl(target).Drop(ctx))
 
-	// Given: a checkpoint owned by term 5.
+	// Given: a checkpoint fenced at lease term 5.
 	other := pcsm.New(ctx, target, target, mdb.ServerVersion{}, false, false)
 	failed, err := bson.Marshal(bson.D{{"state", pcsm.StateFailed}})
 	require.NoError(t, err)
@@ -62,8 +62,8 @@ func TestTenureFencedByNewerCheckpointEnds(t *testing.T) {
 	defer closeTenure(ctx, s)
 	defer release()
 
-	// When: the first lease tick opens a tenure at term 1, whose fence is
-	// fenced by the stored term.
+	// When: the first lease tick opens a tenure at lease term 1, whose fence is
+	// rejected by the stored lease term.
 	instance.FirstLeaseTick(ctx, observe)
 	fenced := currentTenure(s)
 	require.NotNil(t, fenced, "holding at term 1 must open a tenure")
@@ -84,7 +84,7 @@ func TestTenureFencedByNewerCheckpointEnds(t *testing.T) {
 	require.Equal(t, ha.Term(2), s.minTerm)
 	require.Equal(t, int64(5), readCheckpoint(t, ctx, target).Term, "a rejected fence must not touch the document")
 
-	// And: the next lease attempt, which still owns the lease at term 1,
+	// And: the next lease attempt, which still holds the lease at lease term 1,
 	// advances it for the next tenure and opens nothing.
 	instance.FirstLeaseTick(ctx, observe)
 	require.Nil(t, currentTenure(s), "holding below minTerm must not open a tenure")
@@ -96,9 +96,9 @@ func TestTenureFencedByNewerCheckpointEnds(t *testing.T) {
 }
 
 // The fence orders a write of the ended tenure's term that is still on the
-// wire. The write is the newest snapshot of its term, since the writer that
+// wire. The write is the newest checkpoint of its lease term, since the writer that
 // issued it never issued another: landing before the fence, it is the
-// snapshot the next tenure restores; landing after it, it is rejected. Either
+// checkpoint the next tenure restores; landing after it, it is rejected. Either
 // way the next tenure's restore and the stored checkpoint agree.
 //
 //nolint:paralleltest // The recovery integration suite shares one checkpoint document.
@@ -139,9 +139,9 @@ func TestFenceOrdersLateWriteOfEndedTerm(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			require.NoError(t, recoveryColl(target).Drop(ctx))
 
-			// Given: the tenure at term 1 fenced the checkpoint and saved a
-			// finalizing snapshot; its next write, the finalized snapshot, is
-			// on the wire when the tenure ends.
+			// Given: the checkpoint is fenced at lease term 1 and saves finalizing.
+			// Model an ended tenure's next write, saving finalized, by issuing
+			// it before or after the next tenure's fence below.
 			saved := staticRecoverable{data: snapshotOf(pcsm.StateFinalizing)}
 			require.ErrorIs(t, Restore(ctx, target, saved, 1, "pcsm-old"), errNoCheckpoint)
 			require.NoError(t, DoCheckpoint(ctx, target, saved, 1, "pcsm-old"))

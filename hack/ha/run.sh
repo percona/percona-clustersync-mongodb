@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start a 3-node PCSM HA group (pcsm0/1/2) against already-running clusters.
+# Start a 3-instance PCSM group (pcsm0/1/2) against already-running clusters.
 #
 # Usage: ./hack/ha/run.sh [rs|sh] [--reset]
 #   rs        target the RS topology     (default)
@@ -68,8 +68,8 @@ fi
 echo "Building pcsm:dev image..."
 docker build -f "$HA_DIR/Dockerfile" -t pcsm:dev "$ROOT"
 
-# Stop any existing group first. Otherwise a --reset would wipe the lease/state
-# out from under running instances, leaving them with stale in-memory terms.
+# Stop the managed PCSM group before --reset clears its lease, checkpoint and
+# instance state. Any standalone PCSM instances must already be stopped.
 echo "Stopping any existing HA group..."
 docker compose -f "$COMPOSE" down --remove-orphans 2>/dev/null || true
 

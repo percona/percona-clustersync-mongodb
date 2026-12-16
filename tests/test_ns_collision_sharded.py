@@ -125,8 +125,8 @@ def test_mapping_collision_at_start_leaves_sharded_target_empty(t: Testing):
     assert testing.tracked_namespaces(t.target, "shop") == set()
 
 
-# The run ends failed for good: it cannot be resumed and a new start is refused. It runs on
-# its own server, so the session server never sees it.
+# The failed migration cannot continue: resume replays the mapping collision, and
+# a new start requires a full reset. Its separate server isolates the session server.
 @pytest.mark.parametrize("managed_pcsm_args", [[]], indirect=True, ids=["own-server"])
 def test_mapping_collision_during_replication_keeps_sharded_owner_collection(
     t: Testing,
