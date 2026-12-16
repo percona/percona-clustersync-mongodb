@@ -172,12 +172,12 @@ type Catalog struct {
 	// targetColls claims, under failColls, each target collection or view
 	// the migration created, by its target namespace db.coll: the target UUID it
 	// read right after the create, or the view's definition.
-	targetColls map[string]CollectionRecord
+	targetColls map[string]CollectionClaim
 	// unreadCreates are target namespaces this process created under
 	// failColls without reading their UUID back; never checkpointed.
 	unreadCreates map[string]struct{}
-	// recordSaver saves a checkpoint of the migration; see [Catalog.SetRecordSaver].
-	recordSaver func(ctx context.Context) error
+	// claimSaver saves a checkpoint of the migration; see [Catalog.SetClaimSaver].
+	claimSaver func(ctx context.Context) error
 }
 
 type databaseCatalog struct {
@@ -222,7 +222,7 @@ func NewCatalog(
 		port:        newMongoTarget(target),
 		Databases:   make(map[string]databaseCatalog),
 		targetDBs:   make(targetClaims),
-		targetColls: make(map[string]CollectionRecord),
+		targetColls: make(map[string]CollectionClaim),
 	}
 }
 
@@ -233,16 +233,16 @@ type Checkpoint struct {
 	TargetDatabases map[string]string `bson:"targetDatabases,omitempty"`
 	// TargetCollections holds a failColls migration's collection and view claims,
 	// keyed by their target namespace db.coll.
-	TargetCollections map[string]CollectionRecord `bson:"targetCollections,omitempty"`
+	TargetCollections map[string]CollectionClaim `bson:"targetCollections,omitempty"`
 }
 
 // checkpointDoc is [Checkpoint] as it is read. It has every field of
 // Checkpoint under the same key; TargetDatabases is kept raw for
 // [mdb.DecodeStringMap].
 type checkpointDoc struct {
-	Catalog           map[string]databaseCatalog  `bson:"catalog"`
-	TargetDatabases   bson.RawValue               `bson:"targetDatabases"`
-	TargetCollections map[string]CollectionRecord `bson:"targetCollections"`
+	Catalog           map[string]databaseCatalog `bson:"catalog"`
+	TargetDatabases   bson.RawValue              `bson:"targetDatabases"`
+	TargetCollections map[string]CollectionClaim `bson:"targetCollections"`
 }
 
 // Keys of [Checkpoint.Catalog], [Checkpoint.TargetDatabases] and
@@ -333,7 +333,7 @@ func (c *Catalog) Checkpoint() *Checkpoint {
 
 // Recover restores the catalog from a checkpoint. It installs nothing from a
 // checkpoint that holds a collection claim without a guard (see
-// [checkCollectionRecords]) or that contradicts the migration's resolver (see
+// [checkCollectionClaims]) or that contradicts the migration's resolver (see
 // [Catalog.checkClaims]).
 func (c *Catalog) Recover(cp *Checkpoint) error {
 	c.lock.Lock()
@@ -343,7 +343,7 @@ func (c *Catalog) Recover(cp *Checkpoint) error {
 		return errors.New("cannot restore")
 	}
 
-	err := checkCollectionRecords(cp.TargetCollections)
+	err := checkCollectionClaims(cp.TargetCollections)
 	if err != nil {
 		return err
 	}
@@ -368,10 +368,10 @@ func (c *Catalog) Recover(cp *Checkpoint) error {
 	return nil
 }
 
-// checkCollectionRecords refuses stored failColls claims a migration never writes:
+// checkCollectionClaims refuses stored failColls claims a migration never writes:
 // a key that isn't db.coll, or a claim without exactly one guard. Restoring
 // one would let a destructive command go out unguarded.
-func checkCollectionRecords(records map[string]CollectionRecord) error {
+func checkCollectionClaims(records map[string]CollectionClaim) error {
 	for key, rec := range records {
 		db, coll, ok := strings.Cut(key, ".")
 		if !ok || db == "" || coll == "" {
@@ -962,7 +962,7 @@ func (c *Catalog) ModifyView(ctx context.Context, db, view, viewOn string, pipel
 	reflected, err := c.viewReflects(ctx, ns, viewOn, pipeline)
 	if err != nil || reflected {
 		if err == nil {
-			err = c.refreshViewRecord(ctx, ns)
+			err = c.refreshViewClaim(ctx, ns)
 		}
 
 		return err
@@ -973,7 +973,7 @@ func (c *Catalog) ModifyView(ctx context.Context, db, view, viewOn string, pipel
 		return err
 	}
 
-	return c.refreshViewRecord(ctx, ns)
+	return c.refreshViewClaim(ctx, ns)
 }
 
 // viewReflects reports whether the target of source namespace ns already holds
@@ -986,7 +986,7 @@ func (c *Catalog) viewReflects(ctx context.Context, ns Namespace, viewOn string,
 		return false, nil
 	}
 
-	rec, ok := c.collectionRecord(ns)
+	rec, ok := c.collectionClaim(ns)
 	if !ok || rec.View == nil {
 		return false, nil
 	}
@@ -1200,17 +1200,17 @@ func (c *Catalog) ReconcileRename(ctx context.Context, db, coll, targetDB, targe
 	from := Namespace{Database: db, Collection: coll}
 	to := Namespace{Database: targetDB, Collection: targetColl}
 
-	if rec, ok := c.collectionRecord(from); ok {
+	if rec, ok := c.collectionClaim(from); ok {
 		if db == targetDB {
-			c.setCollectionRecord(to, rec)
+			c.setCollectionClaim(to, rec)
 		} else {
-			err := c.recordCreated(ctx, to)
+			err := c.claimCreated(ctx, to)
 			if err != nil {
 				return err
 			}
 		}
 
-		c.deleteCollectionRecord(from)
+		c.deleteCollectionClaim(from)
 	}
 
 	c.renameCollectionInCatalog(ctx, db, coll, targetDB, targetColl)
@@ -1395,7 +1395,7 @@ func (c *Catalog) finalizeTargets() []finalizeTarget {
 		for coll, collEntry := range colls.Collections {
 			ns := Namespace{Database: db, Collection: coll}
 			if c.ownsCollections() {
-				if _, ok := c.collectionRecordLocked(ns); !ok {
+				if _, ok := c.collectionClaimLocked(ns); !ok {
 					continue
 				}
 			}
@@ -1620,7 +1620,7 @@ func (c *Catalog) dropAndRecreateIndex(
 	targetNS := c.targetNS(ns)
 
 	var guard *bson.Binary
-	if rec, ok := c.collectionRecord(ns); ok {
+	if rec, ok := c.collectionClaim(ns); ok {
 		guard = rec.UUID
 	}
 
@@ -1938,9 +1938,9 @@ func (c *Catalog) targetHandle(p databasePair) *mongo.Database {
 	return c.target.Database(p.target)
 }
 
-// renamed reports whether the source database of p has another name on the
+// mapped reports whether the source database of p has another name on the
 // target.
-func (p databasePair) renamed() bool {
+func (p databasePair) mapped() bool {
 	return p.target != p.source
 }
 
@@ -1950,7 +1950,7 @@ func (p databasePair) renamed() bool {
 // read, where [databasePair.targetNS] is the address a command is sent to,
 // set for every database.
 func (p databasePair) targetNSForReport(coll string) string {
-	if !p.renamed() {
+	if !p.mapped() {
 		return ""
 	}
 
@@ -1960,7 +1960,7 @@ func (p databasePair) targetNSForReport(coll string) string {
 // withTargetNS returns lg with the target namespace of coll in p as targetNs
 // when the source database has another name on the target, lg otherwise.
 func (p databasePair) withTargetNS(lg log.Logger, coll string) log.Logger {
-	if !p.renamed() {
+	if !p.mapped() {
 		return lg
 	}
 
@@ -1973,7 +1973,7 @@ func (p databasePair) withTargetNS(lg log.Logger, coll string) log.Logger {
 // one: as a copy, so the catalog entry keeps what the source returned. A
 // specification without a namespace is sent as it is.
 func (p databasePair) targetIndexSpec(spec *mdb.IndexSpecification, coll string) *mdb.IndexSpecification {
-	if spec.Namespace == "" || !p.renamed() {
+	if spec.Namespace == "" || !p.mapped() {
 		return spec
 	}
 

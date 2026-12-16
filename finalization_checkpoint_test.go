@@ -98,7 +98,7 @@ func checkFinalizationCheckpoint(t *testing.T, ack bool) {
 	require.NotNil(t, tn)
 	require.True(t, tn.isReady())
 
-	require.NoError(t, tn.pipeline.Finalize(pcsm.WithEpoch(ctx, tn.ctx)),
+	require.NoError(t, tn.pipeline.Finalize(pcsm.WithTenure(ctx, tn.ctx)),
 		"finalize should still acknowledge scheduling")
 	synctest.Wait()
 	require.Len(t, issued, 1, "the finalized checkpoint must be pending")

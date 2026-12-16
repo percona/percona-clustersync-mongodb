@@ -89,8 +89,8 @@ func TestReportedFrontier(t *testing.T) {
 				}
 			}
 
-			assert.Equal(t, tt.want, pool.ReportedFrontier())
-			assert.False(t, pool.ReportedFrontier().Before(pool.Checkpoint()),
+			assert.Equal(t, tt.want, pool.ReportingBound())
+			assert.False(t, pool.ReportingBound().Before(pool.ResumeBound()),
 				"reporting never trails the pool checkpoint")
 		})
 	}

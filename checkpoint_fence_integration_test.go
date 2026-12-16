@@ -67,7 +67,7 @@ func TestTenureFencedByNewerCheckpointEnds(t *testing.T) {
 	instance.FirstLeaseTick(ctx, observe)
 	fenced := currentTenure(s)
 	require.NotNil(t, fenced, "holding at lease term 1 must open a tenure")
-	require.Equal(t, ha.Term(1), fenced.term)
+	require.Equal(t, ha.LeaseTerm(1), fenced.term)
 	release()
 
 	select {
@@ -81,7 +81,7 @@ func TestTenureFencedByNewerCheckpointEnds(t *testing.T) {
 	require.Equal(t, pcsm.State(pcsm.StateIdle), fenced.pipeline.Status(ctx).State)
 	role, _ := instance.CurrentRole()
 	require.Equal(t, ha.RoleStandby, role)
-	require.Equal(t, ha.Term(2), s.minTerm)
+	require.Equal(t, ha.LeaseTerm(2), s.minTerm)
 	require.Equal(t, int64(5), readCheckpoint(t, ctx, target).Term, "a rejected fence must not touch the document")
 
 	// And: the next lease attempt, which still holds the lease at lease term 1,
@@ -92,7 +92,7 @@ func TestTenureFencedByNewerCheckpointEnds(t *testing.T) {
 	var lease ha.Lease
 	require.NoError(t, leaseColl.FindOne(ctx, bson.D{{"_id", ha.LeaseID}}).Decode(&lease))
 	require.Equal(t, "pcsm-fenced", lease.InstanceID)
-	require.Equal(t, ha.Term(2), lease.Term, "the lease term must move above the fenced tenure's")
+	require.Equal(t, ha.LeaseTerm(2), lease.Term, "the lease term must move above the fenced tenure's")
 }
 
 // The fence orders a write of the ended tenure's lease term that is still on the

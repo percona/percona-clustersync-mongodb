@@ -86,7 +86,7 @@ func TestHALeaseTTLTargetWriteOutageKeepsTenure(t *testing.T) {
 	targetColl := control.Database("ttl_outage").Collection("docs")
 	_, err = sourceColl.InsertOne(ctx, bson.D{{"_id", "cloned"}})
 	require.NoError(t, err)
-	require.NoError(t, tn.pipeline.Start(pcsm.WithEpoch(ctx, tn.ctx), &pcsm.StartOptions{}))
+	require.NoError(t, tn.pipeline.Start(pcsm.WithTenure(ctx, tn.ctx), &pcsm.StartOptions{}))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		require.True(c, tn.pipeline.Status(ctx).InitialSyncCompleted)
 	}, 30*time.Second, 100*time.Millisecond)

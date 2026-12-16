@@ -65,9 +65,9 @@ type Replicator interface {
 	Checkpoint() *repl.Checkpoint
 	Recover(ctx context.Context, cp *repl.Checkpoint) error
 	ResetError()
-	// SnapshotHeld reports a DDL event being sent, during which no checkpoint
+	// CheckpointHeld reports a DDL event being sent, during which no checkpoint
 	// of the migration may be captured.
-	SnapshotHeld() bool
+	CheckpointHeld() bool
 }
 
 // Status represents the status of the PCSM.
@@ -132,13 +132,13 @@ type catalogFinalizer interface {
 // A request admitted under an ended tenure must not launch work.
 var ErrNotActive = errors.New("instance is no longer active for this request's tenure")
 
-type epochKey struct{}
+type tenureKey struct{}
 
-// WithEpoch attaches the ACTIVE tenure's context to the request. New work
+// WithTenure attaches the ACTIVE tenure's context to the request. New work
 // derives from the tenure context, while ctx still bounds the call and its
 // waits. Canceling the tenure context stops its work and prevents new launches.
-func WithEpoch(ctx, epoch context.Context) context.Context {
-	return context.WithValue(ctx, epochKey{}, epoch)
+func WithTenure(ctx, epoch context.Context) context.Context {
+	return context.WithValue(ctx, tenureKey{}, epoch)
 }
 
 // execHandle is one launched execution: its cancel and its completion.
@@ -158,7 +158,7 @@ type PCSM struct {
 	sourceIsSharded bool
 	targetIsSharded bool
 
-	settings runSettings
+	settings migrationSettings
 
 	onStateChanged OnStateChangedFunc // onStateChanged is invoked on each state change
 	saveTransition TransitionSaver
@@ -221,14 +221,14 @@ type checkpoint struct {
 	NSExclude          []string `bson:"nsExclude,omitempty"`
 	// NSMapping is the migration's namespace mapping, a document of source database
 	// to target database, absent when the migration has none. Only
-	// runSettings.checkpoint writes it. It is kept raw so that
+	// migrationSettings.checkpoint writes it. It is kept raw so that
 	// checkpoint.settings can tell an absent field from one that is not a
 	// document of strings.
 	NSMapping bson.RawValue `bson:"nsMapping,omitempty"`
 	// NSCollisionResolution is stored by every migration, the default included.
 	NSCollisionResolution catalog.CollisionResolution `bson:"nsCollisionResolution"`
 	// Options is absent in a checkpoint written before it was persisted.
-	Options *runOptions `bson:"options,omitempty"`
+	Options *migrationOptions `bson:"options,omitempty"`
 
 	Catalog *catalog.Checkpoint `bson:"catalog,omitempty"`
 	Clone   *clone.Checkpoint   `bson:"clone,omitempty"`
@@ -253,9 +253,9 @@ func (p *PCSM) Checkpoint(_ context.Context) ([]byte, error) {
 // replication components from s. It installs checkpoint savers for catalog
 // claims, the clone's start and DDL replay.
 // The clone and repl resolve auto tuning in place, so each gets its own copy.
-func (p *PCSM) newComponents(s *runSettings) (*catalog.Catalog, *clone.Clone, *repl.Repl) {
+func (p *PCSM) newComponents(s *migrationSettings) (*catalog.Catalog, *clone.Clone, *repl.Repl) {
 	cat := catalog.NewCatalog(p.source, p.target, p.sourceVer, s.nsCollisionResolution, s.resolver)
-	cat.SetRecordSaver(p.saveCheckpoint)
+	cat.SetClaimSaver(p.saveCheckpoint)
 
 	cloneOptions := s.clone
 	cloneOptions.WriteConcern = s.writeConcern
@@ -308,7 +308,7 @@ func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
 	// While a DDL event is being sent the catalog can already reflect it and
 	// the change replication checkpoint still has it pending: no checkpoint
 	// then. A periodic write skips it; the event's own save follows.
-	if p.repl.SnapshotHeld() {
+	if p.repl.CheckpointHeld() {
 		return nil, nil
 	}
 
@@ -507,7 +507,7 @@ func (p *PCSM) Status(ctx context.Context) *Status {
 	}
 
 	if s.Repl.IsStarted() {
-		s.InitialSyncCompleted = s.Repl.LastReplicatedOpTime.After(s.Clone.FinishTS)
+		s.InitialSyncCompleted = s.Repl.LastReplicatedTime.After(s.Clone.FinishTS)
 	}
 
 	if s.State == StateFailed {
@@ -520,8 +520,8 @@ func (p *PCSM) Status(ctx context.Context) *Status {
 		log.New("pcsm").Error(err, "Status: get source cluster time")
 	} else {
 		switch {
-		case !s.Repl.LastReplicatedOpTime.IsZero():
-			totalLag := int64(sourceTime.T) - int64(s.Repl.LastReplicatedOpTime.T)
+		case !s.Repl.LastReplicatedTime.IsZero():
+			totalLag := int64(sourceTime.T) - int64(s.Repl.LastReplicatedTime.T)
 			s.TotalLagTimeSeconds = totalLag
 		case !s.Clone.StartTS.IsZero():
 			totalLag := int64(sourceTime.T) - int64(s.Clone.StartTS.T)
@@ -627,7 +627,7 @@ func (p *PCSM) lockAfterRun(ctx context.Context, joinPause bool) error {
 // carried by ctx when there is one, otherwise the lifecycle context. A
 // canceled tenure context is refused with ErrNotActive, before any state changes.
 func (p *PCSM) executionParent(ctx context.Context) (context.Context, error) {
-	epoch, ok := ctx.Value(epochKey{}).(context.Context)
+	epoch, ok := ctx.Value(tenureKey{}).(context.Context)
 	if !ok || epoch == nil {
 		return p.lifecycleCtx, nil
 	}
@@ -773,10 +773,10 @@ func (p *PCSM) run(ctx context.Context) {
 		return
 	}
 
-	if replStatus.LastReplicatedOpTime.Before(cloneStatus.FinishTS) {
+	if replStatus.LastReplicatedTime.Before(cloneStatus.FinishTS) {
 		monitors.Go(func() { p.monitorInitialSync(ctx) })
 	}
-	monitors.Go(func() { p.monitorLagTime(ctx) })
+	monitors.Go(func() { p.monitorMigrationLag(ctx) })
 
 	<-p.repl.Done()
 
@@ -878,7 +878,7 @@ func (p *PCSM) monitorInitialSync(ctx context.Context) {
 		return
 	}
 
-	if replStatus.LastReplicatedOpTime.After(cloneStatus.FinishTS) {
+	if replStatus.LastReplicatedTime.After(cloneStatus.FinishTS) {
 		return
 	}
 
@@ -893,7 +893,7 @@ func (p *PCSM) monitorInitialSync(ctx context.Context) {
 		}
 
 		replStatus = p.repl.Status()
-		if replStatus.LastReplicatedOpTime.After(cloneStatus.FinishTS) {
+		if replStatus.LastReplicatedTime.After(cloneStatus.FinishTS) {
 			elapsed := time.Since(replStatus.StartTime)
 			lg.With(log.Elapsed(elapsed)).
 				Infof("Catch-up completed in %s", elapsed.Round(time.Second))
@@ -906,8 +906,8 @@ func (p *PCSM) monitorInitialSync(ctx context.Context) {
 			return
 		}
 
-		lagTime := max(int64(cloneStatus.FinishTS.T)-int64(replStatus.LastReplicatedOpTime.T), 0)
-		metrics.SetInitialSyncLagTimeSeconds(uint32(min(lagTime, math.MaxUint32))) //nolint:gosec
+		lagTime := max(int64(cloneStatus.FinishTS.T)-int64(replStatus.LastReplicatedTime.T), 0)
+		metrics.SetCatchUpLagSeconds(uint32(min(lagTime, math.MaxUint32))) //nolint:gosec
 
 		now := time.Now()
 		if now.Sub(lastPrintAt) >= config.InitialSyncCheckInterval {
@@ -942,7 +942,7 @@ func (p *PCSM) pauseOnInitialSyncOnce(ctx context.Context, lg log.Logger) {
 	log.New("pcsm").Info("Change replication pause accepted")
 }
 
-func (p *PCSM) monitorLagTime(ctx context.Context) {
+func (p *PCSM) monitorMigrationLag(ctx context.Context) {
 	lg := log.New("monitor:lag-time")
 
 	t := time.NewTicker(time.Second)
@@ -970,13 +970,13 @@ func (p *PCSM) monitorLagTime(ctx context.Context) {
 		}
 
 		replStatus := p.repl.Status()
-		timeDiff := max(int64(sourceTS.T)-int64(replStatus.LastReplicatedOpTime.T), 0)
-		if timeDiff == 1 && replStatus.LastReplicatedOpTime.I == 1 {
+		timeDiff := max(int64(sourceTS.T)-int64(replStatus.LastReplicatedTime.T), 0)
+		if timeDiff == 1 && replStatus.LastReplicatedTime.I == 1 {
 			timeDiff = 0 // likely the oplog note from [Repl]. can approximate the 1 increment.
 		}
 
 		lagTime := uint32(min(timeDiff, math.MaxUint32)) //nolint:gosec
-		metrics.SetLagTimeSeconds(lagTime)
+		metrics.SetMigrationLagSeconds(lagTime)
 
 		now := time.Now()
 		if now.Sub(lastPrintAt) >= config.PrintLagTimeInterval {
@@ -1127,7 +1127,7 @@ func (p *PCSM) Finalize(ctx context.Context) error {
 			Clone: p.clone.Status(), Repl: p.repl.Status(),
 		}
 		status.InitialSyncCompleted = status.Repl.IsStarted() &&
-			status.Repl.LastReplicatedOpTime.After(status.Clone.FinishTS)
+			status.Repl.LastReplicatedTime.After(status.Clone.FinishTS)
 		err = checkFinalizePreconditions(status)
 		if err != nil {
 			return err

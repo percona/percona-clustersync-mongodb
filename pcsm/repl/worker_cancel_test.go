@@ -106,7 +106,7 @@ func TestCancel_AbandonsParkedAndQueuedBulks(t *testing.T) {
 	gate.awaitParked(t)
 
 	w.pendingBulkCh <- &pendingBulk{
-		writer: gate.writer(), checkpoint: bson.Timestamp{T: 20, I: 1}, events: 1,
+		writer: gate.writer(), commitTS: bson.Timestamp{T: 20, I: 1}, events: 1,
 	}
 
 	// When: the execution is canceled.
@@ -222,7 +222,7 @@ func TestCancel_CheckpointFloorStaysAtAbandonedWork(t *testing.T) {
 		cancel()
 		awaitWorkerExit(t, pool.workers[0])
 
-		assert.Equal(t, first, pool.Checkpoint())
+		assert.Equal(t, first, pool.ResumeBound())
 	})
 
 	t.Run("a commit then an abandoned bulk keeps the commit", func(t *testing.T) {
@@ -249,7 +249,7 @@ func TestCancel_CheckpointFloorStaysAtAbandonedWork(t *testing.T) {
 		cancel()
 		awaitWorkerExit(t, pool.workers[0])
 
-		assert.Equal(t, committed, pool.Checkpoint())
+		assert.Equal(t, committed, pool.ResumeBound())
 	})
 }
 

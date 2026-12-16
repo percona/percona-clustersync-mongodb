@@ -52,9 +52,9 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 				eventTS := bson.Timestamp{T: 20}
 				r := &Repl{
 					catalog: cat, pool: pool, resolver: sel.Resolver{},
-					checkpointOpTime: before, lastReplicatedOpTime: before,
+					resumePoint: before, lastReplicatedTime: before,
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-					recordedAt: make(map[string]bson.Timestamp),
+					claimedAt: make(map[string]bson.Timestamp),
 				}
 				defer close(r.doneCh)
 				op := Create
@@ -89,8 +89,8 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 					require.ErrorAs(t, status.Err, &got)
 					require.Equal(t, code, got.Code)
 				}
-				require.Equal(t, before, status.CheckpointOpTime)
-				require.False(t, status.CheckpointOpTime.After(eventTS))
+				require.Equal(t, before, status.ResumePoint)
+				require.False(t, status.ResumePoint.After(eventTS))
 				require.Zero(t, status.EventsApplied)
 				require.False(t, cat.createCollectionCalled)
 				if path == "ddl_gate" {
@@ -180,9 +180,9 @@ func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
 				eventTS := bson.Timestamp{T: 20}
 				r := &Repl{
 					catalog: cat, pool: pool, resolver: sel.Resolver{},
-					checkpointOpTime: before, lastReplicatedOpTime: before,
+					resumePoint: before, lastReplicatedTime: before,
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-					recordedAt: make(map[string]bson.Timestamp),
+					claimedAt: make(map[string]bson.Timestamp),
 				}
 				defer close(r.doneCh)
 
@@ -203,7 +203,7 @@ func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
 					cat.dropCollectionErr = collision
 					recorded["KeyNotFound"] = struct{}{}
 					cat.recorded = maps.Clone(recorded)
-					r.recordedAt["KeyNotFound"] = bson.Timestamp{}
+					r.claimedAt["KeyNotFound"] = bson.Timestamp{}
 				}
 
 				if path != "dml_gate" {
@@ -223,7 +223,7 @@ func TestCollision_CollisionNamingKeyNotFoundFailsWithoutRetry(t *testing.T) {
 				status := r.Status()
 				require.ErrorIs(t, status.Err, collision)
 				require.True(t, catalog.IsCollisionError(status.Err))
-				require.Equal(t, before, status.CheckpointOpTime)
+				require.Equal(t, before, status.ResumePoint)
 				require.Zero(t, status.EventsApplied)
 				require.False(t, cat.createCollectionCalled)
 				got := map[string]struct{}{}
@@ -293,7 +293,7 @@ func TestGateDatabases_FailureTextAndStamps(t *testing.T) {
 			r := &Repl{
 				catalog: cat,
 				pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-				recordedAt: maps.Clone(older),
+				claimedAt: maps.Clone(older),
 			}
 			defer close(r.doneCh)
 
@@ -302,7 +302,7 @@ func TestGateDatabases_FailureTextAndStamps(t *testing.T) {
 			require.EqualError(t, r.Status().Err, tt.wantErr)
 			assert.Equal(t, [][]string{{"other", "first", "second"}}, cat.mappingChecks, "one call, not retried")
 			assert.Equal(t, tt.wantChecks, cat.useDatabaseCalls, "a claimed database is not checked")
-			assert.Equal(t, tt.wantStamps, r.recordedAt)
+			assert.Equal(t, tt.wantStamps, r.claimedAt)
 		})
 	}
 }
@@ -344,9 +344,9 @@ func TestGateDatabases_CanceledRunReportsNoMappingCollision(t *testing.T) {
 				eventTS := bson.Timestamp{T: 20}
 				r := &Repl{
 					catalog: cat, pool: pool, resolver: resolver,
-					checkpointOpTime: before, lastReplicatedOpTime: before,
+					resumePoint: before, lastReplicatedTime: before,
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-					recordedAt: make(map[string]bson.Timestamp),
+					claimedAt: make(map[string]bson.Timestamp),
 				}
 				defer close(r.doneCh)
 
@@ -394,9 +394,9 @@ func TestGateDatabases_CanceledRunReportsNoMappingCollision(t *testing.T) {
 				assert.Nil(t, r.pending, "the event was kept as pending")
 				assert.Zero(t, cat.stateReads, "the target was read for the pending save")
 				assert.Zero(t, cat.renameCalls)
-				assert.Equal(t, before, status.CheckpointOpTime)
+				assert.Equal(t, before, status.ResumePoint)
 				assert.Zero(t, status.EventsApplied)
-				assert.Empty(t, r.recordedAt)
+				assert.Empty(t, r.claimedAt)
 			})
 		}
 	}
@@ -454,7 +454,7 @@ func TestCollision_RedeliveredDropDatabaseKeepsNewerGeneration(t *testing.T) {
 			cat := &mockCatalog{}
 			r := &Repl{
 				catalog: cat, resolver: tt.resolver, cloneFinishTS: tt.cloneFinish,
-				recordedAt: map[string]bson.Timestamp{"shop": tt.usedAt},
+				claimedAt: map[string]bson.Timestamp{"shop": tt.usedAt},
 			}
 			drop := &ChangeEvent{
 				OperationType: DropDatabase, Namespace: catalog.Namespace{Database: "shop"},

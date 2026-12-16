@@ -89,15 +89,15 @@ func TestApplyDDL_RefusesNamespaceTooLongBeforeFirstUse(t *testing.T) {
 				eventTS := bson.Timestamp{T: 20}
 				r := &Repl{
 					catalog: cat, pool: pool, resolver: resolver,
-					checkpointOpTime: before, lastReplicatedOpTime: before,
+					resumePoint: before, lastReplicatedTime: before,
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-					recordedAt: map[string]bson.Timestamp{},
+					claimedAt: map[string]bson.Timestamp{},
 				}
 				defer close(r.doneCh)
 
 				if recorded {
 					cat.recorded = map[string]struct{}{"a": {}}
-					r.recordedAt["a"] = bson.Timestamp{}
+					r.claimedAt["a"] = bson.Timestamp{}
 				}
 
 				saves := 0
@@ -120,7 +120,7 @@ func TestApplyDDL_RefusesNamespaceTooLongBeforeFirstUse(t *testing.T) {
 				assert.Zero(t, cat.useDatabaseCalls, "the database check must not run")
 				require.False(t, applied, "the event passed the dispatcher")
 				require.ErrorContains(t, status.Err, "is 256 bytes long, the limit is 255")
-				assert.Equal(t, before, status.CheckpointOpTime)
+				assert.Equal(t, before, status.ResumePoint)
 				assert.Zero(t, status.EventsApplied)
 				assert.Zero(t, saves, "the refused event was saved")
 				assert.Zero(t, cat.stateReads, "the target was read for the pending save of a refused event")
@@ -204,9 +204,9 @@ func TestApplyDDL_NamespaceThatFitsIsSavedAndSent(t *testing.T) {
 			eventTS := bson.Timestamp{T: 20}
 			r := &Repl{
 				catalog: cat, pool: pool, resolver: resolver,
-				checkpointOpTime: before, lastReplicatedOpTime: before,
+				resumePoint: before, lastReplicatedTime: before,
 				pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-				recordedAt: map[string]bson.Timestamp{"a": {}},
+				claimedAt: map[string]bson.Timestamp{"a": {}},
 			}
 
 			saves := 0
@@ -227,11 +227,11 @@ func TestApplyDDL_NamespaceThatFitsIsSavedAndSent(t *testing.T) {
 
 			require.True(t, applied, "%v", status.Err)
 			require.NoError(t, status.Err)
-			assert.Equal(t, eventTS, status.CheckpointOpTime)
+			assert.Equal(t, eventTS, status.ResumePoint)
 			assert.Equal(t, 2, saves, "saved as pending, then as applied")
 			assert.Equal(t, 1, tt.sent(cat))
 			assert.Zero(t, cat.useDatabaseCalls, "a database in use is not checked again")
-			assert.Equal(t, map[string]bson.Timestamp{"a": {}}, r.recordedAt, "its stamp is unchanged")
+			assert.Equal(t, map[string]bson.Timestamp{"a": {}}, r.claimedAt, "its stamp is unchanged")
 		})
 	}
 }
@@ -287,16 +287,16 @@ func TestApplyDDL_ChecksEveryDatabaseForMappingCollisionFirst(t *testing.T) {
 			before := bson.Timestamp{T: 10}
 			r := &Repl{
 				catalog: cat, pool: pool, resolver: resolver,
-				checkpointOpTime: before, lastReplicatedOpTime: before,
+				resumePoint: before, lastReplicatedTime: before,
 				pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-				recordedAt: map[string]bson.Timestamp{},
+				claimedAt: map[string]bson.Timestamp{},
 			}
 			defer close(r.doneCh)
 
 			for _, db := range recorded {
 				cat.recorded[db] = struct{}{}
 				stamps[db] = bson.Timestamp{T: 5}
-				r.recordedAt[db] = bson.Timestamp{T: 5}
+				r.claimedAt[db] = bson.Timestamp{T: 5}
 			}
 
 			saves := 0
@@ -328,8 +328,8 @@ func TestApplyDDL_ChecksEveryDatabaseForMappingCollisionFirst(t *testing.T) {
 			assert.Zero(t, saves, "the event was saved")
 			assert.Zero(t, cat.stateReads, "the target was read for the pending save")
 			assert.Zero(t, cat.renameCalls)
-			assert.Equal(t, before, status.CheckpointOpTime)
-			assert.Equal(t, stamps, r.recordedAt, "a database in use keeps its stamp, no other gets one")
+			assert.Equal(t, before, status.ResumePoint)
+			assert.Equal(t, stamps, r.claimedAt, "a database in use keeps its stamp, no other gets one")
 			assert.Len(t, cat.recorded, len(recorded), "a database was claimed")
 		})
 	}

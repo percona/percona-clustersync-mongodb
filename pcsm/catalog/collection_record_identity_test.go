@@ -72,7 +72,7 @@ func TestRecoverRefusesCollectionRecordWithoutIdentity(t *testing.T) {
 
 			require.Error(t, err, "a claim with no single identity was restored")
 			assert.Empty(t, c.Databases, "nothing of a refused checkpoint is installed")
-			assert.False(t, c.IsDatabaseRecorded("shop"))
+			assert.False(t, c.IsDatabaseClaimed("shop"))
 			assert.Empty(t, port.sent)
 		})
 	}
@@ -107,7 +107,7 @@ func TestRecoverRestoresIdentifiedCollectionRecords(t *testing.T) {
 
 			for _, key := range tt.want {
 				db, coll, _ := strings.Cut(key, ".")
-				assert.True(t, c.CollectionRecorded(db, coll), key)
+				assert.True(t, c.CollectionClaimed(db, coll), key)
 			}
 		})
 	}
@@ -126,9 +126,9 @@ func TestFailColls_CreateRecordsNothingWithoutIdentity(t *testing.T) {
 	// UUID that is no view.
 	port.put(shopOrders, mdb.NamespaceState{Exists: true})
 
-	err := c.recordCreated(t.Context(), shopOrders)
+	err := c.claimCreated(t.Context(), shopOrders)
 
-	assert.False(t, c.CollectionRecorded("shop", "orders"), "a claim with no identity was made")
+	assert.False(t, c.CollectionClaimed("shop", "orders"), "a claim with no identity was made")
 	requireCollision(t, err, shopOrders)
 }
 
@@ -143,10 +143,10 @@ func TestFailColls_CreateMeetingNoIdentityIsNotRetriedAsOwn(t *testing.T) {
 
 	err := c.CreateCollection(t.Context(), "shop", "orders", &CreateCollectionOptions{})
 	requireCollision(t, err, shopOrders)
-	assert.False(t, c.CollectionRecorded("shop", "orders"))
+	assert.False(t, c.CollectionClaimed("shop", "orders"))
 
 	// The occupant changes into a collection with a UUID before a retry.
 	port.put(shopOrders, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
 	requireCollision(t, c.CreateCollection(t.Context(), "shop", "orders", &CreateCollectionOptions{}), shopOrders)
-	assert.False(t, c.CollectionRecorded("shop", "orders"), "a retry adopted the occupant")
+	assert.False(t, c.CollectionClaimed("shop", "orders"), "a retry adopted the occupant")
 }

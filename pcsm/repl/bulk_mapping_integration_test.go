@@ -377,7 +377,7 @@ func newMappedRecoveryFixture(
 
 	f.cat = catalog.NewCatalog(f.source, f.target, f.ver, catalog.CollisionFailDatabases, mappedResolver(t))
 	require.NoError(t, f.cat.Recover(&catalog.Checkpoint{TargetDatabases: map[string]string{"dst": "src"}}))
-	require.Equal(t, map[string]struct{}{"src": {}}, f.cat.RecordedDatabases())
+	require.Equal(t, map[string]struct{}{"src": {}}, f.cat.ClaimedDatabases())
 
 	// The catalog holds src.c the way the clone copied it: as dst.c on the
 	// target, under its source UUID. Without the entry the insert is an event

@@ -293,7 +293,7 @@ func runAddressingSequence(t *testing.T, a *addressing, resolver sel.Resolver, s
 	assert.Equal(t, []string{"items"}, a.collections(t, dst))
 	assert.True(t, cat.CollectionExists(src, "items"), "the catalog is keyed by the source database")
 	assert.Equal(t, map[string]string{dst: src}, collisionCheckpoint(t, cat).TargetDatabases)
-	assert.Equal(t, map[string]struct{}{src: {}}, cat.RecordedDatabases())
+	assert.Equal(t, map[string]struct{}{src: {}}, cat.ClaimedDatabases())
 
 	// A claimed database is not checked again.
 	capped, cappedSize := true, int64(4096)
@@ -426,13 +426,13 @@ func runAddressingSequence(t *testing.T, a *addressing, resolver sel.Resolver, s
 	assert.Equal(t, []string{"capped", "items_view"}, dropped)
 	assert.Empty(t, a.collections(t, dst))
 	assert.False(t, cat.CollectionExists(src, "capped"))
-	assert.True(t, cat.IsDatabaseRecorded(src), "a drop inside the clone window keeps the claim")
+	assert.True(t, cat.IsDatabaseClaimed(src), "a drop inside the clone window keeps the claim")
 
 	// A source dropDatabase after the clone window disowns dst.
 	require.NoError(t, cat.ApplySourceDropDatabase(ctx, src, true, true, false))
 	a.expect(t, "disownment", addressed{"dropDatabase", dst})
 	assert.False(t, a.listed(t, dst))
-	assert.Equal(t, map[string]struct{}{other: {}}, cat.RecordedDatabases())
+	assert.Equal(t, map[string]struct{}{other: {}}, cat.ClaimedDatabases())
 
 	// Finalize works on a collection created after the disownment, so dst is
 	// checked as on its first use.
@@ -671,7 +671,7 @@ func TestCatalogSendsAddressEachPairOfMappingChain(t *testing.T) {
 	a.expect(t, "database drop of a inside the clone window",
 		addressed{"listCollections", dbB}, addressed{"drop", dbB})
 	assert.Empty(t, a.collections(t, dbB))
-	assert.True(t, cat.IsDatabaseRecorded(dbA), "a drop inside the clone window keeps the claim")
+	assert.True(t, cat.IsDatabaseClaimed(dbA), "a drop inside the clone window keeps the claim")
 
 	for _, p := range chain {
 		require.NoError(t, cat.ApplySourceDropDatabase(ctx, p.src, true, true, false))
@@ -679,5 +679,5 @@ func TestCatalogSendsAddressEachPairOfMappingChain(t *testing.T) {
 		assert.False(t, a.listed(t, p.dst))
 	}
 
-	assert.Empty(t, cat.RecordedDatabases())
+	assert.Empty(t, cat.ClaimedDatabases())
 }

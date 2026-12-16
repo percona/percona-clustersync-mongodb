@@ -321,7 +321,7 @@ func TestCheckpointRoundTrip(t *testing.T) {
 	in := Checkpoint{
 		Catalog:           populated("a", "b"),
 		TargetDatabases:   map[string]string{"b": "a"},
-		TargetCollections: map[string]CollectionRecord{"b.orders": {UUID: &uuid}},
+		TargetCollections: map[string]CollectionClaim{"b.orders": {UUID: &uuid}},
 	}
 
 	fields := reflect.ValueOf(in)

@@ -174,7 +174,7 @@ func TestTargetClaimsAcquisitionConflict(t *testing.T) {
 
 			before := maps.Clone(tt.record)
 
-			got, collides := tt.record.acquisitionConflict(tt.pairs)
+			got, collides := tt.record.acquisitionCollision(tt.pairs)
 			if tt.want == nil {
 				assert.False(t, collides)
 				assert.Equal(t, MappingCollisionError{}, got)
@@ -224,7 +224,7 @@ func TestTargetClaimsPreparationConflict(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, collides := tt.record.preparationConflict(tt.pairs)
+			got, collides := tt.record.preparationCollision(tt.pairs)
 			if tt.want == nil {
 				assert.False(t, collides)
 				assert.Equal(t, MappingCollisionError{}, got)

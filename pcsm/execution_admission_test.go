@@ -61,7 +61,7 @@ func TestExecution_RefusesAdmissionAfterTeardown(t *testing.T) {
 
 				// Status blocks after the tenure context check but before execution registration.
 				go func() {
-					request := WithEpoch(ctx, epoch)
+					request := WithTenure(ctx, epoch)
 					if operation == "resume" {
 						result <- p.Resume(request, ResumeOptions{})
 					} else {
@@ -155,7 +155,7 @@ func TestRecover_RefusedAdmissionPreservesPipeline(t *testing.T) {
 		release := sync.OnceFunc(func() { close(gate.release) })
 		defer release()
 		result := make(chan error, 1)
-		go func() { result <- p.Recover(WithEpoch(ctx, gate), data) }()
+		go func() { result <- p.Recover(WithTenure(ctx, gate), data) }()
 
 		awaitEvent(ctx, t, gate.checked, "recovery did not check the live tenure context")
 		cancel()

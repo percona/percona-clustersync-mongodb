@@ -97,7 +97,7 @@ func (c *Catalog) admitDatabases(ctx context.Context, dbs []string) ([]databaseP
 // lists, drops, claims and saves nothing.
 func (c *Catalog) mappingCollision(pairs []databasePair) error {
 	c.lock.RLock()
-	conflict, collides := c.targetDBs.acquisitionConflict(pairs)
+	conflict, collides := c.targetDBs.acquisitionCollision(pairs)
 	c.lock.RUnlock()
 
 	if collides {
@@ -173,17 +173,17 @@ func (p databaseUnitPolicy) prepare(ctx context.Context, c *Catalog, pairs []dat
 			return err
 		}
 
-		err = c.recordPairs(pair)
+		err = c.claimPairs(pair)
 		if err != nil {
 			return err
 		}
 	}
 
-	return c.recordPairs(pairs...)
+	return c.claimPairs(pairs...)
 }
 
 func (p databaseUnitPolicy) admit(ctx context.Context, c *Catalog, pair databasePair) error {
-	if c.isPairRecorded(pair) {
+	if c.isPairClaimed(pair) {
 		return nil
 	}
 
@@ -203,12 +203,12 @@ func (p databaseUnitPolicy) admit(ctx context.Context, c *Catalog, pair database
 		}
 	}
 
-	err = c.recordPairs(pair)
+	err = c.claimPairs(pair)
 	if err != nil {
 		return err
 	}
 
-	return c.saveRecord(ctx, pair)
+	return c.saveClaim(ctx, pair)
 }
 
 func (databaseUnitPolicy) sourceDropDatabase(
@@ -217,12 +217,12 @@ func (databaseUnitPolicy) sourceDropDatabase(
 	lg := log.Ctx(ctx)
 
 	switch {
-	case !c.isPairRecorded(pair):
+	case !c.isPairClaimed(pair):
 		lg.Debugf("Database %q is not in use on the target; skipped", pair.source)
 
 		return nil
 	case afterClone:
-		return c.releaseDatabase(ctx, pair)
+		return c.disownDatabase(ctx, pair)
 	case selected:
 		err := c.dropDatabaseCollections(ctx, pair)
 		if err != nil {
@@ -246,33 +246,33 @@ func (databaseUnitPolicy) readsTarget() bool { return true }
 // unit; a catalog entry is no evidence the migration created the destination.
 // dropDbs always allows replacing it.
 func (p databaseUnitPolicy) overwritesOnRename(c *Catalog, to Namespace) bool {
-	return p.dropOccupied || c.IsDatabaseRecorded(to.Database)
+	return p.dropOccupied || c.IsDatabaseClaimed(to.Database)
 }
 
-// recordOnlyPolicy is the prepare and admit of a resolution that judges no
+// claimOnlyPolicy is the prepare and admit of a resolution that judges no
 // target database occupied: it reads and drops nothing and only claims the pair.
-type recordOnlyPolicy struct{}
+type claimOnlyPolicy struct{}
 
-func (recordOnlyPolicy) prepare(_ context.Context, c *Catalog, pairs []databasePair) error {
-	return c.recordPairs(pairs...)
+func (claimOnlyPolicy) prepare(_ context.Context, c *Catalog, pairs []databasePair) error {
+	return c.claimPairs(pairs...)
 }
 
-func (recordOnlyPolicy) admit(_ context.Context, c *Catalog, pair databasePair) error {
-	if c.isPairRecorded(pair) {
+func (claimOnlyPolicy) admit(_ context.Context, c *Catalog, pair databasePair) error {
+	if c.isPairClaimed(pair) {
 		return nil
 	}
 
-	return c.recordPairs(pair)
+	return c.claimPairs(pair)
 }
 
 // dropCollectionsPolicy checks nothing: each collection is dropped right
 // before the migration creates it.
-type dropCollectionsPolicy struct{ recordOnlyPolicy }
+type dropCollectionsPolicy struct{ claimOnlyPolicy }
 
 func (dropCollectionsPolicy) sourceDropDatabase(
 	ctx context.Context, c *Catalog, pair databasePair, selected, afterClone bool,
 ) error {
-	recorded := c.isPairRecorded(pair)
+	recorded := c.isPairClaimed(pair)
 
 	if selected {
 		err := c.dropDatabaseCollections(ctx, pair)
@@ -284,7 +284,7 @@ func (dropCollectionsPolicy) sourceDropDatabase(
 	}
 
 	if recorded && afterClone {
-		c.releaseDatabaseRecord(ctx, pair)
+		c.disownDatabaseClaim(ctx, pair)
 	}
 
 	return nil

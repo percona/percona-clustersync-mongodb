@@ -76,12 +76,12 @@ func TestLeaseSingleAcquirer(t *testing.T) {
 	att, err := m.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	assert.True(t, att.Acquired, "the only instance should win the lease")
-	assert.Equal(t, Term(1), att.Term, "first acquisition should be lease term 1")
+	assert.Equal(t, LeaseTerm(1), att.Term, "first acquisition should be lease term 1")
 
 	lease := readLease(t, ctx, client)
 	assert.Equal(t, "pcsm-solo", lease.InstanceID)
 	assert.Equal(t, "group-a", lease.Group)
-	assert.Equal(t, Term(1), lease.Term)
+	assert.Equal(t, LeaseTerm(1), lease.Term)
 	assert.False(t, lease.ExpiresAt.IsZero(), "expiresAt should be stamped by the server")
 }
 
@@ -97,7 +97,7 @@ func TestLeaseRenewKeepsTerm(t *testing.T) {
 	att, err := m.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	require.True(t, att.Acquired)
-	require.Equal(t, Term(1), att.Term)
+	require.Equal(t, LeaseTerm(1), att.Term)
 
 	first := readLease(t, ctx, client)
 
@@ -105,7 +105,7 @@ func TestLeaseRenewKeepsTerm(t *testing.T) {
 		att, err = m.tryAcquireOrRenew(ctx)
 		require.NoError(t, err)
 		assert.True(t, att.Acquired, "the holder should keep renewing")
-		assert.Equal(t, Term(1), att.Term, "renewal must not bump the lease term")
+		assert.Equal(t, LeaseTerm(1), att.Term, "renewal must not bump the lease term")
 	}
 
 	latest := readLease(t, ctx, client)
@@ -211,27 +211,27 @@ func TestAdvanceTermOnlyForHolder(t *testing.T) {
 	att, err := holder.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	require.True(t, att.Acquired)
-	require.Equal(t, Term(1), att.Term)
+	require.Equal(t, LeaseTerm(1), att.Term)
 
 	advanced, err = other.AdvanceTerm(ctx, 5)
 	require.NoError(t, err)
 	assert.False(t, advanced, "a non-holder must not advance the lease")
-	assert.Equal(t, Term(1), readLease(t, ctx, client).Term)
+	assert.Equal(t, LeaseTerm(1), readLease(t, ctx, client).Term)
 
 	advanced, err = holder.AdvanceTerm(ctx, 5)
 	require.NoError(t, err)
 	assert.True(t, advanced)
-	assert.Equal(t, Term(5), readLease(t, ctx, client).Term)
+	assert.Equal(t, LeaseTerm(5), readLease(t, ctx, client).Term)
 
 	advanced, err = holder.AdvanceTerm(ctx, 3)
 	require.NoError(t, err)
 	assert.True(t, advanced, "already at or past the floor still counts as held at that lease term")
-	assert.Equal(t, Term(5), readLease(t, ctx, client).Term, "the lease term never goes backwards")
+	assert.Equal(t, LeaseTerm(5), readLease(t, ctx, client).Term, "the lease term never goes backwards")
 
 	att, err = holder.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	assert.True(t, att.Acquired)
-	assert.Equal(t, Term(5), att.Term, "the holder renews at the advanced lease term")
+	assert.Equal(t, LeaseTerm(5), att.Term, "the holder renews at the advanced lease term")
 }
 
 func TestLeaseContentionExactlyOneActive(t *testing.T) {
@@ -257,7 +257,7 @@ func TestLeaseContentionExactlyOneActive(t *testing.T) {
 	assert.Equal(t, 1, winners, "exactly one contender should hold the lease")
 
 	lease := readLease(t, ctx, client)
-	assert.Equal(t, Term(1), lease.Term, "a single contested acquisition is lease term 1")
+	assert.Equal(t, LeaseTerm(1), lease.Term, "a single contested acquisition is lease term 1")
 }
 
 func TestLeaseFailoverBumpsTerm(t *testing.T) {
@@ -273,7 +273,7 @@ func TestLeaseFailoverBumpsTerm(t *testing.T) {
 	att, err := active.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	require.True(t, att.Acquired)
-	require.Equal(t, Term(1), att.Term)
+	require.Equal(t, LeaseTerm(1), att.Term)
 
 	// While the holder's lease is valid, the contender cannot acquire it.
 	att, err = standby.tryAcquireOrRenew(ctx)
@@ -287,7 +287,7 @@ func TestLeaseFailoverBumpsTerm(t *testing.T) {
 	att, err = standby.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	assert.True(t, att.Acquired, "standby should win after the lease expires")
-	assert.Equal(t, Term(2), att.Term, "a PCSM failover must bump the lease term")
+	assert.Equal(t, LeaseTerm(2), att.Term, "a PCSM failover must bump the lease term")
 
 	lease := readLease(t, ctx, client)
 	assert.Equal(t, "pcsm-standby", lease.InstanceID)
@@ -313,7 +313,7 @@ func TestLeaseReleaseFreesPromptly(t *testing.T) {
 	att, err = standby.tryAcquireOrRenew(ctx)
 	require.NoError(t, err)
 	assert.True(t, att.Acquired, "standby should win immediately after the active releases")
-	assert.Equal(t, Term(2), att.Term, "the post-release acquisition is a fresh win")
+	assert.Equal(t, LeaseTerm(2), att.Term, "the post-release acquisition is a fresh win")
 }
 
 func TestLeaseLosingContenderDoesNotAcquire(t *testing.T) {

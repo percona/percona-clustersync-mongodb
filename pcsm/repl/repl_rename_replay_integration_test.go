@@ -183,7 +183,7 @@ func TestRepl_ReplayRenameAfterRestore_KeepsDestinationData(t *testing.T) {
 						}
 						if shape.first && crash == renameReplayPending {
 							require.Nil(t, saved.repl.ResumeToken, "no event precedes the rename")
-							require.Equal(t, start, saved.repl.CheckpointOpTime,
+							require.Equal(t, start, saved.repl.ResumePoint,
 								"the resume point reopens the stream at the rename")
 						} else {
 							require.NotNil(t, saved.repl.ResumeToken, "a save around a DDL holds a resume token")

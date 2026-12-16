@@ -360,7 +360,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		first := awaitTenure(t, ctx, s)
 		pipeline := first.pipeline
 
-		require.NoError(t, pipeline.Start(pcsm.WithEpoch(ctx, first.ctx), &pcsm.StartOptions{}))
+		require.NoError(t, pipeline.Start(pcsm.WithTenure(ctx, first.ctx), &pcsm.StartOptions{}))
 		requireDemotedCloneDone(t, ctx, pipeline)
 
 		// When: a write is in flight to the target and the lease moves on.

@@ -192,7 +192,7 @@ func TestRepl_CancelSuspendsAtFloorAndResumeReplays(t *testing.T) {
 		require.True(t, status.IsPaused())
 		require.False(t, status.Pausing)
 		require.NoError(t, status.Err)
-		require.False(t, status.CheckpointOpTime.Before(startAt))
+		require.False(t, status.ResumePoint.Before(startAt))
 
 		targetColl := target.Database(cancelTestDB).Collection(cancelTestColl)
 		count, err := targetColl.CountDocuments(ctx, bson.D{{Key: "_id", Value: cancelTestMarker}})

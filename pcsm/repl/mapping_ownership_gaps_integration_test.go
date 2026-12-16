@@ -28,7 +28,7 @@ func (f *mappedFixture) countSaves() *atomic.Int32 {
 		return nil
 	}
 
-	f.cat.SetRecordSaver(count)
+	f.cat.SetClaimSaver(count)
 	f.r.SetCheckpointSaver(count)
 
 	return &saves
@@ -219,14 +219,14 @@ func testMappedRenameEndpointsCheckedTogether(ctx context.Context, t *testing.T,
 		r.pool = makeTestPoolLiveWithParent(t, ctx, []bulkWriter{&mockBulkWriter{}},
 			func() bulkWriter { return &mockBulkWriter{} })
 
-		r.recordedAt = map[string]bson.Timestamp{}
+		r.claimedAt = map[string]bson.Timestamp{}
 		for _, db := range used {
-			r.recordedAt[db] = bson.Timestamp{}
+			r.claimedAt[db] = bson.Timestamp{}
 		}
 
 		var out outcome
 
-		f.cat.SetRecordSaver(func(context.Context) error {
+		f.cat.SetClaimSaver(func(context.Context) error {
 			out.recordSaves++
 
 			return nil
@@ -267,7 +267,7 @@ func testMappedRenameEndpointsCheckedTogether(ctx context.Context, t *testing.T,
 			require.Zero(t, out.checkpointSaves, "the rename was saved as pending")
 			require.Equal(t, owned, f.data(ctx, f.b))
 			require.Equal(t, decoy, f.data(ctx, f.a))
-			require.Empty(t, f.cat.RecordedDatabases())
+			require.Empty(t, f.cat.ClaimedDatabases())
 			require.False(t, out.applied)
 			f.requireMappingCollision(out.err, from, to)
 		})
@@ -285,7 +285,7 @@ func testMappedRenameEndpointsCheckedTogether(ctx context.Context, t *testing.T,
 		f.insert(ctx, f.admin, fresh, "c", "foreign")
 		occupied := f.data(ctx, fresh)
 		owned := f.data(ctx, f.b)
-		recorded := f.cat.RecordedDatabases()
+		recorded := f.cat.ClaimedDatabases()
 
 		out := dispatch(t, f, fresh, f.b, f.a, f.control)
 
@@ -294,7 +294,7 @@ func testMappedRenameEndpointsCheckedTogether(ctx context.Context, t *testing.T,
 		require.Zero(t, out.checkpointSaves, "the rename was saved as pending")
 		require.Equal(t, occupied, f.data(ctx, fresh))
 		require.Equal(t, owned, f.data(ctx, f.b))
-		require.Equal(t, recorded, f.cat.RecordedDatabases())
+		require.Equal(t, recorded, f.cat.ClaimedDatabases())
 		require.False(t, out.applied)
 		f.requireMappingCollision(out.err, f.a, f.b)
 	})

@@ -92,7 +92,7 @@ func requireRecoverRefused(t *testing.T, wantErr string, fields ...bson.E) error
 	p.clone = cln
 	p.repl = rpl
 	p.err = oldErr
-	p.settings = runSettings{nsCollisionResolution: catalog.CollisionDropCollections}
+	p.settings = migrationSettings{nsCollisionResolution: catalog.CollisionDropCollections}
 	var stateChanges atomic.Int32
 	p.SetOnStateChanged(func(State) { stateChanges.Add(1) })
 	t.Cleanup(func() {
@@ -265,7 +265,7 @@ func TestRunSettingsCopyNamespaceMapping(t *testing.T) {
 	t.Parallel()
 
 	mapping := map[string]string{"a": "b"}
-	settings, err := newRunSettings(&StartOptions{NamespaceMapping: mapping})
+	settings, err := newMigrationSettings(&StartOptions{NamespaceMapping: mapping})
 	require.NoError(t, err)
 
 	mapping["a"] = "changed"
@@ -288,7 +288,7 @@ func TestRecoverKeepsNamespaceMapping(t *testing.T) {
 
 	p := requireRecovered(t, stored, records)
 	assert.Equal(t, want, p.settings.resolver.Mapping())
-	assert.True(t, p.catalog.IsDatabaseRecorded("a"), "the restored catalog does not resolve by the mapping")
+	assert.True(t, p.catalog.IsDatabaseClaimed("a"), "the restored catalog does not resolve by the mapping")
 
 	got, err := p.Checkpoint(t.Context())
 	require.NoError(t, err)
@@ -724,7 +724,7 @@ func TestRecoverSkipsOtherSpellingsOfMixedCaseRoutingFields(t *testing.T) {
 			)
 
 			assert.Equal(t, map[string]string{"a": "b"}, p.settings.resolver.Mapping())
-			assert.True(t, p.catalog.IsDatabaseRecorded("a"))
+			assert.True(t, p.catalog.IsDatabaseClaimed("a"))
 		})
 	}
 
@@ -738,8 +738,8 @@ func TestRecoverSkipsOtherSpellingsOfMixedCaseRoutingFields(t *testing.T) {
 			p := requireRecovered(t, mapped, bson.E{Key: "catalog", Value: doc})
 
 			assert.Equal(t, map[string]string{"a": "b"}, p.settings.resolver.Mapping())
-			assert.True(t, p.catalog.IsDatabaseRecorded("a"))
-			assert.Equal(t, map[string]struct{}{"a": {}}, p.catalog.RecordedDatabases())
+			assert.True(t, p.catalog.IsDatabaseClaimed("a"))
+			assert.Equal(t, map[string]struct{}{"a": {}}, p.catalog.ClaimedDatabases())
 		})
 	}
 }
@@ -832,7 +832,7 @@ func TestRecoverCheckpointWithoutRoutingFields(t *testing.T) {
 	assert.Equal(t, State(StatePaused), p.state)
 	assert.Nil(t, p.settings.resolver.Mapping())
 	assert.Equal(t, catalog.CollisionFailDatabases, p.settings.nsCollisionResolution)
-	assert.Empty(t, p.catalog.RecordedDatabases())
+	assert.Empty(t, p.catalog.ClaimedDatabases())
 
 	got, err := p.Checkpoint(t.Context())
 	require.NoError(t, err)
@@ -887,7 +887,7 @@ func TestRecoverStartSnapshotWithNamespaceMapping(t *testing.T) {
 	require.NoError(t, stop())
 	assert.Equal(t, mapping, p.settings.resolver.Mapping())
 	assert.Equal(t, "b", p.settings.resolver.Target("a"))
-	assert.Empty(t, p.catalog.RecordedDatabases())
+	assert.Empty(t, p.catalog.ClaimedDatabases())
 
 	got, err := p.Checkpoint(t.Context())
 	require.NoError(t, err)
@@ -911,7 +911,7 @@ func TestRecoverSkipsStartOnlyMappingChecks(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := newRunSettings(&StartOptions{IncludeNamespaces: tt.include, NamespaceMapping: tt.mapping})
+			_, err := newMigrationSettings(&StartOptions{IncludeNamespaces: tt.include, NamespaceMapping: tt.mapping})
 			require.ErrorContains(t, err, "invalid namespace mapping", "a start does not refuse it")
 
 			var fields []bson.E

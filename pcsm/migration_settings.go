@@ -18,16 +18,16 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// runSettings is what a migration keeps from its start to its end: the target
+// migrationSettings is what a migration keeps from its start to its end: the target
 // data-write concern, the namespace lists, the resolver built from them and
 // from the namespace mapping, the collision resolution and the requested
-// clone and repl tuning. Start admits them from the request (newRunSettings)
+// clone and repl tuning. Start admits them from the request (newMigrationSettings)
 // and Recover decodes them from the checkpoint (checkpoint.settings);
 // newComponents builds the migration's components from them. The checkpoint stores
 // the namespace lists and the mapping, never the resolver, which is the only
 // holder of the mapping. pauseOnInitialSync is not one of them: the migration
 // clears it once it pauses.
-type runSettings struct {
+type migrationSettings struct {
 	writeConcern          *writeconcern.WriteConcern
 	nsInclude             []string
 	nsExclude             []string
@@ -40,21 +40,21 @@ type runSettings struct {
 	repl  repl.Options
 }
 
-// newRunSettings admits the settings of a start request. A rule only a new
+// newMigrationSettings admits the settings of a start request. A rule only a new
 // migration must pass belongs here, not in checkpoint.settings: a migration restores,
 // finalized or failed too, without passing such a rule again, and the start
 // checks of the namespace mapping are such rules. The namespace lists are
 // copied, and the resolver copies the mapping: the writer may install the migration
 // after the caller has stopped waiting.
-func newRunSettings(opts *StartOptions) (runSettings, error) {
+func newMigrationSettings(opts *StartOptions) (migrationSettings, error) {
 	wc, err := config.ParseTargetWriteConcern(opts.TargetWriteConcern)
 	if err != nil {
-		return runSettings{}, errors.Wrap(err, "start target write concern")
+		return migrationSettings{}, errors.Wrap(err, "start target write concern")
 	}
 
 	resolution, err := catalog.ParseCollisionResolution(string(opts.NSCollisionResolution))
 	if err != nil {
-		return runSettings{}, errors.Wrap(err, "start")
+		return migrationSettings{}, errors.Wrap(err, "start")
 	}
 
 	nsInclude := slices.Clone(opts.IncludeNamespaces)
@@ -62,10 +62,10 @@ func newRunSettings(opts *StartOptions) (runSettings, error) {
 
 	resolver, err := sel.NewResolver(nsInclude, nsExclude, opts.NamespaceMapping, scopeOptions(resolution)...)
 	if err != nil {
-		return runSettings{}, errors.Wrap(err, "start")
+		return migrationSettings{}, errors.Wrap(err, "start")
 	}
 
-	s := runSettings{
+	s := migrationSettings{
 		writeConcern:          wc,
 		nsInclude:             nsInclude,
 		nsExclude:             nsExclude,
@@ -100,33 +100,33 @@ func scopeOptions(resolution catalog.CollisionResolution) []sel.ScopeOption {
 // persisted restores auto tuning. A stored namespace mapping is checked for
 // what makes it unsafe to route by, not for the rules of a start; one that
 // cannot be read as written is an error, never a migration without a mapping.
-func (cp *checkpoint) settings() (runSettings, error) {
+func (cp *checkpoint) settings() (migrationSettings, error) {
 	wc, err := config.ParseTargetWriteConcern(cp.TargetWriteConcern)
 	if err != nil {
-		return runSettings{}, errors.Wrap(err, "recover target write concern")
+		return migrationSettings{}, errors.Wrap(err, "recover target write concern")
 	}
 
 	resolution, err := catalog.ParseCollisionResolution(string(cp.NSCollisionResolution))
 	if err != nil {
-		return runSettings{}, errors.Wrap(err, "recover namespace collision resolution")
+		return migrationSettings{}, errors.Wrap(err, "recover namespace collision resolution")
 	}
 
 	mapping, err := decodeNSMapping(cp.NSMapping)
 	if err != nil {
-		return runSettings{}, errors.Wrap(err, "recover namespace mapping")
+		return migrationSettings{}, errors.Wrap(err, "recover namespace mapping")
 	}
 
 	resolver, err := sel.RestoreResolver(cp.NSInclude, cp.NSExclude, mapping, scopeOptions(resolution)...)
 	if err != nil {
-		return runSettings{}, errors.Wrap(err, "recover")
+		return migrationSettings{}, errors.Wrap(err, "recover")
 	}
 
-	var tuning runOptions
+	var tuning migrationOptions
 	if cp.Options != nil {
 		tuning = *cp.Options
 	}
 
-	return runSettings{
+	return migrationSettings{
 		writeConcern:          wc,
 		nsInclude:             cp.NSInclude,
 		nsExclude:             cp.NSExclude,
@@ -141,7 +141,7 @@ func (cp *checkpoint) settings() (runSettings, error) {
 // without component progress. A majority write concern is not stored, and
 // neither is the zero settings' nil one. It is the only writer of the
 // namespace mapping, so every checkpoint of a mapped migration holds it.
-func (s *runSettings) checkpoint(state State, pauseOnInitialSync bool) *checkpoint {
+func (s *migrationSettings) checkpoint(state State, pauseOnInitialSync bool) *checkpoint {
 	cp := &checkpoint{
 		NSInclude:             s.nsInclude,
 		NSExclude:             s.nsExclude,

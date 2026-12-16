@@ -16,9 +16,9 @@ import (
 // Role is the HA role of a PCSM instance within a PCSM group.
 type Role string
 
-// Term is the monotonic lease term. It grows across acquisitions and doubles as
+// LeaseTerm is the monotonic lease term. It grows across acquisitions and doubles as
 // the fencing token stamped into checkpoint writes.
-type Term int64
+type LeaseTerm int64
 
 const (
 	// RoleActive indicates the instance has an open tenure, including while restoring or idle.
@@ -62,7 +62,7 @@ type InstanceInfo struct {
 	Host          string    `bson:"host"`
 	Port          int       `bson:"port"`
 	Role          Role      `bson:"role"`
-	Term          Term      `bson:"term"`
+	Term          LeaseTerm `bson:"term"`
 	PCSMVersion   string    `bson:"pcsmVersion"`
 	StartedAt     time.Time `bson:"startedAt"`
 	LastHeartbeat time.Time `bson:"lastHeartbeat"`
@@ -79,7 +79,7 @@ type InstanceInfo struct {
 type Lease struct {
 	ID           string    `bson:"_id"`
 	Group        string    `bson:"group"`
-	Term         Term      `bson:"term"`
+	Term         LeaseTerm `bson:"term"`
 	InstanceID   string    `bson:"instanceId"`
 	ElectionDate time.Time `bson:"electionDate"`
 	ExpiresAt    time.Time `bson:"expiresAt"`

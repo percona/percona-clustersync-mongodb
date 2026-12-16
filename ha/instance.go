@@ -58,7 +58,7 @@ type Instance struct {
 	leaseCancel context.CancelFunc
 	// role and term are the advertised role and lease term; see SetRole.
 	role Role
-	term Term
+	term LeaseTerm
 
 	// held is whether the last reported holding held the lease, and
 	// leaseDeadline a conservative, monotonic bound on that holding. Only the
@@ -147,7 +147,7 @@ func (m *Instance) LeaseTTL() time.Duration { return m.leaseTTL }
 // returns true when the role changed, which is what the transition counter
 // counts. The observer of lease holding is the only caller that decides
 // a role; Instance only advertises it.
-func (m *Instance) SetRole(role Role, term Term) bool {
+func (m *Instance) SetRole(role Role, term LeaseTerm) bool {
 	m.mu.Lock()
 	transitioned := m.role != role
 	m.role = role
@@ -169,7 +169,7 @@ func (m *Instance) SetRole(role Role, term Term) bool {
 }
 
 // CurrentRole returns the role and lease term this instance currently advertises.
-func (m *Instance) CurrentRole() (Role, Term) {
+func (m *Instance) CurrentRole() (Role, LeaseTerm) {
 	return m.currentRole()
 }
 
@@ -209,7 +209,7 @@ func (m *Instance) RelinquishLease(ctx context.Context) error {
 	return m.releaseLease(ctx)
 }
 
-func (m *Instance) currentRole() (Role, Term) {
+func (m *Instance) currentRole() (Role, LeaseTerm) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 

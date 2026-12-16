@@ -190,7 +190,7 @@ func TestCloneStart_MappingCollisionFailsBeforeAnyTargetWrite(t *testing.T) {
 			status := c.Status()
 			assert.False(t, status.IsStarted())
 			assert.Nil(t, c.Checkpoint(), "an unstarted clone has no checkpoint")
-			assert.Empty(t, cat.RecordedDatabases())
+			assert.Empty(t, cat.ClaimedDatabases())
 
 			assert.ElementsMatch(t, []bson.M{
 				{"_id": int32(1), "v": "sentinel"},
@@ -253,7 +253,7 @@ func TestCloneStart_MappedNamespaceTooLongFailsBeforePreparing(t *testing.T) {
 
 			status := c.Status()
 			assert.False(t, status.IsStarted())
-			assert.Empty(t, cat.RecordedDatabases())
+			assert.Empty(t, cat.ClaimedDatabases())
 			assert.Equal(t, []bson.M{{"_id": int32(1), "v": "sentinel"}}, allDocuments(ctx, t, sentinel),
 				"the occupied target database must keep its documents")
 		})

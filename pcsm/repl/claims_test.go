@@ -28,10 +28,10 @@ type snapshotCountingCatalog struct {
 	snapshots int
 }
 
-func (c *snapshotCountingCatalog) RecordedDatabases() map[string]struct{} {
+func (c *snapshotCountingCatalog) ClaimedDatabases() map[string]struct{} {
 	c.snapshots++
 
-	return c.Catalog.RecordedDatabases()
+	return c.Catalog.ClaimedDatabases()
 }
 
 func newRecordTestRepl(t *testing.T, responses ...bson.D) (*Repl, *snapshotCountingCatalog) {
@@ -47,7 +47,7 @@ func newRecordTestRepl(t *testing.T, responses ...bson.D) (*Repl, *snapshotCount
 		Catalog: catalog.NewCatalog(nil, client, mdb.ServerVersion{}, catalog.CollisionDropCollections, sel.Resolver{}),
 	}
 	r := &Repl{
-		catalog: cat, resolver: sel.Resolver{}, recordedAt: make(map[string]bson.Timestamp),
+		catalog: cat, resolver: sel.Resolver{}, claimedAt: make(map[string]bson.Timestamp),
 		pool: makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
 	}
 
@@ -76,18 +76,18 @@ func TestRecordedDatabaseReleaseAndReuse(t *testing.T) {
 	require.NoError(t, parseEventHeader(raw, &drop.EventHeader))
 
 	require.True(t, r.applyDDL(t.Context(), drop))
-	require.Empty(t, r.recordedAt, "disownment must remove the old stamp")
-	require.False(t, cat.IsDatabaseRecorded("shop"))
+	require.Empty(t, r.claimedAt, "disownment must remove the old stamp")
+	require.False(t, cat.IsDatabaseClaimed("shop"))
 
 	require.True(t, r.useDatabase(t.Context(), "shop", bson.Timestamp{T: 30}))
 	require.True(t, r.useDatabase(t.Context(), "shop", bson.Timestamp{T: 40}))
-	require.Equal(t, map[string]bson.Timestamp{"shop": {T: 30}}, r.recordedAt,
+	require.Equal(t, map[string]bson.Timestamp{"shop": {T: 30}}, r.claimedAt,
 		"recreation gets a new stamp; later use preserves it")
 
 	// A redelivery of the old drop cannot disown the new claim.
 	require.True(t, r.applyDDL(t.Context(), drop))
-	assert.True(t, cat.IsDatabaseRecorded("shop"))
-	assert.Equal(t, map[string]bson.Timestamp{"shop": {T: 30}}, r.recordedAt)
+	assert.True(t, cat.IsDatabaseClaimed("shop"))
+	assert.Equal(t, map[string]bson.Timestamp{"shop": {T: 30}}, r.claimedAt)
 	assert.Zero(t, cat.snapshots, "gates and DDL must never copy the full set of claims")
 }
 
@@ -121,7 +121,7 @@ func TestRecordedDatabasesCrossDatabaseRename(t *testing.T) {
 			// The rename's saved target state lists both names first.
 			r, cat := newRecordTestRepl(t, emptyListing("shop"), bson.D{{"ok", 1}, {"isWritablePrimary", true}},
 				emptyListing("archive"), bson.D{{"ok", 1}})
-			r.recordedAt = tt.existing
+			r.claimedAt = tt.existing
 			for db := range tt.existing {
 				require.NoError(t, cat.UseDatabases(t.Context(), db))
 			}
@@ -137,9 +137,9 @@ func TestRecordedDatabasesCrossDatabaseRename(t *testing.T) {
 
 			require.True(t, r.applyDDL(t.Context(), change))
 
-			assert.Equal(t, tt.want, r.recordedAt)
-			assert.True(t, cat.IsDatabaseRecorded("shop"), "rename retains the source claim")
-			assert.True(t, cat.IsDatabaseRecorded("archive"))
+			assert.Equal(t, tt.want, r.claimedAt)
+			assert.True(t, cat.IsDatabaseClaimed("shop"), "rename retains the source claim")
+			assert.True(t, cat.IsDatabaseClaimed("archive"))
 			assert.Zero(t, cat.snapshots, "DDL must query only the affected names")
 		})
 	}
@@ -186,13 +186,13 @@ func TestDropDatabaseOfOtherSourceSendsNothing(t *testing.T) {
 
 				// Seeded as run does: the catalog returns source databases.
 				recordedAt := make(map[string]bson.Timestamp)
-				for db := range cat.RecordedDatabases() {
+				for db := range cat.ClaimedDatabases() {
 					recordedAt[db] = bson.Timestamp{}
 				}
 				require.Equal(t, map[string]bson.Timestamp{"a": {}}, recordedAt)
 
 				r := &Repl{
-					catalog: cat, resolver: resolver, recordedAt: recordedAt, cloneFinishTS: cloneFinish,
+					catalog: cat, resolver: resolver, claimedAt: recordedAt, cloneFinishTS: cloneFinish,
 					pool: makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
 				}
 				raw, err := bson.Marshal(bson.D{
@@ -211,10 +211,10 @@ func TestDropDatabaseOfOtherSourceSendsNothing(t *testing.T) {
 
 				assert.Empty(t, sent)
 				require.NoError(t, r.Status().Err)
-				assert.True(t, cat.IsDatabaseRecorded("a"))
-				assert.False(t, cat.IsDatabaseRecorded("b"))
-				assert.Equal(t, map[string]struct{}{"a": {}}, cat.RecordedDatabases())
-				assert.Equal(t, map[string]bson.Timestamp{"a": {}}, r.recordedAt)
+				assert.True(t, cat.IsDatabaseClaimed("a"))
+				assert.False(t, cat.IsDatabaseClaimed("b"))
+				assert.Equal(t, map[string]struct{}{"a": {}}, cat.ClaimedDatabases())
+				assert.Equal(t, map[string]bson.Timestamp{"a": {}}, r.claimedAt)
 			})
 		}
 	}

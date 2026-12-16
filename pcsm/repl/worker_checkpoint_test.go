@@ -54,7 +54,7 @@ func TestCheckpoint_DoesNotAdvancePastFailedWorker(t *testing.T) {
 			"but got %v.", failedLastTS)
 	t.Logf("Half 1 -- failed worker lastCommitedTS after error: %v", failedLastTS)
 
-	cp := pool.Checkpoint()
+	cp := pool.ResumeBound()
 	healthyLastTS := pool.workers[1].lastCommittedTS.Load()
 	t.Logf("Half 2 -- Checkpoint=%v (expected: <= T_fail=%v); healthy worker lastCommitedTS=%v",
 		cp, tsFail, healthyLastTS)
@@ -89,6 +89,6 @@ func TestCheckpoint_DoesNotAdvancePastFirstUncommittedEvent(t *testing.T) {
 	pool.Route(first.change, first.ns)
 	pool.Route(last.change, last.ns)
 
-	assert.Equal(t, firstTS, pool.Checkpoint(),
+	assert.Equal(t, firstTS, pool.ResumeBound(),
 		"checkpoint must resume at the first routed event when no event has committed")
 }

@@ -162,7 +162,7 @@ func TestRunOptionsKeepEveryOption(t *testing.T) {
 
 	data, err := bson.Marshal(newRunOptions(true, &cloneIn, &replIn))
 	require.NoError(t, err)
-	var out runOptions
+	var out migrationOptions
 	require.NoError(t, bson.Unmarshal(data, &out))
 
 	assert.True(t, out.PauseOnInitialSync)
@@ -243,7 +243,7 @@ func TestCheckpointLayoutOfRunSettings(t *testing.T) {
 		p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
 		require.NoError(t, p.Recover(t.Context(), data))
 
-		// A setting added to runSettings needs a value in layout.
+		// A setting added to migrationSettings needs a value in layout.
 		settings := reflect.ValueOf(p.settings)
 		for i := range settings.NumField() {
 			assert.False(t, settings.Field(i).IsZero(), "layout sets no %s", settings.Type().Field(i).Name)

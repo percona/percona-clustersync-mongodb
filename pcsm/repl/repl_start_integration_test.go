@@ -103,7 +103,7 @@ func TestRepl_Start_exposesStartAtImmediately(t *testing.T) {
 		status := r.Status()
 
 		// Then
-		require.Equal(t, startAt, status.LastReplicatedOpTime)
+		require.Equal(t, startAt, status.LastReplicatedTime)
 		stopRepl()
 	})
 }

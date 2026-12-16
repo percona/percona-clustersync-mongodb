@@ -29,11 +29,11 @@ func failCollsCatalog(t *testing.T, port *memoryTarget, owned ...Namespace) *Cat
 	for _, ns := range owned {
 		s, ok := port.state(ns)
 		require.True(t, ok, "owned %s must exist on the target", ns)
-		rec := CollectionRecord{UUID: s.UUID}
+		rec := CollectionClaim{UUID: s.UUID}
 		if s.View {
-			rec = CollectionRecord{View: s.Definition}
+			rec = CollectionClaim{View: s.Definition}
 		}
-		c.setCollectionRecord(ns, rec)
+		c.setCollectionClaim(ns, rec)
 	}
 
 	return c
@@ -81,7 +81,7 @@ func TestFailColls_Create(t *testing.T) {
 		c := failCollsCatalog(t, port)
 		require.NoError(t, c.CreateCollection(t.Context(), "shop", "orders", &CreateCollectionOptions{}))
 		s, _ := port.state(shopOrders)
-		rec, ok := c.collectionRecord(shopOrders)
+		rec, ok := c.collectionClaim(shopOrders)
 		require.True(t, ok)
 		assert.True(t, sameUUID(s.UUID, rec.UUID), "the claim holds the UUID read after the create")
 		assert.True(t, c.CollectionExists("shop", "orders"))
@@ -95,7 +95,7 @@ func TestFailColls_Create(t *testing.T) {
 		err := c.CreateCollection(t.Context(), "shop", "orders", &CreateCollectionOptions{})
 		requireCollision(t, err, shopOrders)
 		assert.Empty(t, sends(port, "create"))
-		assert.False(t, c.CollectionRecorded("shop", "orders"))
+		assert.False(t, c.CollectionClaimed("shop", "orders"))
 	})
 
 	t.Run("other collections in the database never collide", func(t *testing.T) {
@@ -156,7 +156,7 @@ func TestFailColls_Drop(t *testing.T) {
 		require.NoError(t, c.DropCollection(t.Context(), "shop", "orders"))
 		_, exists := port.state(shopOrders)
 		assert.False(t, exists)
-		assert.False(t, c.CollectionRecorded("shop", "orders"), "the claim goes with the drop")
+		assert.False(t, c.CollectionClaimed("shop", "orders"), "the claim goes with the drop")
 	})
 
 	t.Run("own collection replaced by another writer collides", func(t *testing.T) {
@@ -178,7 +178,7 @@ func TestFailColls_Drop(t *testing.T) {
 		port.ackLost = true
 		c := failCollsCatalog(t, port, shopOrders)
 		require.NoError(t, c.DropCollection(t.Context(), "shop", "orders"), "an absent name settles the drop")
-		assert.False(t, c.CollectionRecorded("shop", "orders"))
+		assert.False(t, c.CollectionClaimed("shop", "orders"))
 	})
 
 	t.Run("own view is dropped while its definition holds", func(t *testing.T) {
@@ -189,7 +189,7 @@ func TestFailColls_Drop(t *testing.T) {
 		require.NoError(t, c.CreateCollection(t.Context(), "shop", "orders", &CreateCollectionOptions{
 			ViewOn: "src", Pipeline: bson.A{},
 		}))
-		rec, ok := c.collectionRecord(shopOrders)
+		rec, ok := c.collectionClaim(shopOrders)
 		require.True(t, ok)
 		require.NotNil(t, rec.View, "a view is claimed by its definition")
 		require.NoError(t, c.DropCollection(t.Context(), "shop", "orders"))
@@ -222,9 +222,9 @@ func TestFailColls_ClaimBeforeWrite(t *testing.T) {
 		port := collectionPort()
 		c := failCollsCatalog(t, port)
 		saves := 0
-		c.SetRecordSaver(func(context.Context) error {
+		c.SetClaimSaver(func(context.Context) error {
 			saves++
-			assert.True(t, c.CollectionRecorded("shop", "orders"), "the save holds the claim")
+			assert.True(t, c.CollectionClaimed("shop", "orders"), "the save holds the claim")
 
 			return nil
 		})
@@ -247,7 +247,7 @@ func TestFailColls_ClaimBeforeWrite(t *testing.T) {
 
 		port := collectionPort(shopOrders)
 		c := failCollsCatalog(t, port, shopOrders)
-		c.SetRecordSaver(func(context.Context) error { panic("no save for an owned name") })
+		c.SetClaimSaver(func(context.Context) error { panic("no save for an owned name") })
 		require.NoError(t, c.ClaimCollection(t.Context(), shopOrders, true))
 		assert.Empty(t, port.sent, "an owned name is not even listed")
 	})
@@ -258,11 +258,11 @@ func TestFailColls_ClaimBeforeWrite(t *testing.T) {
 		errSave := errors.New("checkpoint outcome could not be confirmed")
 		port := collectionPort()
 		c := failCollsCatalog(t, port)
-		c.SetRecordSaver(func(context.Context) error { return errSave })
+		c.SetClaimSaver(func(context.Context) error { return errSave })
 		err := c.ClaimCollection(t.Context(), shopOrders, true)
 		require.True(t, IsTargetDatabaseError(err))
 		require.ErrorIs(t, err, errSave)
-		assert.False(t, c.CollectionRecorded("shop", "orders"))
+		assert.False(t, c.CollectionClaimed("shop", "orders"))
 	})
 
 	t.Run("other resolutions claim nothing", func(t *testing.T) {
@@ -345,12 +345,12 @@ func TestFailColls_Rename(t *testing.T) {
 
 		port := collectionPort(shopOrders)
 		c := failCollsCatalog(t, port, shopOrders)
-		owned, _ := c.collectionRecord(shopOrders)
+		owned, _ := c.collectionClaim(shopOrders)
 		require.NoError(t, c.Rename(t.Context(), "shop", "orders", "shop", "archive"))
-		rec, ok := c.collectionRecord(shopArchive)
+		rec, ok := c.collectionClaim(shopArchive)
 		require.True(t, ok)
 		assert.True(t, sameUUID(owned.UUID, rec.UUID))
-		assert.False(t, c.CollectionRecorded("shop", "orders"), "the claim moves with the rename")
+		assert.False(t, c.CollectionClaimed("shop", "orders"), "the claim moves with the rename")
 	})
 
 	t.Run("within a database onto the migration's own name replaces it by UUID", func(t *testing.T) {
@@ -390,7 +390,7 @@ func TestFailColls_Rename(t *testing.T) {
 		c := failCollsCatalog(t, port, shopOrders, pastOrders)
 		require.NoError(t, c.Rename(t.Context(), "shop", "orders", "past", "orders"))
 		s, _ := port.state(pastOrders)
-		rec, ok := c.collectionRecord(pastOrders)
+		rec, ok := c.collectionClaim(pastOrders)
 		require.True(t, ok)
 		assert.True(t, sameUUID(s.UUID, rec.UUID), "the claim of a cross-database rename holds the UUID read back")
 		assert.Equal(t, []string{"drop past.orders"}, sends(port, "drop "), "the destination's guarded drop")
@@ -405,7 +405,7 @@ func TestFailColls_Rename(t *testing.T) {
 		err := c.Rename(t.Context(), "shop", "orders", "past", "orders")
 		require.True(t, IsTargetDatabaseError(err))
 		assert.Empty(t, sends(port, "drop "))
-		assert.True(t, c.CollectionRecorded("past", "orders"))
+		assert.True(t, c.CollectionClaimed("past", "orders"))
 	})
 }
 
@@ -419,8 +419,8 @@ func TestFailColls_CheckCollections(t *testing.T) {
 	var collision NamespaceCollisionError
 	require.ErrorAs(t, err, &collision)
 	assert.Equal(t, []string{"past.orders", "shop.orders"}, collision.Namespaces, "one error names every name")
-	assert.Empty(t, c.RecordedDatabases())
-	assert.False(t, c.CollectionRecorded("shop", "archive"), "a start check never claims")
+	assert.Empty(t, c.ClaimedDatabases())
+	assert.False(t, c.CollectionClaimed("shop", "archive"), "a start check never claims")
 
 	require.NoError(t, newPortCatalog(CollisionFailDatabases, port).CheckCollections(t.Context(),
 		[]Namespace{shopOrders}), "other resolutions check databases instead")
@@ -436,14 +436,14 @@ func TestFailColls_SourceDropDatabase(t *testing.T) {
 
 				port := collectionPort(shopOrders, shopArchive)
 				c := failCollsCatalog(t, port, shopOrders)
-				require.NoError(t, c.recordPairs(c.pair("shop")))
+				require.NoError(t, c.claimPairs(c.pair("shop")))
 				require.NoError(t, c.ApplySourceDropDatabase(t.Context(), "shop", true, afterClone, false))
 				_, ordersExist := port.state(shopOrders)
 				_, foreignExists := port.state(shopArchive)
 				assert.False(t, ordersExist)
 				assert.True(t, foreignExists, "another writer's collection survives")
 				assert.Empty(t, sends(port, "dropDatabase"))
-				assert.Equal(t, !afterClone, c.IsDatabaseRecorded("shop"), "only a drop after the window disowns")
+				assert.Equal(t, !afterClone, c.IsDatabaseClaimed("shop"), "only a drop after the window disowns")
 			})
 	}
 
@@ -464,14 +464,14 @@ func TestFailColls_FailedReleaseKeepsItsRecords(t *testing.T) {
 
 	port := collectionPort(shopOrders, shopArchive)
 	c := failCollsCatalog(t, port, shopOrders, shopArchive)
-	require.NoError(t, c.recordPairs(c.pair("shop")))
+	require.NoError(t, c.claimPairs(c.pair("shop")))
 	port.put(shopOrders, mdb.NamespaceState{Exists: true, UUID: port.newUUID()}) // replaced: its drop collides
 
 	err := c.ApplySourceDropDatabase(t.Context(), "shop", true, true, false)
 	requireCollision(t, err, shopOrders)
-	assert.True(t, c.CollectionRecorded("shop", "archive"), "a claim goes only with the whole disownment")
-	assert.True(t, c.CollectionRecorded("shop", "orders"))
-	assert.True(t, c.IsDatabaseRecorded("shop"))
+	assert.True(t, c.CollectionClaimed("shop", "archive"), "a claim goes only with the whole disownment")
+	assert.True(t, c.CollectionClaimed("shop", "orders"))
+	assert.True(t, c.IsDatabaseClaimed("shop"))
 }
 
 // Across databases the server guards nothing: a replaced old name collides
@@ -498,7 +498,7 @@ func TestFailColls_CreateRetriedAfterAFailedRead(t *testing.T) {
 	port.put(shopOrders, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
 
 	require.NoError(t, c.CreateCollection(t.Context(), "shop", "orders", &CreateCollectionOptions{}))
-	assert.True(t, c.CollectionRecorded("shop", "orders"))
+	assert.True(t, c.CollectionClaimed("shop", "orders"))
 	requireCollision(t, newPortCatalog(CollisionFailCollections, port).CreateCollection(t.Context(),
 		"shop", "orders", &CreateCollectionOptions{}), shopOrders)
 }

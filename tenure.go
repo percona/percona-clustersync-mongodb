@@ -19,7 +19,7 @@ import (
 // old in-memory pipeline: it must recover the persisted state just as another
 // instance would. An interrupted clone therefore needs a new /start.
 type tenure struct {
-	term     ha.Term
+	term     ha.LeaseTerm
 	ctx      context.Context //nolint:containedctx // the tenure context is the tenure's identity; see server.tenure
 	cancel   context.CancelFunc
 	pipeline *pcsm.PCSM
@@ -131,7 +131,7 @@ func (s *server) publishRole() {
 
 // openTenure opens a tenure at the given lease term with a new pipeline and
 // launches its work. The caller holds mu.
-func (s *server) openTenure(ctx context.Context, term ha.Term, lg log.Logger) {
+func (s *server) openTenure(ctx context.Context, term ha.LeaseTerm, lg log.Logger) {
 	tctx, cancel := context.WithCancel(ctx)
 	t := &tenure{
 		term:   term,
@@ -160,7 +160,7 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 	defer close(t.done)
 
 	lg := log.New("ha:role").With(log.Int64("term", int64(t.term)))
-	ectx := pcsm.WithEpoch(t.ctx, t.ctx)
+	ectx := pcsm.WithTenure(t.ctx, t.ctx)
 
 	// A state change signals this tenure's checkpoint writer, coalescing
 	// pending saves. Installed before Restore, which emits transitions; a

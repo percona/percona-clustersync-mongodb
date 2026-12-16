@@ -41,7 +41,7 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 		opts = *options
 	}
 
-	settings, err := newRunSettings(&opts)
+	settings, err := newMigrationSettings(&opts)
 	if err != nil {
 		p.lock.Unlock()
 
@@ -108,7 +108,7 @@ func (p *PCSM) checkStartStateLocked() error {
 	return nil
 }
 
-func (p *PCSM) launchStartLocked(parent context.Context, settings runSettings, pauseOnInitialSync bool) error {
+func (p *PCSM) launchStartLocked(parent context.Context, settings migrationSettings, pauseOnInitialSync bool) error {
 	execCtx, execution, err := p.admitExecution(parent, &p.runExec)
 	if err != nil {
 		return err

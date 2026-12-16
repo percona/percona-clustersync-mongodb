@@ -22,7 +22,7 @@ import (
 // lease is held within its deadline, settles nothing and reports nothing.
 type Holding struct {
 	Held bool
-	Term Term
+	Term LeaseTerm
 }
 
 // Observer receives the holding each lease attempt established. The lease
@@ -82,7 +82,7 @@ func (m *Instance) FirstLeaseTick(ctx context.Context, observe Observer) {
 // meaningful only when Acquired is true.
 type leaseAttempt struct {
 	Acquired bool
-	Term     Term
+	Term     LeaseTerm
 }
 
 // leaseTick performs one acquire/renew attempt and reports the holding it
@@ -312,7 +312,7 @@ func (m *Instance) releaseLease(ctx context.Context) error {
 // It gives a new ACTIVE tenure a lease term no earlier tenure used: a renewal
 // after a loss keeps the lease term when nobody else took the lease in
 // between, which would otherwise let two tenures write under one lease term.
-func (m *Instance) AdvanceTerm(ctx context.Context, to Term) (bool, error) {
+func (m *Instance) AdvanceTerm(ctx context.Context, to LeaseTerm) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, config.HAOperationTimeout)
 	defer cancel()
 

@@ -86,25 +86,25 @@ func (o targetClaims) class(p databasePair) claimClass {
 	}
 }
 
-// acquisitionConflict returns the first mapping collision among the pairs one
+// acquisitionCollision returns the first mapping collision among the pairs one
 // operation is about to use: a pair whose target database is claimed for
 // another source database, or two pairs with one target database and
 // different source databases.
-func (o targetClaims) acquisitionConflict(pairs []databasePair) (MappingCollisionError, bool) {
-	return firstConflict(o, pairs)
+func (o targetClaims) acquisitionCollision(pairs []databasePair) (MappingCollisionError, bool) {
+	return firstCollision(o, pairs)
 }
 
-// preparationConflict returns the first mapping collision among the pairs of
+// preparationCollision returns the first mapping collision among the pairs of
 // a preparation. It does not read existing claims: a preparation discards every
 // earlier claim, so only the pairs themselves can collide.
-func (targetClaims) preparationConflict(pairs []databasePair) (MappingCollisionError, bool) {
-	return firstConflict(nil, pairs)
+func (targetClaims) preparationCollision(pairs []databasePair) (MappingCollisionError, bool) {
+	return firstCollision(nil, pairs)
 }
 
-// firstConflict walks pairs in order and returns the first one whose target
+// firstCollision walks pairs in order and returns the first one whose target
 // database is claimed for another source database, by an existing claim or an
 // earlier pair.
-func firstConflict(record targetClaims, pairs []databasePair) (MappingCollisionError, bool) {
+func firstCollision(record targetClaims, pairs []databasePair) (MappingCollisionError, bool) {
 	claimed := make(targetClaims, len(pairs))
 
 	for _, p := range pairs {

@@ -72,8 +72,8 @@ type Clone struct {
 	target   *mongo.Client // Target MongoDB client
 	catalog  Catalog       // Catalog for managing collections and indexes
 	resolver sel.Resolver  // Namespace resolver
-	// claims serializes clone tasks by source namespace for their target copies.
-	claims  nameClaims
+	// holds serializes clone tasks by source namespace for their target copies.
+	holds   nameHolds
 	options *Options // Clone options
 
 	targetIsSharded bool
@@ -547,7 +547,7 @@ func (c *Clone) cloneTask(
 
 	// A task works on its target name alone: a sibling whose collection was
 	// renamed onto it waits for it, then works on the migration's own copy.
-	release, err := c.claims.claim(ctx, ns.Namespace)
+	release, err := c.holds.hold(ctx, ns.Namespace)
 	if err != nil {
 		return errors.Wrap(err, ns.String())
 	}
@@ -668,7 +668,7 @@ func (c *Clone) cloneTask(
 
 		lg = log.Ctx(ctx).With(nsAttrs(c.resolver, ns.Namespace)...)
 
-		release, err = c.claims.claim(ctx, ns.Namespace)
+		release, err = c.holds.hold(ctx, ns.Namespace)
 		if err != nil {
 			return errors.Wrap(err, ns.String())
 		}
@@ -1387,7 +1387,7 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 		return errors.Wrap(err, "check target namespaces")
 	}
 
-	release, ok := c.claims.tryClaim(dest)
+	release, ok := c.holds.tryHold(dest)
 	if !ok {
 		return errors.Wrapf(errCrossedRenames, "the copy under %q belongs under %q, which another task holds",
 			ns, dest)

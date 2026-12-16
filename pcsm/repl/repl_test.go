@@ -346,7 +346,7 @@ func (m *mockCatalog) CollisionResolution() catalog.CollisionResolution {
 	return cmp.Or(m.resolution, catalog.CollisionDropCollections)
 }
 
-func (m *mockCatalog) RecordedDatabases() map[string]struct{} {
+func (m *mockCatalog) ClaimedDatabases() map[string]struct{} {
 	return maps.Clone(m.recorded)
 }
 
@@ -384,7 +384,7 @@ func (m *mockCatalog) UseDatabases(_ context.Context, dbs ...string) error {
 	return nil
 }
 
-func (m *mockCatalog) IsDatabaseRecorded(db string) bool {
+func (m *mockCatalog) IsDatabaseClaimed(db string) bool {
 	_, ok := m.recorded[db]
 
 	return ok
@@ -424,7 +424,7 @@ func (m *mockCatalog) TargetNamespaceStates(
 
 func (m *mockCatalog) ReconcileRename(_ context.Context, _, _, _, _ string) error { return nil }
 
-func (m *mockCatalog) CollectionRecorded(_, _ string) bool { return false }
+func (m *mockCatalog) CollectionClaimed(_, _ string) bool { return false }
 
 func (m *mockCatalog) CollectionAddedAt(_, _ string) bson.Timestamp { return m.addedAt }
 
@@ -547,9 +547,9 @@ func TestDispatch_Invalidate(t *testing.T) {
 
 			require.NoError(t, r.err)
 			if tt.expectCheckpoint {
-				assert.Equal(t, change.ClusterTime, r.checkpointOpTime)
+				assert.Equal(t, change.ClusterTime, r.resumePoint)
 			} else {
-				assert.Equal(t, bson.Timestamp{}, r.checkpointOpTime)
+				assert.Equal(t, bson.Timestamp{}, r.resumePoint)
 			}
 
 			assert.Equal(t, tt.expectEventsApply, r.eventsApplied)
@@ -1005,12 +1005,12 @@ func TestAdvanceCheckpoint(t *testing.T) {
 	for _, tt := range advanceCases() {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			r := &Repl{lastReplicatedOpTime: tt.current, checkpointOpTime: tt.current}
+			r := &Repl{lastReplicatedTime: tt.current, resumePoint: tt.current}
 			r.lock.Lock()
 			r.advanceCheckpoint(tt.input)
 			r.lock.Unlock()
-			assert.Equal(t, tt.expected, r.lastReplicatedOpTime)
-			assert.Equal(t, tt.expected, r.checkpointOpTime)
+			assert.Equal(t, tt.expected, r.lastReplicatedTime)
+			assert.Equal(t, tt.expected, r.resumePoint)
 		})
 	}
 }
@@ -1034,7 +1034,7 @@ func TestIsReplay(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			r := &Repl{checkpointOpTime: tt.checkpoint}
+			r := &Repl{resumePoint: tt.checkpoint}
 			change := &ChangeEvent{ClusterTime: tt.changeTime}
 
 			assert.Equal(t, tt.want, r.isReplay(change))
@@ -1062,7 +1062,7 @@ func TestShouldSkipReplay(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			r := &Repl{sourceIsSharded: tt.sourceIsSharded, checkpointOpTime: tt.checkpoint}
+			r := &Repl{sourceIsSharded: tt.sourceIsSharded, resumePoint: tt.checkpoint}
 			change := &ChangeEvent{ClusterTime: tt.changeTime}
 
 			assert.Equal(t, tt.want, r.shouldSkipReplay(change))
@@ -1078,13 +1078,13 @@ func TestAdvanceReportedOpTime(t *testing.T) {
 	for _, tt := range advanceCases() {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			r := &Repl{lastReplicatedOpTime: tt.current, checkpointOpTime: fixedCheckpoint}
+			r := &Repl{lastReplicatedTime: tt.current, resumePoint: fixedCheckpoint}
 			r.lock.Lock()
-			r.advanceReportedOpTime(tt.input)
+			r.advanceLastReplicatedTime(tt.input)
 			r.lock.Unlock()
-			assert.Equal(t, tt.expected, r.lastReplicatedOpTime)
-			assert.Equal(t, fixedCheckpoint, r.checkpointOpTime,
-				"advanceReportedOpTime must not advance checkpointOpTime")
+			assert.Equal(t, tt.expected, r.lastReplicatedTime)
+			assert.Equal(t, fixedCheckpoint, r.resumePoint,
+				"advanceLastReplicatedTime must not advance resumePoint")
 		})
 	}
 }

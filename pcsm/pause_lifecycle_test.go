@@ -434,7 +434,7 @@ func TestFinalize_RechecksFailureAfterPreviousRun(t *testing.T) {
 		fin := &gatedFinalizer{entered: make(chan struct{})}
 		p.finalizer = fin
 		result := make(chan error, 1)
-		go func() { result <- p.Finalize(WithEpoch(t.Context(), t.Context())) }()
+		go func() { result <- p.Finalize(WithTenure(t.Context(), t.Context())) }()
 		synctest.Wait()
 		select {
 		case err := <-result:

@@ -61,9 +61,9 @@ func (r *drainingReplicator) Done() <-chan struct{} {
 
 func (r *drainingReplicator) Status() repl.Status {
 	status := repl.Status{
-		StartTime:            time.Unix(1, 0),
-		LastReplicatedOpTime: bson.Timestamp{T: max(1, r.lastOp.Load())},
-		Pausing:              r.pausing.Load(),
+		StartTime:          time.Unix(1, 0),
+		LastReplicatedTime: bson.Timestamp{T: max(1, r.lastOp.Load())},
+		Pausing:            r.pausing.Load(),
 	}
 	if r.failureReported.Load() {
 		status.Err = r.drainError

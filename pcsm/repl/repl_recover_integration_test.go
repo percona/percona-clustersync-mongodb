@@ -52,13 +52,13 @@ func TestRepl_Recover_keepsReportedFrontierForInterruptedRun(t *testing.T) {
 		lastReplicatedOpTime := bson.Timestamp{T: 200, I: 1}
 		checkpointOpTime := bson.Timestamp{T: 100, I: 1}
 		cp := &Checkpoint{
-			StartTime:            startTime,
-			LastReplicatedOpTime: lastReplicatedOpTime,
-			CheckpointOpTime:     checkpointOpTime,
+			StartTime:          startTime,
+			LastReplicatedTime: lastReplicatedOpTime,
+			ResumePoint:        checkpointOpTime,
 		}
 		require.False(t, cp.StartTime.IsZero())
 		require.True(t, cp.PauseTime.IsZero())
-		require.True(t, cp.LastReplicatedOpTime.After(cp.CheckpointOpTime))
+		require.True(t, cp.LastReplicatedTime.After(cp.ResumePoint))
 
 		// When
 		require.NoError(t, r.Recover(setupCtx, cp))
@@ -66,19 +66,19 @@ func TestRepl_Recover_keepsReportedFrontierForInterruptedRun(t *testing.T) {
 
 		// Then
 		require.True(t, status.IsPaused())
-		require.Equal(t, cp.CheckpointOpTime, status.CheckpointOpTime)
-		require.Equal(t, cp.LastReplicatedOpTime, status.LastReplicatedOpTime,
+		require.Equal(t, cp.ResumePoint, status.ResumePoint)
+		require.Equal(t, cp.LastReplicatedTime, status.LastReplicatedTime,
 			"a restore must not move reported progress back to the resume point")
 
 		trailing := NewRepl(client, client,
 			catalog.NewCatalog(client, client, sourceVersion, catalog.CollisionDropCollections, sel.Resolver{}),
 			sel.Resolver{}, &Options{NumWorkers: 1}, sourceVersion, false, false)
 		require.NoError(t, trailing.Recover(setupCtx, &Checkpoint{
-			StartTime:            startTime,
-			LastReplicatedOpTime: bson.Timestamp{T: 50, I: 1},
-			CheckpointOpTime:     checkpointOpTime,
+			StartTime:          startTime,
+			LastReplicatedTime: bson.Timestamp{T: 50, I: 1},
+			ResumePoint:        checkpointOpTime,
 		}))
-		require.Equal(t, checkpointOpTime, trailing.Status().LastReplicatedOpTime,
+		require.Equal(t, checkpointOpTime, trailing.Status().LastReplicatedTime,
 			"reported progress never trails the resume point")
 	})
 }

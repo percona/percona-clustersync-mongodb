@@ -28,7 +28,7 @@ import (
 // Catalog defines the catalog operations required by the repl.
 type Catalog interface {
 	catalog.BaseCatalog
-	targetDatabaseRecords
+	targetDatabaseClaims
 	targetCollections
 	collectionModifier
 
@@ -52,22 +52,22 @@ type targetCollections interface {
 	// CollectionAddedAt returns the source cluster time the clone captured
 	// right before copying db.coll, zero for one change replication created.
 	CollectionAddedAt(db, coll string) bson.Timestamp
-	// CollectionRecorded reports whether a failColls migration claimed db.coll.
-	CollectionRecorded(db, coll string) bool
+	// CollectionClaimed reports whether a failColls migration claimed db.coll.
+	CollectionClaimed(db, coll string) bool
 	// ClaimCollection claims ns before a first write into it under failColls,
 	// saving the claim when save is set.
 	ClaimCollection(ctx context.Context, ns catalog.Namespace, save bool) error
 }
 
-// targetDatabaseRecords is the catalog's claims on target databases, with the
+// targetDatabaseClaims is the catalog's claims on target databases, with the
 // collision check before a first use and disownment on an eligible source
 // dropDatabase. Every database passed to it or returned by it is a
 // source database: the catalog resolves the target database, and its claim
 // names the source database it is used for.
-type targetDatabaseRecords interface {
+type targetDatabaseClaims interface {
 	CollisionResolution() catalog.CollisionResolution
-	RecordedDatabases() map[string]struct{}
-	IsDatabaseRecorded(db string) bool
+	ClaimedDatabases() map[string]struct{}
+	IsDatabaseClaimed(db string) bool
 	// UseDatabases is the check before the first use of dbs, every database
 	// one event uses, passed together: a mapping collision among them or
 	// with the claims is returned before any is checked, then each one the
@@ -173,16 +173,16 @@ type Repl struct {
 
 	options *Options // Change replication options
 
-	lastReplicatedOpTime bson.Timestamp
-	checkpointOpTime     bson.Timestamp // inclusive resume point: events before it are handled; never tick-driven
+	lastReplicatedTime bson.Timestamp
+	resumePoint        bson.Timestamp // inclusive resume point: events before it are handled; never tick-driven
 	// cloneFinishTS ends the clone window: a source event after it is newer
 	// than everything the clone copied.
 	cloneFinishTS bson.Timestamp
-	// recordedAt tracks the migration's target database claims by source
+	// claimedAt tracks the migration's target database claims by source
 	// database, with the cluster time of the event that established each
 	// current claim. Claims already present at the start of this execution
 	// have zero timestamps. Only the dispatcher updates the map.
-	recordedAt map[string]bson.Timestamp
+	claimedAt map[string]bson.Timestamp
 	// lastHandled is the _id of the last event the dispatcher handled, and
 	// lastHandledTS its cluster time. Only the dispatcher goroutine touches
 	// them.
@@ -198,7 +198,7 @@ type Repl struct {
 	// acknowledged; see [Repl.SetCheckpointSaver].
 	saver func(ctx context.Context) error
 	// resumeToken, when set, is where change replication resumes (startAfter)
-	// instead of checkpointOpTime: the _id of the last event handled at a
+	// instead of resumePoint: the _id of the last event handled at a
 	// point where the workers were drained. It is retired once the resume
 	// point strictly passes resumeTokenTS.
 	resumeToken   bson.Raw
@@ -211,7 +211,7 @@ type Repl struct {
 	pending *PendingDDL
 	// held is set while a DDL event is being sent: the catalog can already
 	// reflect it while pending still says it is not applied, so no checkpoint
-	// may be published (see SnapshotHeld).
+	// may be published (see CheckpointHeld).
 	held bool
 
 	lock sync.Mutex
@@ -246,12 +246,12 @@ type Status struct {
 	PauseTime time.Time
 	Pausing   bool // a pause is in progress (requested, not yet paused)
 
-	LastReplicatedOpTime bson.Timestamp // Last replicated time; an idle-stream tick can advance it
-	// CheckpointOpTime is the inclusive resume point: every event strictly
+	LastReplicatedTime bson.Timestamp // Last replicated time; an idle-stream tick can advance it
+	// ResumePoint is the inclusive resume point: every event strictly
 	// before it is handled; events sharing its timestamp may need replay.
-	CheckpointOpTime bson.Timestamp
-	EventsRead       int64 // Number of events read from the source
-	EventsApplied    int64 // Number of events applied
+	ResumePoint   bson.Timestamp
+	EventsRead    int64 // Number of events read from the source
+	EventsApplied int64 // Number of events applied
 
 	Err error
 }
@@ -342,14 +342,14 @@ func (r *Repl) takeExpectedMovePrimaryInvalidate() bool {
 
 // Checkpoint represents the saved state of change replication for a restore.
 type Checkpoint struct {
-	StartTime            time.Time      `bson:"startTime,omitempty"`
-	PauseTime            time.Time      `bson:"pauseTime,omitempty"`
-	EventsRead           int64          `bson:"eventsRead,omitempty"`
-	EventsApplied        int64          `bson:"events,omitempty"`
-	LastReplicatedOpTime bson.Timestamp `bson:"lastOpTS,omitempty"`
-	CheckpointOpTime     bson.Timestamp `bson:"checkpointOpTS,omitempty"`
+	StartTime          time.Time      `bson:"startTime,omitempty"`
+	PauseTime          time.Time      `bson:"pauseTime,omitempty"`
+	EventsRead         int64          `bson:"eventsRead,omitempty"`
+	EventsApplied      int64          `bson:"events,omitempty"`
+	LastReplicatedTime bson.Timestamp `bson:"lastOpTS,omitempty"`
+	ResumePoint        bson.Timestamp `bson:"checkpointOpTS,omitempty"`
 	// ResumeToken, when present, is where change replication resumes (startAfter)
-	// instead of CheckpointOpTime.
+	// instead of ResumePoint.
 	ResumeToken bson.Raw `bson:"resumeToken,omitempty"`
 	// ResumeTokenInvalidate marks ResumeToken as an invalidate's token.
 	ResumeTokenInvalidate bool `bson:"resumeTokenInvalidate,omitempty"`
@@ -372,10 +372,10 @@ func (r *Repl) SetCheckpointSaver(save func(ctx context.Context) error) {
 	r.saver = save
 }
 
-// SnapshotHeld reports whether a DDL event is being sent. The catalog may
+// CheckpointHeld reports whether a DDL event is being sent. The catalog may
 // already reflect it while the replay state still has it pending, so the
 // caller skips capturing the migration's checkpoint.
-func (r *Repl) SnapshotHeld() bool {
+func (r *Repl) CheckpointHeld() bool {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
@@ -400,8 +400,8 @@ func (r *Repl) Checkpoint() *Checkpoint {
 		PauseTime:             r.pauseTime,
 		EventsRead:            applied,
 		EventsApplied:         applied,
-		LastReplicatedOpTime:  r.lastReplicatedOpTime,
-		CheckpointOpTime:      r.checkpointOpTime,
+		LastReplicatedTime:    r.lastReplicatedTime,
+		ResumePoint:           r.resumePoint,
 		ResumeToken:           r.resumeToken,
 		ResumeTokenInvalidate: r.resumeTokenInvalidate,
 		PendingDDL:            r.pending,
@@ -437,19 +437,20 @@ func (r *Repl) Recover(ctx context.Context, cp *Checkpoint) error {
 	r.pauseTime = pauseTime
 	r.eventsApplied = cp.EventsApplied
 	r.eventsRead.Store(cp.EventsApplied)
-	r.lastReplicatedOpTime = cp.LastReplicatedOpTime
-	r.checkpointOpTime = cp.CheckpointOpTime
+	r.lastReplicatedTime = cp.LastReplicatedTime
+	r.resumePoint = cp.ResumePoint
 	// Fall back to the legacy single-timestamp field for checkpoints persisted
-	// before checkpointOpTS existed. Pre-split, lastReplicatedOpTime was the
-	// resume point, so using it here preserves the saved replay position.
-	if r.checkpointOpTime.IsZero() {
-		r.checkpointOpTime = r.lastReplicatedOpTime
+	// before checkpointOpTS existed. Pre-split, the single saved field
+	// (lastOpTS) was the resume point, so using it here preserves the saved
+	// replay position.
+	if r.resumePoint.IsZero() {
+		r.resumePoint = r.lastReplicatedTime
 	}
 	// Restore does not undo target writes, so replay can start earlier than
 	// the retained last replicated time. That time may also include idle
 	// ticks. If interrupted, raise it to the resume point when it trails it.
-	if interrupted && r.lastReplicatedOpTime.Before(r.checkpointOpTime) {
-		r.lastReplicatedOpTime = r.checkpointOpTime
+	if interrupted && r.lastReplicatedTime.Before(r.resumePoint) {
+		r.lastReplicatedTime = r.resumePoint
 	}
 
 	if len(cp.ResumeToken) != 0 {
@@ -491,10 +492,10 @@ func (r *Repl) Status() Status {
 	}
 
 	return Status{
-		LastReplicatedOpTime: r.lastReplicatedOpTime,
-		CheckpointOpTime:     r.checkpointOpTime,
-		EventsRead:           r.eventsRead.Load(),
-		EventsApplied:        applied,
+		LastReplicatedTime: r.lastReplicatedTime,
+		ResumePoint:        r.resumePoint,
+		EventsRead:         r.eventsRead.Load(),
+		EventsApplied:      applied,
 
 		StartTime: r.startTime,
 		PauseTime: r.pauseTime,
@@ -552,8 +553,8 @@ func (r *Repl) Start(ctx context.Context, startAt, cloneFinishTS bson.Timestamp)
 		ctx, r.options, r.source, r.target, r.resolver, r.useCollectionBulk, r.useSimpleCollation,
 	)
 
-	r.lastReplicatedOpTime = startAt
-	r.checkpointOpTime = startAt
+	r.lastReplicatedTime = startAt
+	r.resumePoint = startAt
 	r.resumeToken = nil
 	r.resumeTokenTS = bson.Timestamp{}
 	r.resumeTokenInvalidate = false
@@ -655,7 +656,7 @@ func (r *Repl) Resume(ctx context.Context, cloneFinishTS bson.Timestamp) error {
 		return errors.New("not paused")
 	}
 
-	if r.checkpointOpTime.IsZero() {
+	if r.resumePoint.IsZero() {
 		return errors.New("missing resume point")
 	}
 
@@ -667,11 +668,11 @@ func (r *Repl) Resume(ctx context.Context, cloneFinishTS bson.Timestamp) error {
 	)
 
 	start := streamStart{
-		at: r.checkpointOpTime, token: cloneRaw(r.resumeToken), invalidated: r.resumeTokenInvalidate,
+		at: r.resumePoint, token: cloneRaw(r.resumeToken), invalidated: r.resumeTokenInvalidate,
 	}
 	go r.run(ctx, start, r.pending)
 
-	lg := log.New("repl").With(log.OpTime(r.checkpointOpTime.T, r.checkpointOpTime.I))
+	lg := log.New("repl").With(log.OpTime(r.resumePoint.T, r.resumePoint.I))
 	if start.token != nil {
 		lg = log.New("repl").With(log.OpTime(r.resumeTokenTS.T, r.resumeTokenTS.I))
 	}
@@ -1011,7 +1012,7 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 		// Join the watch so no change-stream read or setFailed outlives Done.
 		<-watchDone
 
-		r.stopRun(ctx, pool, handledEvent{r.lastHandled, r.lastHandledTS, r.lastHandledInvalidate})
+		r.stopExecution(ctx, pool, handledEvent{r.lastHandled, r.lastHandledTS, r.lastHandledInvalidate})
 	}()
 
 	changeEventCh := make(chan *ChangeEvent, r.options.EventQueueSize)
@@ -1045,10 +1046,10 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 	}()
 
 	r.uuidMap = r.catalog.UUIDMap()
-	// The catalog returns source databases, the key of recordedAt.
-	r.recordedAt = make(map[string]bson.Timestamp)
-	for db := range r.catalog.RecordedDatabases() {
-		r.recordedAt[db] = bson.Timestamp{}
+	// The catalog returns source databases, the key of claimedAt.
+	r.claimedAt = make(map[string]bson.Timestamp)
+	for db := range r.catalog.ClaimedDatabases() {
+		r.claimedAt[db] = bson.Timestamp{}
 	}
 
 	r.lastHandled = start.token
@@ -1215,7 +1216,7 @@ func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedT
 		return false
 	}
 
-	if _, ok := r.recordedAt[ns.Database]; !ok {
+	if _, ok := r.claimedAt[ns.Database]; !ok {
 		if !r.useDatabase(ctx, ns.Database, change.ClusterTime) {
 			return false
 		}
@@ -1228,7 +1229,7 @@ func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedT
 	}
 
 	if r.catalog.CollisionResolution().OwnsCollections() &&
-		!r.catalog.CollectionRecorded(ns.Database, ns.Collection) && !r.claimCollection(ctx, ns) {
+		!r.catalog.CollectionClaimed(ns.Database, ns.Collection) && !r.claimCollection(ctx, ns) {
 		return false
 	}
 
@@ -1248,7 +1249,7 @@ func (r *Repl) selects(change *ChangeEvent) (bool, bool) {
 			return true, true
 		}
 
-		_, recorded := r.recordedAt[change.Namespace.Database]
+		_, recorded := r.claimedAt[change.Namespace.Database]
 
 		return recorded, true
 	}
@@ -1294,21 +1295,21 @@ func (r *Repl) markHandled(change *ChangeEvent) {
 	r.lastHandledInvalidate = change.OperationType == Invalidate
 }
 
-// stopRun settles the execution after its watch and progress tracker have
+// stopExecution settles the execution after its watch and progress tracker have
 // joined. Leave the pool visible while Stop drains so status and checkpoints
 // can read live counters without waiting for target writes.
 //
 // A pause that drained every handled event saves the token of the last one,
 // lastHandled, so the resumed stream continues right after it: a timestamp
 // would redeliver the events sharing its cluster time.
-func (r *Repl) stopRun(ctx context.Context, pool *workerPool, last handledEvent) {
+func (r *Repl) stopExecution(ctx context.Context, pool *workerPool, last handledEvent) {
 	err := pool.Stop(ctx)
 
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
 	r.eventsApplied += pool.TotalEventsApplied()
-	r.advanceCheckpoint(pool.Checkpoint())
+	r.advanceCheckpoint(pool.ResumeBound())
 	r.pool = nil
 	if r.err == nil && err != nil {
 		r.err = err
@@ -1326,7 +1327,7 @@ func (r *Repl) stopRun(ctx context.Context, pool *workerPool, last handledEvent)
 	r.pauseTime = time.Now()
 	r.pausing = false
 
-	lg := log.New("repl").With(log.OpTime(r.lastReplicatedOpTime.T, r.lastReplicatedOpTime.I))
+	lg := log.New("repl").With(log.OpTime(r.lastReplicatedTime.T, r.lastReplicatedTime.I))
 	switch {
 	case r.err != nil:
 		lg.Debug("Change Replication stopped after failure")
@@ -1486,7 +1487,7 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		return false
 	}
 
-	r.syncDDLRecords(change)
+	r.syncDDLClaims(change)
 
 	r.lock.Lock()
 	r.pending = nil
@@ -1607,7 +1608,7 @@ func (r *Repl) applyUnsavedDDL(ctx context.Context, change *ChangeEvent, apply b
 			return false
 		}
 
-		r.syncDDLRecords(change)
+		r.syncDDLClaims(change)
 	}
 
 	r.lock.Lock()
@@ -1673,13 +1674,13 @@ func (r *Repl) checkTargetNamespaces(change *ChangeEvent) error {
 	}
 }
 
-// syncDDLRecords reconciles the dispatcher's claim stamps of the databases
+// syncDDLClaims reconciles the dispatcher's claim stamps of the databases
 // change touched.
-func (r *Repl) syncDDLRecords(change *ChangeEvent) {
-	r.syncRecordedDatabase(change.Namespace.Database, change.ClusterTime)
+func (r *Repl) syncDDLClaims(change *ChangeEvent) {
+	r.syncClaimedDatabase(change.Namespace.Database, change.ClusterTime)
 	if change.OperationType == Rename {
 		event := change.Event.(RenameEvent) //nolint:forcetypeassert // DDL parsing supplied the rename body.
-		r.syncRecordedDatabase(event.OperationDescription.To.Database, change.ClusterTime)
+		r.syncClaimedDatabase(event.OperationDescription.To.Database, change.ClusterTime)
 	}
 }
 
@@ -1771,7 +1772,7 @@ func (r *Repl) gateDatabases(ctx context.Context, ts bson.Timestamp, op string, 
 
 	// A failed check keeps the databases claimed before the failing one.
 	for _, db := range dbs {
-		r.syncRecordedDatabase(db, ts)
+		r.syncClaimedDatabase(db, ts)
 	}
 
 	if err != nil {
@@ -1802,7 +1803,7 @@ func (r *Repl) applyTick(ts, lastRoutedTS bson.Timestamp) {
 	}
 
 	r.lock.Lock()
-	r.advanceReportedOpTime(ts)
+	r.advanceLastReplicatedTime(ts)
 	r.lock.Unlock()
 }
 
@@ -1890,10 +1891,10 @@ func (r *Repl) trackPoolProgress(pool *workerPool, ticks <-chan time.Time, stop 
 	}
 }
 
-// advancePoolCheckpoint advances the resume point to the pool's Checkpoint
+// advancePoolCheckpoint advances the resume point to the pool's ResumeBound
 // (minimum committed TS, or first routed TS for a worker with no commit; the
 // same bound run's final checkpoint uses) and the last replicated time to the
-// pool's ReportedFrontier, which ignores fully drained workers so reporting
+// pool's ReportingBound, which ignores fully drained workers so reporting
 // keeps moving under uneven routing. Both locks are released before r.lock is
 // taken.
 //
@@ -1903,8 +1904,8 @@ func (r *Repl) trackPoolProgress(pool *workerPool, ticks <-chan time.Time, stop 
 // before the current resume point. watchWithRetry instead reopens after the
 // last queued event's token and preserves stream order.
 func (r *Repl) advancePoolCheckpoint(pool *workerPool) {
-	cp := pool.Checkpoint()
-	reported := pool.ReportedFrontier()
+	cp := pool.ResumeBound()
+	reported := pool.ReportingBound()
 
 	r.lock.Lock()
 	defer r.lock.Unlock()
@@ -1914,7 +1915,7 @@ func (r *Repl) advancePoolCheckpoint(pool *workerPool) {
 	}
 
 	if !reported.IsZero() {
-		r.advanceReportedOpTime(reported)
+		r.advanceLastReplicatedTime(reported)
 	}
 }
 
@@ -1923,7 +1924,7 @@ func (r *Repl) advancePoolCheckpoint(pool *workerPool) {
 // emit multiple distinct change stream events with the same clusterTime.
 func (r *Repl) isReplay(change *ChangeEvent) bool {
 	r.lock.Lock()
-	checkpoint := r.checkpointOpTime
+	checkpoint := r.resumePoint
 	r.lock.Unlock()
 
 	return !checkpoint.IsZero() && change.ClusterTime.Before(checkpoint)
@@ -1944,35 +1945,35 @@ func (r *Repl) shouldSkipReplay(change *ChangeEvent) bool {
 	return r.isReplay(change)
 }
 
-// advanceReportedOpTime updates only the last replicated time, from handled
+// advanceLastReplicatedTime updates only the last replicated time, from handled
 // events, worker progress or an idle-stream tick.
 // Caller must hold r.lock.
-func (r *Repl) advanceReportedOpTime(ts bson.Timestamp) {
-	if ts.After(r.lastReplicatedOpTime) {
-		r.lastReplicatedOpTime = ts
+func (r *Repl) advanceLastReplicatedTime(ts bson.Timestamp) {
+	if ts.After(r.lastReplicatedTime) {
+		r.lastReplicatedTime = ts
 	}
 }
 
-// advanceCheckpoint advances checkpointOpTime (the inclusive resume point
-// driven by handled events and worker bounds) and forwards lastReplicatedOpTime via
-// advanceReportedOpTime so migration lag reporting stays current. A saved
+// advanceCheckpoint advances resumePoint (the inclusive resume point
+// driven by handled events and worker bounds) and forwards lastReplicatedTime via
+// advanceLastReplicatedTime so migration lag reporting stays current. A saved
 // resume token is retired once the resume point strictly passes it: every
 // event at or before the token's cluster time is then handled, the events
 // sharing it included. A pending DDL event keeps its token until it is saved
 // as applied.
 // Caller must hold r.lock.
 func (r *Repl) advanceCheckpoint(ts bson.Timestamp) {
-	if ts.After(r.checkpointOpTime) {
-		r.checkpointOpTime = ts
+	if ts.After(r.resumePoint) {
+		r.resumePoint = ts
 	}
 
-	if r.resumeToken != nil && r.pending == nil && r.checkpointOpTime.After(r.resumeTokenTS) {
+	if r.resumeToken != nil && r.pending == nil && r.resumePoint.After(r.resumeTokenTS) {
 		r.resumeToken = nil
 		r.resumeTokenTS = bson.Timestamp{}
 		r.resumeTokenInvalidate = false
 	}
 
-	r.advanceReportedOpTime(ts)
+	r.advanceLastReplicatedTime(ts)
 }
 
 // poolIdle returns true when no events are pending in the worker pool.
@@ -2196,7 +2197,7 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent, replay *
 func (r *Repl) applyDropDatabase(ctx context.Context, change *ChangeEvent) error {
 	db := change.Namespace.Database
 	// An event older than the current claim must not drop newer target data.
-	usedAt := r.recordedAt[db]
+	usedAt := r.claimedAt[db]
 	stale := usedAt.After(change.ClusterTime)
 	selected := r.resolver.Scope().DatabaseSelected(db)
 	afterClone := change.ClusterTime.After(r.cloneFinishTS)

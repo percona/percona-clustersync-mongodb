@@ -191,7 +191,7 @@ func TestCloneStart_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 	assert.False(t, status.IsStarted())
 	assert.True(t, status.FinishTime.IsZero())
 	assert.Nil(t, c.Checkpoint(), "an unstarted clone has no checkpoint")
-	assert.Empty(t, cat.RecordedDatabases())
+	assert.Empty(t, cat.ClaimedDatabases())
 
 	var docs []bson.M
 	cur, err := targetOrders.Find(ctx, bson.D{}, nil)
@@ -303,7 +303,7 @@ func TestCloneStart_ChecksOnlyInventoryDatabases(t *testing.T) {
 	c := clone.NewClone(source, target, cat, includeResolver(t, selected+".*"), &clone.Options{}, false)
 
 	require.NoError(t, c.Start(ctx))
-	assert.Equal(t, map[string]struct{}{selected: {}}, cat.RecordedDatabases())
+	assert.Equal(t, map[string]struct{}{selected: {}}, cat.ClaimedDatabases())
 	awaitClone(ctx, t, c.Done(), "clone did not finish")
 	require.NoError(t, c.Status().Err)
 
@@ -339,7 +339,7 @@ func TestCloneStart_RestoredRecordsFollowTheNewInventory(t *testing.T) {
 	require.NoError(t, c.Start(ctx))
 	awaitClone(ctx, t, c.Done(), "clone did not finish")
 	require.NoError(t, c.Status().Err)
-	assert.Equal(t, map[string]struct{}{kept: {}}, cat.RecordedDatabases())
+	assert.Equal(t, map[string]struct{}{kept: {}}, cat.ClaimedDatabases())
 }
 
 // With failColls, the start check lists every clone inventory name once and stops
@@ -402,6 +402,6 @@ func TestCloneStart_FailCollsChecksOnlyInventoryNames(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, n, "another writer's collection is never touched")
 	for _, coll := range []string{"orders", "items", "fresh"} {
-		assert.True(t, cat.CollectionRecorded(db, coll), "the clone claims what it created")
+		assert.True(t, cat.CollectionClaimed(db, coll), "the clone claims what it created")
 	}
 }

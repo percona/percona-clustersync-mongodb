@@ -58,15 +58,15 @@ func makeRacePool(numWorkers int) *workerPool {
 // between only widen the window between those two loads. The scanner and the
 // router run concurrently, iterations are bounded, nothing sleeps.
 //
-// ReportedFrontier has the same shape and the same hazard (worker 0 is busy:
+// ReportingBound has the same shape and the same hazard (worker 0 is busy:
 // routed, never committed), so it races routing in its own subtest rather than
-// behind Checkpoint's locked scan, which would already have serialized it.
+// behind ResumeBound's locked scan, which would already have serialized it.
 func TestCheckpoint_ConcurrentRouteNeverSkipsNewlyRoutedWorker(t *testing.T) {
 	t.Parallel()
 
 	scans := map[string]func(*workerPool) bson.Timestamp{
-		"Checkpoint":       (*workerPool).Checkpoint,
-		"ReportedFrontier": (*workerPool).ReportedFrontier,
+		"ResumeBound":    (*workerPool).ResumeBound,
+		"ReportingBound": (*workerPool).ReportingBound,
 	}
 
 	for name, scan := range scans {

@@ -163,7 +163,7 @@ func TestCatalogCheckpointRecordsWithoutCollections(t *testing.T) {
 
 	restored := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFailDatabases, sel.Resolver{})
 	require.NoError(t, restored.Recover(cp))
-	assert.Equal(t, map[string]struct{}{"shop": {}}, restored.RecordedDatabases())
+	assert.Equal(t, map[string]struct{}{"shop": {}}, restored.ClaimedDatabases())
 	require.NoError(t, restored.UseDatabases(t.Context(), "shop"), "claimed path must need no client")
 	assert.Equal(t, cp, collisionCheckpoint(t, restored))
 }
@@ -188,7 +188,7 @@ func TestPrepareDatabasesDiscardsEarlierRecords(t *testing.T) {
 	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 	require.NoError(t, cat.UseDatabases(t.Context(), "earlier"))
 	require.NoError(t, cat.PrepareDatabases(t.Context(), []string{"current"}))
-	assert.Equal(t, map[string]struct{}{"current": {}}, cat.RecordedDatabases())
+	assert.Equal(t, map[string]struct{}{"current": {}}, cat.ClaimedDatabases())
 }
 
 func TestShardCollectionBookkeepingWithoutCatalogEntry(t *testing.T) {
@@ -221,9 +221,9 @@ func TestRecordedDatabasesAreSourceDatabases(t *testing.T) {
 		mappedResolver(t, map[string]string{"a": "b"}))
 	require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{"b": "a"}}))
 
-	assert.Equal(t, map[string]struct{}{"a": {}}, cat.RecordedDatabases())
-	assert.True(t, cat.IsDatabaseRecorded("a"))
-	assert.False(t, cat.IsDatabaseRecorded("b"))
+	assert.Equal(t, map[string]struct{}{"a": {}}, cat.ClaimedDatabases())
+	assert.True(t, cat.IsDatabaseClaimed("a"))
+	assert.False(t, cat.IsDatabaseClaimed("b"))
 	assert.Equal(t, map[string]string{"b": "a"}, collisionCheckpoint(t, cat).TargetDatabases)
 }
 
@@ -239,7 +239,7 @@ func TestUseDatabaseRecordsTargetForSource(t *testing.T) {
 
 	assert.Equal(t, map[string]string{"b": "a", "c": "b", "unmapped": "unmapped"},
 		collisionCheckpoint(t, cat).TargetDatabases)
-	assert.Equal(t, map[string]struct{}{"a": {}, "b": {}, "unmapped": {}}, cat.RecordedDatabases())
+	assert.Equal(t, map[string]struct{}{"a": {}, "b": {}, "unmapped": {}}, cat.ClaimedDatabases())
 }
 
 // The catalog's pairs are the resolver's, one per position: a same-database
@@ -280,7 +280,7 @@ func TestUseDatabaseRecoveredRecordNeedsNothing(t *testing.T) {
 
 			cat, sent := newMockTargetCatalog(t, resolution, mappedResolver(t, map[string]string{"a": "b"}))
 			saves := 0
-			cat.SetRecordSaver(func(context.Context) error {
+			cat.SetClaimSaver(func(context.Context) error {
 				saves++
 
 				return nil
@@ -374,7 +374,7 @@ func TestMappingCollisionOnAcquisition(t *testing.T) {
 				// with another error.
 				cat, sent := newMockTargetCatalog(t, resolution, mappedResolver(t, map[string]string{"a": "b"}))
 				saves := 0
-				cat.SetRecordSaver(func(context.Context) error {
+				cat.SetClaimSaver(func(context.Context) error {
 					saves++
 
 					return nil
@@ -400,8 +400,8 @@ func TestMappingCollisionOnAcquisition(t *testing.T) {
 				assert.Empty(t, sent.all())
 				assert.Zero(t, saves)
 				assert.Equal(t, before, collisionCheckpoint(t, cat))
-				assert.False(t, cat.IsDatabaseRecorded("b"))
-				assert.False(t, cat.IsDatabaseRecorded("fresh"), "no other database of the send may be acquired")
+				assert.False(t, cat.IsDatabaseClaimed("b"))
+				assert.False(t, cat.IsDatabaseClaimed("fresh"), "no other database of the send may be acquired")
 				assert.Empty(t, cat.Databases["b"].Collections, "no index may be recorded as failed")
 			})
 		}
@@ -414,10 +414,10 @@ func TestRecordPairsRefusesAnotherSourcesTarget(t *testing.T) {
 	t.Parallel()
 
 	cat := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
-	require.NoError(t, cat.recordPairs(databasePair{source: "a", target: "b"}))
-	require.NoError(t, cat.recordPairs(databasePair{source: "a", target: "b"}), "claiming again is a no-op")
+	require.NoError(t, cat.claimPairs(databasePair{source: "a", target: "b"}))
+	require.NoError(t, cat.claimPairs(databasePair{source: "a", target: "b"}), "claiming again is a no-op")
 
-	err := cat.recordPairs(databasePair{source: "x", target: "y"}, databasePair{source: "b", target: "b"})
+	err := cat.claimPairs(databasePair{source: "x", target: "y"}, databasePair{source: "b", target: "b"})
 
 	require.EqualError(t, err, `mapping collision: source databases "a" and "b" both resolve to target database "b"`)
 	assert.True(t, IsTargetDatabaseError(err))

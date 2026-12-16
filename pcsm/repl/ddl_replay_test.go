@@ -116,9 +116,9 @@ func newDDLTestRepl(t *testing.T, cat Catalog) *Repl {
 
 	return &Repl{
 		catalog: cat, resolver: sel.Resolver{},
-		pool:       makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
-		recordedAt: map[string]bson.Timestamp{"shop": {}, "archive": {}},
-		startTime:  time.Now(), pauseCh: make(chan struct{}), doneCh: doneCh,
+		pool:      makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
+		claimedAt: map[string]bson.Timestamp{"shop": {}, "archive": {}},
+		startTime: time.Now(), pauseCh: make(chan struct{}), doneCh: doneCh,
 	}
 }
 
@@ -133,18 +133,18 @@ func TestApplyDDL_SavesAroundTargetWritingDDL(t *testing.T) {
 	}
 	r := newDDLTestRepl(t, cat)
 	r.lastHandled, r.lastHandledTS = predecessor, predTS
-	r.checkpointOpTime = bson.Timestamp{T: 10}
+	r.resumePoint = bson.Timestamp{T: 10}
 
 	var saves []*Checkpoint
 	var heldAtSend bool
 	r.SetCheckpointSaver(func(context.Context) error {
-		assert.False(t, r.SnapshotHeld(), "a save never runs while the event is being sent")
+		assert.False(t, r.CheckpointHeld(), "a save never runs while the event is being sent")
 		saves = append(saves, r.Checkpoint())
 
 		return nil
 	})
 	cat.onRename = func() {
-		heldAtSend = r.SnapshotHeld()
+		heldAtSend = r.CheckpointHeld()
 		require.Len(t, saves, 1, "the rename is sent only after its pending save")
 	}
 
@@ -168,8 +168,8 @@ func TestApplyDDL_SavesAroundTargetWritingDDL(t *testing.T) {
 	post := saves[1]
 	assert.Nil(t, post.PendingDDL)
 	assert.Equal(t, own, post.ResumeToken, "the applied save resumes right after the event")
-	assert.Equal(t, ddlTS, post.CheckpointOpTime)
-	assert.False(t, r.SnapshotHeld())
+	assert.Equal(t, ddlTS, post.ResumePoint)
+	assert.False(t, r.CheckpointHeld())
 }
 
 func TestApplyDDL_UnacknowledgedSaveSendsNothing(t *testing.T) {
@@ -189,7 +189,7 @@ func TestApplyDDL_UnacknowledgedSaveSendsNothing(t *testing.T) {
 			cat := &ddlCatalog{mockCatalog: &mockCatalog{}}
 			r := newDDLTestRepl(t, cat)
 			floor := bson.Timestamp{T: 10}
-			r.checkpointOpTime = floor
+			r.resumePoint = floor
 			r.SetCheckpointSaver(func(context.Context) error {
 				if errors.Is(saveErr, context.Canceled) {
 					cancel()
@@ -203,9 +203,9 @@ func TestApplyDDL_UnacknowledgedSaveSendsNothing(t *testing.T) {
 			require.False(t, r.applyDDL(ctx, change))
 
 			assert.Zero(t, cat.renames, "nothing is sent without an acknowledged save")
-			assert.False(t, r.SnapshotHeld())
+			assert.False(t, r.CheckpointHeld())
 			status := r.Status()
-			assert.Equal(t, floor, status.CheckpointOpTime)
+			assert.Equal(t, floor, status.ResumePoint)
 			if errors.Is(saveErr, context.Canceled) {
 				assert.NoError(t, status.Err, "a canceled execution is not failed")
 			} else {
@@ -353,7 +353,7 @@ func TestAdvanceCheckpoint_RetiresTokenOnlyPastIt(t *testing.T) {
 	r.pending = nil
 	r.advanceCheckpoint(bson.Timestamp{T: 30, I: 1})
 	require.Nil(t, r.resumeToken, "a resume point strictly past the token retires it")
-	require.Equal(t, bson.Timestamp{T: 30, I: 1}, r.checkpointOpTime)
+	require.Equal(t, bson.Timestamp{T: 30, I: 1}, r.resumePoint)
 }
 
 func TestWorkerPool_ForgetDrainedUnpinsIdleWorkers(t *testing.T) {
@@ -382,12 +382,12 @@ func TestWorkerPool_ForgetDrainedUnpinsIdleWorkers(t *testing.T) {
 	require.NoError(t, pool.Barrier())
 	pool.ForgetDrained()
 	pool.ReleaseBarrier()
-	require.True(t, pool.Checkpoint().IsZero(), "drained workers impose no constraint")
+	require.True(t, pool.ResumeBound().IsZero(), "drained workers impose no constraint")
 
 	// Only worker 1 gets events after the barrier; idle worker 0 must not pin.
 	route(bson.Timestamp{T: 50}, keys[1])
 	require.Eventually(t, pool.Idle, 5*time.Second, 10*time.Millisecond)
-	require.Equal(t, bson.Timestamp{T: 50}, pool.Checkpoint())
+	require.Equal(t, bson.Timestamp{T: 50}, pool.ResumeBound())
 }
 
 func buildStreamOptions(t *testing.T, b *options.ChangeStreamOptionsBuilder) *options.ChangeStreamOptions {
@@ -449,7 +449,8 @@ func TestStopRun_SavesPauseTokenAfterCleanDrain(t *testing.T) {
 		t.Parallel()
 
 		r := &Repl{doneCh: make(chan struct{}), startTime: time.Now()}
-		r.stopRun(t.Context(), makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), handledEvent{token: last, ts: lastTS})
+		pool := makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}})
+		r.stopExecution(t.Context(), pool, handledEvent{token: last, ts: lastTS})
 		assert.Equal(t, last, r.Checkpoint().ResumeToken)
 	})
 
@@ -459,7 +460,7 @@ func TestStopRun_SavesPauseTokenAfterCleanDrain(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		r := &Repl{doneCh: make(chan struct{}), startTime: time.Now()}
-		r.stopRun(ctx, makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), handledEvent{token: last, ts: lastTS})
+		r.stopExecution(ctx, makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), handledEvent{token: last, ts: lastTS})
 		assert.Nil(t, r.Checkpoint().ResumeToken, "an abandoned drain proves nothing applied")
 	})
 
@@ -467,7 +468,8 @@ func TestStopRun_SavesPauseTokenAfterCleanDrain(t *testing.T) {
 		t.Parallel()
 
 		r := &Repl{doneCh: make(chan struct{}), startTime: time.Now(), err: errors.New("boom")}
-		r.stopRun(t.Context(), makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}), handledEvent{token: last, ts: lastTS})
+		pool := makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}})
+		r.stopExecution(t.Context(), pool, handledEvent{token: last, ts: lastTS})
 		assert.Nil(t, r.Checkpoint().ResumeToken)
 	})
 }
@@ -555,7 +557,7 @@ type claimCatalog struct {
 	claimErr error
 }
 
-func (c *claimCatalog) CollectionRecorded(_, _ string) bool { return false }
+func (c *claimCatalog) CollectionClaimed(_, _ string) bool { return false }
 
 func (c *claimCatalog) ClaimCollection(_ context.Context, ns catalog.Namespace, save bool) error {
 	c.claims = append(c.claims, ns)
@@ -634,7 +636,7 @@ func (c *movedCatalog) UUIDMap() catalog.UUIDMap {
 	return catalog.UUIDMap{hex.EncodeToString(c.uuid.Data): {Database: "shop", Collection: "a"}}
 }
 
-func (c *movedCatalog) CollectionRecorded(_, _ string) bool { return true }
+func (c *movedCatalog) CollectionClaimed(_, _ string) bool { return true }
 
 // On a sharded 8.3 source movePrimary gives shop.a a new UUID with no event:
 // its first insert after the move carries it. A move after the clone window
@@ -686,7 +688,7 @@ func TestDispatchDML_MovedCollectionUnderANewUUID(t *testing.T) {
 					assert.Equal(t, []bool{true}, cat.drained,
 						"every write of the old UUID is applied before the catalog stops knowing it")
 					assert.Equal(t, newUUID, cat.uuid)
-					assert.Equal(t, moved.ClusterTime, r.Status().CheckpointOpTime,
+					assert.Equal(t, moved.ClusterTime, r.Status().ResumePoint,
 						"a restore holding the new UUID resumes at the event that carried it")
 					assert.Equal(t, moved.ClusterTime, lastRouted)
 
@@ -836,7 +838,7 @@ func TestApplyDDL_FailedPendingSaveIsSavedAgainOnResume(t *testing.T) {
 	cat := &ddlCatalog{mockCatalog: &mockCatalog{}, states: map[string]mdb.NamespaceState{"shop.a": present(1)}}
 	r := newDDLTestRepl(t, cat)
 	r.lastHandled, r.lastHandledTS = predecessor, predTS
-	r.checkpointOpTime = bson.Timestamp{T: 10}
+	r.resumePoint = bson.Timestamp{T: 10}
 	saved := testToken(bson.Timestamp{T: 15}, 1)
 	r.resumeToken, r.resumeTokenTS = saved, bson.Timestamp{T: 15}
 

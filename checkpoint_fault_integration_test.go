@@ -259,7 +259,7 @@ func TestCheckpointOperationTimeoutEndsLiveTenure(t *testing.T) {
 	require.NoError(t, ctx.Err())
 	role, _ := s.instance.CurrentRole()
 	require.Equal(t, ha.RoleStandby, role)
-	require.Equal(t, ha.Term(3), s.minTerm)
+	require.Equal(t, ha.LeaseTerm(3), s.minTerm)
 	require.Equal(t, int64(1), writes.Load())
 }
 

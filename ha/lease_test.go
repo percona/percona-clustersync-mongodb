@@ -289,5 +289,5 @@ func TestInstanceInfoDefaultRole(t *testing.T) {
 
 	role, term := m.CurrentRole()
 	assert.Equal(t, RoleStandby, role, "default role should be STANDBY")
-	assert.Equal(t, Term(0), term, "default lease term should be 0")
+	assert.Equal(t, LeaseTerm(0), term, "default lease term should be 0")
 }

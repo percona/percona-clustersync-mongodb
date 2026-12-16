@@ -284,7 +284,7 @@ func (f *collisionFixture) stopped(parent context.Context, reason string) {
 	}))
 	require.ErrorContains(f.t, f.r.Status().Err, reason)
 	require.ErrorContains(f.t, f.r.Status().Err, f.db)
-	require.NotContains(f.t, f.cat.RecordedDatabases(), f.db)
+	require.NotContains(f.t, f.cat.ClaimedDatabases(), f.db)
 }
 
 func (f *collisionFixture) checkpoint() *catalog.Checkpoint {
@@ -304,10 +304,10 @@ func (f *collisionFixture) recorded(want bool) {
 	cp := f.checkpoint()
 	if want {
 		require.Equal(f.t, f.db, cp.TargetDatabases[f.db])
-		require.Contains(f.t, f.cat.RecordedDatabases(), f.db)
+		require.Contains(f.t, f.cat.ClaimedDatabases(), f.db)
 	} else {
 		require.NotContains(f.t, cp.TargetDatabases, f.db)
-		require.NotContains(f.t, f.cat.RecordedDatabases(), f.db)
+		require.NotContains(f.t, f.cat.ClaimedDatabases(), f.db)
 	}
 }
 
@@ -377,7 +377,7 @@ func (f *collisionFixture) restore(
 func collisionResumeCheckpoint(ts bson.Timestamp) *Checkpoint {
 	return &Checkpoint{
 		StartTime: time.Now(), PauseTime: time.Now(),
-		LastReplicatedOpTime: ts, CheckpointOpTime: ts,
+		LastReplicatedTime: ts, ResumePoint: ts,
 	}
 }
 
@@ -746,7 +746,7 @@ func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionF
 				f.has(ctx, f.target, f.db, "orders", "foreign", true)
 				require.Zero(t, f.commands.count(f.db, "drop"))
 				require.Zero(t, f.commands.count(f.db, "dropDatabase"))
-				require.False(t, f.r.Status().CheckpointOpTime.After(lastDrop))
+				require.False(t, f.r.Status().ResumePoint.After(lastDrop))
 			} else {
 				f.marker(ctx, "recreated")
 				f.pause(ctx)
@@ -839,7 +839,7 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 				existedAt bool
 			)
 			// The saver runs on the dispatcher goroutine: no require here.
-			cat.SetRecordSaver(func(ctx context.Context) error {
+			cat.SetClaimSaver(func(ctx context.Context) error {
 				exists, err := mdb.DatabaseExists(ctx, f.target, f.db)
 				if err != nil {
 					return errors.Wrap(err, "check target database")
@@ -853,7 +853,7 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 				mu.Lock()
 				defer mu.Unlock()
 				saves++
-				saved, resumeAt, existedAt = data, f.r.Checkpoint().CheckpointOpTime, exists
+				saved, resumeAt, existedAt = data, f.r.Checkpoint().ResumePoint, exists
 
 				return nil
 			})
@@ -905,7 +905,7 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 				saves    int
 			)
 			// The saver runs on the dispatcher goroutine: no require here.
-			cat.SetRecordSaver(func(context.Context) error {
+			cat.SetClaimSaver(func(context.Context) error {
 				cat.LockWrite()
 				data, err := bson.Marshal(cat.Checkpoint())
 				cat.UnlockWrite()
@@ -915,7 +915,7 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 				mu.Lock()
 				defer mu.Unlock()
 				saves++
-				saved, resumeAt = data, f.r.Checkpoint().CheckpointOpTime
+				saved, resumeAt = data, f.r.Checkpoint().ResumePoint
 
 				return nil
 			})
@@ -1002,9 +1002,9 @@ func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collision
 		f.has(ctx, f.target, f.db, "foreign", "kept", true)
 		f.has(ctx, f.target, f.db, "archive", "source", true)
 		f.has(ctx, f.target, f.db, "archive", "after", true)
-		assert.True(t, f.cat.CollectionRecorded(f.db, "archive"), "the record moves with the rename")
-		assert.False(t, f.cat.CollectionRecorded(f.db, "orders"))
-		assert.False(t, f.cat.CollectionRecorded(f.db, "foreign"))
+		assert.True(t, f.cat.CollectionClaimed(f.db, "archive"), "the record moves with the rename")
+		assert.False(t, f.cat.CollectionClaimed(f.db, "orders"))
+		assert.False(t, f.cat.CollectionClaimed(f.db, "foreign"))
 		assert.Zero(t, f.commands.count(f.db, "dropDatabase"))
 	})
 
@@ -1057,7 +1057,7 @@ func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collision
 		require.NoError(t, err)
 		assert.Equal(t, []string{"foreign"}, names)
 		assert.Zero(t, f.commands.count(f.db, "dropDatabase"), "failColls never drops a database")
-		assert.False(t, f.cat.IsDatabaseRecorded(f.db), "the drop after the clone window disowns")
+		assert.False(t, f.cat.IsDatabaseClaimed(f.db), "the drop after the clone window disowns")
 	})
 
 	t.Run("failColls_restore_after_rename_keeps_claims", func(t *testing.T) {
@@ -1083,7 +1083,7 @@ func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collision
 		require.NoError(t, f.r.Status().Err)
 		f.has(ctx, f.target, f.db, "archive", "source", true)
 		f.has(ctx, f.target, f.db, "foreign", "kept", true)
-		assert.True(t, f.cat.CollectionRecorded(f.db, "archive"))
+		assert.True(t, f.cat.CollectionClaimed(f.db, "archive"))
 		assert.Zero(t, f.commands.count("admin", "renameCollection"), "the replayed rename is reflected")
 	})
 }

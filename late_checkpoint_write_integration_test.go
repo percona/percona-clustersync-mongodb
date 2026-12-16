@@ -107,7 +107,7 @@ func TestLateWriteOfEndedTermCannotRegressTheFencedCheckpoint(t *testing.T) {
 	// the server.
 	s.observeHolding(ctx, ha.Holding{Held: true, Term: 8})
 	promoted := awaitTenure(t, ctx, s)
-	require.Equal(t, ha.Term(8), promoted.term)
+	require.Equal(t, ha.LeaseTerm(8), promoted.term)
 	require.Equal(t, pcsm.State(pcsm.StateFinalizing), promoted.pipeline.Status(ctx).State)
 
 	release()

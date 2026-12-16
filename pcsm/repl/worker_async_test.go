@@ -63,7 +63,7 @@ func TestEnqueueBulk_SealsBulkAndQueues(t *testing.T) {
 
 	pb := <-w.pendingBulkCh
 	assert.Equal(t, mock, pb.writer, "queued writer should be the original mock")
-	assert.Equal(t, ts, pb.checkpoint, "checkpoint should match pendingTS at seal time")
+	assert.Equal(t, ts, pb.commitTS, "checkpoint should match pendingTS at seal time")
 
 	// Verify a fresh bulkWriter replaced the old one.
 	assert.True(t, w.currentBulkWrite.Empty(), "new bulkWriter should be empty")

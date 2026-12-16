@@ -36,10 +36,10 @@ func TestFailColls_FailedRecordSaveNamesTheTargetNamespace(t *testing.T) {
 	errSave := errors.New("checkpoint outcome could not be confirmed")
 	c := mappedFailCollsCatalog(t, collectionPort())
 	saves := 0
-	c.SetRecordSaver(func(context.Context) error {
+	c.SetClaimSaver(func(context.Context) error {
 		saves++
 
-		assert.True(t, c.CollectionRecorded("a", "orders"), "the save holds the claim")
+		assert.True(t, c.CollectionClaimed("a", "orders"), "the save holds the claim")
 
 		return errSave
 	})
@@ -50,7 +50,7 @@ func TestFailColls_FailedRecordSaveNamesTheTargetNamespace(t *testing.T) {
 	assert.Equal(t, 1, saves)
 	assert.True(t, IsTargetDatabaseError(err))
 	assert.Contains(t, err.Error(), `save claim on target collection "b.orders"`)
-	assert.False(t, c.CollectionRecorded("a", "orders"))
+	assert.False(t, c.CollectionClaimed("a", "orders"))
 }
 
 // readBackFails is a target whose listings fail from a successful create on,
@@ -99,7 +99,7 @@ func TestFailColls_UnreadCreateDoesNotOutliveARelease(t *testing.T) {
 
 			err := c.CreateCollection(t.Context(), db, "orders", &CreateCollectionOptions{})
 			require.ErrorIs(t, err, errRead)
-			require.False(t, c.CollectionRecorded(db, "orders"))
+			require.False(t, c.CollectionClaimed(db, "orders"))
 
 			port.mu.Lock()
 			port.listErr = nil
@@ -114,7 +114,7 @@ func TestFailColls_UnreadCreateDoesNotOutliveARelease(t *testing.T) {
 		unread("a")
 
 		require.NoError(t, c.CreateCollection(t.Context(), "a", "orders", &CreateCollectionOptions{}))
-		assert.True(t, c.CollectionRecorded("a", "orders"))
+		assert.True(t, c.CollectionClaimed("a", "orders"))
 		assert.Equal(t, []string{"create b.orders"}, sends(port, "create"), "the retry created nothing")
 	})
 
@@ -128,7 +128,7 @@ func TestFailColls_UnreadCreateDoesNotOutliveARelease(t *testing.T) {
 		// Source database a is dropped after the clone: target database b
 		// is disowned.
 		require.NoError(t, c.ApplySourceDropDatabase(t.Context(), "a", true, true, false))
-		require.False(t, c.IsDatabaseRecorded("a"))
+		require.False(t, c.IsDatabaseClaimed("a"))
 
 		// Another writer puts a collection of its own under the name.
 		occupied := Namespace{Database: "b", Collection: "orders"}
@@ -136,14 +136,14 @@ func TestFailColls_UnreadCreateDoesNotOutliveARelease(t *testing.T) {
 
 		err := c.CreateCollection(t.Context(), "b", "orders", &CreateCollectionOptions{})
 
-		assert.False(t, c.CollectionRecorded("b", "orders"),
+		assert.False(t, c.CollectionClaimed("b", "orders"),
 			"a collection the migration did not create was claimed as its own")
 		requireCollision(t, err, occupied)
 
 		// The disownment of target database b is none of target database b2.
 		require.NoError(t, c.CreateCollection(t.Context(), "b2", "orders", &CreateCollectionOptions{}),
 			"the disownment forgot the create in another target database")
-		assert.True(t, c.CollectionRecorded("b2", "orders"))
+		assert.True(t, c.CollectionClaimed("b2", "orders"))
 	})
 }
 

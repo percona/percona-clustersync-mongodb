@@ -160,7 +160,7 @@ func TestInstanceDefaultRole(t *testing.T) {
 
 	role, term := m.currentRole()
 	assert.Equal(t, RoleStandby, role, "default role should be STANDBY")
-	assert.Equal(t, Term(0), term, "default lease term should be 0")
+	assert.Equal(t, LeaseTerm(0), term, "default lease term should be 0")
 }
 
 func TestSetRoleRoundTrip(t *testing.T) {
@@ -171,13 +171,13 @@ func TestSetRoleRoundTrip(t *testing.T) {
 	m.SetRole(RoleActive, 7)
 	role, term := m.currentRole()
 	assert.Equal(t, RoleActive, role)
-	assert.Equal(t, Term(7), term)
+	assert.Equal(t, LeaseTerm(7), term)
 
 	// A subsequent transition overwrites the previous one.
 	m.SetRole(RoleStandby, 8)
 	role, term = m.currentRole()
 	assert.Equal(t, RoleStandby, role)
-	assert.Equal(t, Term(8), term)
+	assert.Equal(t, LeaseTerm(8), term)
 }
 
 func TestSetRoleReportsTransition(t *testing.T) {
@@ -219,7 +219,7 @@ func TestSetRoleNudgeCoalesces(t *testing.T) {
 
 	role, term := m.currentRole()
 	assert.Equal(t, RoleActive, role)
-	assert.Equal(t, Term(2), term, "latest SetRole state must win even when the nudge is coalesced")
+	assert.Equal(t, LeaseTerm(2), term, "latest SetRole state must win even when the nudge is coalesced")
 
 	// Exactly one token should be buffered (coalesced).
 	<-m.beatNow
@@ -254,7 +254,7 @@ func TestSetRoleConcurrent(t *testing.T) {
 
 	for i := range n {
 		wg.Go(func() {
-			m.SetRole(RoleActive, Term(i))
+			m.SetRole(RoleActive, LeaseTerm(i))
 		})
 	}
 

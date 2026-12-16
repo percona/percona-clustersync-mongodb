@@ -149,7 +149,7 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 				for _, db := range dbs {
 					assert.Contains(t, err.Error(), db)
 				}
-				assert.Empty(t, cat.RecordedDatabases())
+				assert.Empty(t, cat.ClaimedDatabases())
 				assert.Equal(t, []string{"listDatabases"}, names)
 			case CollisionDropDatabases:
 				require.NoError(t, err)
@@ -165,11 +165,11 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 					require.NoError(t, listErr)
 					assert.Empty(t, colls)
 				}
-				assert.Len(t, cat.RecordedDatabases(), len(dbs))
+				assert.Len(t, cat.ClaimedDatabases(), len(dbs))
 			case CollisionDropCollections:
 				require.NoError(t, err)
 				assert.Empty(t, names)
-				assert.Len(t, cat.RecordedDatabases(), len(dbs))
+				assert.Len(t, cat.ClaimedDatabases(), len(dbs))
 			}
 			if resolution != CollisionDropCollections {
 				require.NotEmpty(t, commands)
@@ -202,7 +202,7 @@ func TestUseDatabaseRuntimeListing(t *testing.T) {
 				require.Equal(t, []string{"listDatabases"}, collisionCommandNames(t, commands))
 				assertCollisionListing(t, commands[0], db)
 			}
-			assert.Contains(t, cat.RecordedDatabases(), db)
+			assert.Contains(t, cat.ClaimedDatabases(), db)
 			require.NoError(t, cat.UseDatabases(t.Context(), db))
 			assert.Empty(t, monitor.take(), "claimed gate sends nothing")
 		})
@@ -225,7 +225,7 @@ func TestPrepareDatabasesProtectsPCSMDatabase(t *testing.T) {
 	require.ErrorAs(t, err, &collision)
 	assert.Equal(t, []string{config.PCSMDatabase}, collision.Databases)
 	assert.Equal(t, []string{"listDatabases"}, collisionCommandNames(t, monitor.take()))
-	assert.Empty(t, cat.RecordedDatabases())
+	assert.Empty(t, cat.ClaimedDatabases())
 }
 
 func collisionFailCommand(t *testing.T, client *mongo.Client, command string, code int32) {
@@ -257,7 +257,7 @@ func TestDatabaseListingFailureRecordsNothing(t *testing.T) {
 				err = cat.UseDatabases(t.Context(), "new")
 			}
 			assertTargetCommandError(t, err, 13)
-			assert.Empty(t, cat.RecordedDatabases())
+			assert.Empty(t, cat.ClaimedDatabases())
 			assert.Nil(t, collisionCheckpoint(t, cat))
 		})
 	}
@@ -290,17 +290,17 @@ func TestDropDatabaseFailurePreservesCatalog(t *testing.T) {
 				collisionFailCommand(t, client, "dropDatabase", code)
 				monitor.take()
 				if release {
-					err = cat.releaseDatabase(t.Context(), cat.pair(db))
+					err = cat.disownDatabase(t.Context(), cat.pair(db))
 				} else {
 					err = cat.UseDatabases(t.Context(), db)
 				}
 				assertTargetCommandError(t, err, code)
 				assert.Equal(t, before, collisionCheckpoint(t, cat))
 				if release {
-					assert.Contains(t, cat.RecordedDatabases(), db)
+					assert.Contains(t, cat.ClaimedDatabases(), db)
 					assert.Contains(t, before.Catalog[db].Collections, "foreign")
 				} else {
-					assert.Empty(t, cat.RecordedDatabases())
+					assert.Empty(t, cat.ClaimedDatabases())
 				}
 				commands := monitor.take()
 				drops := 0
@@ -357,11 +357,11 @@ func TestApplySourceDropDatabaseStaleKeepsNewerData(t *testing.T) {
 			_, err := client.Database(db).Collection("orders").InsertOne(t.Context(), bson.D{{"_id", "newer"}})
 			require.NoError(t, err)
 			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution, sel.Resolver{})
-			require.NoError(t, cat.recordPairs(cat.pair(db)))
+			require.NoError(t, cat.claimPairs(cat.pair(db)))
 
 			require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), db, true, true, true))
 
-			assert.True(t, cat.IsDatabaseRecorded(db))
+			assert.True(t, cat.IsDatabaseClaimed(db))
 			var doc bson.M
 			require.NoError(t, client.Database(db).Collection("orders").
 				FindOne(t.Context(), bson.D{{"_id", "newer"}}).Decode(&doc))
@@ -385,7 +385,7 @@ func TestUseDatabaseSavesRecordBeforeFirstWrite(t *testing.T) {
 			db := collisionDatabase(t, client)
 			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution, sel.Resolver{})
 			saves := 0
-			cat.SetRecordSaver(func(ctx context.Context) error {
+			cat.SetClaimSaver(func(ctx context.Context) error {
 				saves++
 				assert.Equal(t, db, collisionCheckpoint(t, cat).TargetDatabases[db])
 				exists, err := mdb.DatabaseExists(ctx, client, db)
@@ -403,7 +403,7 @@ func TestUseDatabaseSavesRecordBeforeFirstWrite(t *testing.T) {
 			} else {
 				assert.Equal(t, 1, saves)
 			}
-			assert.Contains(t, cat.RecordedDatabases(), db)
+			assert.Contains(t, cat.ClaimedDatabases(), db)
 		})
 	}
 }
@@ -419,7 +419,7 @@ func TestUseDatabaseFailedSaveForgetsRecord(t *testing.T) {
 	errWriterGone := errors.New("checkpoint writer gone")
 	saveErr := errWriterGone
 	saves := 0
-	cat.SetRecordSaver(func(context.Context) error {
+	cat.SetClaimSaver(func(context.Context) error {
 		saves++
 
 		return saveErr
@@ -428,13 +428,13 @@ func TestUseDatabaseFailedSaveForgetsRecord(t *testing.T) {
 	err := cat.CreateCollection(t.Context(), db, "orders", &CreateCollectionOptions{})
 	require.ErrorIs(t, err, errWriterGone)
 	assert.True(t, IsTargetDatabaseError(err))
-	assert.NotContains(t, cat.RecordedDatabases(), db)
+	assert.NotContains(t, cat.ClaimedDatabases(), db)
 	assert.NotContains(t, collisionCommandNames(t, commands.take()), "create")
 
 	saveErr = nil
 	require.NoError(t, cat.CreateCollection(t.Context(), db, "orders", &CreateCollectionOptions{}))
 	assert.Equal(t, 2, saves)
-	assert.Contains(t, cat.RecordedDatabases(), db)
+	assert.Contains(t, cat.ClaimedDatabases(), db)
 }
 
 func TestRenameGatesEveryDatabase(t *testing.T) {
@@ -464,7 +464,7 @@ func TestRenameGatesEveryDatabase(t *testing.T) {
 			commands := monitor.take()
 			require.Equal(t, []string{"listDatabases"}, collisionCommandNames(t, commands))
 			assertCollisionListing(t, commands[0], occupied)
-			assert.NotContains(t, cat.RecordedDatabases(), occupied)
+			assert.NotContains(t, cat.ClaimedDatabases(), occupied)
 		})
 	}
 }
@@ -551,8 +551,8 @@ func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
 	}))
 	before := collisionCheckpoint(t, release)
 	assertTargetCommandError(t, acquire.UseDatabases(ctx, acquireDB), 13)
-	assert.Empty(t, acquire.RecordedDatabases())
-	assertTargetCommandError(t, release.releaseDatabase(ctx, release.pair(releaseDB)), 13)
+	assert.Empty(t, acquire.ClaimedDatabases())
+	assertTargetCommandError(t, release.disownDatabase(ctx, release.pair(releaseDB)), 13)
 	assert.Equal(t, before, collisionCheckpoint(t, release))
 	for _, db := range []string{acquireDB, releaseDB} {
 		count, countErr := admin.Database(db).Collection("foreign").CountDocuments(ctx, bson.D{})
@@ -572,8 +572,8 @@ func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
 		{"grantRolesToUser", "pcsm"}, {"roles", bson.A{"dropDatabases"}},
 	}).Err())
 	require.NoError(t, acquire.UseDatabases(ctx, acquireDB))
-	assert.Equal(t, map[string]struct{}{acquireDB: {}}, acquire.RecordedDatabases())
-	require.NoError(t, release.releaseDatabase(ctx, release.pair(releaseDB)))
+	assert.Equal(t, map[string]struct{}{acquireDB: {}}, acquire.ClaimedDatabases())
+	require.NoError(t, release.disownDatabase(ctx, release.pair(releaseDB)))
 	assert.Nil(t, collisionCheckpoint(t, release))
 	for _, db := range []string{acquireDB, releaseDB} {
 		colls, listErr := admin.Database(db).ListCollectionNames(ctx, bson.D{})

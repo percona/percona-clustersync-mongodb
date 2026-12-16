@@ -160,7 +160,7 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 	}
 	// failOver opens a tenure at the given lease term on a new server, which restores a new
 	// pipeline from the saved checkpoint.
-	failOver := func(term ha.Term) (*server, *tenure) {
+	failOver := func(term ha.LeaseTerm) (*server, *tenure) {
 		t.Helper()
 
 		s := &server{
@@ -175,7 +175,7 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 
 	// Given a mapped migration that finished its clone and replicates.
 	first, started := failOver(1)
-	require.NoError(t, started.pipeline.Start(pcsm.WithEpoch(ctx, started.ctx), &pcsm.StartOptions{
+	require.NoError(t, started.pipeline.Start(pcsm.WithTenure(ctx, started.ctx), &pcsm.StartOptions{
 		IncludeNamespaces:     []string{srcDB + ".*"},
 		NamespaceMapping:      mapping,
 		NSCollisionResolution: resolution,
@@ -195,7 +195,7 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 	requireState(started.pipeline, pcsm.StatePaused)
 	_, err = sourceColl.InsertOne(ctx, bson.D{{"_id", "while-paused"}})
 	require.NoError(t, err)
-	require.NoError(t, started.pipeline.Resume(pcsm.WithEpoch(ctx, started.ctx), pcsm.ResumeOptions{}))
+	require.NoError(t, started.pipeline.Resume(pcsm.WithTenure(ctx, started.ctx), pcsm.ResumeOptions{}))
 	requireReplicated(started.pipeline, "after-resume")
 	// The document made during the pause is waited for on its own.
 	requireArrived(started.pipeline, "while-paused", "after-resume")
@@ -222,7 +222,7 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 	require.NoError(t, status.Error)
 	require.Equal(t, pcsm.State(pcsm.StatePaused), status.State)
 	require.Equal(t, mapping, status.NamespaceMapping)
-	require.NoError(t, resumed.pipeline.Resume(pcsm.WithEpoch(ctx, resumed.ctx), pcsm.ResumeOptions{}))
+	require.NoError(t, resumed.pipeline.Resume(pcsm.WithTenure(ctx, resumed.ctx), pcsm.ResumeOptions{}))
 	requireReplicated(resumed.pipeline, "after-restored-resume")
 
 	// Then every later checkpoint still holds the mapping, and the target

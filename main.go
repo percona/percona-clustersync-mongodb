@@ -745,12 +745,12 @@ type server struct {
 	// tenure is the current ACTIVE tenure, nil while STANDBY.
 	tenure *tenure
 	// term is the last lease term this instance held; advertised with the role.
-	term ha.Term
+	term ha.LeaseTerm
 	// minTerm is the lowest lease term a new tenure may open at: above every lease term a
 	// tenure of this process ran at, so no two tenures ever write under one
 	// lease term. Holding below it is advanced through the lease instead of acted
 	// on.
-	minTerm ha.Term
+	minTerm ha.LeaseTerm
 }
 
 // createServer creates a new server with the given options.
@@ -1028,15 +1028,15 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	res.EventsApplied = status.Repl.EventsApplied
 	res.LagTimeSeconds = status.TotalLagTimeSeconds
 
-	if !status.Repl.LastReplicatedOpTime.IsZero() {
+	if !status.Repl.LastReplicatedTime.IsZero() {
 		ts := fmt.Sprintf("%d.%d",
-			status.Repl.LastReplicatedOpTime.T,
-			status.Repl.LastReplicatedOpTime.I)
+			status.Repl.LastReplicatedTime.T,
+			status.Repl.LastReplicatedTime.I)
 
-		isoDate := time.Unix(int64(status.Repl.LastReplicatedOpTime.T),
-			int64(status.Repl.LastReplicatedOpTime.I)).UTC()
+		isoDate := time.Unix(int64(status.Repl.LastReplicatedTime.T),
+			int64(status.Repl.LastReplicatedTime.I)).UTC()
 
-		res.LastReplicatedOpTime = &lastReplicatedOpTime{
+		res.LastReplicatedTime = &lastReplicatedTime{
 			TS:      ts,
 			ISODate: isoDate.Format(time.RFC3339),
 		}
@@ -1457,7 +1457,7 @@ type groupInstance struct {
 // groupInfo is the responding instance's view of its PCSM group.
 type groupInfo struct {
 	Name      string          `json:"name,omitempty"`
-	Term      ha.Term         `json:"term"`
+	Term      ha.LeaseTerm    `json:"term"`
 	Instances []groupInstance `json:"members"`
 }
 
@@ -1571,7 +1571,7 @@ func (s *server) admit(ctx context.Context, w http.ResponseWriter) (context.Cont
 		return ctx, nil, false
 	}
 
-	return pcsm.WithEpoch(ctx, t.ctx), t.pipeline, true
+	return pcsm.WithTenure(ctx, t.ctx), t.pipeline, true
 }
 
 // refusedNotActive answers 409 not_active when the pipeline refused a launch
@@ -1919,9 +1919,9 @@ type statusResponse struct {
 	EventsRead int64 `json:"eventsRead"`
 	// EventsApplied is the number of events applied.
 	EventsApplied int64 `json:"eventsApplied"`
-	// LastReplicatedOpTime is the last replicated time; a highwatermark token
+	// LastReplicatedTime is the last replicated time; a highwatermark token
 	// can advance it beyond the inclusive resume point.
-	LastReplicatedOpTime *lastReplicatedOpTime `json:"lastReplicatedOpTime,omitempty"`
+	LastReplicatedTime *lastReplicatedTime `json:"lastReplicatedOpTime,omitempty"`
 
 	// InitialSync contains the initial sync status details.
 	InitialSync *statusInitialSyncResponse `json:"initialSync,omitempty"`
@@ -1936,7 +1936,7 @@ type statusResponse struct {
 func (r statusResponse) IsOk() bool       { return r.Ok }
 func (r statusResponse) GetError() string { return r.Err }
 
-type lastReplicatedOpTime struct {
+type lastReplicatedTime struct {
 	TS      string `json:"ts"`
 	ISODate string `json:"isoDate"`
 }

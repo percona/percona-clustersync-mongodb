@@ -181,14 +181,14 @@ func TestHoldingDrivesTenures(t *testing.T) {
 		// open for requests and advertised.
 		first := currentTenure(s)
 		require.NotNil(t, first)
-		require.Equal(t, ha.Term(3), first.term)
+		require.Equal(t, ha.LeaseTerm(3), first.term)
 		require.True(t, first.isReady(), "the tenure did not open for requests")
 		require.Equal(t, []int64{3}, log.claimTerms())
 		require.Equal(t, pcsm.State(pcsm.StateFailed), first.pipeline.Status(ctx).State, "the checkpoint was not restored")
 		role, term := s.instance.CurrentRole()
 		require.Equal(t, ha.RoleActive, role)
-		require.Equal(t, ha.Term(3), term)
-		require.Equal(t, ha.Term(4), s.minTerm, "the next tenure must open above this one's lease term")
+		require.Equal(t, ha.LeaseTerm(3), term)
+		require.Equal(t, ha.LeaseTerm(4), s.minTerm, "the next tenure must open above this one's lease term")
 
 		// And: the same holding again is a renewal.
 		s.observeHolding(ctx, ha.Holding{Held: true, Term: 3})
@@ -208,7 +208,7 @@ func TestHoldingDrivesTenures(t *testing.T) {
 		require.Nil(t, currentTenure(s), "a report that ended a tenure must not open one")
 		role, term = s.instance.CurrentRole()
 		require.Equal(t, ha.RoleStandby, role)
-		require.Equal(t, ha.Term(4), term)
+		require.Equal(t, ha.LeaseTerm(4), term)
 
 		// When: the next report still holds the lease at lease term 4.
 		s.observeHolding(ctx, ha.Holding{Held: true, Term: 4})
@@ -218,12 +218,12 @@ func TestHoldingDrivesTenures(t *testing.T) {
 		second := currentTenure(s)
 		require.NotNil(t, second)
 		require.NotSame(t, first, second)
-		require.Equal(t, ha.Term(4), second.term)
+		require.Equal(t, ha.LeaseTerm(4), second.term)
 		require.True(t, second.isReady())
 		require.Equal(t, []int64{3, 4}, log.claimTerms())
 		role, term = s.instance.CurrentRole()
 		require.Equal(t, ha.RoleActive, role)
-		require.Equal(t, ha.Term(4), term)
+		require.Equal(t, ha.LeaseTerm(4), term)
 
 		time.Sleep(time.Second)
 		synctest.Wait()
@@ -237,7 +237,7 @@ func TestHoldingDrivesTenures(t *testing.T) {
 		require.ErrorIs(t, second.ctx.Err(), context.Canceled)
 		role, term = s.instance.CurrentRole()
 		require.Equal(t, ha.RoleStandby, role)
-		require.Equal(t, ha.Term(4), term)
+		require.Equal(t, ha.LeaseTerm(4), term)
 	})
 }
 
@@ -307,7 +307,7 @@ func TestRejectedFenceEndsTenure(t *testing.T) {
 		require.Equal(t, []int64{1, 1}, log.claimTerms(), "the fence decides once more after the collision")
 		role, _ := instance.CurrentRole()
 		require.Equal(t, ha.RoleStandby, role)
-		require.Equal(t, ha.Term(2), s.minTerm)
+		require.Equal(t, ha.LeaseTerm(2), s.minTerm)
 		require.Empty(t, log.leases())
 
 		// When: the next attempt still reports the lease held at lease term 1.
@@ -366,7 +366,7 @@ func TestUnsettledCheckpointWriteEndsTenure(t *testing.T) {
 		require.ErrorIs(t, tn.ctx.Err(), context.Canceled)
 		role, _ := s.instance.CurrentRole()
 		require.Equal(t, ha.RoleStandby, role)
-		require.Equal(t, ha.Term(3), s.minTerm)
+		require.Equal(t, ha.LeaseTerm(3), s.minTerm)
 
 		// And: no further write of lease term 2 is ever issued.
 		time.Sleep(time.Second)
@@ -412,7 +412,7 @@ func TestLostCheckpointOfEndedTenureIsIgnored(t *testing.T) {
 		// Then: the current tenure stands.
 		require.Same(t, current, currentTenure(s))
 		require.NoError(t, current.ctx.Err())
-		require.Equal(t, ha.Term(5), s.minTerm)
+		require.Equal(t, ha.LeaseTerm(5), s.minTerm)
 	})
 }
 

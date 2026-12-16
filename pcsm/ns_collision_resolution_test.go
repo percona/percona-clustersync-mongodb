@@ -123,7 +123,7 @@ func TestInvalidNSCollisionResolutionPreservesPipeline(t *testing.T) {
 			oldErr := errors.New("previous migration error")
 			p := &PCSM{
 				state: StateFailed, clone: cln, repl: rpl, err: oldErr,
-				settings: runSettings{nsCollisionResolution: catalog.CollisionDropCollections},
+				settings: migrationSettings{nsCollisionResolution: catalog.CollisionDropCollections},
 			}
 
 			var err error
@@ -159,9 +159,9 @@ func TestRecoverInstallsRecordSaver(t *testing.T) {
 	p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
 	require.NoError(t, p.Recover(t.Context(), data))
 
-	saver := reflect.ValueOf(p.catalog).Elem().FieldByName("recordSaver")
+	saver := reflect.ValueOf(p.catalog).Elem().FieldByName("claimSaver")
 	require.True(t, saver.IsValid())
-	require.False(t, saver.IsNil(), "the restored catalog has no record saver")
+	require.False(t, saver.IsNil(), "the restored catalog has no claim saver")
 
 	require.ErrorIs(t, p.saveCheckpoint(t.Context()), errNoCheckpointWriter,
 		"without a writer nothing is saved and nothing may wait on the save")

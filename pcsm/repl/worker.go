@@ -31,9 +31,9 @@ type routedEvent struct {
 // It bundles the filled bulkWriter with the checkpoint timestamp that should
 // be committed after a successful write.
 type pendingBulk struct {
-	writer     bulkWriter     // filled bulk, ready to execute
-	checkpoint bson.Timestamp // pendingTS when this bulk was sealed
-	events     int64          // routed events folded into this bulk
+	writer   bulkWriter     // filled bulk, ready to execute
+	commitTS bson.Timestamp // pendingTS when this bulk was sealed
+	events   int64          // routed events folded into this bulk
 }
 
 // worker handles a subset of document writes in parallel.
@@ -190,7 +190,7 @@ func (w *worker) runWriter(ctx context.Context) {
 			metrics.ObserveReplWorkerFlushBatchSize(w.id, size)
 			metrics.ObserveReplWorkerFlushDuration(w.id, time.Since(start))
 
-			ts := pb.checkpoint
+			ts := pb.commitTS
 			w.lastCommittedTS.Store(&ts)
 			w.eventsCommitted.Add(pb.events)
 
@@ -416,9 +416,9 @@ func (w *worker) enqueueBulk() bool {
 	}
 
 	pb := &pendingBulk{
-		writer:     w.currentBulkWrite,
-		checkpoint: w.lastPendingTS,
-		events:     w.pendingEvents,
+		writer:   w.currentBulkWrite,
+		commitTS: w.lastPendingTS,
+		events:   w.pendingEvents,
 	}
 
 	select {
@@ -626,7 +626,7 @@ func (p *workerPool) ReleaseBarrier() {
 	}
 }
 
-// Checkpoint returns the inclusive resume point across all workers.
+// ResumeBound returns the inclusive resume point across all workers.
 // For each worker:
 //   - If the worker was never routed an event (lastRoutedTS == nil), it
 //     imposes no constraint and is skipped.
@@ -645,7 +645,7 @@ func (p *workerPool) ReleaseBarrier() {
 // The scan runs under routeMu so it observes a routing-consistent pool: it is
 // called from the progress tracker concurrently with Route. A commit landing
 // mid-scan is fine, it only makes the floor staler.
-func (p *workerPool) Checkpoint() bson.Timestamp {
+func (p *workerPool) ResumeBound() bson.Timestamp {
 	p.routeMu.Lock()
 	defer p.routeMu.Unlock()
 
@@ -683,7 +683,7 @@ func (p *workerPool) Checkpoint() bson.Timestamp {
 	return minTS
 }
 
-// ReportedFrontier returns a bound for the last replicated time:
+// ReportingBound returns a bound for the last replicated time:
 // every routed event strictly before it has committed. It differs
 // from Checkpoint in one way: a fully drained worker (committed == routed)
 // imposes no constraint, so a worker that finished its share early cannot
@@ -695,7 +695,7 @@ func (p *workerPool) Checkpoint() bson.Timestamp {
 // lastCommittedTS: runWriter stores the timestamp and then adds the count, so
 // a worker observed as drained yields the timestamp of the commit that drained
 // it, and a stale timestamp on a busy worker only makes the bound older.
-func (p *workerPool) ReportedFrontier() bson.Timestamp {
+func (p *workerPool) ReportingBound() bson.Timestamp {
 	p.routeMu.Lock()
 	defer p.routeMu.Unlock()
 
@@ -750,7 +750,7 @@ func (p *workerPool) ReportedFrontier() bson.Timestamp {
 // queue is empty. A worker whose bulk failed never converges, which keeps
 // the pool non-idle until the failure is handled.
 //
-// The scan runs under routeMu for the same reason Checkpoint does: a worker
+// The scan runs under routeMu for the same reason ResumeBound does: a worker
 // routed mid-scan must not be counted as caught up. Dispatcher calls can still
 // contend with the independent progress tracker's scans.
 func (p *workerPool) Idle() bool {

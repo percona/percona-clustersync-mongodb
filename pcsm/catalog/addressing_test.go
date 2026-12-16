@@ -307,7 +307,7 @@ func TestTargetNamespace(t *testing.T) {
 
 			assert.Equal(t, tt.want.String(), target.String())
 			assert.Equal(t, fmt.Sprintf("%s %q", tt.want, tt.want), fmt.Sprintf("%s %q", target, target))
-			assert.Equal(t, tt.key, recordKey(target))
+			assert.Equal(t, tt.key, claimKey(target))
 		})
 	}
 }

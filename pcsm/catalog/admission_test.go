@@ -317,10 +317,10 @@ func TestAdmit_PolicyByTargetState(t *testing.T) {
 			}
 			c := newPortCatalog(tt.resolution, port)
 			if tt.state == "claimed" {
-				require.NoError(t, c.recordPairs(c.pair("shop")))
+				require.NoError(t, c.claimPairs(c.pair("shop")))
 			}
 			saves := 0
-			c.SetRecordSaver(func(context.Context) error {
+			c.SetClaimSaver(func(context.Context) error {
 				saves++
 
 				return nil
@@ -336,7 +336,7 @@ func TestAdmit_PolicyByTargetState(t *testing.T) {
 				require.NoError(t, err)
 			}
 			assert.Equal(t, tt.want.drops, port.drops())
-			assert.Equal(t, tt.want.recorded, c.IsDatabaseRecorded("shop"))
+			assert.Equal(t, tt.want.recorded, c.IsDatabaseClaimed("shop"))
 			assert.Equal(t, tt.want.saved, saves == 1, "the claim is saved before the first write")
 			if tt.state == "claimed" || tt.resolution == CollisionDropCollections {
 				assert.Empty(t, port.sent, "nothing to read from the target")
@@ -372,12 +372,12 @@ func TestAdmit_FailuresAreNeverSkippable(t *testing.T) {
 			port := newMemoryTarget()
 			tt.setup(port)
 			c := newPortCatalog(tt.resolution, port)
-			c.SetRecordSaver(func(context.Context) error { return tt.saveErr })
+			c.SetClaimSaver(func(context.Context) error { return tt.saveErr })
 
 			err := c.UseDatabases(t.Context(), "shop")
 			require.True(t, IsTargetDatabaseError(err), "every admission failure is final: %v", err)
 			require.ErrorIs(t, err, tt.cause)
-			assert.False(t, c.IsDatabaseRecorded("shop"), "a failed admission leaves no claim to act on")
+			assert.False(t, c.IsDatabaseClaimed("shop"), "a failed admission leaves no claim to act on")
 		})
 	}
 }
@@ -456,7 +456,7 @@ func TestUseDatabases_ClassifiesTogetherBeforeAnyAdmission(t *testing.T) {
 				}
 
 				saves := 0
-				c.SetRecordSaver(func(context.Context) error {
+				c.SetClaimSaver(func(context.Context) error {
 					saves++
 
 					return nil
@@ -561,8 +561,8 @@ func TestUseDatabases_LaterFailureKeepsEarlierDatabase(t *testing.T) {
 			// saved holds the claims each save found.
 			var saved []map[string]struct{}
 
-			c.SetRecordSaver(func(context.Context) error {
-				saved = append(saved, c.RecordedDatabases())
+			c.SetClaimSaver(func(context.Context) error {
+				saved = append(saved, c.ClaimedDatabases())
 				if len(saved) > 1 {
 					return tt.saveErr
 				}
@@ -579,7 +579,7 @@ func TestUseDatabases_LaterFailureKeepsEarlierDatabase(t *testing.T) {
 			assert.Equal(t, tt.sent, port.sent)
 			require.Len(t, saved, tt.saves)
 			assert.Equal(t, map[string]struct{}{"first": {}}, saved[0], "the first database is saved on its own")
-			assert.Equal(t, map[string]struct{}{"first": {}}, c.RecordedDatabases(),
+			assert.Equal(t, map[string]struct{}{"first": {}}, c.ClaimedDatabases(),
 				"the first database stays claimed, the failed one is not")
 		})
 	}
@@ -607,7 +607,7 @@ func TestPrepareDatabases_PolicyJudgesEveryCloneDatabase(t *testing.T) {
 				var collision NamespaceCollisionError
 				require.ErrorAs(t, err, &collision)
 				assert.Equal(t, tt.collision, collision.Databases, "one error names every occupied database")
-				assert.Empty(t, c.RecordedDatabases(), "a collision claims nothing")
+				assert.Empty(t, c.ClaimedDatabases(), "a collision claims nothing")
 
 				return
 			}
@@ -616,7 +616,7 @@ func TestPrepareDatabases_PolicyJudgesEveryCloneDatabase(t *testing.T) {
 			drops := port.drops()
 			slices.Sort(drops)
 			assert.Equal(t, tt.drops, drops)
-			assert.Equal(t, map[string]struct{}{"a": {}, "b": {}, "c": {}}, c.RecordedDatabases())
+			assert.Equal(t, map[string]struct{}{"a": {}, "b": {}, "c": {}}, c.ClaimedDatabases())
 		})
 	}
 }
@@ -662,9 +662,9 @@ func TestRename_ReplacesDestinationOnlyWhenTheRunsOwn(t *testing.T) {
 
 			c := NewCatalog(nil, client, mdb.ServerVersion{}, tt.resolution, sel.Resolver{})
 			c.port = newMemoryTarget()
-			require.NoError(t, c.recordPairs(c.pair("shop")))
+			require.NoError(t, c.claimPairs(c.pair("shop")))
 			if tt.destRecorded {
-				require.NoError(t, c.recordPairs(c.pair("archive")))
+				require.NoError(t, c.claimPairs(c.pair("archive")))
 			}
 
 			err = c.Rename(t.Context(), "shop", "orders", "archive", "orders")

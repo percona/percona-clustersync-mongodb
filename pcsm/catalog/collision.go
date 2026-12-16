@@ -151,7 +151,7 @@ func (c *Catalog) CollisionResolution() CollisionResolution {
 func (c *Catalog) PrepareDatabases(ctx context.Context, dbs []string) error {
 	pairs := c.pairs(dbs)
 
-	conflict, collides := targetClaims(nil).preparationConflict(pairs)
+	conflict, collides := targetClaims(nil).preparationCollision(pairs)
 	if collides {
 		return &TargetDatabaseError{Err: conflict}
 	}
@@ -180,7 +180,7 @@ func (c *Catalog) PrepareDatabases(ctx context.Context, dbs []string) error {
 //   - [CollisionFailDatabases] lists the target database. An occupied one
 //     fails with a [NamespaceCollisionError], with nothing claimed. An
 //     absent one is claimed, and the claim saved before the next database
-//     (see [Catalog.SetRecordSaver]).
+//     (see [Catalog.SetClaimSaver]).
 //   - [CollisionDropDatabases] does the same, but drops an occupied target
 //     database before claiming it and saving the claim. An occupied
 //     database PCSM never drops (admin, config, local, its own) fails as
@@ -202,24 +202,24 @@ func (c *Catalog) UseDatabases(ctx context.Context, dbs ...string) error {
 	return err
 }
 
-// SetRecordSaver installs save, which saves a checkpoint of the migration. Under
+// SetClaimSaver installs save, which saves a checkpoint of the migration. Under
 // [CollisionFailDatabases] and [CollisionDropDatabases], [Catalog.UseDatabases]
 // calls it after claiming a target database, before it checks the next one
 // or returns, so the migration's first write follows a checkpoint holding the
 // claim. Restoring after that write then keeps the claim instead of meeting
 // the database as occupied.
-func (c *Catalog) SetRecordSaver(save func(ctx context.Context) error) {
+func (c *Catalog) SetClaimSaver(save func(ctx context.Context) error) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	c.recordSaver = save
+	c.claimSaver = save
 }
 
-// saveRecord saves the claim on p just made. On error it removes the claim
+// saveClaim saves the claim on p just made. On error it removes the claim
 // again, so a retried check checks and saves anew.
-func (c *Catalog) saveRecord(ctx context.Context, p databasePair) error {
+func (c *Catalog) saveClaim(ctx context.Context, p databasePair) error {
 	c.lock.RLock()
-	save := c.recordSaver
+	save := c.claimSaver
 	c.lock.RUnlock()
 
 	if save == nil {
@@ -255,12 +255,12 @@ func (c *Catalog) dropOccupiedDatabase(ctx context.Context, p databasePair) erro
 	return nil
 }
 
-// releaseDatabase disowns the target database of p after its
+// disownDatabase disowns the target database of p after its
 // source database was dropped: it drops the target database, then removes the
 // source database's collection entries and the claim together. On error both
 // stay. Its caller has decided that the target database is claimed for the
 // source database of p.
-func (c *Catalog) releaseDatabase(ctx context.Context, p databasePair) error {
+func (c *Catalog) disownDatabase(ctx context.Context, p databasePair) error {
 	err := c.port.dropDatabase(ctx, p.target)
 	if err != nil {
 		return &TargetDatabaseError{Err: errors.Wrapf(err, "disown target database %q", p.target)}
@@ -276,11 +276,11 @@ func (c *Catalog) releaseDatabase(ctx context.Context, p databasePair) error {
 	return nil
 }
 
-// releaseDatabaseRecord disowns the target database of p when
+// disownDatabaseClaim disowns the target database of p when
 // it is claimed for the source database of p and the catalog holds no
 // collection of that source database, and reports whether it did. Otherwise
 // the claim and the entry stay. It sends nothing to the target.
-func (c *Catalog) releaseDatabaseRecord(ctx context.Context, p databasePair) bool {
+func (c *Catalog) disownDatabaseClaim(ctx context.Context, p databasePair) bool {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
@@ -295,25 +295,25 @@ func (c *Catalog) releaseDatabaseRecord(ctx context.Context, p databasePair) boo
 	return true
 }
 
-// IsDatabaseRecorded reports whether the migration claims, for source database
+// IsDatabaseClaimed reports whether the migration claims, for source database
 // db, the target database db resolves to. It does not check target occupancy.
 // It is false when that target database is claimed for another source database.
-func (c *Catalog) IsDatabaseRecorded(db string) bool {
-	return c.isPairRecorded(c.pair(db))
+func (c *Catalog) IsDatabaseClaimed(db string) bool {
+	return c.isPairClaimed(c.pair(db))
 }
 
-// isPairRecorded reports whether the target database of p is claimed for
+// isPairClaimed reports whether the target database of p is claimed for
 // its source database.
-func (c *Catalog) isPairRecorded(p databasePair) bool {
+func (c *Catalog) isPairClaimed(p databasePair) bool {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
 
 	return c.targetDBs.class(p) == claimSame
 }
 
-// RecordedDatabases returns a copy of the source databases the migration
+// ClaimedDatabases returns a copy of the source databases the migration
 // claims a target database for.
-func (c *Catalog) RecordedDatabases() map[string]struct{} {
+func (c *Catalog) ClaimedDatabases() map[string]struct{} {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
 
@@ -380,15 +380,15 @@ func (p databasePair) targetNS(coll string) targetNamespace {
 	return targetNamespace{db: p.target, coll: coll}
 }
 
-// recordPairs claims the target database of each pair for its source
+// claimPairs claims the target database of each pair for its source
 // database. A target database is never taken from another source database:
 // when one is claimed for another source database by now, it claims
 // nothing and returns the mapping collision.
-func (c *Catalog) recordPairs(pairs ...databasePair) error {
+func (c *Catalog) claimPairs(pairs ...databasePair) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	conflict, collides := c.targetDBs.acquisitionConflict(pairs)
+	conflict, collides := c.targetDBs.acquisitionCollision(pairs)
 	if collides {
 		return &TargetDatabaseError{Err: conflict}
 	}

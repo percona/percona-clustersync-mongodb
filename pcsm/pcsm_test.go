@@ -80,7 +80,7 @@ func TestCheckpoint(t *testing.T) {
 				t.Parallel()
 				r := &mockReplicator{checkpoint: &repl.Checkpoint{
 					StartTime: time.Unix(1, 0), Error: cause,
-					CheckpointOpTime: bson.Timestamp{T: 7, I: 3},
+					ResumePoint: bson.Timestamp{T: 7, I: 3},
 				}}
 				p := &PCSM{
 					state: StatePausing, repl: r, clone: finishedLifecycleCloner(),
@@ -103,7 +103,7 @@ func TestCheckpoint(t *testing.T) {
 					require.Contains(t, cp.Error, cause)
 				}
 
-				require.Equal(t, bson.Timestamp{T: 7, I: 3}, cp.Repl.CheckpointOpTime)
+				require.Equal(t, bson.Timestamp{T: 7, I: 3}, cp.Repl.ResumePoint)
 			})
 		}
 	})
@@ -114,7 +114,7 @@ func TestCheckpoint(t *testing.T) {
 		p := &PCSM{
 			state:          StatePaused,
 			onStateChanged: func(State) {},
-			settings: runSettings{
+			settings: migrationSettings{
 				nsInclude: []string{"db1.*", "db2.coll"},
 				nsExclude: []string{"db1.excluded"},
 			},
@@ -281,7 +281,7 @@ func TestRecover_QuiescentPipeline(t *testing.T) {
 				repl:           &mockReplicator{doneCh: doneCh, pauseTime: time.Unix(1, 0)},
 				finalizeStatus: &FinalizeStatus{Completed: true},
 				err:            errors.New("stale pipeline error"),
-				settings:       runSettings{nsInclude: []string{"old.*"}, nsExclude: []string{"old.excluded"}},
+				settings:       migrationSettings{nsInclude: []string{"old.*"}, nsExclude: []string{"old.excluded"}},
 			}
 
 			cp := checkpoint{
@@ -676,7 +676,7 @@ func TestStatus(t *testing.T) {
 		status := p.Status(context.Background())
 
 		assert.Equal(t, now, status.Repl.StartTime)
-		assert.Equal(t, bson.Timestamp{T: 100, I: 1}, status.Repl.LastReplicatedOpTime)
+		assert.Equal(t, bson.Timestamp{T: 100, I: 1}, status.Repl.LastReplicatedTime)
 	})
 
 	t.Run("error from pcsm", func(t *testing.T) {

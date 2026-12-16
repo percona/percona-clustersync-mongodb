@@ -81,9 +81,9 @@ func recoveryCollection(m *mongo.Client) *mongo.Collection {
 	return m.Database(config.PCSMDatabase).Collection(config.RecoveryCollection)
 }
 
-// ownedAt matches a checkpoint fenced no higher than the given lease term.
+// fencedAtOrBelow matches a checkpoint fenced no higher than the given lease term.
 // A missing lease term is treated as 0.
-func ownedAt(term int64) bson.D {
+func fencedAtOrBelow(term int64) bson.D {
 	return bson.D{{"_id", recoveryID}, {"$expr", bson.D{
 		{"$lte", bson.A{bson.D{{"$ifNull", bson.A{"$" + fieldTerm, int64(0)}}}, term}},
 	}}}
@@ -143,7 +143,7 @@ func fenceCheckpoint(ctx context.Context, coll *mongo.Collection, term int64, in
 
 	var cp checkpoint
 
-	err := coll.FindOneAndUpdate(ctx, ownedAt(term), stamp, stamped).Decode(&cp)
+	err := coll.FindOneAndUpdate(ctx, fencedAtOrBelow(term), stamp, stamped).Decode(&cp)
 	if err == nil {
 		return cp, nil
 	}
@@ -165,7 +165,7 @@ func fenceCheckpoint(ctx context.Context, coll *mongo.Collection, term int64, in
 		return checkpoint{}, errors.Wrap(err, "bootstrap checkpoint")
 	}
 
-	err = coll.FindOneAndUpdate(ctx, ownedAt(term), stamp, stamped).Decode(&cp)
+	err = coll.FindOneAndUpdate(ctx, fencedAtOrBelow(term), stamp, stamped).Decode(&cp)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return checkpoint{}, errCheckpointFenced
 	}
@@ -295,7 +295,7 @@ func saveCheckpoint(ctx context.Context, m *mongo.Client, term int64, instanceID
 		{"data", bson.Raw(data)},
 	}}}
 
-	err := recoveryCollection(m).FindOneAndUpdate(ctx, ownedAt(term), update,
+	err := recoveryCollection(m).FindOneAndUpdate(ctx, fencedAtOrBelow(term), update,
 		options.FindOneAndUpdate().SetProjection(bson.D{{"_id", 1}})).Err()
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return errCheckpointFenced

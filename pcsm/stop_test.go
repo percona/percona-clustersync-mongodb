@@ -349,7 +349,7 @@ func TestFinalize_RefusesWhenEpochDiesDuringDrain(t *testing.T) {
 
 		// Given: /finalize is waiting for change replication to drain.
 		result := make(chan error, 1)
-		go func() { result <- p.Finalize(WithEpoch(ctx, epoch)) }()
+		go func() { result <- p.Finalize(WithTenure(ctx, epoch)) }()
 		awaitEvent(ctx, t, rpl.pauseCalled, "finalize did not pause change replication")
 
 		// When: the tenure context is canceled before the drain completes.
@@ -384,7 +384,7 @@ func TestLaunch_RefusesDeadEpochBeforeMutatingState(t *testing.T) {
 
 	dead, endEpoch := context.WithCancel(context.Background())
 	endEpoch()
-	ctx := WithEpoch(context.Background(), dead)
+	ctx := WithTenure(context.Background(), dead)
 
 	t.Run("start", func(t *testing.T) {
 		t.Parallel()

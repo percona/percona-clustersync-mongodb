@@ -351,19 +351,19 @@ func (f *mappedFixture) mark(parent context.Context, id string) int {
 		poll := time.NewTicker(10 * time.Millisecond)
 		defer poll.Stop()
 
-		for f.r.Status().CheckpointOpTime.Before(f.marked) {
+		for f.r.Status().ResumePoint.Before(f.marked) {
 			select {
 			case <-poll.C:
 			case <-f.r.Done():
 				// Once the execution stops, the resume point cannot advance.
 				status := f.r.Status()
-				require.False(f.t, status.CheckpointOpTime.Before(f.marked),
+				require.False(f.t, status.ResumePoint.Before(f.marked),
 					"change replication stopped before it passed marker %q at %v: resumePoint=%v repl=%v",
-					id, f.marked, status.CheckpointOpTime, status.Err)
+					id, f.marked, status.ResumePoint, status.Err)
 			case <-ctx.Done():
 				status := f.r.Status()
 				require.FailNow(f.t, "marker not passed", "marker %q at %v: resumePoint=%v repl=%v",
-					id, f.marked, status.CheckpointOpTime, status.Err)
+					id, f.marked, status.ResumePoint, status.Err)
 			}
 		}
 
@@ -921,7 +921,7 @@ func testMappedCompetingCreate(ctx context.Context, t *testing.T, newCase mapped
 				require.Empty(t, schemaCommands(sent))
 				require.Equal(t, owned, f.data(ctx, f.b))
 				require.Equal(t, decoy, f.data(ctx, f.a))
-				require.False(t, f.r.Status().CheckpointOpTime.After(created))
+				require.False(t, f.r.Status().ResumePoint.After(created))
 				f.owner(f.a)
 			}
 
@@ -976,7 +976,7 @@ func testMappedNamespaceTooLong(ctx context.Context, t *testing.T, newCase mappe
 				require.Empty(t, addressing(sent, f.b), "the create addressed target %s", f.b)
 				require.Empty(t, schemaCommands(sent))
 				require.Equal(t, occupied, f.data(ctx, f.b))
-				require.False(t, f.r.Status().CheckpointOpTime.After(created))
+				require.False(t, f.r.Status().ResumePoint.After(created))
 			}
 
 			first := f.failed(ctx)
@@ -1048,7 +1048,7 @@ func testMappedIndexBuildTooLong(ctx context.Context, t *testing.T, newCase mapp
 			require.Empty(t, addressing(sent, f.b), "the failed event addressed target %s", f.b)
 			require.Empty(t, schemaCommands(sent))
 			require.Equal(t, occupied, f.data(ctx, f.b))
-			require.False(t, f.r.Status().CheckpointOpTime.After(stopped))
+			require.False(t, f.r.Status().ResumePoint.After(stopped))
 		})
 	}
 }
@@ -1185,15 +1185,15 @@ func testMappedCompetingDML(ctx context.Context, t *testing.T, newCase mappedFac
 
 				// The resume point is inclusive: it has not passed the
 				// event, so a resume delivers it again.
-				require.False(t, f.r.Status().CheckpointOpTime.After(stopped))
-				require.False(t, f.r.Checkpoint().CheckpointOpTime.After(stopped))
+				require.False(t, f.r.Status().ResumePoint.After(stopped))
+				require.False(t, f.r.Checkpoint().ResumePoint.After(stopped))
 
 				// The failure is at that event: change replication was
 				// running after everything up to passed, a hidden rename it
 				// went on from included, and its resume point is not
 				// behind that.
-				require.False(t, f.r.Status().CheckpointOpTime.Before(passed))
-				require.False(t, f.r.Checkpoint().CheckpointOpTime.Before(passed))
+				require.False(t, f.r.Status().ResumePoint.Before(passed))
+				require.False(t, f.r.Checkpoint().ResumePoint.Before(passed))
 				f.owner(f.a)
 			})
 		}
@@ -1230,7 +1230,7 @@ func testMappedReleaseAndReuse(ctx context.Context, t *testing.T, newCase mapped
 				saves    int
 			)
 			// The saver runs on the dispatcher goroutine: no require here.
-			cat.SetRecordSaver(func(context.Context) error {
+			cat.SetClaimSaver(func(context.Context) error {
 				cat.LockWrite()
 				data, err := bson.Marshal(cat.Checkpoint())
 				cat.UnlockWrite()
@@ -1243,7 +1243,7 @@ func testMappedReleaseAndReuse(ctx context.Context, t *testing.T, newCase mapped
 				defer mu.Unlock()
 
 				saves++
-				saved, resumeAt = data, f.r.Checkpoint().CheckpointOpTime
+				saved, resumeAt = data, f.r.Checkpoint().ResumePoint
 
 				return nil
 			})
@@ -1445,7 +1445,7 @@ func testMappedSyntheticRename(ctx context.Context, t *testing.T, newCase mapped
 			owned := f.data(ctx, f.b)
 			decoy := f.decoy(ctx, "c")
 
-			require.Empty(t, f.cat.RecordedDatabases())
+			require.Empty(t, f.cat.ClaimedDatabases())
 
 			from, to := f.a, f.b
 			if direction == "to_mapped" {
@@ -1471,7 +1471,7 @@ func testMappedSyntheticRename(ctx context.Context, t *testing.T, newCase mapped
 			require.Empty(t, f.window(sentBefore, f.commands()), "the rename sent a command")
 			require.Equal(t, owned, f.data(ctx, f.b))
 			require.Equal(t, decoy, f.data(ctx, f.a))
-			require.Empty(t, f.cat.RecordedDatabases())
+			require.Empty(t, f.cat.ClaimedDatabases())
 		})
 	}
 }
