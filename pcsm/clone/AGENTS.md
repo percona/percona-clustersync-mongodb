@@ -2,7 +2,7 @@
 
 ## OVERVIEW
 
-Score 8; distinct clone domain. Owns sizing, segmentation, parallel reads/inserts, presplitting, and recovery state.
+Score 14; distinct clone domain. Owns sizing, segmentation, parallel reads/inserts, presplitting, and recovery state.
 
 ## WHERE TO LOOK
 
@@ -11,10 +11,12 @@ Score 8; distinct clone domain. Owns sizing, segmentation, parallel reads/insert
 | Change clone lifecycle | `clone.go` | Options, status, checkpoints, recovery, collection scheduling |
 | Change data copy | `copy.go` | Segment reads, batching, insert workers, copied-byte accounting |
 | Change shard presplitting | `presplit.go` | Chunk layout and target shard size balancing |
+| Change rename serialization | `holds.go` | `nameHolds`: process-local per-source-namespace holds, not claims |
 | Test lifecycle/defaults | `clone_test.go` | Unit behavior and option handling |
 | Test copy pipeline | `copy_test.go` | Segments, batches, and write paths |
 | Test presplitting | `presplit_test.go` | Shard assignment and boundary cases |
 | Test live cloning | `clone_integration_test.go` | Integration-tagged MongoDB behavior |
+| Test start, renames, vacate | `start_test.go`, `clone_rename_integration_test.go`, `vacate_test.go` | Start checks and moved copies |
 
 ## CONVENTIONS
 

@@ -2,7 +2,7 @@
 
 ## OVERVIEW
 
-Score 11; distinct ordered-replay domain. Owns change streams, routing, bulk application, barriers, and the resume point.
+Score 14; distinct change replication domain. Owns change streams, routing, bulk application, barriers, DDL replay, and the resume point.
 
 ## WHERE TO LOOK
 
@@ -12,9 +12,14 @@ Score 11; distinct ordered-replay domain. Owns change streams, routing, bulk app
 | Change event decoding | `events.go` | Change-event and pseudo-event representation |
 | Change worker ordering | `worker.go` | Hash routing, async bulk queue, writer goroutine, barrier protocol |
 | Change bulk execution | `bulk.go` | Client-level and collection-level bulk writers |
+| Change DDL replay | `ddl_replay.go` | `PendingDDL`, `TargetNamespace`, `ErrAmbiguousRename` |
+| Change generation matching | `generation.go` | `UnknownGenerationError`, source-UUID matching |
+| Change scope-crossing renames | `scope_rename.go` | `RenameIntoScopeError` |
+| Change claim stamps | `claims.go` | `syncClaimedDatabase` keeps `claimedAt` |
 | Test checkpoint safety | `worker_checkpoint_test.go` | Resume point behavior |
 | Test async writer behavior | `worker_async_test.go` | Pending bulks and writer completion |
 | Test barriers and failures | `worker_test.go` | Drain, release, dead-worker, and error paths |
+| Test DDL save ordering | `ddl_replay_test.go` | Pending save before send; an unacknowledged pending save blocks that DDL's send |
 | Test live streams | `*_integration_test.go` | Integration-tagged MongoDB cases |
 
 ## CONVENTIONS
@@ -22,7 +27,7 @@ Score 11; distinct ordered-replay domain. Owns change streams, routing, bulk app
 - `Options` uses zero values as auto/default selectors; `applyDefaults` resolves them once.
 - Events for one document route to the same worker by document-key hash to preserve order.
 - Each worker builds bulks in its main loop and executes sealed bulks in a separate writer goroutine.
-- `lastReplicatedTime` is the last replicated time; `resumePoint` is the resume point, inclusive, not proof the event at that timestamp was applied. Replay detection keeps strict `<` and applies on every topology: a timestamp resume is inclusive on replica sets too, and a redelivered DDL behind newer committed writes must be dropped, not re-applied.
+- `lastReplicatedTime` holds the last replicated time and `resumePoint` the resume point. Replay detection keeps strict `<` and applies on every topology: a timestamp resume is inclusive on replica sets too, and a redelivered DDL behind newer committed writes must be dropped, not re-applied.
 - `pool.ResumeBound` skips never-routed workers, uses the first routed timestamp for workers with no commit, and otherwise uses their committed timestamp; the resume point advances to the minimum, never backward, and a zero bound is ignored. `pool.ReportingBound` is the same bound over workers with outstanding events only, so a drained worker cannot pin reporting; when all are drained it is the newest commit.
 - An execution-owned tracker advances the resume point from `ResumeBound` and the last replicated time from `ReportingBound` every 500ms, independently of dispatcher activity; cleanup stops and joins the tracker before stopping the pool.
 - `Route`'s per-worker publishes and the `ResumeBound`, `ReportingBound`, and `Idle` scans are mutually exclusive under `routeMu`, so a scan never skips a worker that a concurrent `Route` is making visible.

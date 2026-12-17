@@ -14,7 +14,8 @@ Score 11; distinct driver-policy boundary. Owns URI sanitization, topology/versi
 | Change topology discovery | `topo.go` | Replica-set versus sharded detection |
 | Change schema inspection | `schema.go` | Collection and index specifications |
 | Change sharding helpers | `sharding.go` | Shard metadata and operations |
-| Change driver error classes | `errors.go` | Transient and terminal MongoDB errors |
+| Change driver error classes | `errors.go` | Transient and terminal MongoDB errors, `ClientBulkWriteException` |
+| Read resume token time | `resume_token.go` | Cluster time carried by a resume token |
 
 ## CONVENTIONS
 

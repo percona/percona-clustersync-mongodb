@@ -2,18 +2,19 @@
 
 ## OVERVIEW
 
-Score 8; distinct election domain. Owns instance liveness, leases, lease holding reports, and monotonic lease terms.
+Score 12; distinct election domain. Owns instance liveness, leases, lease holding reports, and monotonic lease terms.
 
 ## WHERE TO LOOK
 
 | Task | Location | Notes |
 | --- | --- | --- |
-| HA data model | `ha.go` | `Role`, `Term`, `InstanceInfo`, `Lease` |
+| HA data model | `ha.go` | `Role`, `LeaseTerm`, `InstanceInfo`, `Lease` |
 | Instance lifecycle | `instance.go` | `JoinGroup`, heartbeat, `SetRole`, liveness queries |
-| Election | `lease.go` | Acquire/renew, bootstrap, deadline, holding, `AdvanceTerm` |
+| Election | `lease.go` | Acquire/renew, bootstrap, deadline, `Holding`/`Observer`, `AdvanceTerm` |
+| Reset helpers | `lease.go:DeleteLease`, `instance.go:DeleteInstances` | Used only by stopped-system resets |
 | Tenure controller | `../tenure.go` | `observeHolding`, `minTerm`, tenure context, admission |
 | Checkpoint fence | `../recovery.go` | `Restore` fence, `RunCheckpointing`, checkpoint contract |
-| Timing constants | `../config/const.go` | Renew, heartbeat, `HAOperationTimeout`, default TTL |
+| Timing constants | `../config/const.go` | `LeaseRenewInterval`, `InstanceHeartbeatInterval`, `HAOperationTimeout`, `LeaseTTL` |
 | Unit tests | `lease_test.go`, `instance_test.go` | Attempt outcomes and holding reports |
 | Live PCSM failover tests | `*_integration_test.go` | MongoDB-backed contention and lease acquisition |
 

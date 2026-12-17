@@ -2,7 +2,7 @@
 
 ## OVERVIEW
 
-Score 6; retained below the creation threshold for the telemetry schema contract shared with the dashboard.
+Score 8; distinct telemetry contract shared with the dashboard.
 
 ## WHERE TO LOOK
 
@@ -11,6 +11,7 @@ Score 6; retained below the creation threshold for the telemetry schema contract
 | Add or register collectors | `metrics.go:Init` | Registers application, Go-runtime, and process collectors |
 | Track copy progress | `metrics.go:AddCopy*` | Separate read/insert documents and bytes |
 | Track change replication work | `metrics.go:IncEventsRead`, `AddEventsApplied` | Source-read versus target-applied counters |
+| Report lag | `metrics.go:SetMigrationLagSeconds`, `SetCatchUpLagSeconds` | Migration lag and catch-up lag |
 | Observe queue pressure | `metrics.go:SetRepl*QueueSize` | Reader, worker input, and sealed-bulk queue gauges |
 | Observe bulk flushes | `metrics.go:ObserveReplWorkerFlush*` | Batch-size and duration histograms |
 | Report HA state | `metrics.go:SetHARoleAndTerm`, `SetHAInfo` | Role/lease term gauges and identity metadata |

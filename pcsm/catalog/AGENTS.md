@@ -2,7 +2,7 @@
 
 ## OVERVIEW
 
-Score 11; distinct target-schema domain. Owns collection/index metadata, DDL, checkpoint locking, and index finalization.
+Score 14; distinct target-schema domain. Owns collection/index metadata, DDL, checkpoint locking, claims, collision admission, and index finalization.
 
 ## WHERE TO LOOK
 
@@ -10,10 +10,16 @@ Score 11; distinct target-schema domain. Owns collection/index metadata, DDL, ch
 |------|----------|-------|
 | Change collection metadata | `catalog.go` | Namespaces, UUID map, create/drop/modify operations |
 | Change index policy | `index.go` | Unsuccessful-index classification and finalize recovery |
+| Change collision resolutions | `collision.go`, `admission.go` | `CollisionResolution`; one `collisionPolicy` per resolution |
+| Change database claims | `claims.go` | `databasePair`, `targetClaims`; reads no MongoDB |
+| Change failColls claims | `collection_unit.go` | `CollectionClaim`, guarded `*Owned` commands |
+| Change source drop handling | `source_drop.go` | `ApplySourceDropDatabase` |
+| Change target I/O port | `target.go` | `targetPort`, `mongoTarget`; target names only |
 | Test catalog state | `catalog_test.go` | Collection and checkpoint behavior |
 | Test UUID handling | `catalog_uuid_test.go` | UUID-to-namespace mapping |
 | Test index modification | `modify_index_test.go` | `collMod` and index changes |
 | Test live index behavior | `index_integration_test.go` | Integration-tagged source/target cases |
+| Test collisions and mapping | `collision*_test.go`, `mapping_collision_integration_test.go`, `mapped_fail_colls_*_test.go` | Resolutions, mapping collisions |
 
 ## CONVENTIONS
 

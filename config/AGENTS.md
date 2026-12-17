@@ -2,7 +2,7 @@
 
 ## OVERVIEW
 
-Score 10; distinct configuration boundary. Owns defaults, env/flag binding, size parsing, compressor filtering, and validation.
+Score 11; distinct configuration boundary. Owns defaults, env/flag binding, size parsing, compressor filtering, and validation.
 
 ## WHERE TO LOOK
 
@@ -10,10 +10,12 @@ Score 10; distinct configuration boundary. Owns defaults, env/flag binding, size
 |------|----------|-------|
 | Add runtime config | `config.go` | Struct fields, Viper loading, env bindings, decode hooks |
 | Change defaults/limits | `const.go` | Ports, timeouts, queue sizes, clone bounds, HA timing |
-| Change validation | `validate.go` | Source/target, listen host, port, and clone-size ranges |
+| Change validation | `validate.go` | Source/target, listen host, port, HA lease TTL, clone-size ranges |
+| Target write concern | `write_concern.go` | `ParseTargetWriteConcern` |
 | Test config loading | `config_test.go` | Flags, env vars, decode behavior |
 | Test size parsing | `validate_test.go` | Boundary and auto-value cases |
 | Test compressors | `compressors_test.go` | Allowlist, trimming, and deduplication |
+| Test HA TTL, write concern | `ha_lease_ttl_test.go`, `write_concern_test.go` | Floors and accepted `w` values |
 
 ## CONVENTIONS
 

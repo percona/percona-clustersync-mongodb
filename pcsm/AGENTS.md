@@ -2,20 +2,23 @@
 
 ## OVERVIEW
 
-Score 8; distinct orchestration domain. Owns the state machine and composes catalog, clone, repl, checkpoint, and finalization.
+Score 14; distinct orchestration domain. Owns the state machine and composes catalog, clone, repl, checkpoint, and finalization.
 
 ## WHERE TO LOOK
 
 | Task | Location | Notes |
 |------|----------|-------|
 | Change lifecycle behavior | `pcsm.go`, `start.go`, `finalize_checkpoint.go` | State transitions and checkpoint acknowledgment |
+| Change transition saves | `transition.go` | `TransitionSaver`, `ErrCheckpointUnconfirmed` |
+| Change persisted settings | `migration_settings.go`, `migration_options.go` | Settings fixed at start; requested tuning, zero stays auto |
 | Change persisted pipeline state | `pcsm.go` | `Checkpoint` and `Recover` compose catalog, clone, and repl checkpoints |
 | Add a pipeline test double | `mocks_test.go` | Local `Cloner` and `Replicator` substitutes |
 | Test state transitions | `state_test.go` | State sequencing and invalid-operation coverage |
 | Test finalization status | `finalize_status_test.go` | Started/completed timestamps and unsuccessful indexes |
+| Test pause, stop, restore | `pause_lifecycle_test.go`, `stop_test.go`, `recovery_lifecycle_test.go` | Tenure cancellation and restored states |
 | Change migration lag monitoring | `pcsm.go` | `monitorInitialSync` uses clone finish time; `monitorMigrationLag` uses source cluster time |
 | Work on the clone | `clone/` | Child guidance applies |
-| Work on change replay | `repl/` | Child guidance applies |
+| Work on change replication | `repl/` | Child guidance applies |
 | Work on target schema state | `catalog/` | Child guidance applies |
 
 ## CONVENTIONS
