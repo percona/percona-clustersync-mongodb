@@ -907,7 +907,7 @@ func (p *PCSM) monitorInitialSync(ctx context.Context) {
 		}
 
 		lagTime := max(int64(cloneStatus.FinishTS.T)-int64(replStatus.LastReplicatedTime.T), 0)
-		metrics.SetCatchUpLagSeconds(uint32(min(lagTime, math.MaxUint32))) //nolint:gosec
+		metrics.SetCatchUpLagSeconds(uint32(min(lagTime, math.MaxUint32)))
 
 		now := time.Now()
 		if now.Sub(lastPrintAt) >= config.InitialSyncCheckInterval {
@@ -975,7 +975,7 @@ func (p *PCSM) monitorMigrationLag(ctx context.Context) {
 			timeDiff = 0 // likely the oplog note from [Repl]. can approximate the 1 increment.
 		}
 
-		lagTime := uint32(min(timeDiff, math.MaxUint32)) //nolint:gosec
+		lagTime := uint32(min(timeDiff, math.MaxUint32))
 		metrics.SetMigrationLagSeconds(lagTime)
 
 		now := time.Now()

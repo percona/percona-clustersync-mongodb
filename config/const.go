@@ -77,8 +77,6 @@ const (
 
 // DefaultClientCompressors is the default compressor list for MongoDB clients.
 // The order defines preference: the driver uses the first compressor supported by the server.
-//
-//nolint:gochecknoglobals
 func DefaultClientCompressors() []string {
 	return []string{clientCompressorSnappy, clientCompressorZstd, clientCompressorZlib}
 }

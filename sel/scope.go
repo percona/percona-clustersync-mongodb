@@ -142,8 +142,6 @@ func (s *Scope) Rename(fromDB, from, toDB, to string) RenameKind {
 // generated name and renames into place: $out and mapReduce's replace output
 // (tmp.agg_out.<UUID>), convertToCapped (tmp<5>.convertToCapped.<coll>) and a
 // rename across databases (tmp<5>.renameCollection).
-//
-//nolint:gochecknoglobals // compiled once; read-only.
 var serverTemporaryNames = regexp.MustCompile(
 	`^(tmp\.agg_out\.[0-9A-Fa-f-]+|tmp[0-9A-Za-z]{5}\.convertToCapped\..+|tmp[0-9A-Za-z]{5}\.renameCollection)$`,
 )

@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Exercise the checkpoint fence against the real document.
+package main
 
 import (
 	"context"

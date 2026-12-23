@@ -1,4 +1,4 @@
-package main //nolint:testpackage // Exercises request admission against the server's tenure directly.
+package main
 
 import (
 	"context"

@@ -523,7 +523,7 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 		}
 	}
 
-	return err //nolint:wrapcheck // task errors already carry their namespace
+	return err
 }
 
 // cloneTask copies one clone inventory entry to completion, following a rename of

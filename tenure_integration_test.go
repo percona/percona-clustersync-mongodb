@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Shared helpers for integration tests that drive the lifecycle controller.
+package main
 
 import (
 	"context"

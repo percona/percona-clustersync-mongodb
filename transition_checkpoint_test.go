@@ -1,4 +1,4 @@
-package main //nolint:testpackage // Exercise cancellation after the writer receives a request.
+package main
 
 import (
 	"context"

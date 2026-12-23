@@ -247,7 +247,7 @@ func (cbw *clientBulkWrite) doWithRetry(
 		return cbw.doWithRetry(ctx, m, bulkWrites[idx+1:], sources[idx+1:])
 	}
 
-	return err //nolint:wrapcheck
+	return err
 }
 
 // extractDuplicateKeyReplacement checks if the error is a duplicate key error on a ReplaceOne
@@ -548,7 +548,7 @@ func (cbw *collectionBulkWrite) doWithRetry(
 		return cbw.doWithRetry(ctx, coll, ns, bulkWrites[idx+1:])
 	}
 
-	return err //nolint:wrapcheck
+	return err
 }
 
 // extractReplacementFallback finds a replacement that can be reapplied with
@@ -819,7 +819,7 @@ func handleRecoverableUpdateError(
 	var doc bson.D
 
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		return sourceColl.FindOne(ctx, filter).Decode(&doc) //nolint:wrapcheck
+		return sourceColl.FindOne(ctx, filter).Decode(&doc)
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		// Doc deleted on source between the change event and the refetch.

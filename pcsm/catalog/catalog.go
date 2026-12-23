@@ -1189,7 +1189,7 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, toDB, toColl string) err
 func (c *Catalog) TargetNamespaceStates(
 	ctx context.Context, db string, colls ...string,
 ) (map[string]mdb.NamespaceState, error) {
-	return c.port.listCollections(ctx, c.targetDatabase(db), colls) //nolint:wrapcheck
+	return c.port.listCollections(ctx, c.targetDatabase(db), colls)
 }
 
 // ReconcileRename updates the catalog after confirming a rename already took

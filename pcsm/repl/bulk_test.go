@@ -674,66 +674,54 @@ func TestCollectionBulkWrite_FullAfterUpdateWithFollowUps(t *testing.T) {
 func TestBulkWriter_WouldOverflowPreflight(t *testing.T) {
 	t.Parallel()
 
-	t.Run("client bulk", func(t *testing.T) {
-		t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		newWriter func() (bulkWriter, func() int)
+	}{
+		{"client bulk", func() (bulkWriter, func() int) {
+			w := newClientBulkWriter(10_000, false, nil, sel.Resolver{})
 
-		cbw := newClientBulkWriter(10_000, false, nil, sel.Resolver{})
+			return w, func() int { return w.bytes }
+		}},
+		{"collection bulk", func() (bulkWriter, func() int) {
+			w := newCollectionBulkWriter(10_000, false, nil, sel.Resolver{})
 
-		// Empty bulk: WouldOverflow must always be false even for huge estimates so a
-		// single oversized event can still be sent on its own bulk.
-		assert.False(t, cbw.WouldOverflow(2*config.MaxWriteBatchSizeBytes),
-			"empty bulk must accept any estimate")
+			return w, func() int { return w.bytes }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-		// Fill close to the byte cap.
-		ns := catalog.Namespace{Database: "db", Collection: "c"}
-		largeValue := strings.Repeat("X", 1024*1024)
+			bw, usedBytes := tc.newWriter()
 
-		for i := range 30 {
-			raw := bson.Raw(mustMarshal(t,
-				bson.D{{Key: "_id", Value: i}, {Key: "blob", Value: largeValue}}))
-			cbw.Insert(ns, &InsertEvent{
-				DocumentKey:  bson.D{{Key: "_id", Value: i}},
-				FullDocument: raw,
-			})
-		}
+			// Empty bulk: WouldOverflow must always be false even for huge estimates so a
+			// single oversized event can still be sent on its own bulk.
+			assert.False(t, bw.WouldOverflow(2*config.MaxWriteBatchSizeBytes),
+				"empty bulk must accept any estimate")
 
-		// A small estimate must fit.
-		assert.False(t, cbw.WouldOverflow(1024),
-			"small estimate must not trigger overflow")
+			// Fill close to the byte cap.
+			ns := catalog.Namespace{Database: "db", Collection: "c"}
+			largeValue := strings.Repeat("X", 1024*1024)
 
-		// A large estimate that pushes past the cap must trigger overflow.
-		remaining := config.MaxWriteBatchSizeBytes - cbw.bytes
-		assert.True(t, cbw.WouldOverflow(remaining+1),
-			"estimate exceeding remaining budget must trigger overflow")
-	})
+			for i := range 30 {
+				raw := bson.Raw(mustMarshal(t,
+					bson.D{{Key: "_id", Value: i}, {Key: "blob", Value: largeValue}}))
+				bw.Insert(ns, &InsertEvent{
+					DocumentKey:  bson.D{{Key: "_id", Value: i}},
+					FullDocument: raw,
+				})
+			}
 
-	t.Run("collection bulk", func(t *testing.T) {
-		t.Parallel()
+			// A small estimate must fit.
+			assert.False(t, bw.WouldOverflow(1024),
+				"small estimate must not trigger overflow")
 
-		cbw := newCollectionBulkWriter(10_000, false, nil, sel.Resolver{})
-
-		assert.False(t, cbw.WouldOverflow(2*config.MaxWriteBatchSizeBytes),
-			"empty bulk must accept any estimate")
-
-		ns := catalog.Namespace{Database: "db", Collection: "c"}
-		largeValue := strings.Repeat("X", 1024*1024)
-
-		for i := range 30 {
-			raw := bson.Raw(mustMarshal(t,
-				bson.D{{Key: "_id", Value: i}, {Key: "blob", Value: largeValue}}))
-			cbw.Insert(ns, &InsertEvent{
-				DocumentKey:  bson.D{{Key: "_id", Value: i}},
-				FullDocument: raw,
-			})
-		}
-
-		assert.False(t, cbw.WouldOverflow(1024),
-			"small estimate must not trigger overflow")
-
-		remaining := config.MaxWriteBatchSizeBytes - cbw.bytes
-		assert.True(t, cbw.WouldOverflow(remaining+1),
-			"estimate exceeding remaining budget must trigger overflow")
-	})
+			// A large estimate that pushes past the cap must trigger overflow.
+			remaining := config.MaxWriteBatchSizeBytes - usedBytes()
+			assert.True(t, bw.WouldOverflow(remaining+1),
+				"estimate exceeding remaining budget must trigger overflow")
+		})
+	}
 }
 
 // mustMarshal marshals v with bson.Marshal or fails the test on error.

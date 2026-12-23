@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Drive a PCSM failover through the real server controller.
+package main
 
 import (
 	"context"

@@ -215,7 +215,7 @@ func testMappedWriterRepair(
 	opts.applyDefaults()
 
 	w := newWorker(0, opts, source, target, mappedResolver(t), collectionBulk,
-		ver.Major() < 8, make(chan error, 1)) //nolint:mnd
+		ver.Major() < 8, make(chan error, 1))
 
 	c, d, n := namespace("src", "c"), namespace("src", "d"), namespace("src", "n")
 	event3 := bson.D{{Key: "_id", Value: int32(3)}, {Key: "from", Value: "source event"}}

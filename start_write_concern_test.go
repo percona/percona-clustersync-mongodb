@@ -1,4 +1,4 @@
-package main //nolint:testpackage // Tests request resolution before pipeline startup.
+package main
 
 import (
 	"encoding/json"

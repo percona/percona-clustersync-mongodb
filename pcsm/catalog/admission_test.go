@@ -110,7 +110,7 @@ func commandError(code int32, name string) error {
 
 // uuidOf returns a UUID unique to n.
 func uuidOf(n byte) *bson.Binary {
-	data := make([]byte, 16) //nolint:mnd
+	data := make([]byte, 16)
 	data[15] = n
 
 	return &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: data}
@@ -157,7 +157,7 @@ func (t *memoryTarget) createCollection(_ context.Context, ns targetNamespace, o
 
 	t.sent = append(t.sent, "create "+ns.String())
 	if _, ok := t.stateAt(ns); ok {
-		return commandError(48, "NamespaceExists") //nolint:mnd
+		return commandError(48, "NamespaceExists")
 	}
 
 	for _, opt := range options {
@@ -190,13 +190,13 @@ func (t *memoryTarget) dropCollection(_ context.Context, ns targetNamespace, uui
 	t.sent = append(t.sent, "drop "+ns.String())
 	s, ok := t.stateAt(ns)
 	if uuid != nil && (!ok || !sameUUID(s.UUID, uuid)) {
-		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
+		return commandError(361, "CollectionUUIDMismatch")
 	}
 
 	delete(t.dbs[ns.db], ns.coll)
 	if t.ackLost {
 		// The server applied the drop; its retry meets the guard.
-		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
+		return commandError(361, "CollectionUUIDMismatch")
 	}
 
 	return nil
@@ -211,27 +211,27 @@ func (t *memoryTarget) renameCollection(
 	t.sent = append(t.sent, "renameCollection "+from.String()+" "+to.String())
 	_, uuidTarget := dropTarget.(bson.Binary)
 	if from.db != to.db && (source != nil || uuidTarget) {
-		return commandError(72, "InvalidOptions") //nolint:mnd
+		return commandError(72, "InvalidOptions")
 	}
 
 	s, ok := t.stateAt(from)
 	if source != nil && (!ok || !sameUUID(s.UUID, source)) {
-		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
+		return commandError(361, "CollectionUUIDMismatch")
 	}
 
 	if !ok {
-		return commandError(26, "NamespaceNotFound") //nolint:mnd
+		return commandError(26, "NamespaceNotFound")
 	}
 
 	dest, destOK := t.stateAt(to)
 	switch target := dropTarget.(type) {
 	case bson.Binary:
 		if !destOK || !sameUUID(dest.UUID, &target) {
-			return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
+			return commandError(361, "CollectionUUIDMismatch")
 		}
 	case bool:
 		if destOK && !target {
-			return commandError(48, "NamespaceExists") //nolint:mnd
+			return commandError(48, "NamespaceExists")
 		}
 	}
 
@@ -252,7 +252,7 @@ func (t *memoryTarget) dropIndex(_ context.Context, ns targetNamespace, index st
 	t.sent = append(t.sent, "dropIndexes "+ns.String()+" "+index)
 	s, ok := t.stateAt(ns)
 	if uuid != nil && (!ok || !sameUUID(s.UUID, uuid)) {
-		return commandError(361, "CollectionUUIDMismatch") //nolint:mnd
+		return commandError(361, "CollectionUUIDMismatch")
 	}
 
 	return nil

@@ -346,7 +346,7 @@ func DeleteInstances(ctx context.Context, target *mongo.Client) error {
 
 	legacy := target.Database(config.PCSMDatabase).Collection(config.LegacyMembersCollection)
 	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		return legacy.Drop(ctx) //nolint:wrapcheck
+		return legacy.Drop(ctx)
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
 	return errors.Wrap(err, "drop legacy members collection")

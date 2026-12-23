@@ -29,8 +29,6 @@ func (w *wireCommands) guarded() []wireGuard {
 // under the target namespace, with the target UUID. The target database named
 // like the source database, which holds collections of both names, stays as
 // it was.
-//
-//nolint:tparallel // The case shares one source: see withMappedClusters.
 func TestRepl_MappedFailCollsRenameReplayIntegration(t *testing.T) {
 	t.Parallel()
 

@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Exercise the real HTTP handlers and pipeline against MongoDB.
+package main
 
 import (
 	"bytes"

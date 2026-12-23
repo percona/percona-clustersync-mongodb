@@ -248,7 +248,7 @@ func seedSourceIndex(t *testing.T, source *mongo.Database, name string) {
 // Every catalog send addresses the target database its source database
 // resolves to, and nothing addresses the database named like the source.
 //
-//nolint:paralleltest,tparallel // failCommand is shared by every client of the target process.
+//nolint:paralleltest // failCommand is shared by every client of the target process.
 func TestCatalogSendsAddressResolvedTarget(t *testing.T) {
 	for _, mapped := range []bool{true, false} {
 		name := "unmapped"

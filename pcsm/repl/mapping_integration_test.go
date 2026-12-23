@@ -1568,8 +1568,6 @@ func testMappedCrossDatabaseRename(ctx context.Context, t *testing.T, newCase ma
 }
 
 // Replayed DDL and renames under a mapping: cases 1 and 7.
-//
-//nolint:tparallel // The cases share one source: see withMappedClusters.
 func TestRepl_MappedDDLIntegration(t *testing.T) {
 	t.Parallel()
 
@@ -1581,8 +1579,6 @@ func TestRepl_MappedDDLIntegration(t *testing.T) {
 }
 
 // Source dropDatabase events under a mapping: cases 2, 5 and 6.
-//
-//nolint:tparallel // The cases share one source: see withMappedClusters.
 func TestRepl_MappedSourceDropIntegration(t *testing.T) {
 	t.Parallel()
 
@@ -1595,8 +1591,6 @@ func TestRepl_MappedSourceDropIntegration(t *testing.T) {
 
 // Mapping collisions and namespaces too long for the target, met during
 // change replication: cases 3, 4, 8 and 9.
-//
-//nolint:tparallel // The cases share one source: see withMappedClusters.
 func TestRepl_MappingCollisionIntegration(t *testing.T) {
 	t.Parallel()
 

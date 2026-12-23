@@ -97,7 +97,7 @@ func (t mongoTarget) listDatabases(ctx context.Context, names []string) (map[str
 
 	//nolint:forbidigo // Admission I/O: listing the target databases is how a database is admitted.
 	listed, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) ([]string, error) {
-		return t.client.ListDatabaseNames(ctx, bson.D{{"name", bson.D{{inOperator, in}}}}, //nolint:wrapcheck
+		return t.client.ListDatabaseNames(ctx, bson.D{{"name", bson.D{{inOperator, in}}}},
 			options.ListDatabases().SetAuthorizedDatabases(false))
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {

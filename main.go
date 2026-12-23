@@ -685,7 +685,6 @@ func runServer(cfg *config.Config) error {
 	go func() {
 		<-ctx.Done()
 
-		//nolint:contextcheck // Cleanup must outlive shutdown cancellation while retaining context values.
 		err := util.CtxWithTimeout(context.WithoutCancel(ctx), config.DisconnectTimeout, srv.Close)
 		if err != nil {
 			log.New("server").Error(err, "Close server")

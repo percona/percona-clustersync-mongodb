@@ -248,7 +248,7 @@ func ParseAndValidateCloneSegmentSize(value string) (int64, error) {
 		return 0, err
 	}
 
-	return int64(min(sizeBytes, math.MaxInt64)), nil //nolint:gosec
+	return int64(min(sizeBytes, math.MaxInt64)), nil
 }
 
 // ParseAndValidateCloneReadBatchSize parses a byte size string and validates it.
@@ -264,5 +264,5 @@ func ParseAndValidateCloneReadBatchSize(value string) (int32, error) {
 		return 0, err
 	}
 
-	return int32(min(sizeBytes, math.MaxInt32)), nil //nolint:gosec
+	return int32(min(sizeBytes, math.MaxInt32)), nil
 }

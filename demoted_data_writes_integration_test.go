@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Exercise a tenure ending against a real source, target and pipeline.
+package main
 
 import (
 	"bytes"

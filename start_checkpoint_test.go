@@ -1,4 +1,4 @@
-package main //nolint:testpackage // Exercise the HTTP handler and its tenure writer together.
+package main
 
 import (
 	"context"

@@ -1,4 +1,4 @@
-package main //nolint:testpackage // Exercise the start command, the /start handler and its tenure together.
+package main
 
 import (
 	"context"

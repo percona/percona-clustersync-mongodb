@@ -18,7 +18,7 @@ var errMissingClusterTime = errors.New("missig clusterTime")
 
 // ClusterTime retrieves the cluster time from the MongoDB client.
 func ClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, error) {
-	raw, err := m.Database("admin").RunCommand(ctx, bson.D{{"ping", 1}}).Raw() //nolint:wrapcheck
+	raw, err := m.Database("admin").RunCommand(ctx, bson.D{{"ping", 1}}).Raw()
 	if err != nil {
 		return bson.Timestamp{}, err //nolint:wrapcheck
 	}
@@ -36,7 +36,7 @@ func AdvanceClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, e
 	raw, err := m.Database("admin").RunCommand(ctx, bson.D{
 		{"appendOplogNote", 1},
 		{"data", bson.D{{"msg", "pcsm:tick"}}},
-	}).Raw() //nolint:wrapcheck
+	}).Raw()
 	if err != nil {
 		return bson.Timestamp{}, err //nolint:wrapcheck
 	}
@@ -225,7 +225,7 @@ func collStatsFromStorageStats(ctx context.Context, m *mongo.Client, db, coll st
 			return ErrNotFound
 		}
 
-		return cur.Decode(stats) //nolint:wrapcheck
+		return cur.Decode(stats)
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -289,7 +289,7 @@ func collStatsFromDocsAggregation(ctx context.Context, m *mongo.Client, db, coll
 			return nil
 		}
 
-		return cur.Decode(stats) //nolint:wrapcheck
+		return cur.Decode(stats)
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		if IsNamespaceNotFound(err) {

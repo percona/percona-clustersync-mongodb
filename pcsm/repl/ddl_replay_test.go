@@ -22,7 +22,7 @@ import (
 // testToken builds a resume token whose KeyString starts with ts, followed by
 // tag so that tokens of one cluster time differ.
 func testToken(ts bson.Timestamp, tag byte) bson.Raw {
-	key := make([]byte, 10) //nolint:mnd
+	key := make([]byte, 10)
 	key[0] = 0x82
 	binary.BigEndian.PutUint32(key[1:5], ts.T)
 	binary.BigEndian.PutUint32(key[5:9], ts.I)
@@ -373,7 +373,7 @@ func TestWorkerPool_ForgetDrainedUnpinsIdleWorkers(t *testing.T) {
 	for key := 0; len(keys) < 2; key++ {
 		raw, err := bson.Marshal(bson.D{{Key: "documentKey", Value: bson.D{{Key: "_id", Value: key}}}})
 		require.NoError(t, err)
-		w := hashDocumentKey(bson.Raw(raw).Lookup("documentKey").Value, 2) //nolint:mnd
+		w := hashDocumentKey(bson.Raw(raw).Lookup("documentKey").Value, 2)
 		if _, ok := keys[w]; !ok {
 			keys[w] = key
 			route(bson.Timestamp{T: 10 + uint32(w)}, key) //nolint:gosec

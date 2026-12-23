@@ -1,4 +1,4 @@
-package main //nolint:testpackage // Exercise the lifecycle controller and its checkpoint writer together.
+package main
 
 import (
 	"context"

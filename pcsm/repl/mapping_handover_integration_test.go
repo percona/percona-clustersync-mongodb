@@ -228,8 +228,6 @@ func testMappedHandoffUnderDropColls(ctx context.Context, t *testing.T, newCase 
 
 // What a dropColls disownment leaves in the target database, and how the next
 // source database of the migration meets it.
-//
-//nolint:tparallel // The cases share one source: see withMappedClusters.
 func TestRepl_MappedHandoffIntegration(t *testing.T) {
 	t.Parallel()
 

@@ -366,7 +366,7 @@ func (w *worker) addToCurrentBulk(event *routedEvent) error {
 		}
 	}
 
-	switch e := parsed.(type) { //nolint:exhaustive
+	switch e := parsed.(type) {
 	case InsertEvent:
 		w.currentBulkWrite.Insert(event.ns, &e)
 

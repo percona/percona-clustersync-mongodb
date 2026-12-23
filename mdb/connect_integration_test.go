@@ -201,7 +201,7 @@ func TestGetFCV_LoweredAndTransition(t *testing.T) {
 
 		setFCV := func(fcv FCV) error {
 			cmd := bson.D{{"setFeatureCompatibilityVersion", fcv.String()}}
-			if current.Major >= 7 { //nolint:mnd // confirm was added in 7.0
+			if current.Major >= 7 {
 				cmd = append(cmd, bson.E{"confirm", true})
 			}
 

@@ -114,7 +114,7 @@ func MoveChunk(
 			{Key: "moveChunk", Value: ns},
 			{Key: "bounds", Value: bson.A{minBound, maxBound}},
 			{Key: "to", Value: toShard},
-		}).Err() //nolint:wrapcheck
+		}).Err()
 	}, DefaultRetryInterval, DefaultMaxRetries, IsChunkMigrationTransient)
 	if err != nil {
 		return errors.Wrapf(err, "moveChunk %s to %s", ns, toShard)

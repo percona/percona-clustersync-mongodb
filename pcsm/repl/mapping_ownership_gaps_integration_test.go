@@ -302,8 +302,6 @@ func testMappedRenameEndpointsCheckedTogether(ctx context.Context, t *testing.T,
 
 // A namespace too long for the target, met at the first use of its target
 // database by an event that creates nothing.
-//
-//nolint:tparallel // The cases share one source: see withMappedClusters.
 func TestRepl_MappedFirstUseTooLongIntegration(t *testing.T) {
 	t.Parallel()
 
@@ -314,8 +312,6 @@ func TestRepl_MappedFirstUseTooLongIntegration(t *testing.T) {
 
 // A namespace too long for the target, in a database the migration already
 // uses, as the destination of a rename the catalog knows nothing of.
-//
-//nolint:tparallel // The cases share one source: see withMappedClusters.
 func TestRepl_MappedWriteCreatedTooLongIntegration(t *testing.T) {
 	t.Parallel()
 
@@ -326,8 +322,6 @@ func TestRepl_MappedWriteCreatedTooLongIntegration(t *testing.T) {
 
 // Both databases of a rename checked for a mapping collision before either
 // is checked for occupancy.
-//
-//nolint:tparallel // The cases share one source: see withMappedClusters.
 func TestRepl_MappedRenameEndpointsIntegration(t *testing.T) {
 	t.Parallel()
 

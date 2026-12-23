@@ -1,4 +1,4 @@
-package main //nolint:testpackage // Exercise the tenure writer and finalization together.
+package main
 
 import (
 	"context"

@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Restore a mapped migration through the real server controller.
+package main
 
 import (
 	"context"

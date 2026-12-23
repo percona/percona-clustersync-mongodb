@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Exercise PCSM failover and recovery against the real checkpoint store.
+package main
 
 import (
 	"context"

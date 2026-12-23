@@ -123,7 +123,7 @@ func (r *Repl) renameSourceMissing(ctx context.Context, change *ChangeEvent) err
 	pending := r.pending
 	r.lock.Unlock()
 
-	if pending == nil || len(pending.Pre) != 2 { //nolint:mnd
+	if pending == nil || len(pending.Pre) != 2 {
 		log.Ctx(ctx).Warnf("rename of %q: no collection under the old name on the target; skipped",
 			change.Namespace)
 

@@ -89,10 +89,10 @@ func RunWithRetryVal[T any](
 		var inner error
 		result, inner = fn(ctx)
 
-		return inner //nolint:wrapcheck
+		return inner
 	}, retryInterval, maxRetries)
 
-	return result, err //nolint:wrapcheck
+	return result, err
 }
 
 // RetryWithBackoff retries fn with exponential backoff. When maxRetries > 0 it

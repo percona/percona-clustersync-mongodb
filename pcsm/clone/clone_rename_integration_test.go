@@ -96,7 +96,7 @@ func (h *sourceRenameHook) monitor() *event.CommandMonitor {
 				return
 			}
 
-			if h.seen.Add(1) != 2 { //nolint:mnd // the segmenter's $collStats follows the inventory's
+			if h.seen.Add(1) != 2 {
 				return
 			}
 
