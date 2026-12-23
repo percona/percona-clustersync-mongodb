@@ -52,7 +52,8 @@ func TestInstancePeriodicHeartbeatWithoutSetRole(t *testing.T) {
 		require.NoError(t, err)
 		defer func() {
 			require.NoError(t, util.CtxWithTimeout(
-				context.WithoutCancel(t.Context()), config.HAOperationTimeout, client.Disconnect))
+				context.WithoutCancel(t.Context()), config.HAOperationTimeout, client.Disconnect,
+			))
 		}()
 
 		m := newTestInstance()
@@ -78,7 +79,8 @@ func TestInstancePeriodicHeartbeatWithoutSetRole(t *testing.T) {
 					case <-cleanupCtx.Done():
 						return errors.Wrap(cleanupCtx.Err(), "instance heartbeat loop did not stop during cleanup")
 					}
-				}))
+				},
+			))
 		}()
 		go func() {
 			defer close(done)

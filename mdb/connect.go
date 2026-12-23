@@ -75,7 +75,8 @@ func Connect(ctx context.Context, uri string, cfg *config.Config) (*mongo.Client
 		SetServerAPIOptions(
 			options.ServerAPI(options.ServerAPIVersion1).
 				SetStrict(false).
-				SetDeprecationErrors(true)).
+				SetDeprecationErrors(true),
+		).
 		SetReadPreference(readpref.Primary()).
 		SetReadConcern(readconcern.Majority()).
 		SetWriteConcern(writeconcern.Majority()).

@@ -81,6 +81,17 @@ formatters:
     - gofmt
     - gofumpt
     - goimports
+  settings:
+    gofumpt:
+      # Same rules as the gofumpt -extra reviewdog job in go.yml.
+      extra:
+        group-params: true
+        clothe-returns: true
+        balance-calls: true
+    goimports:
+      # Same grouping as goimports -local in go.yml.
+      local-prefixes:
+        - github.com/percona
   exclusions:
     generated: lax
     paths:

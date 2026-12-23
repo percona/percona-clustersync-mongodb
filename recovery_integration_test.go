@@ -100,7 +100,8 @@ func recoveryTestClient(t *testing.T) *mongo.Client {
 	defer cancel()
 
 	client, err := mongo.Connect(
-		options.Client().ApplyURI(uri).SetServerSelectionTimeout(5 * time.Second))
+		options.Client().ApplyURI(uri).SetServerSelectionTimeout(5 * time.Second),
+	)
 	require.NoError(t, err)
 	require.NoError(t, client.Ping(ctx, nil))
 
