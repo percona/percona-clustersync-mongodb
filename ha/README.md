@@ -88,7 +88,7 @@ no earlier write is still in flight. State-change saves can start sooner.
 
 `/status`, `/start`, `/pause`, `/resume` and `/finalize` reject otherwise valid STANDBY requests with HTTP 409 and JSON `error: "not_active"`. Wrong-method checks run first, so a malformed-method request need not return `not_active`. `/metrics` and `/debug/pprof/*` serve on every role, so probe health with `/metrics`, not `/status`.
 
-The optional `me` / `role` / `group` envelope appears only when more than one live instance is observed. `group.members[]` can locate ACTIVE. An instance read failure, or seeing just one instance, omits it, so a lone instance keeps the pre-HA API byte for byte. `--group-name` / `PCSM_GROUP_NAME` names the PCSM group and is advisory.
+The optional `me` / `role` / `group` envelope appears only when more than one live instance is observed. `group.members[]` can locate ACTIVE. An instance read failure, or seeing only one instance, omits it, so a lone instance keeps the pre-HA API byte for byte. `--group-name` / `PCSM_GROUP_NAME` names the PCSM group and is advisory.
 
 ## Monitoring
 
