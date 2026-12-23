@@ -61,7 +61,7 @@ Stop every old server and run the full reset before upgrading. Startup rejects a
 
 ### FCV changes
 
-PCSM compares the source and target `featureCompatibilityVersion` only when a process starts. Running instances are not re-checked, and a STANDBY becoming ACTIVE does not repeat the check. If the source FCV is raised above the target's, any instance that restarts is rejected until the target FCV catches up, so raise the target FCV first.
+PCSM compares the source and target `featureCompatibilityVersion` only when a process starts. Running instances are not re-checked, and a STANDBY becoming ACTIVE does not repeat the check.
 
 ## Lease TTL and failure timing
 
