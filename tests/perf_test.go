@@ -20,7 +20,7 @@ import (
 
 var seed = time.Now().Unix() //nolint:gochecknoglobals
 
-// BenchmarkInsertOne benchmarks the performance of inserting a single document into MongoDB.
+// BenchmarkInsertOne repeatedly inserts the same _id, accepting duplicate-key errors.
 func BenchmarkInsertOne(b *testing.B) {
 	mongodbURI := os.Getenv("TEST_TARGET_URI")
 	if mongodbURI == "" {
@@ -56,7 +56,7 @@ func BenchmarkInsertOne(b *testing.B) {
 	}
 }
 
-// BenchmarkReplaceOne benchmarks the performance of replacing a single document in MongoDB.
+// BenchmarkReplaceOne repeatedly upserts the same document in MongoDB.
 func BenchmarkReplaceOne(b *testing.B) {
 	mongodbURI := os.Getenv("TEST_TARGET_URI")
 	if mongodbURI == "" {
@@ -94,13 +94,13 @@ func BenchmarkReplaceOne(b *testing.B) {
 	}
 }
 
-// Benchmark_NoIndex benchmarks the performance of copying documents without any index.
+// Benchmark_NoIndex benchmarks copying documents without a secondary index.
 func Benchmark_NoIndex(b *testing.B) {
 	performIndexTest(b, performIndexTestOptions{NoIndex: true})
 }
 
-// Benchmark_UniquePostBuild benchmarks the performance of copying documents with a unique index
-// created post-build.
+// Benchmark_UniquePostBuild benchmarks copying documents with a non-unique secondary index,
+// then converting it to unique after the copy.
 func Benchmark_UniquePostBuild(b *testing.B) {
 	performIndexTest(b, performIndexTestOptions{PostBuild: true})
 }
@@ -111,8 +111,8 @@ func Benchmark_UniquePrepared(b *testing.B) {
 	performIndexTest(b, performIndexTestOptions{Prepared: true})
 }
 
-// Benchmark_UniquePreBuild benchmarks the performance of copying documents with a unique index
-// created pre-build.
+// Benchmark_UniquePreBuild benchmarks copying documents with a unique secondary index
+// created before the copy.
 func Benchmark_UniquePreBuild(b *testing.B) {
 	performIndexTest(b, performIndexTestOptions{PreBuild: true})
 }

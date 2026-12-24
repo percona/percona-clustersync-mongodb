@@ -7,7 +7,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/log"
 )
 
-// NSFilter returns true if a namespace is allowed.
+// NSFilter reports whether the namespace filter selects a source namespace.
 type NSFilter func(db, coll string) bool
 
 func AllowAllFilter(string, string) bool {
@@ -60,19 +60,19 @@ type filterMap map[string][]string
 func (f filterMap) Has(db, coll string) bool {
 	list, ok := f[db]
 	if !ok {
-		return false // the db is not included
+		return false // the database is not listed
 	}
 
 	if len(list) == 0 {
-		return true // all namespaces of the database are included
+		return true // all namespaces of the database match
 	}
 
-	return slices.Contains(list, coll) // only if explcitly listed
+	return slices.Contains(list, coll) // only if explicitly listed
 }
 
 func doMakeFilter(filter []string) filterMap {
-	// keys are database names. values are list collections that belong to the db.
-	// if a key contains empty/nil, whole db is included (all its collections).
+	// Keys are database names; values list matching collections.
+	// An empty or nil list matches every namespace in the database.
 	filterMap := make(map[string][]string)
 
 	for _, filter := range filter {
@@ -80,12 +80,12 @@ func doMakeFilter(filter []string) filterMap {
 
 		l, ok := filterMap[db]
 		if ok && len(l) == 0 {
-			// all namespaces of the database is allowed
+			// All namespaces of the database already match.
 			continue
 		}
 
 		if coll == "*" {
-			// set key as allow all
+			// Match all namespaces of this database.
 			filterMap[db] = nil
 
 			continue

@@ -28,12 +28,12 @@ type routedEvent struct {
 }
 
 // pendingBulk is a sealed bulk ready for writing by the writer goroutine.
-// It bundles the filled bulkWriter with the checkpoint timestamp that should
+// It bundles the filled bulkWriter with the commit timestamp that should
 // be committed after a successful write.
 type pendingBulk struct {
-	writer     bulkWriter     // filled bulk, ready to execute
-	checkpoint bson.Timestamp // pendingTS when this bulk was sealed
-	events     int64          // routed events folded into this bulk
+	writer   bulkWriter     // filled bulk, ready to execute
+	commitTS bson.Timestamp // pendingTS when this bulk was sealed
+	events   int64          // routed events folded into this bulk
 }
 
 // worker handles a subset of document writes in parallel.
@@ -73,7 +73,7 @@ type worker struct {
 	pendingBulkCh    chan *pendingBulk // buffered queue of sealed bulks for the writer goroutine
 	writerDone       chan struct{}     // closed when the writer goroutine exits
 	writerErr        error             // set by runWriter on failure, read after <-writerDone
-	writerAbandoned  bool              // writerErr describes run cancellation, not a recorded failure
+	writerAbandoned  bool              // writerErr describes execution cancellation, not a recorded failure
 
 	// Factory for creating fresh bulkWriters after each enqueueBulk/restart.
 	bulkQueueSize int
@@ -95,7 +95,7 @@ type worker struct {
 	eventsApplied atomic.Int64
 }
 
-// newWorker creates a new replication worker. Its bulk writers resolve the
+// newWorker creates a new change replication worker. Its bulk writers resolve the
 // target database of every operation with resolver.
 func newWorker(
 	id int,
@@ -149,8 +149,8 @@ func newWorker(
 // It exits when pendingBulkCh is closed (normal), a write fails (error), or
 // ctx is canceled (abandon). Abandoned work is recorded in writerErr without
 // being reported: a barrier over it must not report a successful drain, and
-// the run already knows it was canceled. On exit it closes writerDone so the
-// main loop can detect it.
+// the execution already knows it was canceled. On exit it closes writerDone so
+// the main loop can detect it.
 func (w *worker) runWriter(ctx context.Context) {
 	defer close(w.writerDone)
 
@@ -169,7 +169,7 @@ func (w *worker) runWriter(ctx context.Context) {
 		size, err := pb.writer.Do(ctx, w.target)
 		if err != nil {
 			// Bulk-write exceptions may not retain the context error. Once
-			// this run is canceled, a returning write is abandonment.
+			// this execution is canceled, a returning write is abandonment.
 			if ctx.Err() != nil {
 				w.writerAbandoned = true
 				w.writerErr = errors.Wrap(ctx.Err(), "bulk write abandoned")
@@ -190,7 +190,7 @@ func (w *worker) runWriter(ctx context.Context) {
 			metrics.ObserveReplWorkerFlushBatchSize(w.id, size)
 			metrics.ObserveReplWorkerFlushDuration(w.id, time.Since(start))
 
-			ts := pb.checkpoint
+			ts := pb.commitTS
 			w.lastCommittedTS.Store(&ts)
 			w.eventsCommitted.Add(pb.events)
 
@@ -224,7 +224,7 @@ func (w *worker) restartWriter(ctx context.Context) {
 	go w.runWriter(ctx)
 }
 
-// run is the main loop for the worker. It processes events from eventC,
+// run is the main loop for the worker. It processes events from routedEventCh,
 // batches them, and enqueues bulks to the async writer on buffer full, time interval,
 // or barrier signal.
 func (w *worker) run(ctx context.Context) {
@@ -253,8 +253,8 @@ func (w *worker) run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			// Abandon the current and queued bulks: a canceled run must not
-			// drain to the target. The deferred stopWriter joins the writer.
+			// Abandon the current and queued bulks: a canceled execution must
+			// not drain to the target. The deferred stopWriter joins the writer.
 			lg.Debug("Worker stopped (context done)")
 
 			return
@@ -348,8 +348,7 @@ func (w *worker) run(ctx context.Context) {
 // Returns a non-nil error if parsing fails, which is reported to the main loop.
 //
 // If adding the parsed event would push the current bulk past config.MaxWriteBatchSizeBytes,
-// the current bulk is enqueued first so the byte budget is honored without ever appending
-// past it.
+// the current bulk is enqueued first. An empty bulk may accept one oversized event.
 func (w *worker) addToCurrentBulk(event *routedEvent) error {
 	parsed, err := parseDMLEvent(event.change.RawData, event.change.OperationType)
 	if err != nil {
@@ -367,7 +366,7 @@ func (w *worker) addToCurrentBulk(event *routedEvent) error {
 		}
 	}
 
-	switch e := parsed.(type) { //nolint:exhaustive
+	switch e := parsed.(type) {
 	case InsertEvent:
 		w.currentBulkWrite.Insert(event.ns, &e)
 
@@ -417,9 +416,9 @@ func (w *worker) enqueueBulk() bool {
 	}
 
 	pb := &pendingBulk{
-		writer:     w.currentBulkWrite,
-		checkpoint: w.lastPendingTS,
-		events:     w.pendingEvents,
+		writer:   w.currentBulkWrite,
+		commitTS: w.lastPendingTS,
+		events:   w.pendingEvents,
 	}
 
 	select {
@@ -462,7 +461,7 @@ func (w *worker) drainRoutedEvents() bool {
 	}
 }
 
-// workerPool manages parallel replication workers.
+// workerPool manages parallel change replication workers.
 type workerPool struct {
 	workers    []*worker
 	numWorkers int
@@ -472,9 +471,9 @@ type workerPool struct {
 	// worker imposes no constraint from lastRoutedTS == nil, so a scan that
 	// interleaves with a routing burst can skip a worker that just received
 	// its first event and take a newer worker's first routed timestamp as
-	// the floor. The floor is monotone once published, so that skip would
+	// the resume point. The resume point is monotone once published, so that skip would
 	// be silent event loss on resume. Route only ever runs on the
-	// dispatcher; the lock is uncontended except during the 500ms scan.
+	// dispatcher; progress scans can take the lock concurrently.
 	routeMu sync.Mutex
 
 	target *mongo.Client
@@ -548,9 +547,9 @@ func (p *workerPool) Route(change *ChangeEvent, ns catalog.Namespace) {
 
 	// The send stays outside routeMu: a full worker queue must not hold the
 	// progress tracker's scan hostage. A worker that has exited (canceled
-	// run or writer failure) never drains its queue, so do not wait on it:
+	// execution or writer failure) never drains its queue, so do not wait on it:
 	// the timestamps above were recorded, the event is at or after the resume
-	// floor, and it replays on resume.
+	// point, and it replays on resume.
 	select {
 	case w.routedEventCh <- &routedEvent{change: change, ns: ns}:
 	case <-w.done:
@@ -599,7 +598,7 @@ func (p *workerPool) Barrier() error {
 // ReleaseBarrier: the barrier proved those events applied, so such a worker
 // imposes no constraint on Checkpoint until it is routed again. Without this
 // an idle worker keeps its last commit, older than everything routed after
-// the barrier, and pins the resume floor below the barrier's event.
+// the barrier, and pins the resume point below the barrier's event.
 func (p *workerPool) ForgetDrained() {
 	p.routeMu.Lock()
 	defer p.routeMu.Unlock()
@@ -627,26 +626,27 @@ func (p *workerPool) ReleaseBarrier() {
 	}
 }
 
-// Checkpoint returns the minimum safe resume timestamp across all workers.
+// ResumeBound returns the inclusive bound across all workers that the
+// migration's resume point may advance to.
 // For each worker:
 //   - If the worker was never routed an event (lastRoutedTS == nil), it
 //     imposes no constraint and is skipped.
 //   - If the worker was routed events but has not committed any
 //     (lastCommittedTS == nil, e.g. its first bulk write failed), the safe
-//     resume floor is the first routed event. startAtOperationTime is
+//     resume point is the first routed event. startAtOperationTime is
 //     inclusive, so the event is replayed without requiring an older oplog
-//     timestamp.
+//     timestamp. Events sharing that timestamp may still need replay.
 //   - Otherwise the worker's committed lastCommittedTS is used.
 //
 // The returned timestamp is the minimum of these per-worker effective values.
 // A nil lastCommittedTS on a worker that has been routed events must never be
-// silently skipped: doing so would let the checkpoint advance past the worker's
+// silently skipped: doing so would let the resume point advance past the worker's
 // uncommitted routed events, causing silent event loss on resume.
 //
 // The scan runs under routeMu so it observes a routing-consistent pool: it is
 // called from the progress tracker concurrently with Route. A commit landing
-// mid-scan is fine, it only makes the floor staler.
-func (p *workerPool) Checkpoint() bson.Timestamp {
+// mid-scan is fine, it only makes the bound staler.
+func (p *workerPool) ResumeBound() bson.Timestamp {
 	p.routeMu.Lock()
 	defer p.routeMu.Unlock()
 
@@ -684,19 +684,19 @@ func (p *workerPool) Checkpoint() bson.Timestamp {
 	return minTS
 }
 
-// ReportedFrontier returns the inclusive frontier that may be reported as
-// replicated: every routed event strictly before it has committed. It differs
-// from Checkpoint in one way: a fully drained worker (committed == routed)
+// ReportingBound returns a bound for the last replicated time:
+// every routed event strictly before it has committed. It differs
+// from ResumeBound in one way: a fully drained worker (committed == routed)
 // imposes no constraint, so a worker that finished its share early cannot
 // freeze reporting while the others apply their backlog. When every routed
-// worker has drained, the frontier is the newest committed timestamp. Zero
-// when nothing has been routed. It is never used as the resume floor.
+// worker has drained, the bound is the newest committed timestamp. Zero
+// when nothing has been routed. It is never used as the resume point.
 //
 // Runs under routeMu. Per worker, the committed count is read before
 // lastCommittedTS: runWriter stores the timestamp and then adds the count, so
 // a worker observed as drained yields the timestamp of the commit that drained
 // it, and a stale timestamp on a busy worker only makes the bound older.
-func (p *workerPool) ReportedFrontier() bson.Timestamp {
+func (p *workerPool) ReportingBound() bson.Timestamp {
 	p.routeMu.Lock()
 	defer p.routeMu.Unlock()
 
@@ -720,8 +720,8 @@ func (p *workerPool) ReportedFrontier() bson.Timestamp {
 			continue
 		}
 
-		// Outstanding events: same bound as Checkpoint. A worker that never
-		// committed, including one whose write failed, holds the frontier at
+		// Outstanding events: same bound as ResumeBound. A worker that never
+		// committed, including one whose write failed, holds the reporting bound at
 		// its first routed event.
 		bound := committedTS
 		if bound == nil {
@@ -744,17 +744,16 @@ func (p *workerPool) ReportedFrontier() bson.Timestamp {
 // Idle returns true when every worker has committed (flushed) every event
 // routed to it.
 //
-// This differs from Checkpoint which returns the MIN committed timestamp
-// across all workers (useful for crash recovery). Idle compares exact event
+// ResumeBound returns a timestamp bound, using the first routed timestamp
+// for a worker with no commit. Idle instead compares exact event
 // counts instead of timestamps: distinct events can share a clusterTime, so
 // a committed timestamp equal to the last routed one does not prove the
 // queue is empty. A worker whose bulk failed never converges, which keeps
 // the pool non-idle until the failure is handled.
 //
-// The scan runs under routeMu for the same reason Checkpoint does: a worker
-// routed mid-scan must not be counted as caught up. Today every caller is on
-// the dispatcher goroutine, so the lock is uncontended; it is here so the next
-// off-dispatcher caller does not reintroduce the Checkpoint race.
+// The scan runs under routeMu for the same reason ResumeBound does: a worker
+// routed mid-scan must not be counted as caught up. Dispatcher calls can still
+// contend with the independent progress tracker's scans.
 func (p *workerPool) Idle() bool {
 	p.routeMu.Lock()
 	defer p.routeMu.Unlock()

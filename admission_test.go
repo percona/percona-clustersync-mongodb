@@ -1,4 +1,4 @@
-package main //nolint:testpackage // Exercises request admission against the server's tenure directly.
+package main
 
 import (
 	"context"
@@ -28,14 +28,14 @@ func emptyCursor(ns string) bson.D {
 	}}}
 }
 
-// mockTarget answers every command with an empty members cursor, enough for
-// the not_active envelope's members read.
+// mockTarget answers every command with an empty instances cursor, enough for
+// the not_active envelope's instances read.
 func mockTarget(t *testing.T, n int) *mongo.Client {
 	t.Helper()
 
 	responses := make([]bson.D, n)
 	for i := range responses {
-		responses[i] = emptyCursor(config.PCSMDatabase + "." + config.MembersCollection)
+		responses[i] = emptyCursor(config.PCSMDatabase + "." + config.InstancesCollection)
 	}
 
 	opts := options.Client()
@@ -47,8 +47,8 @@ func mockTarget(t *testing.T, n int) *mongo.Client {
 	return target
 }
 
-// TestRestoreReportsMissingCheckpoint pins that a claim on an absent document
-// creates it, at the tenure's term, and restores nothing.
+// TestRestoreReportsMissingCheckpoint pins that a fence on an absent document
+// creates it, at the tenure's lease term, and restores nothing.
 func TestRestoreReportsMissingCheckpoint(t *testing.T) {
 	t.Parallel()
 
@@ -67,8 +67,8 @@ func TestRestoreReportsMissingCheckpoint(t *testing.T) {
 }
 
 // TestRestoreRefusesCheckpointOfNewerTerm pins that a tenure never restores a
-// checkpoint a newer term owns: the claim matches nothing, the bootstrap
-// collides with the document, and the claim matches nothing again, before
+// checkpoint a newer lease term fenced: the fence matches nothing, the bootstrap
+// collides with the document, and the fence matches nothing again, before
 // any pipeline state changes.
 func TestRestoreRefusesCheckpointOfNewerTerm(t *testing.T) {
 	t.Parallel()
@@ -108,12 +108,12 @@ func TestHandlersRefuseWithoutOpenTenure(t *testing.T) {
 	t.Parallel()
 
 	target := mockTarget(t, 4)
-	membership := &ha.Membership{}
-	membership.SetRole(ha.RoleActive, 1)
+	instance := &ha.Instance{}
+	instance.SetRole(ha.RoleActive, 1)
 	s := &server{
 		cfg:           &config.Config{},
 		targetCluster: target,
-		membership:    membership,
+		instance:      instance,
 	}
 
 	post := func() *httptest.ResponseRecorder {
@@ -162,7 +162,7 @@ func TestAdmitWaitsForRestore(t *testing.T) {
 
 	target := mockTarget(t, 1)
 	tn := newTestTenure(t, target)
-	s := &server{targetCluster: target, membership: &ha.Membership{}, tenure: tn}
+	s := &server{targetCluster: target, instance: &ha.Instance{}, tenure: tn}
 
 	type outcome struct {
 		ok       bool
@@ -203,7 +203,7 @@ func TestAdmitRefusesWhenRequestExpiresDuringRestore(t *testing.T) {
 
 			target := mockTarget(t, 1)
 			tn := newTestTenure(t, target)
-			s := &server{targetCluster: target, membership: &ha.Membership{}, tenure: tn}
+			s := &server{targetCluster: target, instance: &ha.Instance{}, tenure: tn}
 
 			reqCtx, cancelReq := context.WithCancel(t.Context())
 			cancelReq()
@@ -226,7 +226,7 @@ func TestRefusedNotActive(t *testing.T) {
 	t.Parallel()
 
 	target := mockTarget(t, 1)
-	s := &server{targetCluster: target, membership: &ha.Membership{}}
+	s := &server{targetCluster: target, instance: &ha.Instance{}}
 
 	rec := httptest.NewRecorder()
 	assert.False(t, s.refusedNotActive(t.Context(), rec, errors.New("other")))

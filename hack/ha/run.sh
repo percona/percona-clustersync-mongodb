@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Start a 3-node PCSM HA group (pcsm0/1/2) against already-running clusters.
+# Start a 3-instance PCSM group (pcsm0/1/2) against already-running clusters.
 #
 # Usage: ./hack/ha/run.sh [rs|sh] [--reset]
 #   rs        target the RS topology     (default)
 #   sh        target the sharded topology
-#   --reset   clear target state (lease/members/checkpoints) before starting
+#   --reset   clear target state (lease/instances/checkpoints) before starting
 #
 # Prerequisites: start the clusters first (hack/rs/run.sh or hack/sh/run.sh).
 #
@@ -68,9 +68,9 @@ fi
 echo "Building pcsm:dev image..."
 docker build -f "$HA_DIR/Dockerfile" -t pcsm:dev "$ROOT"
 
-# Stop any existing group first. Otherwise a --reset would wipe the lease/state
-# out from under running instances, leaving them with stale in-memory terms.
-echo "Stopping any existing HA group..."
+# Stop the managed PCSM group before --reset clears its lease, checkpoint and
+# instance state. Any standalone PCSM instances must already be stopped.
+echo "Stopping any existing PCSM group..."
 docker compose -f "$COMPOSE" down --remove-orphans 2>/dev/null || true
 
 if [[ "$RESET" == "true" ]]; then
@@ -78,7 +78,7 @@ if [[ "$RESET" == "true" ]]; then
     docker run --rm --network "$NETWORK" pcsm:dev reset --target "$TARGET_URI"
 fi
 
-echo "Starting HA group (source=$SOURCE_URI target=$TARGET_URI network=$NETWORK metrics=$METRICS_NETWORK)..."
+echo "Starting PCSM group (source=$SOURCE_URI target=$TARGET_URI network=$NETWORK metrics=$METRICS_NETWORK)..."
 docker compose -f "$COMPOSE" up -d
 
 echo
@@ -88,5 +88,5 @@ echo
 echo "Logs:   docker logs -f pcsm0             (or pcsm1 / pcsm2)"
 echo "Group:  ./hack/ha/status-group.sh"
 echo "Active: ./hack/ha/status-active.sh"
-echo "Kill:   ./hack/ha/kill-active.sh         (failover drill)"
+echo "Kill:   ./hack/ha/kill-active.sh         (PCSM failover drill)"
 echo "Stop:   ./hack/ha/stop.sh"

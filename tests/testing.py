@@ -35,11 +35,11 @@ class Testing:
     ):
         """Compare all databases and collections between source and target MongoDB.
 
-        db_map is the run's namespace mapping (source database -> target database): each
-        source database is compared with the target database it resolves to. decoys are
-        target-only databases the run must leave alone: the target must hold exactly the
-        resolved databases plus the decoys. A decoy is not compared here; assert its
-        contents with database_contents.
+        db_map is the migration's namespace mapping (source database -> target database):
+        each source database is compared with the target database it resolves to. decoys
+        are target-only databases the migration must leave alone: the target must hold
+        exactly the resolved databases plus the decoys. A decoy is not compared here; assert
+        its contents with database_contents.
         """
         resolved_dbs = resolve_databases(list_databases(self.source), db_map)
         expected_dbs = expected_target_databases(resolved_dbs, decoys)
@@ -171,9 +171,9 @@ def list_all_namespaces(client: MongoClient):
 def resolve_databases(source_dbs, db_map: dict[str, str] | None = None) -> dict[str, str]:
     """Return {target database: source database} for the given source databases.
 
-    db_map is the run's namespace mapping (source database -> target database). A source
-    database missing from it keeps its name, so without a map every database pairs with
-    itself. Two source databases must not resolve to one target database.
+    db_map is the migration's namespace mapping (source database -> target database). A
+    source database missing from it keeps its name, so without a map every database pairs
+    with itself. Two source databases must not resolve to one target database.
     """
     db_map = db_map or {}
     resolved: dict[str, str] = {}
@@ -192,8 +192,8 @@ def expected_target_databases(
 ) -> set[str]:
     """Return the databases the target must hold: the resolved ones plus the declared decoys.
 
-    A decoy is a target-only database the run must leave alone, so it cannot also be a
-    database the run replicates into.
+    A decoy is a target-only database the migration must leave alone, so it cannot also be
+    a database the migration replicates into.
     """
     decoys = set(decoys or ())
     overlap = decoys & set(resolved_dbs)
@@ -203,7 +203,7 @@ def expected_target_databases(
 
 
 def database_contents(client: MongoClient, db: str):
-    """Return everything the database holds, to assert that a run left it unchanged.
+    """Return everything the database holds, to assert that a migration left it unchanged.
 
     Every collection is listed, system ones included, with its type, options, UUID,
     indexes and documents. The UUID changes when a collection is dropped and recreated.
@@ -264,8 +264,8 @@ def sharded_namespaces(client: MongoClient, db: str) -> set[str]:
 def database_state(client: MongoClient, db: str):
     """Return what a database holds and how the sharding catalog tracks it.
 
-    A database the run must leave alone is compared before and after the run: its
-    contents (see database_contents) and its config.collections entries.
+    A database the migration must leave alone is compared before and after the migration:
+    its contents (see database_contents) and its config.collections entries.
     """
     return {"contents": database_contents(client, db), "tracked": tracking_entries(client, db)}
 

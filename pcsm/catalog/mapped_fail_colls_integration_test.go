@@ -1,6 +1,6 @@
 //go:build integration
 
-package catalog //nolint:testpackage // Inspects the failColls records of the checkpoint.
+package catalog //nolint:testpackage // Inspects the failColls claims of the checkpoint.
 
 import (
 	"slices"
@@ -75,13 +75,13 @@ func requireGuard(t *testing.T, command bson.Raw, uuid *bson.Binary) {
 	assert.Equal(t, uuid.Data, data)
 }
 
-// Under failColls with mapping src=dst, the record of a source collection is
+// Under failColls with mapping src=dst, the claim on a source collection is
 // kept under its target namespace with the target collection's UUID. The
 // start check, the guarded commands and finalize address dst, and nothing
 // reaches the target database named like the source database, which holds a
 // collection of the same name. A source dropDatabase of src drops only the
-// run's names in dst; one of unmapped source database dst, while src owns
-// target dst, drops nothing.
+// migration's names in dst; one of unmapped source database dst, while src
+// owns target dst, drops nothing.
 func TestFailColls_MappedCommandsAddressResolvedTarget(t *testing.T) {
 	t.Parallel()
 
@@ -99,7 +99,7 @@ func TestFailColls_MappedCommandsAddressResolvedTarget(t *testing.T) {
 		mappedResolver(t, map[string]string{src: dst}))
 	orders := Namespace{Database: src, Collection: "orders"}
 
-	records := func() map[string]CollectionRecord {
+	records := func() map[string]CollectionClaim {
 		t.Helper()
 
 		cp := collisionCheckpoint(t, cat)
@@ -123,15 +123,15 @@ func TestFailColls_MappedCommandsAddressResolvedTarget(t *testing.T) {
 	failCollsSent(t, a, src, "start check of an occupied name")
 	require.NoError(t, a.target.admin.Database(dst).Collection("orders").Drop(ctx))
 
-	// The run's create is recorded under the target namespace, with the UUID
+	// The migration's create is claimed under the target namespace, with the UUID
 	// of the collection it created there.
 	require.NoError(t, cat.CreateCollection(ctx, src, "orders", &CreateCollectionOptions{}))
 	assert.Equal(t, dst, commandNamed(t, failCollsSent(t, a, src, "create"), "create").Lookup("$db").StringValue())
 	uuid := a.collectionSpec(t, dst, "orders").UUID
 	require.NotNil(t, uuid)
-	assert.Equal(t, map[string]CollectionRecord{dst + ".orders": {UUID: uuid}}, records())
+	assert.Equal(t, map[string]CollectionClaim{dst + ".orders": {UUID: uuid}}, records())
 
-	// An index drop is guarded by the recorded UUID.
+	// An index drop is guarded by the claim's UUID.
 	require.NoError(t, cat.CreateIndexes(ctx, src, "orders",
 		[]*mdb.IndexSpecification{addressingIndex(t, "plain_1", "", nil)}))
 	failCollsSent(t, a, src, "create index")
@@ -141,13 +141,13 @@ func TestFailColls_MappedCommandsAddressResolvedTarget(t *testing.T) {
 	requireGuard(t, dropIndexes, uuid)
 
 	// A rename inside the source database names dst at both ends, is guarded
-	// by the UUID and moves the record to the new target key.
+	// by the UUID and moves the claim to the new target key.
 	require.NoError(t, cat.Rename(ctx, src, "orders", src, "renamed"))
 	rename := commandNamed(t, failCollsSent(t, a, src, "rename"), "renameCollection")
 	assert.Equal(t, dst+".orders", rename.Lookup("renameCollection").StringValue())
 	assert.Equal(t, dst+".renamed", rename.Lookup("to").StringValue())
 	requireGuard(t, rename, uuid)
-	assert.Equal(t, map[string]CollectionRecord{dst + ".renamed": {UUID: uuid}}, records())
+	assert.Equal(t, map[string]CollectionClaim{dst + ".renamed": {UUID: uuid}}, records())
 
 	// Finalize restores the TTL of an index in dst.
 	ttl := int64(3600)
@@ -161,14 +161,14 @@ func TestFailColls_MappedCommandsAddressResolvedTarget(t *testing.T) {
 	assert.Equal(t, dst, collMod.Lookup("$db").StringValue())
 	assert.Equal(t, "renamed", collMod.Lookup("collMod").StringValue())
 
-	// A drop is guarded by the UUID and removes the record.
+	// A drop is guarded by the UUID and removes the claim.
 	require.NoError(t, cat.DropCollection(ctx, src, "renamed"))
 	drop := commandNamed(t, failCollsSent(t, a, src, "drop"), "drop")
 	assert.Equal(t, dst, drop.Lookup("$db").StringValue())
 	requireGuard(t, drop, uuid)
 	assert.Empty(t, records())
 
-	// The source drops of a database: dst holds a name of the run and one of
+	// The source drops of a database: dst holds a name of the migration and one of
 	// another writer.
 	require.NoError(t, cat.CreateCollection(ctx, src, "mine", &CreateCollectionOptions{}))
 	_, err = a.target.admin.Database(dst).Collection("foreign").InsertOne(ctx, bson.D{{"_id", "foreign"}})
@@ -179,13 +179,13 @@ func TestFailColls_MappedCommandsAddressResolvedTarget(t *testing.T) {
 	require.NoError(t, cat.ApplySourceDropDatabase(ctx, dst, true, true, false))
 	assert.Empty(t, failCollsSent(t, a, src, "drop of unmapped source dst"),
 		"a source drop of dst sent a command to the target database src owns")
-	assert.True(t, cat.IsDatabaseRecorded(src))
+	assert.True(t, cat.IsDatabaseClaimed(src))
 
 	require.NoError(t, cat.ApplySourceDropDatabase(ctx, src, true, true, false))
 	commands := failCollsSent(t, a, src, "drop of source src")
 	assert.False(t, slices.Contains(commandNames(t, commands), "dropDatabase"))
 	requireGuard(t, commandNamed(t, commands, "drop"), mine)
 	assert.Equal(t, []string{"foreign"}, a.collections(t, dst))
-	assert.False(t, cat.IsDatabaseRecorded(src))
+	assert.False(t, cat.IsDatabaseClaimed(src))
 	assert.Empty(t, records())
 }

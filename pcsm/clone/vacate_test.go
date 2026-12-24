@@ -108,7 +108,7 @@ func TestVacate_ChecksTheTargetNamespaceOfTheMove(t *testing.T) {
 		name          string
 		targetSharded bool
 		// copies are the catalog's copies by source namespace, each with
-		// whether the run sharded it.
+		// whether the migration sharded it.
 		copies map[string]*bson.Binary
 		shard  map[string]bool
 		// lookups are the source's answers, in order: the name of the moved

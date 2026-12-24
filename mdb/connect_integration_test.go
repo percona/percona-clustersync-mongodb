@@ -154,7 +154,7 @@ func TestGetFCV(t *testing.T) {
 
 // TestGetFCV_LoweredAndTransition runs against a dedicated container, since it
 // changes the FCV. It verifies that a lowered FCV is reported and rejected as a
-// replication target for a source at the binary FCV, and that an FCV upgrade or
+// target cluster for a source at the binary FCV, and that an FCV upgrade or
 // downgrade left in progress (via the failUpgrading / failDowngrading failpoints)
 // is reported as FCVTransitionError by both retrieval paths.
 func TestGetFCV_LoweredAndTransition(t *testing.T) {
@@ -201,7 +201,7 @@ func TestGetFCV_LoweredAndTransition(t *testing.T) {
 
 		setFCV := func(fcv FCV) error {
 			cmd := bson.D{{"setFeatureCompatibilityVersion", fcv.String()}}
-			if current.Major >= 7 { //nolint:mnd // confirm was added in 7.0
+			if current.Major >= 7 {
 				cmd = append(cmd, bson.E{"confirm", true})
 			}
 

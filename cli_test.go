@@ -202,7 +202,12 @@ func TestMongoDBOperationTimeoutFlagAcceptedByMongoDBCommands(t *testing.T) {
 			expectedError: "required flag --target not set",
 		},
 		{
-			name:          "reset members",
+			name:          "reset instances",
+			args:          []string{"reset", "instances", "--mongodb-operation-timeout=1s"},
+			expectedError: "required flag --target not set",
+		},
+		{
+			name:          "reset members (alias of instances)",
 			args:          []string{"reset", "members", "--mongodb-operation-timeout=1s"},
 			expectedError: "required flag --target not set",
 		},
@@ -222,6 +227,61 @@ func TestMongoDBOperationTimeoutFlagAcceptedByMongoDBCommands(t *testing.T) {
 			require.Error(t, err)
 			assert.NotContains(t, stderr, "unknown flag")
 			assert.Contains(t, stderr, tt.expectedError)
+		})
+	}
+}
+
+// TestResetRejectsArguments pins that a misspelled or removed reset
+// subcommand fails before connecting: an argument the parent accepted would
+// run the full reset instead of the partial one asked for.
+func TestResetRejectsArguments(t *testing.T) {
+	t.Parallel()
+
+	const unreachableTarget = "--target=mongodb://127.0.0.1:1"
+
+	tests := []struct {
+		name          string
+		args          []string
+		expectedError string
+	}{
+		{
+			name:          "unknown subcommand",
+			args:          []string{"reset", "leas", unreachableTarget},
+			expectedError: `unknown command "leas" for "pcsm reset"`,
+		},
+		{
+			name:          "argument after lease",
+			args:          []string{"reset", "lease", "extra", unreachableTarget},
+			expectedError: `unknown command "extra" for "pcsm reset lease"`,
+		},
+		{
+			name:          "argument after recovery",
+			args:          []string{"reset", "recovery", "extra", unreachableTarget},
+			expectedError: `unknown command "extra" for "pcsm reset recovery"`,
+		},
+		{
+			name:          "argument after instances",
+			args:          []string{"reset", "instances", "extra", unreachableTarget},
+			expectedError: `unknown command "extra" for "pcsm reset instances"`,
+		},
+		{
+			// The old spelling resolves to the partial reset, not to the parent.
+			name:          "argument after members alias",
+			args:          []string{"reset", "members", "extra", unreachableTarget},
+			expectedError: `unknown command "extra" for "pcsm reset instances"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			_, stderr, err := runPCSM(t, tt.args, nil)
+
+			require.Error(t, err)
+			require.NotErrorIs(t, err, errCommandTimeout, "stderr: %s", stderr)
+			assert.Contains(t, stderr, tt.expectedError)
+			assert.NotContains(t, stderr, "connect")
 		})
 	}
 }
@@ -279,7 +339,7 @@ func TestStatusCommandStates(t *testing.T) {
 			expectedInOutput: []string{`"ok": true`, `"state": "idle"`},
 		},
 		{
-			name:             "running state with lag",
+			name:             "running state with migration lag",
 			response:         mockResponse{Ok: true, State: "running", LagTimeSeconds: 10},
 			expectedInOutput: []string{`"ok": true`, `"state": "running"`, `"lagTimeSeconds": 10`},
 		},

@@ -9,8 +9,8 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-// UnknownGenerationError stops a run under a failing collision resolution:
-// after the clone window, an event of a collection whose source UUID the run
+// UnknownGenerationError stops a migration under a failing collision resolution:
+// after the clone window, an event of a collection whose source UUID the migration
 // never saw. Its name alone may belong to another collection, and acting on
 // it is how documents of one generation reached another.
 type UnknownGenerationError struct {
@@ -20,7 +20,7 @@ type UnknownGenerationError struct {
 
 func (e UnknownGenerationError) Error() string {
 	return "source " + string(e.Op) + " on " + e.Namespace.String() +
-		" belongs to a collection the run never created or copied"
+		" belongs to a collection the migration never created or copied"
 }
 
 // generation says how an event that names a collection by source UUID
@@ -35,9 +35,9 @@ const (
 	// inventory.
 	generationSkipped
 	// generationUnknown: after the clone window, an event of a source UUID
-	// the run never saw, under a failing resolution. The run stops if the
-	// event would write to the target, after the target database check, so
-	// an occupied database is reported as the collision it is.
+	// the migration never saw, under a failing resolution. The migration
+	// fails if the event would write to the target, after the target database
+	// check, so an occupied database is reported as the collision it is.
 	generationUnknown
 )
 
@@ -54,7 +54,7 @@ func lookupGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) (catalog.Nam
 	return ns, ok
 }
 
-// inCloneWindow reports whether change happened before the clone finished:
+// inCloneWindow reports whether change happened at or before the clone finished:
 // it can be older than what the clone copied.
 func (r *Repl) inCloneWindow(change *ChangeEvent) bool {
 	return !change.ClusterTime.After(r.cloneFinishTS)
@@ -179,8 +179,8 @@ func (r *Repl) renameSuperseded(change *ChangeEvent, current catalog.Namespace) 
 // catalog holds under a UUID: matchDDLGeneration acts on it.
 //
 // The caller holds a worker barrier: every event before this one is applied.
-// The resume floor moves to this event before the catalog takes its UUID, so
-// a snapshot holding the new UUID replays nothing of the previous one.
+// The resume point moves to this event before the catalog takes its UUID, so
+// a checkpoint holding the new UUID replays no earlier event of the previous one.
 func (r *Repl) adoptMovedGeneration(ctx context.Context, change *ChangeEvent) (bool, error) {
 	db, coll := change.Namespace.Database, change.Namespace.Collection
 
@@ -214,8 +214,8 @@ func (r *Repl) adoptMovedGeneration(ctx context.Context, change *ChangeEvent) (b
 }
 
 // adoptMovedDMLGeneration runs adoptMovedGeneration for a DML event behind a
-// worker barrier. It returns false as its second value when the run must
-// stop.
+// worker barrier. It returns false as its second value when the execution
+// must stop.
 func (r *Repl) adoptMovedDMLGeneration(ctx context.Context, change *ChangeEvent) (bool, bool) {
 	defer r.pool.ReleaseBarrier()
 
@@ -249,7 +249,7 @@ func unknownGeneration(change *ChangeEvent) error {
 		"match source generation")
 }
 
-// matchDMLGeneration resolves the target namespace of a DML event by its
+// matchDMLGeneration resolves the source namespace of a DML event by its
 // source UUID (see [Repl.matchDDLGeneration]). An event without a UUID, which
 // DML on MongoDB 6.0+ always carries, keeps its own name.
 func (r *Repl) matchDMLGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) (catalog.Namespace, generation) {

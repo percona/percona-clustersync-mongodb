@@ -80,19 +80,19 @@ type collisionFixture struct {
 	ver            mdb.ServerVersion
 	db, control    string
 	commands       *collisionCommands
-	// snapshots, when set, receives every checkpoint the run saves.
+	// snapshots, when set, receives every checkpoint the migration saves.
 	snapshots *snapshotLog
 }
 
-// savedRun is one checkpoint as the run's writer would persist it while the
-// run is running: PauseTime stays zero, so Recover takes the interrupted-run
-// path.
+// savedRun is one checkpoint as the tenure's checkpoint writer would persist
+// it while change replication is running: PauseTime stays zero, so Recover
+// takes the interrupted-execution path.
 type savedRun struct {
 	cat  *catalog.Checkpoint
 	repl *Checkpoint
 }
 
-// snapshotLog records the checkpoints a run saves, in save order.
+// snapshotLog records the checkpoints a migration saves, in save order.
 type snapshotLog struct {
 	mu    sync.Mutex
 	saves []savedRun
@@ -187,7 +187,7 @@ func (f *collisionFixture) record(ctx context.Context) {
 	require.NoError(f.t, f.cat.PrepareDatabases(ctx, []string{f.control, f.db}))
 }
 
-// runScope builds the scope a run with resolution and include gets.
+// runScope builds the scope a migration with resolution and include gets.
 func runScope(resolution catalog.CollisionResolution, include []string) *sel.Scope {
 	if resolution.Fails() {
 		return sel.NewScope(include, nil, sel.WithServerTemporaryCollections())
@@ -226,7 +226,7 @@ func (f *collisionFixture) start(ctx context.Context, start, finish bson.Timesta
 	r := f.r
 	f.t.Cleanup(func() {
 		cancel()
-		awaitSignal(ctx, f.t, r.Done(), "replication cleanup did not finish")
+		awaitSignal(ctx, f.t, r.Done(), "change replication cleanup did not finish")
 	})
 	f.commands.reset()
 	f.installSaver()
@@ -253,7 +253,7 @@ func (f *collisionFixture) marker(parent context.Context, id string) {
 func (f *collisionFixture) pause(ctx context.Context) {
 	f.t.Helper()
 	require.NoError(f.t, f.r.Pause(ctx))
-	awaitSignal(ctx, f.t, f.r.Done(), "replication did not pause")
+	awaitSignal(ctx, f.t, f.r.Done(), "change replication did not pause")
 	require.NoError(f.t, f.r.Status().Err)
 }
 
@@ -263,7 +263,7 @@ func (f *collisionFixture) resume(ctx context.Context) {
 	r := f.r
 	f.t.Cleanup(func() {
 		cancel()
-		awaitSignal(ctx, f.t, r.Done(), "resumed replication did not stop")
+		awaitSignal(ctx, f.t, r.Done(), "resumed change replication did not stop")
 	})
 	require.NoError(f.t, r.Resume(runCtx, bson.Timestamp{}))
 }
@@ -273,18 +273,18 @@ func (f *collisionFixture) failed(parent context.Context) {
 	f.stopped(parent, "namespace collision")
 }
 
-// stopped waits for the run to fail with an error naming f.db and reason,
-// before it recorded f.db.
+// stopped waits for the migration to fail with an error naming f.db and
+// reason, before it claimed f.db.
 func (f *collisionFixture) stopped(parent context.Context, reason string) {
 	f.t.Helper()
 	require.NoError(f.t, util.CtxWithTimeout(parent, 15*time.Second, func(ctx context.Context) error {
-		awaitSignal(ctx, f.t, f.r.Done(), "replication did not fail")
+		awaitSignal(ctx, f.t, f.r.Done(), "change replication did not fail")
 
 		return nil
 	}))
 	require.ErrorContains(f.t, f.r.Status().Err, reason)
 	require.ErrorContains(f.t, f.r.Status().Err, f.db)
-	require.NotContains(f.t, f.cat.RecordedDatabases(), f.db)
+	require.NotContains(f.t, f.cat.ClaimedDatabases(), f.db)
 }
 
 func (f *collisionFixture) checkpoint() *catalog.Checkpoint {
@@ -304,10 +304,10 @@ func (f *collisionFixture) recorded(want bool) {
 	cp := f.checkpoint()
 	if want {
 		require.Equal(f.t, f.db, cp.TargetDatabases[f.db])
-		require.Contains(f.t, f.cat.RecordedDatabases(), f.db)
+		require.Contains(f.t, f.cat.ClaimedDatabases(), f.db)
 	} else {
 		require.NotContains(f.t, cp.TargetDatabases, f.db)
-		require.NotContains(f.t, f.cat.RecordedDatabases(), f.db)
+		require.NotContains(f.t, f.cat.ClaimedDatabases(), f.db)
 	}
 }
 
@@ -367,7 +367,7 @@ func (f *collisionFixture) restore(
 	runCtx, cancel := context.WithCancel(ctx)
 	f.t.Cleanup(func() {
 		cancel()
-		awaitSignal(ctx, f.t, r.Done(), "restored replication did not stop")
+		awaitSignal(ctx, f.t, r.Done(), "restored change replication did not stop")
 	})
 	f.commands.reset()
 	f.installSaver()
@@ -377,7 +377,7 @@ func (f *collisionFixture) restore(
 func collisionResumeCheckpoint(ts bson.Timestamp) *Checkpoint {
 	return &Checkpoint{
 		StartTime: time.Now(), PauseTime: time.Now(),
-		LastReplicatedOpTime: ts, CheckpointOpTime: ts,
+		LastReplicatedTime: ts, ResumePoint: ts,
 	}
 }
 
@@ -456,7 +456,7 @@ func testCollisionDML(ctx context.Context, t *testing.T, newCase collisionFactor
 			}
 			f.start(ctx, start, bson.Timestamp{}, f.db+".orders")
 			if shape == "rename_into_filter" {
-				// The rename into scope stops the run before the write.
+				// The rename into scope stops the migration before the write.
 				f.stopped(ctx, "into its scope")
 			} else {
 				f.failed(ctx)
@@ -595,11 +595,11 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 				}
 				f.start(ctx, start, finish, f.db+".orders")
 				if resolution.Fails() {
-					// A rename into scope stops the run, inside the clone
+					// A rename into scope stops the migration, inside the clone
 					// window too: nothing proves the clone copied the
 					// renamed collection, here it happens to have.
 					require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
-						awaitSignal(ctx, t, f.r.Done(), "replication did not fail")
+						awaitSignal(ctx, t, f.r.Done(), "change replication did not fail")
 
 						return nil
 					}))
@@ -654,7 +654,7 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 	}
 
 	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropCollections} {
-		t.Run("selected_unrecorded_drop_"+string(resolution), func(t *testing.T) {
+		t.Run("selected_unclaimed_drop_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
 			// A bare database include selects the database event but hides
 			// its collection events in the existing filter.
@@ -680,7 +680,7 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 		})
 	}
 
-	t.Run("dropColls_clone_window_empty_recreation_keeps_record", func(t *testing.T) {
+	t.Run("dropColls_clone_window_empty_recreation_keeps_claim", func(t *testing.T) {
 		f := newCase(t, catalog.CollisionDropCollections)
 		f.record(ctx)
 		f.insert(ctx, f.source, f.db, "excluded", "old")
@@ -703,7 +703,7 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionFactory) {
 	t.Helper()
 
-	t.Run("restore_record_before_drop_after_name_reuse", func(t *testing.T) {
+	t.Run("restore_claim_before_drop_after_name_reuse", func(t *testing.T) {
 		f := newCase(t, catalog.CollisionFailDatabases)
 		f.record(ctx)
 		f.insert(ctx, f.source, f.db, "orders", "old")
@@ -746,7 +746,7 @@ func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionF
 				f.has(ctx, f.target, f.db, "orders", "foreign", true)
 				require.Zero(t, f.commands.count(f.db, "drop"))
 				require.Zero(t, f.commands.count(f.db, "dropDatabase"))
-				require.False(t, f.r.Status().CheckpointOpTime.After(lastDrop))
+				require.False(t, f.r.Status().ResumePoint.After(lastDrop))
 			} else {
 				f.marker(ctx, "recreated")
 				f.pause(ctx)
@@ -777,7 +777,7 @@ func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionF
 	})
 
 	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {
-		t.Run("restore_missing_record_"+string(resolution), func(t *testing.T) {
+		t.Run("restore_missing_claim_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
 			require.NoError(t, f.source.Database(f.db).CreateCollection(ctx, "orders"))
 			f.insert(ctx, f.target, f.db, "orders", "foreign")
@@ -824,11 +824,11 @@ func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionF
 func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisionFactory) {
 	t.Helper()
 
-	// A crash, restart or failover after the first write into a new database
-	// restores the checkpoint saved before that write: the run knows the
-	// database as its own (compare restore_missing_record).
+	// A crash, restart or PCSM failover after the first write into a new database
+	// restores the checkpoint saved before that write: the migration knows
+	// the database as its own (compare restore_missing_claim).
 	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {
-		t.Run("restore_from_record_save_"+string(resolution), func(t *testing.T) {
+		t.Run("restore_from_claim_save_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
 			cat := f.cat
 			var (
@@ -839,7 +839,7 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 				existedAt bool
 			)
 			// The saver runs on the dispatcher goroutine: no require here.
-			cat.SetRecordSaver(func(ctx context.Context) error {
+			cat.SetClaimSaver(func(ctx context.Context) error {
 				exists, err := mdb.DatabaseExists(ctx, f.target, f.db)
 				if err != nil {
 					return errors.Wrap(err, "check target database")
@@ -853,7 +853,7 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 				mu.Lock()
 				defer mu.Unlock()
 				saves++
-				saved, resumeAt, existedAt = data, f.r.Checkpoint().CheckpointOpTime, exists
+				saved, resumeAt, existedAt = data, f.r.Checkpoint().ResumePoint, exists
 
 				return nil
 			})
@@ -884,10 +884,10 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 		})
 	}
 
-	// A recorded database dropped and recreated: a restore from the checkpoint
-	// saved before the first write into the new generation may resume at or
-	// before the drop. A replayed drop releases the new generation and the
-	// events after it rebuild it, so the run neither fails nor diverges.
+	// A claimed database dropped and recreated: a restore from the checkpoint
+	// saved before the first write into the recreated database may resume at or
+	// before the drop. A replayed drop disowns the recreated database and the
+	// events after it rebuild it, so the migration neither fails nor diverges.
 	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {
 		t.Run("restore_after_drop_recreate_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
@@ -905,7 +905,7 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 				saves    int
 			)
 			// The saver runs on the dispatcher goroutine: no require here.
-			cat.SetRecordSaver(func(context.Context) error {
+			cat.SetClaimSaver(func(context.Context) error {
 				cat.LockWrite()
 				data, err := bson.Marshal(cat.Checkpoint())
 				cat.UnlockWrite()
@@ -915,7 +915,7 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 				mu.Lock()
 				defer mu.Unlock()
 				saves++
-				saved, resumeAt = data, f.r.Checkpoint().CheckpointOpTime
+				saved, resumeAt = data, f.r.Checkpoint().ResumePoint
 
 				return nil
 			})
@@ -983,9 +983,9 @@ func TestRepl_CollisionIntegration(t *testing.T) {
 	})
 }
 
-// testCollisionFailColls covers replication under failColls: the run reuses a
-// target database next to other writers' collections and never writes into,
-// overwrites or drops one of them.
+// testCollisionFailColls covers change replication under failColls: the
+// migration reuses a target database next to other writers' collections and
+// never writes into, overwrites or drops one of them.
 func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collisionFactory) {
 	t.Helper()
 
@@ -1002,9 +1002,9 @@ func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collision
 		f.has(ctx, f.target, f.db, "foreign", "kept", true)
 		f.has(ctx, f.target, f.db, "archive", "source", true)
 		f.has(ctx, f.target, f.db, "archive", "after", true)
-		assert.True(t, f.cat.CollectionRecorded(f.db, "archive"), "the record moves with the rename")
-		assert.False(t, f.cat.CollectionRecorded(f.db, "orders"))
-		assert.False(t, f.cat.CollectionRecorded(f.db, "foreign"))
+		assert.True(t, f.cat.CollectionClaimed(f.db, "archive"), "the record moves with the rename")
+		assert.False(t, f.cat.CollectionClaimed(f.db, "orders"))
+		assert.False(t, f.cat.CollectionClaimed(f.db, "foreign"))
 		assert.Zero(t, f.commands.count(f.db, "dropDatabase"))
 	})
 
@@ -1015,7 +1015,7 @@ func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collision
 		f.insert(ctx, f.source, f.db, "orders", "source")
 		f.start(ctx, start, bson.Timestamp{}, f.db+".*")
 		require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
-			awaitSignal(ctx, t, f.r.Done(), "replication did not fail")
+			awaitSignal(ctx, t, f.r.Done(), "change replication did not fail")
 
 			return nil
 		}))
@@ -1023,7 +1023,7 @@ func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collision
 		var doc bson.M
 		require.NoError(t, f.target.Database(f.db).Collection("orders").FindOne(ctx, bson.D{}).Decode(&doc))
 		require.Equal(t, bson.M{"_id": "foreign"}, doc)
-		require.Zero(t, f.commands.count(f.db, "drop"), "nothing the run did not create is dropped")
+		require.Zero(t, f.commands.count(f.db, "drop"), "nothing the migration did not create is dropped")
 	})
 
 	t.Run("failColls_rename_onto_foreign_collection_fails", func(t *testing.T) {
@@ -1034,7 +1034,7 @@ func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collision
 		f.rename(ctx, f.db, "orders", f.db, "archive")
 		f.start(ctx, start, bson.Timestamp{}, f.db+".*")
 		require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
-			awaitSignal(ctx, t, f.r.Done(), "replication did not fail")
+			awaitSignal(ctx, t, f.r.Done(), "change replication did not fail")
 
 			return nil
 		}))
@@ -1057,10 +1057,10 @@ func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collision
 		require.NoError(t, err)
 		assert.Equal(t, []string{"foreign"}, names)
 		assert.Zero(t, f.commands.count(f.db, "dropDatabase"), "failColls never drops a database")
-		assert.False(t, f.cat.IsDatabaseRecorded(f.db), "the drop after the clone window releases")
+		assert.False(t, f.cat.IsDatabaseClaimed(f.db), "the drop after the clone window disowns")
 	})
 
-	t.Run("failColls_restore_after_rename_keeps_records", func(t *testing.T) {
+	t.Run("failColls_restore_after_rename_keeps_claims", func(t *testing.T) {
 		f := newCase(t, catalog.CollisionFailCollections)
 		f.snapshots = &snapshotLog{}
 		f.insert(ctx, f.target, f.db, "foreign", "kept")
@@ -1076,20 +1076,20 @@ func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collision
 			return s.repl.PendingDDL != nil && s.repl.PendingDDL.Op == Rename
 		})
 		require.True(t, ok)
-		require.Contains(t, pending.cat.TargetCollections, f.db+".orders", "the pending save holds the record")
+		require.Contains(t, pending.cat.TargetCollections, f.db+".orders", "the pending save holds the claim")
 		f.restore(ctx, pending.cat, pending.repl, f.db+".*")
 		f.marker(ctx, "restored")
 		f.pause(ctx)
 		require.NoError(t, f.r.Status().Err)
 		f.has(ctx, f.target, f.db, "archive", "source", true)
 		f.has(ctx, f.target, f.db, "foreign", "kept", true)
-		assert.True(t, f.cat.CollectionRecorded(f.db, "archive"))
+		assert.True(t, f.cat.CollectionClaimed(f.db, "archive"))
 		assert.Zero(t, f.commands.count("admin", "renameCollection"), "the replayed rename is reflected")
 	})
 }
 
-// testCollisionScopeRenames covers renames that cross the run's scope and the
-// server temporary collections the failing resolutions keep in scope.
+// testCollisionScopeRenames covers renames that cross the migration's scope
+// and the server temporary collections the failing resolutions keep in scope.
 func testCollisionScopeRenames(ctx context.Context, t *testing.T, newCase collisionFactory) {
 	t.Helper()
 
@@ -1114,8 +1114,8 @@ func testCollisionScopeRenames(ctx context.Context, t *testing.T, newCase collis
 			names, err := f.target.Database(f.db).ListCollectionNames(ctx, bson.D{})
 			require.NoError(t, err)
 			if resolution.Fails() {
-				// The run drops its own copy and writes nothing outside its
-				// scope.
+				// The migration drops its own copy and writes nothing outside
+				// its scope.
 				assert.Empty(t, names)
 				assert.Zero(t, f.commands.count("admin", "renameCollection"))
 				assert.False(t, f.cat.CollectionExists(f.db, "orders"))
@@ -1165,7 +1165,7 @@ func testCollisionScopeRenames(ctx context.Context, t *testing.T, newCase collis
 			f.start(ctx, start, bson.Timestamp{}, f.db+".orders")
 			if resolution.Fails() {
 				require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
-					awaitSignal(ctx, t, f.r.Done(), "replication did not fail")
+					awaitSignal(ctx, t, f.r.Done(), "change replication did not fail")
 
 					return nil
 				}))

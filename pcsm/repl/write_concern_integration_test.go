@@ -135,7 +135,7 @@ func TestReplicationWriteConcernCommands(t *testing.T) {
 				sourceColl := client.Database(db).Collection(sourceNS.Collection)
 				_, err = sourceColl.InsertOne(ctx, doc)
 				require.NoError(t, err)
-				<-commands // Source setup is not a target replication write.
+				<-commands // Source setup is not a target write of change replication.
 				filter := bson.D{{"_id", "fallback"}}
 				require.NoError(t, handleRecoverableUpdateError(ctx, client, targetColl, sourceNS, filter, false))
 				checkCommands(1)

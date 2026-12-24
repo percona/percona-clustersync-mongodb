@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Drive a takeover through the real server controller.
+package main
 
 import (
 	"context"
@@ -27,7 +27,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
+func TestLifecycleCheckpointSurvivesFailover(t *testing.T) {
 	t.Parallel()
 
 	sourceURI, source := checkpointFaultMongo(t)
@@ -72,10 +72,10 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 		},
 	})
 	old := &server{
-		cfg: cfg, sourceCluster: source, targetCluster: gated, sourceVersion: sourceVer, membership: &ha.Membership{},
+		cfg: cfg, sourceCluster: source, targetCluster: gated, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
 	defer closeTenure(ctx, old)
-	old.observeOwnership(ctx, ha.Ownership{Held: true, Term: 1})
+	old.observeHolding(ctx, ha.Holding{Held: true, Term: 1})
 	before := awaitTenure(t, ctx, old)
 
 	start := make(chan *httptest.ResponseRecorder, 1)
@@ -89,7 +89,7 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 	}()
 	awaitCheckpointSignal(t, ctx, saved)
 
-	// The DB has acknowledged the pre-launch snapshot, but the old writer
+	// The DB has acknowledged the pre-launch checkpoint, but the old writer
 	// has not returned from the driver and cannot have launched the clone.
 	initial := readCheckpoint(t, ctx, target)
 	require.Equal(t, pcsm.StateRunning, initial.Data.Lookup("state").StringValue())
@@ -100,7 +100,7 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 	require.True(t, initial.Data.Lookup("clone").IsZero())
 	require.Equal(t, pcsm.State(pcsm.StateIdle), before.pipeline.Status(ctx).State)
 
-	old.observeOwnership(ctx, ha.Ownership{})
+	old.observeHolding(ctx, ha.Holding{})
 	release()
 	select {
 	case response := <-start:
@@ -113,15 +113,15 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 	}
 
 	active := &server{
-		cfg: cfg, sourceCluster: source, targetCluster: target, sourceVersion: sourceVer, membership: &ha.Membership{},
+		cfg: cfg, sourceCluster: source, targetCluster: target, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
 	defer closeTenure(ctx, active)
-	active.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
+	active.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
 	current := awaitTenure(t, ctx, active)
 	requireStatusNSCollisionResolution(t, ctx, active, catalog.CollisionDropCollections)
-	checkTakeoverAndFinalize(t, ctx, active, current, chosen, target.Database(db), targetDecoy)
+	checkFailoverAndFinalize(t, ctx, active, current, chosen, target.Database(db), targetDecoy)
 
-	active.observeOwnership(ctx, ha.Ownership{})
+	active.observeHolding(ctx, ha.Holding{})
 	var reopened atomic.Bool
 	freshSource := connectLifecycleTestClient(t, sourceURI, &event.CommandMonitor{
 		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
@@ -132,10 +132,10 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 		},
 	})
 	promoted := &server{
-		cfg: cfg, sourceCluster: freshSource, targetCluster: target, sourceVersion: sourceVer, membership: &ha.Membership{},
+		cfg: cfg, sourceCluster: freshSource, targetCluster: target, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
 	defer closeTenure(ctx, promoted)
-	promoted.observeOwnership(ctx, ha.Ownership{Held: true, Term: 3})
+	promoted.observeHolding(ctx, ha.Holding{Held: true, Term: 3})
 	status := awaitTenure(t, ctx, promoted).pipeline.Status(ctx)
 	require.Equal(t, pcsm.State(pcsm.StateFinalized), status.State)
 	require.NotNil(t, status.FinalizeStatus)
@@ -145,9 +145,9 @@ func TestLifecycleCheckpointSurvivesTakeover(t *testing.T) {
 }
 
 // A tenure that ends after the clone's first target write leaves a checkpoint
-// of the started clone, so the next tenure restores the run as an interrupted
+// of the started clone, so the next tenure restores the migration as an interrupted
 // clone. Restored from the start checkpoint, it would clone again and, with
-// fail, meet its own partial copy as an occupied database.
+// failDbs, meet its own partial copy as an occupied target database.
 func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	t.Parallel()
 
@@ -165,7 +165,7 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	cfg := &config.Config{RecoveryCheckpointInterval: time.Hour}
 
 	// The start transition and the state change that follows it are the
-	// first two snapshots. The clone prepares only after both are saved, so
+	// first two checkpoints. The clone prepares only after both are saved, so
 	// neither can hold a started clone.
 	launchSaved := make(chan struct{})
 	notifyLaunchSaved := sync.OnceFunc(func() { close(launchSaved) })
@@ -182,7 +182,7 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	})
 
 	var (
-		writes       sync.Map // request ID -> whether the snapshot holds a started clone
+		writes       sync.Map // request ID -> whether the checkpoint holds a started clone
 		launchWrites atomic.Int32
 		startedSaved atomic.Bool
 		copyAfter    atomic.Bool
@@ -222,12 +222,12 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 		},
 	})
 	old := &server{
-		cfg: cfg, sourceCluster: gatedSource, targetCluster: gated, sourceVersion: sourceVer, membership: &ha.Membership{},
+		cfg: cfg, sourceCluster: gatedSource, targetCluster: gated, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
 	defer closeTenure(ctx, old)
 	// Runs first: closing the tenure joins the clone blocked on the gate.
 	defer release()
-	old.observeOwnership(ctx, ha.Ownership{Held: true, Term: 1})
+	old.observeHolding(ctx, ha.Holding{Held: true, Term: 1})
 	before := awaitTenure(t, ctx, old)
 
 	rec := httptest.NewRecorder()
@@ -244,22 +244,22 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
-		old.observeOwnership(ctx, ha.Ownership{})
+		old.observeHolding(ctx, ha.Holding{})
 	}()
 	awaitCheckpointSignal(t, ctx, before.ctx.Done())
 	release()
 	awaitCheckpointSignal(t, ctx, ended)
 
 	active := &server{
-		cfg: cfg, sourceCluster: source, targetCluster: target, sourceVersion: sourceVer, membership: &ha.Membership{},
+		cfg: cfg, sourceCluster: source, targetCluster: target, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
 	defer closeTenure(ctx, active)
-	active.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
+	active.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
 	current := awaitTenure(t, ctx, active)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		status := current.pipeline.Status(ctx)
 		require.Equal(c, pcsm.State(pcsm.StateFailed), status.State)
-		require.ErrorContains(c, status.Error, "initial clone interrupted")
+		require.ErrorContains(c, status.Error, "clone interrupted")
 	}, 10*time.Second, 50*time.Millisecond)
 }
 
@@ -283,7 +283,7 @@ func requireStatusNSCollisionResolution(
 	require.Equal(t, want, status.NSCollisionResolution)
 }
 
-func checkTakeoverAndFinalize(
+func checkFailoverAndFinalize(
 	t *testing.T, ctx context.Context, active *server, current *tenure,
 	chosen *mongo.Collection, target *mongo.Database, targetDecoy *mongo.Collection,
 ) {

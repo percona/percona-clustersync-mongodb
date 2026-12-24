@@ -61,7 +61,7 @@ func finishedCloneStatus() clone.Status {
 }
 
 // startRunning launches run the way Start and doResume do, without their
-// state-change notification, and returns the run's completion channel.
+// state-change notification, and returns the execution's completion channel.
 func startRunning(ctx context.Context, t *testing.T, p *PCSM) <-chan struct{} {
 	t.Helper()
 
@@ -95,10 +95,10 @@ func TestStop_IdleIsNoop(t *testing.T) {
 }
 
 // TestStop_DuringCloneCancelsAndJoins pins the clone phase: Stop cancels the
-// clone's context, waits for the run to exit and starts no replication. The
-// clone ended by that cancellation is not a failure; the pipeline is
-// discarded with its tenure, the next one restores the interrupted clone as a
-// failed state, and a new /start re-clones.
+// clone's context, waits for the execution to exit and starts no change
+// replication. The clone ended by that cancellation is not a failure; the
+// pipeline is discarded with its tenure, the next one restores the interrupted
+// clone as a failed state, and a new /start re-clones.
 func TestStop_DuringCloneCancelsAndJoins(t *testing.T) {
 	t.Parallel()
 
@@ -108,7 +108,7 @@ func TestStop_DuringCloneCancelsAndJoins(t *testing.T) {
 			lifecycleCtx: ctx, source: unreachableSource(ctx, t), clone: cln, repl: rpl, onStateChanged: func(State) {},
 		}
 
-		// Given: the run is inside the clone.
+		// Given: the execution is inside the clone.
 		done := startRunning(ctx, t, p)
 		awaitEvent(ctx, t, cln.startCalled, "run did not start the clone")
 
@@ -119,13 +119,13 @@ func TestStop_DuringCloneCancelsAndJoins(t *testing.T) {
 		close(cln.doneCh)
 		awaitEvent(ctx, t, done, "run did not exit after the clone stopped")
 
-		// Then: joined, nothing failed, replication never started.
+		// Then: joined, nothing failed, change replication never started.
 		require.NoError(t, awaitStop(ctx, t, res))
 
 		state, perr := pipelineState(p)
 		assert.Equal(t, State(StateRunning), state, "Stop settles nothing; the pipeline is discarded")
 		require.NoError(t, perr, "a clone ended by the tenure's cancellation is not a failure")
-		assert.Nil(t, rpl.lastCtx(), "replication must not start after the tenure ended")
+		assert.Nil(t, rpl.lastCtx(), "change replication must not start after the tenure ended")
 
 		p.execMu.Lock()
 		owned := p.runExec != nil
@@ -136,8 +136,8 @@ func TestStop_DuringCloneCancelsAndJoins(t *testing.T) {
 	}))
 }
 
-// TestStop_DuringReplCancelsAndJoins pins the replication phase: Stop cancels
-// replication's context and waits for the run to exit.
+// TestStop_DuringReplCancelsAndJoins pins the change replication phase: Stop
+// cancels change replication's context and waits for the execution to exit.
 func TestStop_DuringReplCancelsAndJoins(t *testing.T) {
 	t.Parallel()
 
@@ -155,18 +155,18 @@ func TestStop_DuringReplCancelsAndJoins(t *testing.T) {
 					lifecycleCtx: ctx, source: unreachableSource(ctx, t), clone: cln, repl: rpl, onStateChanged: func(State) {},
 				}
 
-				// Given: replication is running, optionally with an accepted pause.
+				// Given: change replication is running, optionally with an accepted pause.
 				done := startRunning(ctx, t, p)
-				awaitEvent(ctx, t, rpl.startCalled, "run did not start replication")
+				awaitEvent(ctx, t, rpl.startCalled, "run did not start change replication")
 				if state == StatePausing {
 					require.NoError(t, p.Pause(ctx))
 				}
 
-				// When: the tenure ends; replication ends on cancellation alone.
+				// When: the tenure ends; change replication ends on cancellation alone.
 				res := stopAsync(ctx, p)
-				awaitEvent(ctx, t, rpl.lastCtx().Done(), "Stop did not cancel replication's context")
+				awaitEvent(ctx, t, rpl.lastCtx().Done(), "Stop did not cancel change replication's context")
 				close(rpl.doneCh)
-				awaitEvent(ctx, t, done, "run did not exit after replication stopped")
+				awaitEvent(ctx, t, done, "run did not exit after change replication stopped")
 
 				// Then: joined, nothing settled or failed; this pipeline is discarded.
 				require.NoError(t, awaitStop(ctx, t, res))
@@ -182,8 +182,8 @@ func TestStop_DuringReplCancelsAndJoins(t *testing.T) {
 }
 
 // TestRun_GenuineCloneFailureIsRecorded pins that a clone error recorded while
-// the run is live fails the pipeline, so only a canceled tenure's clone error
-// is dropped.
+// the execution is live fails the pipeline, so only a canceled tenure's clone
+// error is dropped.
 func TestRun_GenuineCloneFailureIsRecorded(t *testing.T) {
 	t.Parallel()
 
@@ -211,7 +211,7 @@ func TestRun_GenuineCloneFailureIsRecorded(t *testing.T) {
 }
 
 // TestStop_CanceledJoinKeepsOwnership pins that a Stop whose join is cut short
-// keeps the execution handle, so a later Stop still joins the run.
+// keeps the execution handle, so a later Stop still joins the execution.
 func TestStop_CanceledJoinKeepsOwnership(t *testing.T) {
 	t.Parallel()
 
@@ -238,8 +238,8 @@ func TestStop_CanceledJoinKeepsOwnership(t *testing.T) {
 		p.execMu.Unlock()
 		assert.True(t, owned, "a cut-short Stop must keep the execution handle")
 
-		// And: the cancellation did reach the clone; once the run has exited on
-		// its own, a later Stop finds nothing left to join.
+		// And: the cancellation did reach the clone; once the execution has exited
+		// on its own, a later Stop finds nothing left to join.
 		awaitEvent(ctx, t, cln.lastCtx().Done(), "the clone's context was not canceled")
 		cln.status.Err = cln.lastCtx().Err()
 		close(cln.doneCh)
@@ -328,8 +328,8 @@ func TestStop_InterruptedFinalizeIsNotCompletedAndRunsAgain(t *testing.T) {
 	}))
 }
 
-// TestFinalize_RefusesWhenEpochDiesDuringDrain pins that a /finalize whose
-// epoch ends while it waits for replication to drain starts no catalog work.
+// TestFinalize_RefusesWhenEpochDiesDuringDrain checks that /finalize starts no
+// catalog work if its tenure ends while change replication drains.
 func TestFinalize_RefusesWhenEpochDiesDuringDrain(t *testing.T) {
 	t.Parallel()
 
@@ -347,17 +347,17 @@ func TestFinalize_RefusesWhenEpochDiesDuringDrain(t *testing.T) {
 		defer endEpoch()
 		done := startRunning(ctx, t, p)
 
-		// Given: /finalize is draining replication under its epoch.
+		// Given: /finalize is waiting for change replication to drain.
 		result := make(chan error, 1)
-		go func() { result <- p.Finalize(WithEpoch(ctx, epoch)) }()
-		awaitEvent(ctx, t, rpl.pauseCalled, "finalize did not pause replication")
+		go func() { result <- p.Finalize(WithTenure(ctx, epoch)) }()
+		awaitEvent(ctx, t, rpl.pauseCalled, "finalize did not pause change replication")
 
-		// When: the epoch ends before the drain completes.
+		// When: the tenure context is canceled before the drain completes.
 		endEpoch()
 		close(rpl.doneCh)
 		awaitEvent(ctx, t, done, "run did not finish after drain")
 
-		// Then: refused; no finalizer, no finalize status, state untouched.
+		// Then: the pause can complete, but finalization is refused and leaves no status.
 		select {
 		case err := <-result:
 			require.ErrorIs(t, err, ErrNotActive)
@@ -378,13 +378,13 @@ func TestFinalize_RefusesWhenEpochDiesDuringDrain(t *testing.T) {
 }
 
 // TestLaunch_RefusesDeadEpochBeforeMutatingState pins that a request admitted
-// under an epoch that has since ended is refused before any state changes.
+// under a tenure that has since ended is refused before any state changes.
 func TestLaunch_RefusesDeadEpochBeforeMutatingState(t *testing.T) {
 	t.Parallel()
 
 	dead, endEpoch := context.WithCancel(context.Background())
 	endEpoch()
-	ctx := WithEpoch(context.Background(), dead)
+	ctx := WithTenure(context.Background(), dead)
 
 	t.Run("start", func(t *testing.T) {
 		t.Parallel()
@@ -449,7 +449,7 @@ func TestLaunch_RefusesDeadEpochBeforeMutatingState(t *testing.T) {
 
 // TestRun_PersistsCompletedCloneOnce pins the post-clone checkpoint: one
 // running-state notification is issued after the clone completes and before
-// replication starts, and none after.
+// change replication starts, and none after.
 func TestRun_PersistsCompletedCloneOnce(t *testing.T) {
 	t.Parallel()
 
@@ -467,8 +467,8 @@ func TestRun_PersistsCompletedCloneOnce(t *testing.T) {
 		cln.status = finishedCloneStatus()
 		close(cln.doneCh)
 
-		// Then: a running checkpoint is issued and replication starts.
-		awaitEvent(ctx, t, rpl.startCalled, "replication did not start")
+		// Then: a running checkpoint is issued and change replication starts.
+		awaitEvent(ctx, t, rpl.startCalled, "change replication did not start")
 
 		select {
 		case s := <-notified:

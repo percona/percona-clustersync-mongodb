@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Exercise demotion against a real source, target and pipeline.
+package main
 
 import (
 	"bytes"
@@ -36,7 +36,7 @@ const (
 
 // startDemotedMongo starts the source and target containers. The source must
 // be a replica set to serve change streams; the target is a separate
-// standalone because replication copies into the same namespace. No TestMain
+// standalone because the migration copies into the same namespace. No TestMain
 // is possible in this package (cli_test.go already defines one), so
 // termination is left to the testcontainers reaper.
 func startDemotedMongo(ctx context.Context) (string, string, error) {
@@ -152,9 +152,9 @@ func demotedContainerURI(ctx context.Context, container testcontainers.Container
 
 // markerWriteGate parks the first target data write that carries marker
 // inside its CommandStarted hook. The hook returns when the write's own
-// context is canceled (the fence under test) or, as a failure bound only,
+// context is canceled (the containment under test) or, as a failure bound only,
 // when the gate is released. It also records how the parked command finished
-// and whether any data write was started while the instance was demoted.
+// and whether any data write was started after the instance's tenure ended.
 type markerWriteGate struct {
 	marker []byte
 
@@ -164,7 +164,7 @@ type markerWriteGate struct {
 	parkedID  int64
 	started   map[int64]struct{} // RequestIDs of data writes carrying the marker
 	demoted   bool
-	late      int // data writes started while demoted
+	late      int // data writes started after the tenure ended
 
 	armed   chan struct{}
 	release chan struct{}
@@ -230,7 +230,7 @@ func isDataWrite(cmd *event.CommandStartedEvent) bool {
 // monitor parks the first enabled data write carrying the marker. The driver
 // invokes these callbacks synchronously on the operation's goroutine and
 // passes the operation's own context to Started, so the hook can observe the
-// cancellation that the fence is supposed to deliver. Signal sends never
+// cancellation that ending the tenure must deliver. Signal sends never
 // block: every channel is buffered and written at most once per event.
 func (g *markerWriteGate) monitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
@@ -305,11 +305,11 @@ func (g *markerWriteGate) monitor() *event.CommandMonitor {
 // tenure that follows replays what the ended one abandoned.
 //
 // A target write is parked inside its CommandStarted hook, another instance
-// takes the lease (term 2), and this instance loses it. The loss must cancel
+// takes the lease (lease term 2), and this instance loses it. The loss must cancel
 // the parked write's context (the driver then fails the command before it
 // reaches the wire), end the tenure, and start no further data write. A later
-// tenure restores the checkpoint, resumes from its inclusive floor and the
-// write lands exactly once.
+// tenure restores the checkpoint, replays from its inclusive resume point and
+// leaves one target document. Writes already on the wire are not fenced.
 //
 //nolint:paralleltest // Drives one pipeline against a shared source and target.
 func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
@@ -346,21 +346,21 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		sourceVer, err := mdb.Version(ctx, source)
 		require.NoError(t, err)
 
-		// Given: this instance is the ACTIVE of term 1 and is replicating.
+		// Given: this instance is the ACTIVE of lease term 1 and is replicating.
 		s := &server{
 			cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
 			sourceCluster: source,
 			targetCluster: target,
 			sourceVersion: sourceVer,
-			membership:    &ha.Membership{},
+			instance:      &ha.Instance{},
 		}
 		defer closeTenure(ctx, s)
 
-		s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 1})
+		s.observeHolding(ctx, ha.Holding{Held: true, Term: 1})
 		first := awaitTenure(t, ctx, s)
 		pipeline := first.pipeline
 
-		require.NoError(t, pipeline.Start(pcsm.WithEpoch(ctx, first.ctx), &pcsm.StartOptions{}))
+		require.NoError(t, pipeline.Start(pcsm.WithTenure(ctx, first.ctx), &pcsm.StartOptions{}))
 		requireDemotedCloneDone(t, ctx, pipeline)
 
 		// When: a write is in flight to the target and the lease moves on.
@@ -375,12 +375,12 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 			require.FailNow(t, "no target write was issued for the source insert", "%v", ctx.Err())
 		}
 
-		// Another instance takes the lease and establishes term 2. This instance
-		// is now provably deposed: its own checkpoint writes are fenced.
-		// Only the term matters to the fence, and the payload is never read back
+		// Another instance takes the lease and establishes lease term 2. This instance
+		// has provably lost its tenure: its own checkpoint writes are fenced.
+		// Only the lease term matters to the fence, and the payload is never read back
 		// here, so the successor is a checkpoint rather than a second pipeline.
 		// A real one would clone the source, and its copy of the document below
-		// would be indistinguishable from a write by the deposed instance.
+		// would be indistinguishable from a write by the instance whose tenure ended.
 		require.NoError(t, DoCheckpoint(ctx, target, pipeline, 2, "pcsm-successor"))
 		require.ErrorIs(t, DoCheckpoint(ctx, target, pipeline, 1, "pcsm-deposed"), errCheckpointFenced)
 
@@ -393,7 +393,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		releaseBound := time.AfterFunc(10*time.Second, gate.releaseAll)
 		defer releaseBound.Stop()
 
-		s.observeOwnership(ctx, ha.Ownership{})
+		s.observeHolding(ctx, ha.Holding{})
 
 		var byCancel bool
 		select {
@@ -401,7 +401,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		case <-ctx.Done():
 			require.FailNow(t, "parked write was never released", "%v", ctx.Err())
 		}
-		require.True(t, byCancel, "demotion did not cancel the parked write's context")
+		require.True(t, byCancel, "the tenure ending did not cancel the parked write's context")
 
 		select {
 		case <-gate.parkedFailed:
@@ -409,7 +409,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 			require.FailNow(t, "parked write did not report CommandFailed", "%v", ctx.Err())
 		}
 
-		// Then: the deposed instance landed nothing and its tenure is over.
+		// Then: the instance whose tenure ended landed nothing and its tenure is over.
 		require.Nil(t, currentTenure(s), "a lost lease did not end the tenure")
 		require.ErrorIs(t, first.ctx.Err(), context.Canceled)
 
@@ -417,14 +417,14 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		count, err := targetColl.CountDocuments(ctx, bson.D{{"_id", demotedMarker}})
 		require.NoError(t, err)
 		require.Zero(t, count,
-			"a deposed ACTIVE wrote user data to the target after losing the lease to term 2")
-		require.Zero(t, gate.lateStarts(), "a data write was started while demoted")
+			"a former ACTIVE wrote user data to the target after losing the lease to another instance at lease term 2")
+		require.Zero(t, gate.lateStarts(), "a data write was started after the tenure ended")
 
-		// And: ownership at a later term opens a tenure with a new pipeline,
+		// And: holding at a later lease term opens a tenure with a new pipeline,
 		// restored from the stand-in successor's checkpoint, which replays the
-		// abandoned write from the inclusive checkpoint floor.
+		// abandoned write from the inclusive resume point.
 		gate.setDemoted(false)
-		s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 3})
+		s.observeHolding(ctx, ha.Holding{Held: true, Term: 3})
 		second := awaitTenure(t, ctx, s)
 		require.NotSame(t, pipeline, second.pipeline, "a new tenure must not reuse the ended one's pipeline")
 
@@ -442,7 +442,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 	}))
 }
 
-// requireDemotedCloneDone waits until replication is running on a finished
+// requireDemotedCloneDone waits until change replication is running on a finished
 // clone, so a later source insert is applied by repl rather than copied.
 func requireDemotedCloneDone(t *testing.T, ctx context.Context, pipeline *pcsm.PCSM) {
 	t.Helper()

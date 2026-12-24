@@ -63,10 +63,10 @@ func (s *IndexSpecification) IsClustered() bool {
 func ListDatabaseNames(ctx context.Context, m *mongo.Client) ([]string, error) {
 	names, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]string, error) {
 		return m.ListDatabaseNames(ctx,
-			bson.D{{"name", bson.D{{"$nin", bson.A{"admin", "config", "local"}}}}}) //nolint:wrapcheck
+			bson.D{{"name", bson.D{{"$nin", bson.A{"admin", "config", "local"}}}}})
 	}, DefaultRetryInterval, DefaultMaxRetries)
 
-	return names, err //nolint:wrapcheck
+	return names, err
 }
 
 // ListAllDatabaseNames returns every database the cluster lists, the system
@@ -92,20 +92,20 @@ func DatabaseExists(ctx context.Context, m *mongo.Client, name string) (bool, er
 func listAllDatabaseNames(ctx context.Context, m *mongo.Client, filter bson.D) ([]string, error) {
 	names, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]string, error) {
 		return m.ListDatabaseNames(ctx, filter,
-			options.ListDatabases().SetAuthorizedDatabases(false)) //nolint:wrapcheck
+			options.ListDatabases().SetAuthorizedDatabases(false))
 	}, DefaultRetryInterval, DefaultMaxRetries)
 
-	return names, err //nolint:wrapcheck
+	return names, err
 }
 
 // ListCollectionNames returns a list of non-system collection names in the specified database.
 func ListCollectionNames(ctx context.Context, m *mongo.Client, dbName string) ([]string, error) {
 	names, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]string, error) {
 		return m.Database(dbName).ListCollectionNames(ctx,
-			bson.D{{"name", bson.D{{"$not", bson.D{{"$regex", "^system\\."}}}}}}) //nolint:wrapcheck
+			bson.D{{"name", bson.D{{"$not", bson.D{{"$regex", "^system\\."}}}}}})
 	}, DefaultRetryInterval, DefaultMaxRetries)
 
-	return names, err //nolint:wrapcheck
+	return names, err
 }
 
 var ErrNotFound = errors.New("not found")
@@ -118,10 +118,10 @@ func ListCollectionSpecs(
 ) ([]CollectionSpecification, error) {
 	specs, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]CollectionSpecification, error) {
 		return m.Database(dbName).ListCollectionSpecifications(ctx,
-			bson.D{{"name", bson.D{{"$not", bson.D{{"$regex", "^system\\."}}}}}}) //nolint:wrapcheck
+			bson.D{{"name", bson.D{{"$not", bson.D{{"$regex", "^system\\."}}}}}})
 	}, DefaultRetryInterval, DefaultMaxRetries)
 
-	return specs, err //nolint:wrapcheck
+	return specs, err
 }
 
 // GetCollectionSpec retrieves the specification of a collection.
@@ -132,7 +132,7 @@ func GetCollectionSpec(
 	collName string,
 ) (*CollectionSpecification, error) {
 	colls, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]CollectionSpecification, error) {
-		return m.Database(dbName).ListCollectionSpecifications(ctx, bson.D{{"name", collName}}) //nolint:wrapcheck
+		return m.Database(dbName).ListCollectionSpecifications(ctx, bson.D{{"name", collName}})
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		if IsNamespaceNotFound(err) {
@@ -228,7 +228,7 @@ func GetNamespaceStates(
 	}
 
 	specs, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]CollectionSpecification, error) {
-		return m.Database(db).ListCollectionSpecifications(ctx, //nolint:wrapcheck
+		return m.Database(db).ListCollectionSpecifications(ctx,
 			bson.D{{"name", bson.D{{"$in", names}}}})
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil && !IsNamespaceNotFound(err) {
@@ -256,7 +256,7 @@ func GetCollectionNameByUUID(
 	uuid bson.Binary,
 ) (string, error) {
 	specs, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]CollectionSpecification, error) {
-		return m.Database(dbName).ListCollectionSpecifications(ctx, bson.D{{"info.uuid", uuid}}) //nolint:wrapcheck
+		return m.Database(dbName).ListCollectionSpecifications(ctx, bson.D{{"info.uuid", uuid}})
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		return "", errors.Wrap(err, "listCollections")
@@ -284,7 +284,7 @@ func ListIndexes(
 			return err //nolint:wrapcheck
 		}
 
-		return cur.All(ctx, &indexes) //nolint:wrapcheck
+		return cur.All(ctx, &indexes)
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		return nil, errors.Wrap(err, "list indexes")
@@ -334,7 +334,7 @@ func ListInProgressIndexBuilds(
 		}
 		indexBuildsStage = cursorAllStage
 
-		return cur.All(ctx, &indexBuilds) //nolint:wrapcheck
+		return cur.All(ctx, &indexBuilds)
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		return nil, errors.Wrap(err, indexBuildsStage)
@@ -398,7 +398,7 @@ func ListInconsistentIndexes(
 		}
 		indexStatsStage = cursorAllStage
 
-		return cur.All(ctx, &indexStats) //nolint:wrapcheck
+		return cur.All(ctx, &indexStats)
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		if IsIndexNotFound(err) {
@@ -557,7 +557,7 @@ func GetChunks(ctx context.Context, m *mongo.Client, uuid *bson.Binary) ([]Chunk
 
 		chunksStage = chunksReadStage
 
-		return cur.All(ctx, &chunks) //nolint:wrapcheck
+		return cur.All(ctx, &chunks)
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		switch chunksStage {

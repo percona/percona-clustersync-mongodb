@@ -5,14 +5,14 @@ import (
 	"slices"
 )
 
-// Scope is a run's namespace resolution: which source namespaces the run
-// replicates. It is built once from the namespace lists the run started with,
-// reads no cluster and judges source namespaces only.
+// Scope determines which source namespaces are eligible for replication in a
+// migration. It is built once from the namespace filter and scope options,
+// reads no cluster and does not map source names to target names.
 type Scope struct {
 	include filterMap
 	exclude filterMap
-	// temporaryInScope selects a server temporary collection whenever its
-	// database has a selected collection.
+	// temporaryInScope selects a server temporary collection unless explicitly
+	// excluded, when its database can hold a selected collection.
 	temporaryInScope bool
 }
 
@@ -20,8 +20,8 @@ type Scope struct {
 type ScopeOption func(*Scope)
 
 // WithServerTemporaryCollections selects a server temporary collection, such
-// as the one $out builds its result in, whenever its database has a selected
-// collection, whatever the namespace lists say about its generated name. The
+// as the one $out builds its result in, when its database can hold a selected
+// collection and its generated name is not explicitly excluded. The
 // failing collision resolutions use it: a temporary collection renamed onto a
 // selected name is then a rename inside the scope, not one into it.
 func WithServerTemporaryCollections() ScopeOption {
@@ -30,7 +30,7 @@ func WithServerTemporaryCollections() ScopeOption {
 	}
 }
 
-// NewScope builds the scope of the namespace lists include and exclude.
+// NewScope builds a scope from the namespace filter and scope options.
 func NewScope(include, exclude []string, opts ...ScopeOption) *Scope {
 	s := &Scope{
 		include: doMakeFilter(include),
@@ -48,12 +48,12 @@ func NewScope(include, exclude []string, opts ...ScopeOption) *Scope {
 	return s
 }
 
-// AllowAll is the scope of a run without namespace lists.
+// AllowAll is the scope of a migration without a namespace filter.
 func AllowAll() *Scope {
 	return NewScope(nil, nil)
 }
 
-// Selected reports whether the run replicates collection db.coll. An
+// Selected reports whether source collection db.coll is in scope. An
 // explicit exclusion always wins: a collection named like a server temporary
 // one may be the application's own.
 func (s *Scope) Selected(db, coll string) bool {
@@ -92,7 +92,7 @@ func (s *Scope) HasSelectedCollection(db string) bool {
 	return len(list) == 0 || slices.ContainsFunc(list, func(coll string) bool { return !s.exclude.Has(db, coll) })
 }
 
-// RenameKind is how a rename relates to the run's scope.
+// RenameKind is how a source rename relates to the migration's scope.
 type RenameKind int
 
 const (
@@ -142,8 +142,6 @@ func (s *Scope) Rename(fromDB, from, toDB, to string) RenameKind {
 // generated name and renames into place: $out and mapReduce's replace output
 // (tmp.agg_out.<UUID>), convertToCapped (tmp<5>.convertToCapped.<coll>) and a
 // rename across databases (tmp<5>.renameCollection).
-//
-//nolint:gochecknoglobals // compiled once; read-only.
 var serverTemporaryNames = regexp.MustCompile(
 	`^(tmp\.agg_out\.[0-9A-Fa-f-]+|tmp[0-9A-Za-z]{5}\.convertToCapped\..+|tmp[0-9A-Za-z]{5}\.renameCollection)$`,
 )

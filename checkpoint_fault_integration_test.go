@@ -1,6 +1,6 @@
 //go:build integration
 
-package main //nolint:testpackage // Exercise checkpoint faults through the driver and tenure controller.
+package main
 
 import (
 	"context"
@@ -149,12 +149,12 @@ func TestCheckpointDriverRetryKeepsTenure(t *testing.T) {
 		cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
 		sourceCluster: client,
 		targetCluster: client,
-		membership:    &ha.Membership{},
+		instance:      &ha.Instance{},
 	}
 	defer closeTenure(ctx, s)
-	s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
+	s.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
 	tn := awaitTenure(t, ctx, s)
-	awaitCheckpointSignal(t, ctx, saved) // Claim succeeded.
+	awaitCheckpointSignal(t, ctx, saved) // Fence succeeded.
 
 	// When: MongoDB rejects one attempt with a retryable error.
 	checkpointFailCommand(t, ctx, target, bson.D{
@@ -171,7 +171,7 @@ func TestCheckpointDriverRetryKeepsTenure(t *testing.T) {
 	awaitCheckpointSignal(t, ctx, saved)
 
 	// Then: two wire attempts are one logical retryable write, and the
-	// writer saves another snapshot and the tenure still admits requests.
+	// writer saves another checkpoint and the tenure still admits requests.
 	mu.Lock()
 	attempts := append([]bson.Raw(nil), writes...)
 	mu.Unlock()
@@ -231,14 +231,14 @@ func TestCheckpointOperationTimeoutEndsLiveTenure(t *testing.T) {
 		cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
 		sourceCluster: client,
 		targetCluster: client,
-		membership:    &ha.Membership{},
+		instance:      &ha.Instance{},
 	}
 	defer closeTenure(ctx, s)
 	// A caller deadline overrides Client.Timeout, so the tenure must have
 	// cancellation but no deadline. Only the test's waits use the bounded ctx.
 	tenureCtx, cancelTenure := context.WithCancel(t.Context())
 	defer cancelTenure()
-	s.observeOwnership(tenureCtx, ha.Ownership{Held: true, Term: 2})
+	s.observeHolding(tenureCtx, ha.Holding{Held: true, Term: 2})
 	tn = awaitTenure(t, ctx, s)
 
 	// When: a real socket read exceeds the operation deadline, not the
@@ -257,15 +257,15 @@ func TestCheckpointOperationTimeoutEndsLiveTenure(t *testing.T) {
 	// Then: the writer ends the tenure without issuing another checkpoint.
 	require.Nil(t, currentTenure(s))
 	require.NoError(t, ctx.Err())
-	role, _ := s.membership.CurrentRole()
+	role, _ := s.instance.CurrentRole()
 	require.Equal(t, ha.RoleStandby, role)
-	require.Equal(t, ha.Term(3), s.minTerm)
+	require.Equal(t, ha.LeaseTerm(3), s.minTerm)
 	require.Equal(t, int64(1), writes.Load())
 }
 
 // lostClaimDialer consumes the real server response for one monitored request
-// before returning EOF to the driver. The claim has applied, but Restore never
-// receives its snapshot. Other wire messages, including handshakes, pass through.
+// before returning EOF to the driver. The fence has applied, but Restore never
+// receives its checkpoint. Other wire messages, including handshakes, pass through.
 type lostClaimDialer struct {
 	request atomic.Int64
 	dropped atomic.Bool
@@ -313,7 +313,7 @@ func (c *lostClaimConn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func TestLostClaimResponseDoesNotRestoreAndHigherTermRecovers(t *testing.T) {
+func TestLostFenceResponseDoesNotRestoreAndHigherTermRecovers(t *testing.T) {
 	t.Parallel()
 
 	uri, target := checkpointFaultMongo(t)
@@ -321,12 +321,12 @@ func TestLostClaimResponseDoesNotRestoreAndHigherTermRecovers(t *testing.T) {
 	defer cancel()
 	_, err := recoveryColl(target).InsertOne(ctx, failedRecord(t, 1))
 	require.NoError(t, err)
-	membership, err := ha.JoinMembership(ctx, target, ha.MembershipOptions{InstanceID: "lost-claim"})
+	instance, err := ha.JoinGroup(ctx, target, ha.InstanceOptions{InstanceID: "lost-fence"})
 	require.NoError(t, err)
-	defer func() { require.NoError(t, membership.Stop(ctx)) }()
+	defer func() { require.NoError(t, instance.Stop(ctx)) }()
 
 	var fault lostClaimDialer
-	monitor, release := holdFirstClaim(t, &event.CommandMonitor{
+	monitor, release := holdFirstFence(t, &event.CommandMonitor{
 		Started: func(_ context.Context, e *event.CommandStartedEvent) {
 			if e.CommandName == "findAndModify" {
 				fault.request.Store(e.RequestID)
@@ -341,19 +341,19 @@ func TestLostClaimResponseDoesNotRestoreAndHigherTermRecovers(t *testing.T) {
 		cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
 		sourceCluster: client,
 		targetCluster: client,
-		membership:    membership,
+		instance:      instance,
 	}
 	defer closeTenure(ctx, s)
 	defer release()
 
-	// When: a claim applies but its response is lost after MongoDB sends it.
-	s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
+	// When: a fence applies but its response is lost after MongoDB sends it.
+	s.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
 	lost := currentTenure(s)
 	require.NotNil(t, lost)
 	release()
 	awaitCheckpointSignal(t, ctx, lost.ctx.Done())
 
-	// Then: no snapshot was restored and no request can use this tenure.
+	// Then: no checkpoint was restored and no request can use this tenure.
 	require.True(t, fault.dropped.Load())
 	require.Nil(t, currentTenure(s))
 	require.False(t, lost.isReady())
@@ -370,11 +370,11 @@ func TestLostClaimResponseDoesNotRestoreAndHigherTermRecovers(t *testing.T) {
 	require.False(t, body.OK)
 	require.Equal(t, "not_active", body.Error)
 	cp := readCheckpoint(t, ctx, target)
-	require.Equal(t, int64(2), cp.Term, "the lost response must follow an applied claim")
+	require.Equal(t, int64(2), cp.Term, "the lost response must follow an applied fence")
 	require.Equal(t, "failed", cp.Data.Lookup("state").StringValue())
 
-	// A higher term claims the same snapshot and opens a fresh pipeline.
-	s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 3})
+	// A higher lease term fences the same checkpoint and opens a fresh pipeline.
+	s.observeHolding(ctx, ha.Holding{Held: true, Term: 3})
 	recovered := awaitTenure(t, ctx, s)
 	require.NotSame(t, lost.pipeline, recovered.pipeline)
 	require.Equal(t, pcsm.State(pcsm.StateFailed), recovered.pipeline.Status(ctx).State)

@@ -96,7 +96,7 @@ func (h *sourceRenameHook) monitor() *event.CommandMonitor {
 				return
 			}
 
-			if h.seen.Add(1) != 2 { //nolint:mnd // the segmenter's $collStats follows the inventory's
+			if h.seen.Add(1) != 2 {
 				return
 			}
 
@@ -236,7 +236,7 @@ func TestClone_MappedRenameTooLongFailsBeforeCopying(t *testing.T) {
 }
 
 // TestClone_RenameOutOfScopeDuringClone renames a selected collection to a
-// name outside the run's scope while the clone is copying it. A failing
+// name outside the migration's scope while the clone is copying it. A failing
 // resolution resolves the new name like any other: it drops the copy and
 // clones nothing outside the scope. dropColls follows the rename as before.
 //

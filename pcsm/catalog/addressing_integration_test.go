@@ -1,6 +1,6 @@
 //go:build integration
 
-package catalog //nolint:testpackage // Integration tests inspect unexported catalog records.
+package catalog //nolint:testpackage // Integration tests inspect unexported catalog claims.
 
 import (
 	"context"
@@ -248,7 +248,7 @@ func seedSourceIndex(t *testing.T, source *mongo.Database, name string) {
 // Every catalog send addresses the target database its source database
 // resolves to, and nothing addresses the database named like the source.
 //
-//nolint:paralleltest,tparallel // failCommand is shared by every client of the target process.
+//nolint:paralleltest // failCommand is shared by every client of the target process.
 func TestCatalogSendsAddressResolvedTarget(t *testing.T) {
 	for _, mapped := range []bool{true, false} {
 		name := "unmapped"
@@ -293,9 +293,9 @@ func runAddressingSequence(t *testing.T, a *addressing, resolver sel.Resolver, s
 	assert.Equal(t, []string{"items"}, a.collections(t, dst))
 	assert.True(t, cat.CollectionExists(src, "items"), "the catalog is keyed by the source database")
 	assert.Equal(t, map[string]string{dst: src}, collisionCheckpoint(t, cat).TargetDatabases)
-	assert.Equal(t, map[string]struct{}{src: {}}, cat.RecordedDatabases())
+	assert.Equal(t, map[string]struct{}{src: {}}, cat.ClaimedDatabases())
 
-	// A recorded database is not checked again.
+	// A claimed database is not checked again.
 	capped, cappedSize := true, int64(4096)
 	require.NoError(t, cat.CreateCollection(ctx, src, "capped",
 		&CreateCollectionOptions{Capped: &capped, Size: &cappedSize}))
@@ -426,18 +426,18 @@ func runAddressingSequence(t *testing.T, a *addressing, resolver sel.Resolver, s
 	assert.Equal(t, []string{"capped", "items_view"}, dropped)
 	assert.Empty(t, a.collections(t, dst))
 	assert.False(t, cat.CollectionExists(src, "capped"))
-	assert.True(t, cat.IsDatabaseRecorded(src), "a drop inside the clone window keeps the record")
+	assert.True(t, cat.IsDatabaseClaimed(src), "a drop inside the clone window keeps the claim")
 
-	// A source dropDatabase after the clone window releases dst.
+	// A source dropDatabase after the clone window disowns dst.
 	require.NoError(t, cat.ApplySourceDropDatabase(ctx, src, true, true, false))
-	a.expect(t, "release", addressed{"dropDatabase", dst})
+	a.expect(t, "disownment", addressed{"dropDatabase", dst})
 	assert.False(t, a.listed(t, dst))
-	assert.Equal(t, map[string]struct{}{other: {}}, cat.RecordedDatabases())
+	assert.Equal(t, map[string]struct{}{other: {}}, cat.ClaimedDatabases())
 
-	// Finalize works on a collection created after the release, so dst is
+	// Finalize works on a collection created after the disownment, so dst is
 	// checked as on its first use.
 	require.NoError(t, cat.CreateCollection(ctx, src, "items", &CreateCollectionOptions{}))
-	commands = a.expect(t, "create collection after release",
+	commands = a.expect(t, "create collection after disownment",
 		addressed{"listDatabases", "admin"}, addressed{"create", dst})
 	assertCollisionListing(t, commands[0], dst)
 
@@ -671,13 +671,13 @@ func TestCatalogSendsAddressEachPairOfMappingChain(t *testing.T) {
 	a.expect(t, "database drop of a inside the clone window",
 		addressed{"listCollections", dbB}, addressed{"drop", dbB})
 	assert.Empty(t, a.collections(t, dbB))
-	assert.True(t, cat.IsDatabaseRecorded(dbA), "a drop inside the clone window keeps the record")
+	assert.True(t, cat.IsDatabaseClaimed(dbA), "a drop inside the clone window keeps the claim")
 
 	for _, p := range chain {
 		require.NoError(t, cat.ApplySourceDropDatabase(ctx, p.src, true, true, false))
-		a.expect(t, "release of "+p.src, addressed{"dropDatabase", p.dst})
+		a.expect(t, "disownment of "+p.src, addressed{"dropDatabase", p.dst})
 		assert.False(t, a.listed(t, p.dst))
 	}
 
-	assert.Empty(t, cat.RecordedDatabases())
+	assert.Empty(t, cat.ClaimedDatabases())
 }

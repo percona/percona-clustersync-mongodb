@@ -1,4 +1,4 @@
-# Local multi-instance HA group for manual/E2E failover testing.
+# Local PCSM group for manual/E2E PCSM failover testing.
 #
 # Three PCSM instances (pcsm0/1/2) point at the same source/target clusters and
 # compete for a single lease: one becomes ACTIVE, the others STANDBY. They join

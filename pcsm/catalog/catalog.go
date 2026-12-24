@@ -157,27 +157,27 @@ type Catalog struct {
 	target     *mongo.Client
 	sourceVer  mdb.ServerVersion
 	resolution CollisionResolution
-	// resolver is the run's namespace resolver.
+	// resolver is the migration's namespace resolver.
 	resolver sel.Resolver
-	// policy is what resolution does before the run acts on the target, and
+	// policy is what resolution does before the migration acts on the target, and
 	// port is how it reads and drops target databases itself.
 	policy collisionPolicy
 	port   targetPort
-	// Databases holds the run's collection entries, keyed by source database.
+	// Databases holds the migration's collection entries, keyed by source database.
 	Databases map[string]databaseCatalog
-	// targetDBs records which source database each target database is used
-	// for, keyed by target database. Unlike Databases, which is keyed by
-	// source database, it keeps a database without collections.
-	targetDBs targetOwners
-	// targetColls records, under failColls, each target collection or view
-	// the run created, by its target namespace db.coll: the target UUID it
+	// targetDBs maps each claimed target database to its source database.
+	// Unlike Databases, which is keyed by source database, it keeps a claim
+	// without collections. It does not describe target occupancy.
+	targetDBs targetClaims
+	// targetColls claims, under failColls, each target collection or view
+	// the migration created, by its target namespace db.coll: the target UUID it
 	// read right after the create, or the view's definition.
-	targetColls map[string]CollectionRecord
+	targetColls map[string]CollectionClaim
 	// unreadCreates are target namespaces this process created under
 	// failColls without reading their UUID back; never checkpointed.
 	unreadCreates map[string]struct{}
-	// recordSaver saves a checkpoint of the run; see [Catalog.SetRecordSaver].
-	recordSaver func(ctx context.Context) error
+	// claimSaver saves a checkpoint of the migration; see [Catalog.SetClaimSaver].
+	claimSaver func(ctx context.Context) error
 }
 
 type databaseCatalog struct {
@@ -221,28 +221,28 @@ func NewCatalog(
 		policy:      policyFor(resolution),
 		port:        newMongoTarget(target),
 		Databases:   make(map[string]databaseCatalog),
-		targetDBs:   make(targetOwners),
-		targetColls: make(map[string]CollectionRecord),
+		targetDBs:   make(targetClaims),
+		targetColls: make(map[string]CollectionClaim),
 	}
 }
 
 // Checkpoint is the checkpoint data for the catalog as part of the recovery mechanism.
 type Checkpoint struct {
 	Catalog map[string]databaseCatalog `bson:"catalog"`
-	// TargetDatabases maps each target database the run uses to its source database.
+	// TargetDatabases maps each claimed target database to its source database.
 	TargetDatabases map[string]string `bson:"targetDatabases,omitempty"`
-	// TargetCollections are the collections and views a failColls run
-	// created, by their target namespace db.coll.
-	TargetCollections map[string]CollectionRecord `bson:"targetCollections,omitempty"`
+	// TargetCollections holds a failColls migration's collection and view claims,
+	// keyed by their target namespace db.coll.
+	TargetCollections map[string]CollectionClaim `bson:"targetCollections,omitempty"`
 }
 
 // checkpointDoc is [Checkpoint] as it is read. It has every field of
 // Checkpoint under the same key; TargetDatabases is kept raw for
 // [mdb.DecodeStringMap].
 type checkpointDoc struct {
-	Catalog           map[string]databaseCatalog  `bson:"catalog"`
-	TargetDatabases   bson.RawValue               `bson:"targetDatabases"`
-	TargetCollections map[string]CollectionRecord `bson:"targetCollections"`
+	Catalog           map[string]databaseCatalog `bson:"catalog"`
+	TargetDatabases   bson.RawValue              `bson:"targetDatabases"`
+	TargetCollections map[string]CollectionClaim `bson:"targetCollections"`
 }
 
 // Keys of [Checkpoint.Catalog], [Checkpoint.TargetDatabases] and
@@ -255,19 +255,19 @@ const (
 )
 
 // UnmarshalBSONValue reads a checkpoint. The rules it is read by are those of
-// stored run state in mdb; the fields they apply to are named here.
+// stored migration state in mdb; the fields they apply to are named here.
 //
-// A checkpoint that holds the entries or the records more than once is
+// A checkpoint that holds the entries or the claims more than once is
 // refused before anything is decoded from it: the driver would otherwise
 // combine the values of a repeated field or replace one with another, so the
-// run would restore with a mix of them or with whichever came last. A field
+// migration would restore with a mix of them or with whichever came last. A field
 // is repeated under every key the driver reads into it, which for the entries
 // includes "Catalog" (see [mdb.RepeatedStructField]).
 //
-// The target database records are read as they were written or not at all
-// (see [mdb.DecodeStringMap]): an absent field is no records, and a present
+// The target database claims are read as they were written or not at all
+// (see [mdb.DecodeStringMap]): an absent field is no claims, and a present
 // one must be a document of strings that holds each target database once. A
-// record that is lost lets the run meet its own target database as an
+// claim that is lost lets the migration meet its own target database as an
 // occupied one, and drop it under [CollisionDropDatabases], and a map would
 // keep the source database stored last.
 func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
@@ -305,12 +305,13 @@ func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
 	return nil
 }
 
-// LockWrite locks the catalog for writing.
+// LockWrite takes the read lock to prevent catalog mutations while a checkpoint
+// reads the maps, including during BSON marshaling.
 func (c *Catalog) LockWrite() {
 	c.lock.RLock()
 }
 
-// UnlockWrite unlocks the catalog for writing.
+// UnlockWrite releases the checkpoint's read lock and allows catalog mutations.
 func (c *Catalog) UnlockWrite() {
 	c.lock.RUnlock()
 }
@@ -318,7 +319,8 @@ func (c *Catalog) UnlockWrite() {
 // Checkpoint returns [Checkpoint] as a part of recovery mechanism.
 //
 // The [Catalog.LockWrite] must be called before the function is called and
-// the [Catalog.UnlockWrite] must be called after the return value is no used anymore.
+// [Catalog.UnlockWrite] must be called only after the returned maps are no
+// longer being read, including during BSON marshaling.
 func (c *Catalog) Checkpoint() *Checkpoint {
 	// do not call [sync.RWMutex.RLock] to avoid deadlock through recursive read-locking
 	// that may happen during clone or change replication
@@ -330,9 +332,9 @@ func (c *Catalog) Checkpoint() *Checkpoint {
 }
 
 // Recover restores the catalog from a checkpoint. It installs nothing from a
-// checkpoint that holds a collection record without a guard (see
-// [checkCollectionRecords]) or that contradicts the run's resolver (see
-// [Catalog.checkOwners]).
+// checkpoint that holds a collection claim without a guard (see
+// [checkCollectionClaims]) or that contradicts the migration's resolver (see
+// [Catalog.checkClaims]).
 func (c *Catalog) Recover(cp *Checkpoint) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
@@ -341,12 +343,12 @@ func (c *Catalog) Recover(cp *Checkpoint) error {
 		return errors.New("cannot restore")
 	}
 
-	err := checkCollectionRecords(cp.TargetCollections)
+	err := checkCollectionClaims(cp.TargetCollections)
 	if err != nil {
 		return err
 	}
 
-	err = c.checkOwners(cp)
+	err = c.checkClaims(cp)
 	if err != nil {
 		return err
 	}
@@ -366,48 +368,48 @@ func (c *Catalog) Recover(cp *Checkpoint) error {
 	return nil
 }
 
-// checkCollectionRecords refuses stored failColls records a run never writes:
-// a key that isn't db.coll, or a record without exactly one guard. Restoring
+// checkCollectionClaims refuses stored failColls claims a migration never writes:
+// a key that isn't db.coll, or a claim without exactly one guard. Restoring
 // one would let a destructive command go out unguarded.
-func checkCollectionRecords(records map[string]CollectionRecord) error {
+func checkCollectionClaims(records map[string]CollectionClaim) error {
 	for key, rec := range records {
 		db, coll, ok := strings.Cut(key, ".")
 		if !ok || db == "" || coll == "" {
-			return errors.Errorf("target collection record %q: not a db.coll name", key)
+			return errors.Errorf("target collection claim %q: not a db.coll name", key)
 		}
 
 		if !rec.identified() {
-			return errors.Errorf("target collection record %q: no collection UUID or view definition to guard it", key)
+			return errors.Errorf("target collection claim %q: no collection UUID or view definition to guard it", key)
 		}
 	}
 
 	return nil
 }
 
-// checkOwners checks the target database records of a checkpoint against the
-// run's resolver, records and entries in sorted order, and returns the first
+// checkClaims checks the target database claims of a checkpoint against the
+// migration's resolver, claims and entries in sorted order, and returns the first
 // contradiction:
 //
-//   - a record of a target database for a source database that does not
+//   - a claim on a target database for a source database that does not
 //     resolve to it: the checkpoint belongs to another namespace mapping;
-//   - when the run has a namespace mapping, an entry of a source database
-//     that holds a collection while its target database is not recorded for
-//     it. A mapped run records a target database before its first write into
-//     it, so the record is lost, and without it the run would meet its own
+//   - when the migration has a namespace mapping, an entry of a source database
+//     that holds a collection while its target database is not claimed for
+//     it. A mapped migration claims a target database before its first write into
+//     it, so the claim is lost, and without it the migration would meet its own
 //     target database as one it never used.
 //
-// A record without collections is sound: the record outlives the entry. So
-// is, in a run without a mapping, an entry without a record: a checkpoint
-// written before the records existed holds such entries.
-func (c *Catalog) checkOwners(cp *Checkpoint) error {
-	records := targetOwners(cp.TargetDatabases)
+// A claim without collections is sound: the claim outlives the entry. So
+// is, in a migration without a mapping, an entry without a claim: a checkpoint
+// written before the claims existed holds such entries.
+func (c *Catalog) checkClaims(cp *Checkpoint) error {
+	records := targetClaims(cp.TargetDatabases)
 
 	for _, target := range slices.Sorted(maps.Keys(records)) {
 		source := records[target]
 
 		resolved := c.targetDatabase(source)
 		if resolved != target {
-			return errors.Errorf("target database %q is recorded for source database %q, which resolves to %q",
+			return errors.Errorf("target database %q is claimed for source database %q, which resolves to %q",
 				target, source, resolved)
 		}
 	}
@@ -424,12 +426,12 @@ func (c *Catalog) checkOwners(cp *Checkpoint) error {
 		p := c.pair(source)
 
 		switch records.class(p) {
-		case ownerSame:
-		case ownerNone:
-			return errors.Errorf("source database %q has collections, but its target database %q is not recorded",
+		case claimSame:
+		case claimNone:
+			return errors.Errorf("source database %q has collections, but its target database %q is not claimed",
 				p.source, p.target)
-		case ownerOther:
-			return errors.Errorf("source database %q has collections, but its target database %q is recorded "+
+		case claimOther:
+			return errors.Errorf("source database %q has collections, but its target database %q is claimed "+
 				"for source database %q", p.source, p.target, records[p.target])
 		}
 	}
@@ -582,8 +584,8 @@ func (c *Catalog) doCreateView(
 }
 
 // DropCollection drops a collection in the target MongoDB. Under failColls
-// it drops only a collection or view the run created, with its guard, and a
-// name the run did not create must be absent.
+// it drops only a claimed collection or view, with its guard, and an
+// unclaimed name must be absent.
 func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
 	ns := Namespace{Database: db, Collection: coll}
 	if c.ownsCollections() {
@@ -620,7 +622,7 @@ func (c *Catalog) DropCollection(ctx context.Context, db, coll string) error {
 // dropDatabaseCollections drops every collection of the target database of p
 // and removes the catalog entry of its source database. It does not ask
 // whose the target database is: its caller, [Catalog.ApplySourceDropDatabase],
-// has decided that by the record.
+// has decided that by the claims.
 func (c *Catalog) dropDatabaseCollections(ctx context.Context, p databasePair) error {
 	lg := log.Ctx(ctx)
 
@@ -640,7 +642,7 @@ func (c *Catalog) dropDatabaseCollections(ctx context.Context, p databasePair) e
 				return errors.Wrapf(err, "drop namespace %s.%s", p.target, coll)
 			}
 
-			//nolint:forbidigo // Legacy source database drops do not acquire a database record.
+			//nolint:forbidigo // Legacy source database drops do not acquire a database claim.
 			err := mdb.RunWithRetry(grpCtx, drop, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 			if err != nil {
 				return err //nolint:wrapcheck // The send closure wraps the command error.
@@ -743,7 +745,7 @@ func (c *Catalog) CreateIndexes(
 
 	ns := Namespace{Database: db, Collection: coll}
 
-	// createIndexes creates a collection implicitly: a failColls run makes
+	// createIndexes creates a collection implicitly: a failColls migration makes
 	// the name its own first.
 	err := c.ClaimCollection(ctx, ns, false)
 	if err != nil {
@@ -956,11 +958,11 @@ func (c *Catalog) ModifyView(ctx context.Context, db, view, viewOn string, pipel
 	}
 
 	// A replayed collMod may already be on the target: the view then holds
-	// the definition this collMod makes, which is the run's too.
+	// the definition this migration's collMod would produce.
 	reflected, err := c.viewReflects(ctx, ns, viewOn, pipeline)
 	if err != nil || reflected {
 		if err == nil {
-			err = c.refreshViewRecord(ctx, ns)
+			err = c.refreshViewClaim(ctx, ns)
 		}
 
 		return err
@@ -971,20 +973,20 @@ func (c *Catalog) ModifyView(ctx context.Context, db, view, viewOn string, pipel
 		return err
 	}
 
-	return c.refreshViewRecord(ctx, ns)
+	return c.refreshViewClaim(ctx, ns)
 }
 
-// viewReflects reports whether the run's own view ns already holds the
-// definition a collMod to viewOn and pipeline makes.
+// viewReflects reports whether the target of source namespace ns already holds
+// the view definition a collMod to viewOn and pipeline would produce.
 // Only a replayed or retried collMod may find its own outcome there; on a
-// first delivery the recorded definition is required. A collMod keeps the
-// collation, so the recorded one must hold too.
+// first delivery the claim's definition is required. A collMod keeps the
+// collation, so the claim's collation must hold too.
 func (c *Catalog) viewReflects(ctx context.Context, ns Namespace, viewOn string, pipeline any) (bool, error) {
 	if !isReplay(ctx) {
 		return false, nil
 	}
 
-	rec, ok := c.collectionRecord(ns)
+	rec, ok := c.collectionClaim(ns)
 	if !ok || rec.View == nil {
 		return false, nil
 	}
@@ -1114,12 +1116,12 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 	return nil
 }
 
-// Rename renames a collection in the target MongoDB. Each endpoint is
-// addressed in the target database of its own source database. Under a
-// failing resolution the caller sends only renames inside the run's scope,
-// and the rename replaces its destination only when the destination is the
-// run's (see collisionPolicy.overwritesOnRename); otherwise an existing
-// destination is a namespace collision.
+// Rename applies a source collection rename on the target MongoDB. The old
+// and new names are each addressed in the target database of their source
+// database. Under a failing resolution the caller sends only renames inside
+// the migration's scope, and the rename replaces its destination only when the
+// migration claims its database (failDbs) or its name (failColls); otherwise
+// an existing destination is a namespace collision.
 func (c *Catalog) Rename(ctx context.Context, db, coll, toDB, toColl string) error {
 	lg := log.Ctx(ctx)
 
@@ -1187,28 +1189,28 @@ func (c *Catalog) Rename(ctx context.Context, db, coll, toDB, toColl string) err
 func (c *Catalog) TargetNamespaceStates(
 	ctx context.Context, db string, colls ...string,
 ) (map[string]mdb.NamespaceState, error) {
-	return c.port.listCollections(ctx, c.targetDatabase(db), colls) //nolint:wrapcheck
+	return c.port.listCollections(ctx, c.targetDatabase(db), colls)
 }
 
-// ReconcileRename moves the catalog entry of db.coll to targetDB.targetColl
-// for a rename the target already reflects, and under failColls its record:
-// within a database the UUID stays, across databases the destination's UUID
-// is read back. It sends no command.
+// ReconcileRename updates the catalog after confirming a rename already took
+// effect on the target. It moves the entry and any failColls claim to the new
+// source name. A rename across databases reads back the new target UUID;
+// a rename within a database keeps the existing UUID. It sends no target write.
 func (c *Catalog) ReconcileRename(ctx context.Context, db, coll, targetDB, targetColl string) error {
 	from := Namespace{Database: db, Collection: coll}
 	to := Namespace{Database: targetDB, Collection: targetColl}
 
-	if rec, ok := c.collectionRecord(from); ok {
+	if rec, ok := c.collectionClaim(from); ok {
 		if db == targetDB {
-			c.setCollectionRecord(to, rec)
+			c.setCollectionClaim(to, rec)
 		} else {
-			err := c.recordCreated(ctx, to)
+			err := c.claimCreated(ctx, to)
 			if err != nil {
 				return err
 			}
 		}
 
-		c.deleteCollectionRecord(from)
+		c.deleteCollectionClaim(from)
 	}
 
 	c.renameCollectionInCatalog(ctx, db, coll, targetDB, targetColl)
@@ -1289,7 +1291,7 @@ func (c *Catalog) CollectionExists(db, coll string) bool {
 }
 
 // CollectionAddedAt returns the source cluster time the clone captured right
-// before it copied db.coll; zero for a collection replication created.
+// before it copied db.coll; zero for a collection change replication created.
 func (c *Catalog) CollectionAddedAt(db, coll string) bson.Timestamp {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
@@ -1316,8 +1318,8 @@ func (c *Catalog) CollectionUUID(db, coll string) (*bson.Binary, bool) {
 	return collectionEntry.UUID, true
 }
 
-// CollectionSharded reports whether the catalog holds collection db.coll of
-// source database db, and whether the run sharded it on the target.
+// CollectionSharded reports whether the catalog holds source namespace db.coll
+// and whether the migration sharded that collection on the target.
 func (c *Catalog) CollectionSharded(db, coll string) (bool, bool) {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
@@ -1382,7 +1384,7 @@ type finalizeTarget struct {
 }
 
 // finalizeTargets collects, under the catalog read lock, the indexes finalize
-// acts on. Under failColls only the run's own collections are included.
+// acts on. Under failColls only claimed collections are included.
 func (c *Catalog) finalizeTargets() []finalizeTarget {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
@@ -1393,7 +1395,7 @@ func (c *Catalog) finalizeTargets() []finalizeTarget {
 		for coll, collEntry := range colls.Collections {
 			ns := Namespace{Database: db, Collection: coll}
 			if c.ownsCollections() {
-				if _, ok := c.collectionRecordLocked(ns); !ok {
+				if _, ok := c.collectionClaimLocked(ns); !ok {
 					continue
 				}
 			}
@@ -1430,7 +1432,7 @@ func (c *Catalog) finalizeTargets() []finalizeTarget {
 // The indexes are collected under the catalog read lock and acted on after
 // it is released. A namespace collision or a failed guard, never an index
 // outcome, is returned as the error and stops finalization; under failColls
-// only the run's own collections are finalized.
+// only claimed collections are finalized.
 func (c *Catalog) Finalize(ctx context.Context) ([]UnsuccessfulIndex, error) {
 	lg := log.Ctx(ctx)
 
@@ -1573,7 +1575,7 @@ func (c *Catalog) doModifyIndexOption(
 		return errors.Wrapf(err, "modify index %s.%s.%s: %s", db, coll, indexName, propName)
 	}
 
-	//nolint:forbidigo // Finalize operates on existing catalog entries without acquiring records.
+	//nolint:forbidigo // Finalize operates on existing catalog entries without acquiring claims.
 	err := mdb.RunWithRetry(ctx, modify, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if mdb.IsNamespaceNotFound(err) {
 		c.nsLogger(ctx, db, coll).With(log.NS(db, coll)).Warn(err.Error())
@@ -1613,13 +1615,12 @@ func (c *Catalog) dropAndRecreateIndex(
 		return errors.Errorf("cannot recreate index: spec is nil for %s.%s.%s", db, coll, indexName)
 	}
 
-	// The drop is destructive: under failColls it is guarded by the run's
-	// recorded UUID.
+	// Under failColls the drop is guarded by the UUID in the collection claim.
 	ns := Namespace{Database: db, Collection: coll}
 	targetNS := c.targetNS(ns)
 
 	var guard *bson.Binary
-	if rec, ok := c.collectionRecord(ns); ok {
+	if rec, ok := c.collectionClaim(ns); ok {
 		guard = rec.UUID
 	}
 
@@ -1649,7 +1650,7 @@ func (c *Catalog) dropAndRecreateIndex(
 		)
 	}
 
-	//nolint:forbidigo // Finalize recreates the existing index without acquiring a record.
+	//nolint:forbidigo // Finalize recreates the existing index without acquiring a claim.
 	err = mdb.RunWithRetry(ctx, recreate, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return err //nolint:wrapcheck // The send closure wraps the command error.
@@ -1876,8 +1877,8 @@ func (c *Catalog) ShardCollection(
 ) error {
 	ns := Namespace{Database: db, Collection: coll}
 
-	// shardCollection creates an absent collection: a failColls run makes the
-	// name its own first.
+	// shardCollection creates an absent collection: a failColls migration
+	// makes the name its own first.
 	err := c.ClaimCollection(ctx, ns, false)
 	if err != nil {
 		return err
@@ -1937,9 +1938,9 @@ func (c *Catalog) targetHandle(p databasePair) *mongo.Database {
 	return c.target.Database(p.target)
 }
 
-// renamed reports whether the source database of p has another name on the
+// mapped reports whether the source database of p has another name on the
 // target.
-func (p databasePair) renamed() bool {
+func (p databasePair) mapped() bool {
 	return p.target != p.source
 }
 
@@ -1949,7 +1950,7 @@ func (p databasePair) renamed() bool {
 // read, where [databasePair.targetNS] is the address a command is sent to,
 // set for every database.
 func (p databasePair) targetNSForReport(coll string) string {
-	if !p.renamed() {
+	if !p.mapped() {
 		return ""
 	}
 
@@ -1959,7 +1960,7 @@ func (p databasePair) targetNSForReport(coll string) string {
 // withTargetNS returns lg with the target namespace of coll in p as targetNs
 // when the source database has another name on the target, lg otherwise.
 func (p databasePair) withTargetNS(lg log.Logger, coll string) log.Logger {
-	if !p.renamed() {
+	if !p.mapped() {
 		return lg
 	}
 
@@ -1972,7 +1973,7 @@ func (p databasePair) withTargetNS(lg log.Logger, coll string) log.Logger {
 // one: as a copy, so the catalog entry keeps what the source returned. A
 // specification without a namespace is sent as it is.
 func (p databasePair) targetIndexSpec(spec *mdb.IndexSpecification, coll string) *mdb.IndexSpecification {
-	if spec.Namespace == "" || !p.renamed() {
+	if spec.Namespace == "" || !p.mapped() {
 		return spec
 	}
 
@@ -1985,17 +1986,16 @@ func (p databasePair) targetIndexSpec(spec *mdb.IndexSpecification, coll string)
 // nsLogger returns the context's logger for an operation on collection coll
 // of source database db. It names the target namespace as targetNs when db
 // has another name on the target. Only a path that starts inside the catalog
-// with a bare logger, finalize, uses it, with ns: an entry point replication
-// or the clone calls logs through the context's logger, which its caller
-// scoped to the namespace once.
+// with a bare logger, finalize, uses it, with ns: an entry point change
+// replication or the clone calls logs through the context's logger, which its
+// caller scoped to the namespace once.
 func (c *Catalog) nsLogger(ctx context.Context, db, coll string) log.Logger {
 	return c.pair(db).withTargetNS(log.Ctx(ctx), coll)
 }
 
 // runModify sends a collMod of source namespace ns to its target database.
-// Under failColls ns must be the run's own collection or view, the view's
-// recorded definition still on the target; an absent name needs nothing, a
-// collMod creates no view.
+// Under failColls it sends for a claimed collection or a view whose current
+// definition matches its claim. An unclaimed absent name is skipped.
 func (c *Catalog) runModify(
 	ctx context.Context,
 	ns Namespace,

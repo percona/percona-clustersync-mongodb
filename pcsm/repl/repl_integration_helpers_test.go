@@ -1,6 +1,6 @@
 //go:build integration
 
-package repl //nolint:testpackage // Integration tests exercise unexported replication internals.
+package repl //nolint:testpackage // Integration tests exercise unexported change replication internals.
 
 import (
 	"context"

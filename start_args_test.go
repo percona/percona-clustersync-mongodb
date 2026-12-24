@@ -8,8 +8,8 @@ import (
 )
 
 // A value written after a space is not part of a flag's value: the shell
-// hands it to the command as an argument of its own. Sent as it is, the run
-// would map, include or exclude the first value only, and replicate the rest
+// hands it to the command as an argument of its own. Sent as it is, the
+// migration would map, include or exclude the first value only, and replicate the rest
 // by its defaults. The command refuses an argument before any HTTP request.
 func TestStartCommandRejectsArgumentsBeforeHTTP(t *testing.T) {
 	t.Parallel()

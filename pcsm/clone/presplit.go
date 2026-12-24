@@ -24,14 +24,14 @@ const hashedKeyType = "hashed"
 const presplitSizeWorkers = 4
 
 // shardSizes tracks cumulative estimated bytes and chunk counts assigned to
-// each target shard across all collections in a run.
+// each target shard across all collections in one clone.
 type shardSizes struct {
 	mu     sync.Mutex
 	sizes  map[string]int64
 	counts map[string]int
 	// held remembers, per source namespace, the chunk sizes and owners currently
 	// charged above, so a collection that is dropped and sharded again
-	// (resume after a suspension, rename) releases its earlier charge instead
+	// after a drop or rename releases its earlier charge instead
 	// of being counted twice.
 	held map[string]heldPlacement
 }

@@ -10,26 +10,26 @@ import (
 )
 
 // collisionPolicy is what one collision resolution does to the target before
-// the run acts on it. Every resolution implements every case.
+// the migration acts on it. Every resolution implements every case.
 //
 // A policy takes a source database as the pair it resolves to: it reads,
-// drops and records the pair's target database and keys catalog entries by
+// drops and claims the pair's target database and keys catalog entries by
 // its source database. It never decides a mapping collision: its callers do
 // before they call it (see [Catalog.PrepareDatabases], [Catalog.admitDatabases] and
 // [Catalog.ApplySourceDropDatabase]), so the target database of a pair it
-// gets is never recorded for another source database.
+// gets is never claimed for another source database.
 type collisionPolicy interface {
 	// prepare judges the target databases of pairs, which the clone is about
-	// to copy into, and records them. Earlier records are already discarded.
+	// to copy into, and claims them. Earlier claims are already discarded.
 	prepare(ctx context.Context, c *Catalog, pairs []databasePair) error
-	// admit lets the run act on the target database of p, or returns the
+	// admit lets the migration act on the target database of p, or returns the
 	// *TargetDatabaseError that stops it.
 	admit(ctx context.Context, c *Catalog, p databasePair) error
 	// sourceDropDatabase applies a source dropDatabase of the source
 	// database of p that is not older than the database's current use.
 	sourceDropDatabase(ctx context.Context, c *Catalog, p databasePair, selected, afterClone bool) error
 	// readsTarget reports whether admitting a first use can read or change
-	// the target; replication drains its workers before such a use.
+	// the target; change replication drains its workers before such a use.
 	readsTarget() bool
 	// overwritesOnRename reports whether a rename onto source namespace to
 	// may replace what the target holds there. It is asked before the rename
@@ -71,7 +71,7 @@ func (c *Catalog) admit(ctx context.Context, nss ...Namespace) ([]databasePair, 
 // admitDatabases admits every source database one operation uses and returns
 // the pair of each, in their order. The databases are resolved once and
 // classified together first: a mapping collision between them, or with the
-// record, is returned before the policy lists, drops or records anything for
+// claims, is returned before the policy lists, drops or claims anything for
 // any of them. Then the policy admits each in order, and the first failure
 // ends it: the ones admitted before it stay admitted.
 func (c *Catalog) admitDatabases(ctx context.Context, dbs []string) ([]databasePair, error) {
@@ -93,11 +93,11 @@ func (c *Catalog) admitDatabases(ctx context.Context, dbs []string) ([]databaseP
 }
 
 // mappingCollision returns the mapping collision among pairs or with the
-// record, as a *TargetDatabaseError, or nil. It reads the record only: it
-// lists, drops, records and saves nothing.
+// claims, as a *TargetDatabaseError, or nil. It reads the claims only: it
+// lists, drops, claims and saves nothing.
 func (c *Catalog) mappingCollision(pairs []databasePair) error {
 	c.lock.RLock()
-	conflict, collides := c.targetDBs.acquisitionConflict(pairs)
+	conflict, collides := c.targetDBs.acquisitionCollision(pairs)
 	c.lock.RUnlock()
 
 	if collides {
@@ -133,7 +133,7 @@ func (c *Catalog) runAdmitted(
 }
 
 // databaseUnitPolicy judges whole target databases: failDbs fails on an
-// occupied one, dropDbs drops it. A recorded database lets the run create,
+// occupied one, dropDbs drops it. A claimed database lets the migration create,
 // drop and overwrite anything in it without another check.
 type databaseUnitPolicy struct {
 	dropOccupied bool
@@ -173,17 +173,17 @@ func (p databaseUnitPolicy) prepare(ctx context.Context, c *Catalog, pairs []dat
 			return err
 		}
 
-		err = c.recordPairs(pair)
+		err = c.claimPairs(pair)
 		if err != nil {
 			return err
 		}
 	}
 
-	return c.recordPairs(pairs...)
+	return c.claimPairs(pairs...)
 }
 
 func (p databaseUnitPolicy) admit(ctx context.Context, c *Catalog, pair databasePair) error {
-	if c.isPairRecorded(pair) {
+	if c.isPairClaimed(pair) {
 		return nil
 	}
 
@@ -203,12 +203,12 @@ func (p databaseUnitPolicy) admit(ctx context.Context, c *Catalog, pair database
 		}
 	}
 
-	err = c.recordPairs(pair)
+	err = c.claimPairs(pair)
 	if err != nil {
 		return err
 	}
 
-	return c.saveRecord(ctx, pair)
+	return c.saveClaim(ctx, pair)
 }
 
 func (databaseUnitPolicy) sourceDropDatabase(
@@ -217,12 +217,12 @@ func (databaseUnitPolicy) sourceDropDatabase(
 	lg := log.Ctx(ctx)
 
 	switch {
-	case !c.isPairRecorded(pair):
+	case !c.isPairClaimed(pair):
 		lg.Debugf("Database %q is not in use on the target; skipped", pair.source)
 
 		return nil
 	case afterClone:
-		return c.releaseDatabase(ctx, pair)
+		return c.disownDatabase(ctx, pair)
 	case selected:
 		err := c.dropDatabaseCollections(ctx, pair)
 		if err != nil {
@@ -242,37 +242,37 @@ func (databaseUnitPolicy) sourceDropDatabase(
 func (databaseUnitPolicy) readsTarget() bool { return true }
 
 // overwritesOnRename: under failDbs a rename replaces its destination only in
-// a database the run already uses, the database being the collision unit; a
-// catalog entry is no evidence the run created the destination. dropDbs
-// replaces it as before.
+// a database the migration already claims, the database being the collision
+// unit; a catalog entry is no evidence the migration created the destination.
+// dropDbs always allows replacing it.
 func (p databaseUnitPolicy) overwritesOnRename(c *Catalog, to Namespace) bool {
-	return p.dropOccupied || c.IsDatabaseRecorded(to.Database)
+	return p.dropOccupied || c.IsDatabaseClaimed(to.Database)
 }
 
-// recordOnlyPolicy is the prepare and admit of a resolution that judges no
-// target database: it reads and drops nothing and only records the pair.
-type recordOnlyPolicy struct{}
+// claimOnlyPolicy is the prepare and admit of a resolution that judges no
+// target database occupied: it reads and drops nothing and only claims the pair.
+type claimOnlyPolicy struct{}
 
-func (recordOnlyPolicy) prepare(_ context.Context, c *Catalog, pairs []databasePair) error {
-	return c.recordPairs(pairs...)
+func (claimOnlyPolicy) prepare(_ context.Context, c *Catalog, pairs []databasePair) error {
+	return c.claimPairs(pairs...)
 }
 
-func (recordOnlyPolicy) admit(_ context.Context, c *Catalog, pair databasePair) error {
-	if c.isPairRecorded(pair) {
+func (claimOnlyPolicy) admit(_ context.Context, c *Catalog, pair databasePair) error {
+	if c.isPairClaimed(pair) {
 		return nil
 	}
 
-	return c.recordPairs(pair)
+	return c.claimPairs(pair)
 }
 
 // dropCollectionsPolicy checks nothing: each collection is dropped right
-// before the run creates it, as PCSM did before collision resolutions.
-type dropCollectionsPolicy struct{ recordOnlyPolicy }
+// before the migration creates it.
+type dropCollectionsPolicy struct{ claimOnlyPolicy }
 
 func (dropCollectionsPolicy) sourceDropDatabase(
 	ctx context.Context, c *Catalog, pair databasePair, selected, afterClone bool,
 ) error {
-	recorded := c.isPairRecorded(pair)
+	recorded := c.isPairClaimed(pair)
 
 	if selected {
 		err := c.dropDatabaseCollections(ctx, pair)
@@ -284,7 +284,7 @@ func (dropCollectionsPolicy) sourceDropDatabase(
 	}
 
 	if recorded && afterClone {
-		c.releaseDatabaseRecord(ctx, pair)
+		c.disownDatabaseClaim(ctx, pair)
 	}
 
 	return nil

@@ -1,6 +1,6 @@
 //go:build integration
 
-package catalog //nolint:testpackage // Integration tests inspect unexported catalog records.
+package catalog //nolint:testpackage // Integration tests inspect unexported catalog claims.
 
 import (
 	"context"
@@ -108,13 +108,13 @@ func TestPrepareDatabasesMappingCollision(t *testing.T) {
 
 			assertMappingCollision(t, err, a, b, b)
 			assert.Empty(t, collisionCommandNames(t, target.monitor.take()))
-			assert.Empty(t, cat.RecordedDatabases())
+			assert.Empty(t, cat.ClaimedDatabases())
 			target.assertSentinel(t, b)
 		})
 	}
 }
 
-// Target b is recorded for source a; the first use for source b must fail
+// Target b is claimed for source a; the first use for source b must fail
 // before any command.
 func TestUseDatabaseMappingCollision(t *testing.T) {
 	t.Parallel()
@@ -134,7 +134,7 @@ func TestUseDatabaseMappingCollision(t *testing.T) {
 
 			assertMappingCollision(t, err, a, b, b)
 			assert.Empty(t, collisionCommandNames(t, target.monitor.take()))
-			assert.Equal(t, map[string]struct{}{a: {}}, cat.RecordedDatabases())
+			assert.Equal(t, map[string]struct{}{a: {}}, cat.ClaimedDatabases())
 			assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases)
 			target.assertSentinel(t, b)
 		})
@@ -142,7 +142,7 @@ func TestUseDatabaseMappingCollision(t *testing.T) {
 }
 
 // Occupied is judged on the resolved target database: under mapping a=b the
-// database named like the source is not the run's and is never touched.
+// database named like the source is not the migration's and is never touched.
 func TestOccupiedTargetUnderMapping(t *testing.T) {
 	t.Parallel()
 
@@ -181,7 +181,7 @@ func TestOccupiedTargetUnderMapping(t *testing.T) {
 					require.NotErrorAs(t, err, &mapping)
 					require.Equal(t, []string{"listDatabases"}, names)
 					assertCollisionListing(t, commands[0], listed)
-					assert.Empty(t, cat.RecordedDatabases())
+					assert.Empty(t, cat.ClaimedDatabases())
 					target.assertSentinel(t, b)
 				case CollisionDropDatabases:
 					require.NoError(t, err)
@@ -205,9 +205,9 @@ func TestOccupiedTargetUnderMapping(t *testing.T) {
 
 // Only one of the two databases is on the target, so the name the check
 // compares decides the outcome. Occupied is the resolved target database b:
-// with only b on the target the run meets it as occupied, and with only the
-// database named like source a nothing is in the way. Target a is never
-// asked for by name, dropped or recorded.
+// with only b on the target the database-unit resolutions meet it as occupied,
+// and with only the database named like source a nothing is in the way.
+// Target a is never asked for by name, dropped or claimed.
 func TestOneOccupiedDatabaseUnderMapping(t *testing.T) {
 	t.Parallel()
 
@@ -238,15 +238,16 @@ func TestOneOccupiedDatabaseUnderMapping(t *testing.T) {
 
 					commands := target.monitor.take()
 					names := collisionCommandNames(t, commands)
-					// A preparation and a first use both ask for the resolved
-					// target database by name, never for the source's name.
+					// Database-unit resolutions ask for the resolved target
+					// database by name, never for the source's name.
 					listed := b
 					recorded, survives := true, true
 
 					switch {
 					case resolution == CollisionDropCollections || resolution == CollisionFailCollections:
-						// Neither judges a database: failColls "owns only the
-						// collections and views it creates, never a database"
+						// Neither judges a database occupied. Both claim its
+						// target name to prevent mapping collisions; failColls
+						// claims collections and views separately
 						// (pcsm/README.md, `failColls`).
 						require.NoError(t, err)
 						assert.Empty(t, names)
@@ -276,10 +277,10 @@ func TestOneOccupiedDatabaseUnderMapping(t *testing.T) {
 
 					if recorded {
 						assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases)
-						assert.Equal(t, map[string]struct{}{a: {}}, cat.RecordedDatabases())
+						assert.Equal(t, map[string]struct{}{a: {}}, cat.ClaimedDatabases())
 					} else {
 						assert.Nil(t, collisionCheckpoint(t, cat))
-						assert.Empty(t, cat.RecordedDatabases())
+						assert.Empty(t, cat.ClaimedDatabases())
 					}
 
 					if survives {
@@ -295,8 +296,8 @@ func TestOneOccupiedDatabaseUnderMapping(t *testing.T) {
 	}
 }
 
-// A send names a database the run has not used yet, then a distinct one whose
-// target database is recorded for another source database. The collision of
+// A send names a database the migration has not used yet, then a distinct one
+// whose target database is claimed for another source database. The collision of
 // the second is found before the first is acquired: acquiring them one after
 // the other would list the first, and fail on it or drop it, before the
 // second is seen.
@@ -316,7 +317,7 @@ func TestTwoEndpointsMappingCollisionOnSecondAcquiresNothing(t *testing.T) {
 					mappedResolver(t, map[string]string{a: b}))
 				require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{b: a}}))
 				saves := 0
-				cat.SetRecordSaver(func(context.Context) error {
+				cat.SetClaimSaver(func(context.Context) error {
 					saves++
 
 					return nil
@@ -337,8 +338,8 @@ func TestTwoEndpointsMappingCollisionOnSecondAcquiresNothing(t *testing.T) {
 				assertMappingCollision(t, err, a, b, b)
 				assert.Empty(t, collisionCommandNames(t, target.monitor.take()))
 				assert.Zero(t, saves)
-				assert.False(t, cat.IsDatabaseRecorded(fresh), "the first endpoint must not be acquired")
-				assert.Equal(t, map[string]struct{}{a: {}}, cat.RecordedDatabases())
+				assert.False(t, cat.IsDatabaseClaimed(fresh), "the first endpoint must not be acquired")
+				assert.Equal(t, map[string]struct{}{a: {}}, cat.ClaimedDatabases())
 				assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases)
 				target.assertSentinel(t, fresh)
 				target.assertSentinel(t, b)
@@ -377,7 +378,7 @@ func TestRunWithDatabaseMappingCollisionBeforeFirstAcquisition(t *testing.T) {
 			assertMappingCollision(t, err, owner, claimant, b)
 			assert.False(t, sent, "the send must not run")
 			assert.Empty(t, collisionCommandNames(t, target.monitor.take()))
-			assert.Empty(t, cat.RecordedDatabases())
+			assert.Empty(t, cat.ClaimedDatabases())
 			assert.Nil(t, collisionCheckpoint(t, cat))
 			target.assertSentinel(t, b)
 		})
@@ -409,7 +410,7 @@ func TestPrepareDatabasesMappingChain(t *testing.T) {
 				assertCollisionListing(t, commands[0], b, c)
 			}
 			assert.Equal(t, map[string]string{b: a, c: b}, collisionCheckpoint(t, cat).TargetDatabases)
-			assert.Equal(t, map[string]struct{}{a: {}, b: {}}, cat.RecordedDatabases())
+			assert.Equal(t, map[string]struct{}{a: {}, b: {}}, cat.ClaimedDatabases())
 			for _, db := range []string{a, b, c} {
 				target.assertNoCollections(t, db)
 			}
@@ -417,8 +418,8 @@ func TestPrepareDatabasesMappingChain(t *testing.T) {
 	}
 }
 
-// A record from an earlier preparation is discarded, not consulted: with the
-// old record {b: a}, an inventory holding only b is no mapping collision and
+// A claim from an earlier preparation is discarded, not consulted: with the
+// old claim {b: a}, an inventory holding only b is no mapping collision and
 // target b is judged as on the base.
 func TestPrepareDatabasesDiscardsEarlierMappedRecord(t *testing.T) {
 	t.Parallel()
@@ -461,7 +462,7 @@ func TestPrepareDatabasesDiscardsEarlierMappedRecord(t *testing.T) {
 					require.ErrorAs(t, err, &collision)
 					assert.Equal(t, []string{b}, collision.Databases)
 					assert.Equal(t, []string{"listDatabases"}, names)
-					assert.Empty(t, cat.RecordedDatabases(), "the earlier record is discarded")
+					assert.Empty(t, cat.ClaimedDatabases(), "the earlier claim is discarded")
 					target.assertSentinel(t, b)
 
 					return
@@ -473,7 +474,7 @@ func TestPrepareDatabasesDiscardsEarlierMappedRecord(t *testing.T) {
 				}
 
 				assert.Equal(t, map[string]string{b: b}, collisionCheckpoint(t, cat).TargetDatabases)
-				assert.Equal(t, map[string]struct{}{b: {}}, cat.RecordedDatabases())
+				assert.Equal(t, map[string]struct{}{b: {}}, cat.ClaimedDatabases())
 				if occupied && collectionUnit {
 					target.assertSentinel(t, b)
 				}
@@ -482,7 +483,7 @@ func TestPrepareDatabasesDiscardsEarlierMappedRecord(t *testing.T) {
 	}
 }
 
-// A failed save removes the record under its target key, so the retry checks
+// A failed save removes the claim under its target key, so the retry checks
 // and saves again.
 func TestUseDatabaseFailedSaveForgetsMappedRecord(t *testing.T) {
 	t.Parallel()
@@ -495,10 +496,10 @@ func TestUseDatabaseFailedSaveForgetsMappedRecord(t *testing.T) {
 	errWriterGone := errors.New("checkpoint writer gone")
 	saveErr := errWriterGone
 	saves := 0
-	cat.SetRecordSaver(func(context.Context) error {
+	cat.SetClaimSaver(func(context.Context) error {
 		saves++
 		assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases,
-			"the save must hold the record, keyed by target database")
+			"the save must hold the claim, keyed by target database")
 
 		return saveErr
 	})
@@ -507,9 +508,9 @@ func TestUseDatabaseFailedSaveForgetsMappedRecord(t *testing.T) {
 
 	require.ErrorIs(t, err, errWriterGone)
 	assert.True(t, IsTargetDatabaseError(err))
-	assert.Nil(t, collisionCheckpoint(t, cat), "no record may stay for the target key")
-	assert.Empty(t, cat.RecordedDatabases())
-	assert.False(t, cat.IsDatabaseRecorded(a))
+	assert.Nil(t, collisionCheckpoint(t, cat), "no claim may stay for the target key")
+	assert.Empty(t, cat.ClaimedDatabases())
+	assert.False(t, cat.IsDatabaseClaimed(a))
 
 	saveErr = nil
 	require.NoError(t, cat.UseDatabases(t.Context(), a))

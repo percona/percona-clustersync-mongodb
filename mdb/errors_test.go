@@ -211,9 +211,10 @@ func TestIsTransient_HandshakeDialError(t *testing.T) {
 	}
 }
 
-// TestIsTransient_DDLWriteConcernError covers the DDL shape: for drop, create
-// and createIndexes the driver's wrapErrors leaves a writeConcernError as a raw
-// driver.WriteCommandError instead of converting it to mongo.WriteException.
+// TestIsTransient_DDLWriteConcernError covers a raw driver.WriteCommandError
+// carrying a write concern error, including when wrapped by a caller.
+// In driver v2.8.2, Collection.Drop uses wrapErrors, which leaves this error
+// raw; processWriteError would convert it to mongo.WriteException.
 func TestIsTransient_DDLWriteConcernError(t *testing.T) {
 	t.Parallel()
 
@@ -247,7 +248,7 @@ func TestIsTransient_DDLWriteConcernError(t *testing.T) {
 
 // TestIsTransient_WrappedServerErrors covers the server error shapes a caller
 // sees after wrapping a driver error with project context, including the bulk
-// write exceptions the replication writers get back.
+// write exceptions the change replication writers get back.
 func TestIsTransient_WrappedServerErrors(t *testing.T) {
 	t.Parallel()
 

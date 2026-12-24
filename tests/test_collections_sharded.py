@@ -303,7 +303,7 @@ def test_drop_database_sharded_with_namespace_mapping(t: Testing, phase: Runner.
         t.source.admin.command("shardCollection", "db_1.coll_1", key={"_id": 1})
         t.source["db_1"]["coll_1"].insert_one({"_id": 1})
         if phase == Runner.Phase.APPLY:
-            # The run must have written into dst_1 for the drop to remove something.
+            # The migration must have written into dst_1 for the drop to remove something.
             t.wait_target_count("dst_1", "coll_1", 1)
         t.source.drop_database("db_1")
 

@@ -37,15 +37,15 @@ const (
 	admissionTargetForbidden = admissionSourceForbidden + "<>:|?"
 )
 
-// Resolver performs namespace resolution for one run: which source namespaces
-// the run replicates (its [Scope]), and which target database a source
+// Resolver performs namespace resolution for one migration: which source namespaces
+// are in its [Scope], and which target database a source
 // database is replicated into. It is stateless and never reads MongoDB.
 //
 // The zero value selects every namespace and maps no database.
 type Resolver struct {
-	// scope is nil when the run has no namespace lists.
+	// scope is nil in the zero value; Scope then returns allowAll.
 	scope *Scope
-	// mapping is keyed by source database. It is nil when the run has no
+	// mapping is keyed by source database. It is nil when the migration has no
 	// mapping.
 	mapping map[string]string
 }
@@ -55,13 +55,13 @@ type Resolver struct {
 //nolint:gochecknoglobals // Read-only: a scope is immutable once built.
 var allowAll = AllowAll()
 
-// Unmapped returns the resolver of a run with the given scope and no
+// Unmapped returns the resolver of a migration with the given scope and no
 // namespace mapping.
 func Unmapped(scope *Scope) Resolver {
 	return Resolver{scope: scope}
 }
 
-// Scope returns the run's scope: which source namespaces it replicates.
+// Scope returns the migration's scope: which source namespaces are eligible for replication.
 func (r Resolver) Scope() *Scope {
 	if r.scope == nil {
 		return allowAll
@@ -81,7 +81,7 @@ type mappingRules struct {
 }
 
 // NewResolver admits the namespace filter and the namespace mapping of a new
-// run. The mapping is keyed by source database.
+// migration. The mapping is keyed by source database.
 //
 // The checks run in this order, each over the source keys in sorted order,
 // and the first failure is returned:
@@ -97,7 +97,7 @@ type mappingRules struct {
 //
 // An entry that maps a database to itself is accepted and changes nothing.
 // A mapping is not refused because its target could also be selected as a
-// source database: that mapping collision fails the run when it happens.
+// source database: that mapping collision fails the migration when it happens.
 func NewResolver(include, exclude []string, mapping map[string]string, opts ...ScopeOption) (Resolver, error) {
 	r, err := makeResolver(NewScope(include, exclude, opts...), mapping, mappingRules{
 		sourceForbidden: admissionSourceForbidden,
@@ -111,13 +111,13 @@ func NewResolver(include, exclude []string, mapping map[string]string, opts ...S
 	return r, nil
 }
 
-// RestoreResolver rebuilds the resolver of a run from its checkpoint.
+// RestoreResolver rebuilds the resolver of a migration from its checkpoint.
 //
 // It checks only what makes a stored mapping unsafe to route by: every source
-// key and every target is one database name on every platform (1 to 63 bytes,
+// key and every target passes the portable database-name checks (1 to 63 bytes,
 // without NUL, slash, backslash, dot, space, double quote or dollar sign), no
 // target is a reserved database, and no two source keys have the same target.
-// The rules only a new run must pass are not checked again, so every mapping
+// The rules only a new migration must pass are not checked again, so every mapping
 // [NewResolver] admits restores.
 func RestoreResolver(include, exclude []string, mapping map[string]string, opts ...ScopeOption) (Resolver, error) {
 	r, err := makeResolver(NewScope(include, exclude, opts...), mapping, mappingRules{
@@ -131,7 +131,7 @@ func RestoreResolver(include, exclude []string, mapping map[string]string, opts 
 	return r, nil
 }
 
-// Selected reports whether the run replicates source namespace db.coll (see
+// Selected reports whether source namespace db.coll is in scope (see
 // [Scope.Selected]). An empty collection name asks the namespace lists about
 // the database's own events, as [Scope.DatabaseSelected] does.
 func (r Resolver) Selected(db, coll string) bool {
@@ -171,7 +171,7 @@ func (r Resolver) CheckTargetNamespace(db, coll string, limit int) error {
 }
 
 // Mapping returns a copy of the namespace mapping, keyed by source database.
-// It is nil when the run has no mapping.
+// It is nil when the migration has no mapping.
 func (r Resolver) Mapping() map[string]string {
 	return maps.Clone(r.mapping)
 }

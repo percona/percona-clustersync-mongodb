@@ -1,6 +1,6 @@
 //go:build integration
 
-package repl //nolint:testpackage // Integration tests exercise the replication lifecycle.
+package repl //nolint:testpackage // Integration tests exercise the change replication lifecycle.
 
 import (
 	"context"
@@ -122,7 +122,7 @@ func TestRepl_Start_stopsOnHistoryLost(t *testing.T) {
 								case <-r.Done():
 									return nil
 								case <-cleanupCtx.Done():
-									return errors.Wrap(cleanupCtx.Err(), "join replication")
+									return errors.Wrap(cleanupCtx.Err(), "join change replication")
 								}
 							}))
 					}
@@ -155,11 +155,11 @@ func TestRepl_Start_stopsOnHistoryLost(t *testing.T) {
 					case retry := <-retried:
 						return errors.Errorf("retried after history loss: %s", retry)
 					case <-guardCtx.Done():
-						return errors.Wrap(guardCtx.Err(), "replication did not terminate after history loss")
+						return errors.Wrap(guardCtx.Err(), "change replication did not terminate after history loss")
 					}
 				}))
 
-				// Then: Done joins the watcher. Neither cancellation nor a timeout ends the run.
+				// Then: Done joins the watcher. Neither cancellation nor a timeout ends the execution.
 				require.NoError(t, runCtx.Err())
 				require.ErrorIs(t, r.Status().Err, ErrOplogHistoryLost)
 				mu.Lock()

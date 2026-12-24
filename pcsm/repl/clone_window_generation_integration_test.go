@@ -565,11 +565,11 @@ func cloneWindowShapes() []cloneWindowShape {
 }
 
 // TestCloneThenRepl_GenerationChangeInCloneWindow runs a real clone and the
-// replication that catches up from its anchor, with source writes landing at
-// an exact point of the clone's command sequence. Each row is one rule of
-// matching a clone-window event to the generation the clone copied, by the
-// event's source UUID (ADR 0003); every row asserts the whole target against
-// the source.
+// change replication that catches up from its anchor, with source writes
+// landing at an exact point of the clone's command sequence. Each row is one
+// rule of matching a clone-window event to the generation the clone copied,
+// by the event's source UUID (ADR 0003); every row asserts the whole target
+// against the source.
 //
 // The scenario that motivated the rules: after the anchor and before the
 // inventory, db.a (u1, holding pre-anchor documents) is renamed to db.b and a
@@ -642,7 +642,7 @@ func TestCloneThenRepl_GenerationChangeInCloneWindow(t *testing.T) {
 					require.True(t, status.IsFinished())
 
 					// The window lies inside the clone window: after the anchor
-					// replication starts from, before the clone finished.
+					// change replication starts from, before the clone finished.
 					windowTS := cloneWindowOplogTS(ctx, t, source, shape.windowOp(db))
 					require.True(t, status.StartTS.Before(windowTS),
 						"anchor %v must precede the window's first write %v", status.StartTS, windowTS)
@@ -715,9 +715,9 @@ func TestCloneThenRepl_GenerationChangeInCloneWindow(t *testing.T) {
 
 // TestCloneThenRepl_UnknownGenerationAfterCloneWindow renames an excluded
 // collection into a selected name after the clone finished and writes to it.
-// The writes carry a source UUID the run never saw. Under the failing
-// resolutions the run stops at the rename into scope, before any write; under
-// the dropping ones the writes replay by name as before.
+// The writes carry a source UUID the migration never saw. Under the failing
+// resolutions the migration stops at the rename into scope, before any
+// write; under the dropping ones the writes replay by name as before.
 //
 //nolint:paralleltest // One source/target container pair shared by serial subtests.
 func TestCloneThenRepl_UnknownGenerationAfterCloneWindow(t *testing.T) {
@@ -763,7 +763,7 @@ func TestCloneThenRepl_UnknownGenerationAfterCloneWindow(t *testing.T) {
 				f.start(ctx, status.StartTS, status.FinishTS, include...)
 				if resolution.Fails() {
 					require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
-						awaitSignal(ctx, t, f.r.Done(), "replication did not stop")
+						awaitSignal(ctx, t, f.r.Done(), "change replication did not stop")
 
 						return nil
 					}))

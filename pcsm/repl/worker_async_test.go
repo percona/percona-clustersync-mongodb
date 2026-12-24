@@ -22,7 +22,7 @@ func makeInsertEventWithTS(id string, ts bson.Timestamp) *routedEvent {
 }
 
 // TestEnqueueBulk_EmptyBulkIsNoop verifies that enqueueBulk() on an empty bulk is a
-// no-op: returns true without queuing anything to bulkQueue.
+// no-op: returns true without queuing anything to pendingBulkCh.
 func TestEnqueueBulk_EmptyBulkIsNoop(t *testing.T) {
 	t.Parallel()
 
@@ -39,8 +39,8 @@ func TestEnqueueBulk_EmptyBulkIsNoop(t *testing.T) {
 }
 
 // TestEnqueueBulk_SealsBulkAndQueues verifies that enqueueBulk() seals the current
-// bulkWriter into a pendingBulk with the correct checkpoint timestamp,
-// queues it, and replaces w.bulkWrite with a fresh writer.
+// bulkWriter into a pendingBulk with the correct commit timestamp,
+// queues it, and replaces w.currentBulkWrite with a fresh writer.
 func TestEnqueueBulk_SealsBulkAndQueues(t *testing.T) {
 	t.Parallel()
 
@@ -63,7 +63,7 @@ func TestEnqueueBulk_SealsBulkAndQueues(t *testing.T) {
 
 	pb := <-w.pendingBulkCh
 	assert.Equal(t, mock, pb.writer, "queued writer should be the original mock")
-	assert.Equal(t, ts, pb.checkpoint, "checkpoint should match pendingTS at seal time")
+	assert.Equal(t, ts, pb.commitTS, "checkpoint should match pendingTS at seal time")
 
 	// Verify a fresh bulkWriter replaced the old one.
 	assert.True(t, w.currentBulkWrite.Empty(), "new bulkWriter should be empty")
@@ -117,8 +117,8 @@ func TestAsyncPipeline_EventsApplied(t *testing.T) {
 }
 
 // TestAsyncPipeline_CheckpointAdvances verifies that the committed timestamp
-// (lastCommitedTS) correctly reflects the checkpoint captured when the bulk was
-// sealed, not the live pendingTS. Tests across two barrier+resume cycles
+// (lastCommittedTS) reflects the timestamp captured when the bulk was
+// sealed, not the live lastPendingTS. Tests across two barrier+resume cycles
 // with different timestamps.
 func TestAsyncPipeline_CheckpointAdvances(t *testing.T) {
 	t.Parallel()
@@ -226,7 +226,7 @@ func TestAsyncPipeline_BarrierDrainsQueue(t *testing.T) {
 
 // TestAsyncPipeline_BarrierResumeProcessesNewEvents verifies that after a
 // barrier+resume cycle, the worker's async writer pipeline is fully
-// restarted (new bulkQueue, writerDone, bulkWriter, writer goroutine)
+// restarted (new pendingBulkCh, writerDone, bulk writer, writer goroutine)
 // and can process new events.
 func TestAsyncPipeline_BarrierResumeProcessesNewEvents(t *testing.T) {
 	t.Parallel()

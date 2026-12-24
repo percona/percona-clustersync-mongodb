@@ -1,4 +1,4 @@
-package catalog //nolint:testpackage // Reads the failColls records through the in-memory target port.
+package catalog //nolint:testpackage // Reads the failColls claims through the in-memory target port.
 
 import (
 	"testing"
@@ -10,8 +10,8 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
-// Under failColls a record is kept under the target namespace. With the
-// mapping a=b the record of source a.orders has the key b.orders, the name
+// Under failColls a claim is kept under the target namespace. With the
+// mapping a=b the claim on source a.orders has the key b.orders, the name
 // source b.orders resolves to as well. It is source database a's alone: no
 // read made with a name of source database b finds it, also before the name
 // is admitted.
@@ -26,7 +26,7 @@ func TestFailColls_RecordIsItsSourceDatabasesAlone(t *testing.T) {
 	definition := &mdb.ViewDefinition{ViewOn: "base", Pipeline: bson.Raw(pipeline).Lookup(pipelineOption).Value}
 	index := []indexCatalogEntry{{IndexSpecification: &mdb.IndexSpecification{Name: "value_1"}}}
 
-	// Target b holds a collection and a view, both recorded for source
+	// Target b holds a collection and a view, both claimed for source
 	// database a; the catalog holds entries of both source databases.
 	newCatalog := func(t *testing.T) (*Catalog, *memoryTarget) {
 		t.Helper()
@@ -40,11 +40,11 @@ func TestFailColls_RecordIsItsSourceDatabasesAlone(t *testing.T) {
 			mappedResolver(t, map[string]string{"a": "b"}))
 		c.port = port
 
-		require.NoError(t, c.recordPairs(c.pair("a")))
+		require.NoError(t, c.claimPairs(c.pair("a")))
 
 		orders, _ := port.stateAt(targetNamespace{db: "b", coll: "orders"})
-		c.setCollectionRecord(Namespace{Database: "a", Collection: "orders"}, CollectionRecord{UUID: orders.UUID})
-		c.setCollectionRecord(Namespace{Database: "a", Collection: "v"}, CollectionRecord{View: definition})
+		c.setCollectionClaim(Namespace{Database: "a", Collection: "orders"}, CollectionClaim{UUID: orders.UUID})
+		c.setCollectionClaim(Namespace{Database: "a", Collection: "v"}, CollectionClaim{View: definition})
 
 		for _, db := range []string{"a", "b"} {
 			c.Databases[db] = databaseCatalog{Collections: map[string]collectionCatalog{"orders": {Indexes: index}}}
@@ -60,8 +60,8 @@ func TestFailColls_RecordIsItsSourceDatabasesAlone(t *testing.T) {
 
 		c, port := newCatalog(t)
 
-		assert.True(t, c.CollectionRecorded("a", "orders"))
-		assert.False(t, c.CollectionRecorded("b", "orders"))
+		assert.True(t, c.CollectionClaimed("a", "orders"))
+		assert.False(t, c.CollectionClaimed("b", "orders"))
 		assert.Empty(t, port.sent)
 	})
 
@@ -121,13 +121,13 @@ func TestFailColls_CreateMeetingNoIdentityNamesTheTargetNamespace(t *testing.T) 
 
 	err := c.CreateCollection(t.Context(), "a", "orders", &CreateCollectionOptions{})
 	requireCollision(t, err, occupied)
-	assert.False(t, c.CollectionRecorded("a", "orders"))
+	assert.False(t, c.CollectionClaimed("a", "orders"))
 	assert.Equal(t, []string{"create b.orders"}, sends(port, "create"))
 
 	// The occupant changes into a collection with a UUID before a retry.
 	port.putAt(targetNamespace{db: "b", coll: "orders"}, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
 	requireCollision(t, c.CreateCollection(t.Context(), "a", "orders", &CreateCollectionOptions{}), occupied)
-	assert.False(t, c.CollectionRecorded("a", "orders"), "a retry adopted the occupant")
+	assert.False(t, c.CollectionClaimed("a", "orders"), "a retry adopted the occupant")
 
 	_, decoy := port.stateAt(targetNamespace{db: "a", coll: "orders"})
 	assert.False(t, decoy, "the target database named like the source database was written")

@@ -1,3 +1,16 @@
 {
-  "profanitySureness": 1
+  "profanitySureness": 1,
+  "allow": [
+    "host-hostess",
+    "hostesses-hosts",
+    "invalid",
+    "whitespace",
+    "savage",
+    "nuts",
+    "traps",
+    "just",
+    "easy",
+    "simple",
+    "obvious"
+  ]
 }

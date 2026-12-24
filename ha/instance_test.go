@@ -22,7 +22,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
+func TestInstancePeriodicHeartbeatWithoutSetRole(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
@@ -52,10 +52,11 @@ func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
 		require.NoError(t, err)
 		defer func() {
 			require.NoError(t, util.CtxWithTimeout(
-				context.WithoutCancel(t.Context()), config.HAOperationTimeout, client.Disconnect))
+				context.WithoutCancel(t.Context()), config.HAOperationTimeout, client.Disconnect,
+			))
 		}()
 
-		m := newTestMembership()
+		m := newTestInstance()
 		m.target = client
 		m.instanceID = "pcsm-periodic"
 		m.group = "periodic-group"
@@ -76,9 +77,10 @@ func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
 					case <-done:
 						return nil
 					case <-cleanupCtx.Done():
-						return errors.Wrap(cleanupCtx.Err(), "membership heartbeat loop did not stop during cleanup")
+						return errors.Wrap(cleanupCtx.Err(), "instance heartbeat loop did not stop during cleanup")
 					}
-				}))
+				},
+			))
 		}()
 		go func() {
 			defer close(done)
@@ -94,7 +96,7 @@ func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
 		}
 
 		// Time advances only inside the synctest bubble.
-		<-time.After(config.MemberHeartbeatInterval)
+		<-time.After(config.InstanceHeartbeatInterval)
 		synctest.Wait()
 		select {
 		case <-completed:
@@ -108,7 +110,7 @@ func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
 			require.FailNow(t, "completed heartbeat had no observed update command")
 		}
 		assert.Equal(t, config.PCSMDatabase, command.Lookup("$db").StringValue())
-		assert.Equal(t, config.MembersCollection, command.Lookup("update").StringValue())
+		assert.Equal(t, config.InstancesCollection, command.Lookup("update").StringValue())
 		update := command.Lookup("updates").Array().Index(0).Document()
 		assert.Equal(t, m.instanceID, update.Lookup("q", "_id").StringValue())
 		assert.True(t, update.Lookup("upsert").Boolean())
@@ -127,15 +129,15 @@ func TestMembershipPeriodicHeartbeatWithoutSetRole(t *testing.T) {
 		select {
 		case <-done:
 		default:
-			require.FailNow(t, "membership heartbeat loop did not exit on cancellation")
+			require.FailNow(t, "instance heartbeat loop did not exit on cancellation")
 		}
 	})
 }
 
-// newTestMembership builds a Membership with only the in-memory fields needed
+// newTestInstance builds an Instance with only the in-memory fields needed
 // for role/signal logic. It does not touch MongoDB and never starts the loop.
-func newTestMembership() *Membership {
-	return &Membership{
+func newTestInstance() *Instance {
+	return &Instance{
 		role:    RoleStandby,
 		term:    0,
 		beatNow: make(chan struct{}, 1),
@@ -153,48 +155,48 @@ func TestNewInstanceID(t *testing.T) {
 	assert.Greater(t, len(a), len("pcsm-"), "instance id should contain a uuid suffix")
 }
 
-func TestMembershipDefaultRole(t *testing.T) {
+func TestInstanceDefaultRole(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	role, term := m.currentRole()
 	assert.Equal(t, RoleStandby, role, "default role should be STANDBY")
-	assert.Equal(t, Term(0), term, "default term should be 0")
+	assert.Equal(t, LeaseTerm(0), term, "default lease term should be 0")
 }
 
 func TestSetRoleRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	m.SetRole(RoleActive, 7)
 	role, term := m.currentRole()
 	assert.Equal(t, RoleActive, role)
-	assert.Equal(t, Term(7), term)
+	assert.Equal(t, LeaseTerm(7), term)
 
 	// A subsequent transition overwrites the previous one.
 	m.SetRole(RoleStandby, 8)
 	role, term = m.currentRole()
 	assert.Equal(t, RoleStandby, role)
-	assert.Equal(t, Term(8), term)
+	assert.Equal(t, LeaseTerm(8), term)
 }
 
 func TestSetRoleReportsTransition(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	assert.True(t, m.SetRole(RoleActive, 1), "STANDBY->ACTIVE is a transition")
 	assert.False(t, m.SetRole(RoleActive, 1), "a renewal is not")
-	assert.False(t, m.SetRole(RoleActive, 2), "nor is a new term while ACTIVE; the role is what transitions")
+	assert.False(t, m.SetRole(RoleActive, 2), "nor is a new lease term while ACTIVE; the role is what transitions")
 	assert.True(t, m.SetRole(RoleStandby, 2), "ACTIVE->STANDBY is a transition")
 }
 
 func TestSetRoleSignalsBeatNow(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	m.SetRole(RoleActive, 1)
 
@@ -209,7 +211,7 @@ func TestSetRoleSignalsBeatNow(t *testing.T) {
 func TestSetRoleNudgeCoalesces(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	// First call fills the cap-1 buffer.
 	m.SetRole(RoleActive, 1)
@@ -219,7 +221,7 @@ func TestSetRoleNudgeCoalesces(t *testing.T) {
 
 	role, term := m.currentRole()
 	assert.Equal(t, RoleActive, role)
-	assert.Equal(t, Term(2), term, "latest SetRole state must win even when the nudge is coalesced")
+	assert.Equal(t, LeaseTerm(2), term, "latest SetRole state must win even when the nudge is coalesced")
 
 	// Exactly one token should be buffered (coalesced).
 	<-m.beatNow
@@ -233,7 +235,7 @@ func TestSetRoleNudgeCoalesces(t *testing.T) {
 func TestSetRoleConcurrent(t *testing.T) {
 	t.Parallel()
 
-	m := newTestMembership()
+	m := newTestInstance()
 
 	// Continuously drain nudges so writers never observe a full buffer issue;
 	// this also exercises concurrent send/receive on beatNow under -race.
@@ -254,7 +256,7 @@ func TestSetRoleConcurrent(t *testing.T) {
 
 	for i := range n {
 		wg.Go(func() {
-			m.SetRole(RoleActive, Term(i))
+			m.SetRole(RoleActive, LeaseTerm(i))
 		})
 	}
 
@@ -267,7 +269,7 @@ func TestSetRoleConcurrent(t *testing.T) {
 	wg.Wait()
 	close(done)
 
-	// Final state must be a valid ACTIVE role (term is one of the writers' values).
+	// Every concurrent writer advertises ACTIVE, so the final advertised role is ACTIVE.
 	role, _ := m.currentRole()
 	assert.Equal(t, RoleActive, role)
 }

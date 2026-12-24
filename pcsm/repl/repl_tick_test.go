@@ -70,7 +70,7 @@ func (*scriptedChangeCursor) ID() int64 { return 1 }
 // blockingCursor yields the same event forever. With nobody consuming, the
 // drain fills the queue and parks in the send. Without a selectable send the
 // cancellation is never observed; the goroutine and the cursor behind it leak
-// once per failed run.
+// once per failed execution.
 type blockingCursor struct {
 	event  bson.Raw
 	parked chan struct{}
@@ -205,23 +205,23 @@ func TestApplyTick_ReportsProgressOnlyWhenPoolIdle(t *testing.T) {
 	routed := bson.Timestamp{T: 101, I: 1}
 	tick := bson.Timestamp{T: 1000, I: 5}
 	pool := makeTestPool(1)
-	r := &Repl{pool: pool, lastReplicatedOpTime: start, checkpointOpTime: start}
+	r := &Repl{pool: pool, lastReplicatedTime: start, resumePoint: start}
 	change := makeInsertEventWithTS("uncommitted", routed)
 	pool.Route(change.change, change.ns)
 
 	r.applyTick(tick, routed)
-	assert.Equal(t, start, r.Status().LastReplicatedOpTime,
+	assert.Equal(t, start, r.Status().LastReplicatedTime,
 		"tick must not report routed-but-uncommitted events as replicated")
-	assert.Equal(t, start, r.Status().CheckpointOpTime)
+	assert.Equal(t, start, r.Status().ResumePoint)
 
 	// Commit through the real writer path, without a timer or live MongoDB.
 	commitRoutedEvent(t, pool.workers[0])
 	r.applyTick(tick, routed)
-	assert.Equal(t, tick, r.Status().LastReplicatedOpTime, "idle pool may apply the scanned frontier")
-	assert.Equal(t, start, r.Status().CheckpointOpTime, "ticks never advance the resume checkpoint")
+	assert.Equal(t, tick, r.Status().LastReplicatedTime, "idle pool may apply the scanned frontier")
+	assert.Equal(t, start, r.Status().ResumePoint, "ticks never advance the resume point")
 
 	r.applyTick(start, routed)
-	assert.Equal(t, tick, r.Status().LastReplicatedOpTime, "older ticks cannot regress reported progress")
+	assert.Equal(t, tick, r.Status().LastReplicatedTime, "older ticks cannot regress reported progress")
 }
 
 // commitRoutedEvent drains one routed event into a bulk and runs the writer
@@ -265,9 +265,9 @@ func TestPoolIdle_EqualTimestampEventStillQueued(t *testing.T) {
 
 	assert.False(t, pool.Idle(), "a queued event sharing the committed timestamp is not idle")
 
-	r := &Repl{pool: pool, lastReplicatedOpTime: start, checkpointOpTime: start}
+	r := &Repl{pool: pool, lastReplicatedTime: start, resumePoint: start}
 	r.applyTick(tick, shared)
-	assert.Equal(t, start, r.Status().LastReplicatedOpTime,
+	assert.Equal(t, start, r.Status().LastReplicatedTime,
 		"tick must not pass the unapplied second event sharing the committed timestamp")
 
 	// The same predicate guards the filtered-event checkpoint advance in run().
@@ -276,8 +276,8 @@ func TestPoolIdle_EqualTimestampEventStillQueued(t *testing.T) {
 	commitRoutedEvent(t, w)
 	assert.True(t, pool.Idle())
 	r.applyTick(tick, shared)
-	assert.Equal(t, tick, r.Status().LastReplicatedOpTime, "both commits done: tick applies")
-	assert.Equal(t, start, r.Status().CheckpointOpTime, "ticks never advance the resume checkpoint")
+	assert.Equal(t, tick, r.Status().LastReplicatedTime, "both commits done: tick applies")
+	assert.Equal(t, start, r.Status().ResumePoint, "ticks never advance the resume point")
 }
 
 func TestPoolIdle_WriterFailureNeverReportsIdle(t *testing.T) {

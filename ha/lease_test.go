@@ -23,10 +23,10 @@ func testLogger() log.Logger {
 	return log.New("ha:lease:test")
 }
 
-// newTestLeaseMember builds an in-memory Membership for lease logic. It does
+// newTestLeaseInstance builds an in-memory Instance for lease logic. It does
 // not touch MongoDB and never starts the loop.
-func newTestLeaseMember() *Membership {
-	m := newTestMembership()
+func newTestLeaseInstance() *Instance {
+	m := newTestInstance()
 	m.instanceID = "pcsm-test"
 	m.group = "group-a"
 	m.leaseTTL = config.LeaseTTL
@@ -37,12 +37,12 @@ func newTestLeaseMember() *Membership {
 	return m
 }
 
-// recorder collects the ownership a lease attempt reported.
+// recorder collects the holding a lease attempt reported.
 type recorder struct {
-	reports []Ownership
+	reports []Holding
 }
 
-func (r *recorder) observe(o Ownership) { r.reports = append(r.reports, o) }
+func (r *recorder) observe(o Holding) { r.reports = append(r.reports, o) }
 
 func TestLeaseTickErrorGrace(t *testing.T) {
 	t.Parallel()
@@ -51,17 +51,17 @@ func TestLeaseTickErrorGrace(t *testing.T) {
 		name    string
 		held    bool
 		expired bool
-		want    []Ownership
+		want    []Holding
 	}{
 		{name: "held within deadline", held: true, want: nil},
-		{name: "held past deadline", held: true, expired: true, want: []Ownership{{}}},
-		{name: "not held", want: []Ownership{{}}},
+		{name: "held past deadline", held: true, expired: true, want: []Holding{{}}},
+		{name: "not held", want: []Holding{{}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			m := newTestLeaseMember()
+			m := newTestLeaseInstance()
 			m.held = tt.held
 			m.leaseDeadline = time.Now().Add(time.Hour)
 			if tt.expired {
@@ -85,7 +85,7 @@ func TestLeaseTickErrorGrace(t *testing.T) {
 func TestLeaseTickBoundsHeldAttempt(t *testing.T) {
 	t.Parallel()
 
-	m := newTestLeaseMember()
+	m := newTestLeaseInstance()
 	m.held = true
 	m.leaseDeadline = time.Now().Add(time.Hour)
 	called := false
@@ -111,7 +111,7 @@ func TestLeaseTickSuccessfulAttemptAdvancesDeadline(t *testing.T) {
 		t.Run(map[bool]string{false: "not held", true: "held"}[held], func(t *testing.T) {
 			t.Parallel()
 
-			m := newTestLeaseMember()
+			m := newTestLeaseInstance()
 			m.held = held
 			m.leaseDeadline = time.Now().Add(config.LeaseTTL / 2)
 			previous := m.leaseDeadline
@@ -126,7 +126,7 @@ func TestLeaseTickSuccessfulAttemptAdvancesDeadline(t *testing.T) {
 			before := time.Now()
 			m.FirstLeaseTick(t.Context(), rec.observe)
 
-			assert.Equal(t, []Ownership{{Held: true, Term: 7}}, rec.reports)
+			assert.Equal(t, []Holding{{Held: true, Term: 7}}, rec.reports)
 			assert.True(t, m.held)
 			assert.True(t, m.leaseDeadline.After(previous))
 			assert.False(t, m.leaseDeadline.Before(before.Add(config.LeaseTTL)))
@@ -162,7 +162,7 @@ func TestLeaseTTLNormalizationAndDeadline(t *testing.T) {
 				require.NoError(t, err)
 				defer func() { require.NoError(t, client.Disconnect(t.Context())) }()
 
-				m, err := JoinMembership(t.Context(), client, MembershipOptions{LeaseTTL: tc.ttl})
+				m, err := JoinGroup(t.Context(), client, InstanceOptions{LeaseTTL: tc.ttl})
 				if tc.wantErr {
 					require.ErrorContains(t, err, "below the minimum 10s")
 
@@ -175,7 +175,7 @@ func TestLeaseTTLNormalizationAndDeadline(t *testing.T) {
 					return leaseAttempt{Acquired: true, Term: 1}, nil
 				}
 				started := time.Now()
-				m.FirstLeaseTick(t.Context(), func(Ownership) {})
+				m.FirstLeaseTick(t.Context(), func(Holding) {})
 				require.Equal(t, started.Add(tc.want), m.leaseDeadline)
 			})
 		})
@@ -185,21 +185,21 @@ func TestLeaseTTLNormalizationAndDeadline(t *testing.T) {
 func TestLeaseTickLostLeaseReportsAtOnce(t *testing.T) {
 	t.Parallel()
 
-	m := newTestLeaseMember()
+	m := newTestLeaseInstance()
 	m.held = true
 	m.leaseDeadline = time.Now().Add(time.Hour)
 
 	var rec recorder
 	m.leaseTick(t.Context(), testLogger(), rec.observe)
 
-	assert.Equal(t, []Ownership{{}}, rec.reports, "a lost lease is reported before the deadline")
+	assert.Equal(t, []Holding{{}}, rec.reports, "a lost lease is reported before the deadline")
 	assert.False(t, m.held)
 }
 
 func TestLeaseTickExpiredAttemptCannotAcquire(t *testing.T) {
 	t.Parallel()
 
-	m := newTestLeaseMember()
+	m := newTestLeaseInstance()
 	m.held = true
 	m.leaseDeadline = time.Unix(1, 0)
 	m.acquire = func(ctx context.Context) (leaseAttempt, error) {
@@ -211,14 +211,14 @@ func TestLeaseTickExpiredAttemptCannotAcquire(t *testing.T) {
 	var rec recorder
 	m.leaseTick(t.Context(), testLogger(), rec.observe)
 
-	assert.Equal(t, []Ownership{{}}, rec.reports, "an attempt past the deadline cannot establish ownership")
+	assert.Equal(t, []Holding{{}}, rec.reports, "an attempt past the deadline cannot establish holding")
 	assert.False(t, m.held)
 }
 
 func TestLeaseTickCanceledReportsNothing(t *testing.T) {
 	t.Parallel()
 
-	m := newTestLeaseMember()
+	m := newTestLeaseInstance()
 	m.held = true
 	m.leaseDeadline = time.Now().Add(time.Hour)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -234,7 +234,7 @@ func TestLeaseTickCanceledReportsNothing(t *testing.T) {
 func TestLeaseTickReportsEveryAttempt(t *testing.T) {
 	t.Parallel()
 
-	m := newTestLeaseMember()
+	m := newTestLeaseInstance()
 	m.acquire = func(context.Context) (leaseAttempt, error) {
 		return leaseAttempt{Acquired: true, Term: 1}, nil
 	}
@@ -244,24 +244,24 @@ func TestLeaseTickReportsEveryAttempt(t *testing.T) {
 		m.leaseTick(t.Context(), testLogger(), rec.observe)
 	}
 
-	assert.Equal(t, []Ownership{{Held: true, Term: 1}, {Held: true, Term: 1}, {Held: true, Term: 1}}, rec.reports,
-		"ownership is a level: every attempt reports it, unchanged or not")
+	assert.Equal(t, []Holding{{Held: true, Term: 1}, {Held: true, Term: 1}, {Held: true, Term: 1}}, rec.reports,
+		"holding is a level: every attempt reports it, unchanged or not")
 }
 
 func TestRunLeaseExpiresWithoutRenewal(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		m := newTestLeaseMember()
+		m := newTestLeaseInstance()
 		m.held = true
 		m.leaseDeadline = time.Unix(1, 0)
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan struct{})
-		reports := make(chan Ownership, 1)
+		reports := make(chan Holding, 1)
 		started := time.Now()
 		go func() {
 			defer close(done)
-			m.RunLease(ctx, func(o Ownership) { reports <- o })
+			m.RunLease(ctx, func(o Holding) { reports <- o })
 		}()
 		t.Cleanup(func() {
 			cancel()
@@ -274,7 +274,7 @@ func TestRunLeaseExpiresWithoutRenewal(t *testing.T) {
 
 		select {
 		case o := <-reports:
-			assert.Equal(t, Ownership{}, o)
+			assert.Equal(t, Holding{}, o)
 			assert.Equal(t, started, time.Now(), "expiry must not wait for the renewal ticker")
 		case <-time.After(5 * time.Second):
 			t.Fatal("lease deadline did not report the lease lost")
@@ -282,12 +282,12 @@ func TestRunLeaseExpiresWithoutRenewal(t *testing.T) {
 	})
 }
 
-func TestMemberDefaultRole(t *testing.T) {
+func TestInstanceInfoDefaultRole(t *testing.T) {
 	t.Parallel()
 
-	m := newTestLeaseMember()
+	m := newTestLeaseInstance()
 
 	role, term := m.CurrentRole()
 	assert.Equal(t, RoleStandby, role, "default role should be STANDBY")
-	assert.Equal(t, Term(0), term, "default term should be 0")
+	assert.Equal(t, LeaseTerm(0), term, "default lease term should be 0")
 }

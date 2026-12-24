@@ -142,7 +142,7 @@ func TestApplySourceDropDatabase(t *testing.T) {
 	} {
 		for _, selected := range []bool{false, true} {
 			for _, stale := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/recorded=%t/afterClone=%t/selected=%t/stale=%t",
+				t.Run(fmt.Sprintf("%s/claimed=%t/afterClone=%t/selected=%t/stale=%t",
 					tt.resolution, tt.recorded, tt.afterClone, selected, stale), func(t *testing.T) {
 					t.Parallel()
 
@@ -165,7 +165,7 @@ func TestApplySourceDropDatabase(t *testing.T) {
 					cat, sent := newMockTargetCatalog(t, tt.resolution, sel.Resolver{}, responses...)
 					cat.addCollectionToCatalog(t.Context(), "shop", "orders", false)
 					if tt.recorded {
-						require.NoError(t, cat.recordPairs(cat.pair("shop")))
+						require.NoError(t, cat.claimPairs(cat.pair("shop")))
 					}
 
 					require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "shop", selected, tt.afterClone, stale))
@@ -182,7 +182,7 @@ func TestApplySourceDropDatabase(t *testing.T) {
 					for _, command := range sent.all() {
 						assert.Equal(t, "shop", command.Database)
 					}
-					assert.Equal(t, recorded, cat.IsDatabaseRecorded("shop"))
+					assert.Equal(t, recorded, cat.IsDatabaseClaimed("shop"))
 					assert.Equal(t, command == "", cat.CollectionExists("shop", "orders"))
 				})
 			}
@@ -198,12 +198,12 @@ func TestApplySourceDropDatabaseReleasesEmptyHiddenRecord(t *testing.T) {
 
 	require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "shop", false, true, false))
 
-	assert.False(t, cat.IsDatabaseRecorded("shop"))
+	assert.False(t, cat.IsDatabaseClaimed("shop"))
 }
 
-// A source dropDatabase whose resolved target database the run uses for
+// A source dropDatabase whose resolved target database the migration claims for
 // another source database must not touch that database. Under mapping a=b
-// with target b recorded for a, a drop of source b resolves to target b too.
+// with target b claimed for a, a drop of source b resolves to target b too.
 func TestApplySourceDropDatabaseOfOtherSourceSendsNothing(t *testing.T) {
 	t.Parallel()
 
@@ -243,8 +243,8 @@ func TestApplySourceDropDatabaseOfOtherSourceSendsNothing(t *testing.T) {
 							assert.Equal(t, before, collisionCheckpoint(t, cat))
 							assert.Equal(t, map[string]string{"b": "a"}, collisionCheckpoint(t, cat).TargetDatabases)
 							assert.True(t, cat.CollectionExists("a", "orders"))
-							assert.True(t, cat.IsDatabaseRecorded("a"))
-							assert.False(t, cat.IsDatabaseRecorded("b"))
+							assert.True(t, cat.IsDatabaseClaimed("a"))
+							assert.False(t, cat.IsDatabaseClaimed("b"))
 						})
 				}
 			}
@@ -252,8 +252,8 @@ func TestApplySourceDropDatabaseOfOtherSourceSendsNothing(t *testing.T) {
 	}
 }
 
-// After the clone window, under fail and dropDbs, the drop of a mapped source
-// database is one real dropDatabase of its target database and a release.
+// After the clone window, under failDbs and dropDbs, the drop of a mapped source
+// database is one real dropDatabase of its target database and a disownment.
 func TestApplySourceDropDatabaseReleasesMappedTarget(t *testing.T) {
 	t.Parallel()
 
@@ -274,18 +274,18 @@ func TestApplySourceDropDatabaseReleasesMappedTarget(t *testing.T) {
 				require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "a", selected, true, false))
 
 				assert.Equal(t, []sentCommand{{"dropDatabase", "b"}}, sent.all())
-				assert.Nil(t, collisionCheckpoint(t, cat), "record b and catalog entry a must both be removed")
-				assert.False(t, cat.IsDatabaseRecorded("a"))
+				assert.Nil(t, collisionCheckpoint(t, cat), "claim b and catalog entry a must both be removed")
+				assert.False(t, cat.IsDatabaseClaimed("a"))
 				assert.False(t, cat.CollectionExists("a", "orders"))
 			})
 		}
 	}
 }
 
-// Under dropColls a hidden drop after the clone window releases the record of
+// Under dropColls a hidden drop after the clone window disowns the target of
 // a mapped database only when the catalog holds no collection of its source
 // database; with one left, the pair and the entry stay and the target
-// database stays taken.
+// database stays claimed.
 func TestApplySourceDropDatabaseDropCollsMappedRelease(t *testing.T) {
 	t.Parallel()
 
@@ -298,8 +298,8 @@ func TestApplySourceDropDatabaseDropCollsMappedRelease(t *testing.T) {
 		require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "a", false, true, false))
 
 		assert.Empty(t, sent.all())
-		assert.Nil(t, collisionCheckpoint(t, cat), "the record must be released")
-		assert.False(t, cat.IsDatabaseRecorded("a"))
+		assert.Nil(t, collisionCheckpoint(t, cat), "the target database must be disowned")
+		assert.False(t, cat.IsDatabaseClaimed("a"))
 	})
 
 	t.Run("surviving collection", func(t *testing.T) {
@@ -318,7 +318,7 @@ func TestApplySourceDropDatabaseDropCollsMappedRelease(t *testing.T) {
 
 		assert.Empty(t, sent.all())
 		assert.Equal(t, before, collisionCheckpoint(t, cat), "the pair and the entry must stay")
-		assert.True(t, cat.IsDatabaseRecorded("a"))
+		assert.True(t, cat.IsDatabaseClaimed("a"))
 		assert.True(t, cat.CollectionExists("a", "orders"))
 
 		err := cat.UseDatabases(t.Context(), "b")
@@ -330,9 +330,9 @@ func TestApplySourceDropDatabaseDropCollsMappedRelease(t *testing.T) {
 	})
 }
 
-// After source a released target b, source b can use it. A redelivered drop
-// of a then reaches the catalog with no stamp to call it stale, and must not
-// touch the database that now belongs to b.
+// After the migration disowns target b for source a, source b can claim it.
+// A redelivered drop of a then reaches the catalog with no stamp to call it
+// stale, and must not touch the database now claimed for b.
 func TestApplySourceDropDatabaseRedeliveredAfterReuse(t *testing.T) {
 	t.Parallel()
 
@@ -346,7 +346,7 @@ func TestApplySourceDropDatabaseRedeliveredAfterReuse(t *testing.T) {
 					want      []sentCommand
 				)
 				// failColls and dropColls send nothing here: failColls drops only
-				// the run's own collections, of which there are none, and "No
+				// the migration's own collections, of which there are none, and "No
 				// `dropDatabase` is ever sent" (pcsm/README.md, `failColls`).
 				if resolution == CollisionFailDatabases || resolution == CollisionDropDatabases {
 					responses = []bson.D{
@@ -359,7 +359,7 @@ func TestApplySourceDropDatabaseRedeliveredAfterReuse(t *testing.T) {
 					responses...)
 				require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{"b": "a"}}))
 
-				// Release of b by a: a hidden drop after the clone window.
+				// Disownment of b for a: a hidden drop after the clone window.
 				require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "a", false, true, false))
 				require.Nil(t, collisionCheckpoint(t, cat))
 
@@ -373,16 +373,16 @@ func TestApplySourceDropDatabaseRedeliveredAfterReuse(t *testing.T) {
 				require.Equal(t, want, sent.all(), "the redelivered drop must send nothing")
 				require.NoError(t, err)
 				assert.Equal(t, map[string]string{"b": "b"}, collisionCheckpoint(t, cat).TargetDatabases)
-				assert.True(t, cat.IsDatabaseRecorded("b"))
-				assert.False(t, cat.IsDatabaseRecorded("a"))
+				assert.True(t, cat.IsDatabaseClaimed("b"))
+				assert.False(t, cat.IsDatabaseClaimed("a"))
 			})
 		}
 	}
 }
 
-// As on the base, under dropColls a selected drop of a source database the
-// run has no record for drops every collection of the target database, which
-// under a mapping is the resolved one.
+// Under dropColls a selected drop of a source database whose target database
+// is unclaimed drops every collection of that target database. A namespace
+// mapping resolves which target database is dropped.
 func TestApplySourceDropDatabaseDropCollsUnrecordedDropsResolvedTarget(t *testing.T) {
 	t.Parallel()
 
@@ -409,7 +409,7 @@ func TestApplySourceDropDatabaseDropCollsUnrecordedDropsResolvedTarget(t *testin
 				require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "a", true, afterClone, false))
 
 				assert.Equal(t, []sentCommand{{"listCollections", tt.target}, {"drop", tt.target}}, sent.all())
-				assert.Empty(t, cat.RecordedDatabases())
+				assert.Empty(t, cat.ClaimedDatabases())
 				assert.False(t, cat.CollectionExists("a", "orders"))
 			})
 		}

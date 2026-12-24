@@ -86,7 +86,7 @@ func awaitWorkerExit(t *testing.T, w *worker) {
 	}
 }
 
-// TestCancel_AbandonsParkedAndQueuedBulks pins the fence at the pool level:
+// TestCancel_AbandonsParkedAndQueuedBulks pins the data-write cutoff at the pool level:
 // canceling the pool context ends a parked bulk write, never executes the
 // bulk queued behind it, records the abandonment in writerErr, and reports
 // nothing on the pool error channel.
@@ -106,10 +106,10 @@ func TestCancel_AbandonsParkedAndQueuedBulks(t *testing.T) {
 	gate.awaitParked(t)
 
 	w.pendingBulkCh <- &pendingBulk{
-		writer: gate.writer(), checkpoint: bson.Timestamp{T: 20, I: 1}, events: 1,
+		writer: gate.writer(), commitTS: bson.Timestamp{T: 20, I: 1}, events: 1,
 	}
 
-	// When: the run is canceled.
+	// When: the execution is canceled.
 	cancel()
 
 	// Then: the worker exits without draining.
@@ -148,7 +148,7 @@ func TestCancel_BarrierOverAbandonedBulkReportsError(t *testing.T) {
 	barrierErr := make(chan error, 1)
 	go func() { barrierErr <- pool.Barrier() }()
 
-	// When: the run is canceled while the barrier waits for the writer.
+	// When: the execution is canceled while the barrier waits for the writer.
 	cancel()
 
 	// Then: the barrier reports a failure, never a successful drain.
@@ -200,7 +200,7 @@ func TestRoute_ReturnsWhenWorkerExited(t *testing.T) {
 }
 
 // TestCancel_CheckpointFloorStaysAtAbandonedWork verifies the inclusive resume
-// floor after cancellation: an abandoned bulk never advances it.
+// point after cancellation: an abandoned bulk never advances it.
 func TestCancel_CheckpointFloorStaysAtAbandonedWork(t *testing.T) {
 	t.Parallel()
 
@@ -222,7 +222,7 @@ func TestCancel_CheckpointFloorStaysAtAbandonedWork(t *testing.T) {
 		cancel()
 		awaitWorkerExit(t, pool.workers[0])
 
-		assert.Equal(t, first, pool.Checkpoint())
+		assert.Equal(t, first, pool.ResumeBound())
 	})
 
 	t.Run("a commit then an abandoned bulk keeps the commit", func(t *testing.T) {
@@ -249,7 +249,7 @@ func TestCancel_CheckpointFloorStaysAtAbandonedWork(t *testing.T) {
 		cancel()
 		awaitWorkerExit(t, pool.workers[0])
 
-		assert.Equal(t, committed, pool.Checkpoint())
+		assert.Equal(t, committed, pool.ResumeBound())
 	})
 }
 

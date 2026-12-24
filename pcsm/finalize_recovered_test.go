@@ -38,7 +38,7 @@ func unreachableSource(ctx context.Context, t *testing.T) *mongo.Client {
 }
 
 // recoveredFinalizingPipeline reproduces the state HA standby is left in
-// after being promoted while the previous ACTIVE was finalizing.
+// after becoming ACTIVE while the previous ACTIVE was finalizing.
 //
 // Recover restores StateFinalizing and rebuilds a replicator with an open
 // Done channel, but it does not restore an in-process finalizer goroutine.
@@ -109,7 +109,7 @@ func TestFinalizeCompletesWhenReplicatorHasRun(t *testing.T) {
 // passed them before the previous ACTIVE was lost. The unfinished clone and
 // never-started replicator below cannot occur in a real finalizing
 // checkpoint; they are there so that re-running the checks would fail.
-func TestFinalizeAfterPromotionSkipsCompletedPreconditions(t *testing.T) {
+func TestFinalizeAfterFailoverSkipsCompletedPreconditions(t *testing.T) {
 	t.Parallel()
 
 	p := recoveredFinalizingPipeline(t.Context(), t)
@@ -123,13 +123,13 @@ func TestFinalizeAfterPromotionSkipsCompletedPreconditions(t *testing.T) {
 	case err := <-finalized:
 		require.NoError(t, err)
 	case <-time.After(finalizeProbeTimeout):
-		require.FailNow(t, "Finalize did not resume after promotion")
+		require.FailNow(t, "Finalize did not resume after a PCSM failover")
 	}
 }
 
-// Finalization is not resumed automatically on promotion, so re-issuing
+// Finalization is not resumed automatically on a PCSM failover, so re-issuing
 // finalize is the recovery action from a restored "finalizing" state.
-func TestFinalizeAfterPromotionTerminates(t *testing.T) {
+func TestFinalizeAfterFailoverTerminates(t *testing.T) {
 	t.Parallel()
 
 	p := recoveredFinalizingPipeline(t.Context(), t)
@@ -143,11 +143,11 @@ func TestFinalizeAfterPromotionTerminates(t *testing.T) {
 	case <-time.After(finalizeProbeTimeout):
 		require.FailNow(t, "Finalize never returned: it blocks on <-repl.Done() for a "+
 			"replicator that was recovered but never run, so that channel can "+
-			"never close and a promoted instance cannot leave 'finalizing'")
+			"never close and an instance that became ACTIVE cannot leave 'finalizing'")
 	}
 }
 
-func TestFinalizeAfterPromotionFromPausedTerminates(t *testing.T) {
+func TestFinalizeAfterFailoverFromPausedTerminates(t *testing.T) {
 	t.Parallel()
 
 	p := recoveredFinalizingPipeline(t.Context(), t)
@@ -192,7 +192,7 @@ func TestFinalizeAgainAfterRecoveredFinalizationTerminates(t *testing.T) {
 	case err := <-firstFinalize:
 		require.NoError(t, err)
 	case <-time.After(finalizeProbeTimeout):
-		require.FailNow(t, "first Finalize did not return after promotion")
+		require.FailNow(t, "first Finalize did not return after a PCSM failover")
 	}
 
 	select {
@@ -224,7 +224,7 @@ func TestFinalizeAgainAfterRecoveredFinalizationTerminates(t *testing.T) {
 
 // Re-issued finalize must return before status is queried. The empty catalog
 // can finish immediately, so either finalizing or finalized is valid here.
-func TestStatusReportsResumedFinalizeAfterPromotion(t *testing.T) {
+func TestStatusReportsResumedFinalizeAfterFailover(t *testing.T) {
 	t.Parallel()
 
 	p := recoveredFinalizingPipeline(t.Context(), t)
@@ -238,7 +238,7 @@ func TestStatusReportsResumedFinalizeAfterPromotion(t *testing.T) {
 	case err := <-finalized:
 		require.NoError(t, err)
 	case <-time.After(finalizeProbeTimeout):
-		require.FailNow(t, "Finalize did not return after promotion")
+		require.FailNow(t, "Finalize did not return after a PCSM failover")
 	}
 
 	reported := make(chan *Status, 1)

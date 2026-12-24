@@ -288,7 +288,6 @@ func (cm *CopyManager) runReadDispatcher(
 				<-cm.readSem
 				session.activeSegmentsWg.Done()
 
-				//nolint:contextcheck // Cursor cleanup must outlive collection cancellation while retaining context values.
 				err := util.CtxWithTimeout(context.WithoutCancel(ctx),
 					config.CloseCursorTimeout, cursor.Close)
 				if err != nil {
@@ -395,7 +394,7 @@ func (cm *CopyManager) copyCollection(
 		go segmenter.handleNanIDDoc(session)
 	}
 
-	log.Ctx(ctx).Infof("Starting collection copy: %s.%s", namespace.Database, namespace.Collection)
+	log.Ctx(ctx).Infof("Copying collection %s.%s", namespace.Database, namespace.Collection)
 
 	//nolint:contextcheck // The dispatcher inherits this collection's context through session.ctx.
 	go cm.runReadDispatcher(session, nextSegment, progressUpdateCh)
@@ -505,7 +504,6 @@ type collectionCopySession struct {
 }
 
 func newCollectionCopySession(ctx context.Context, ns catalog.Namespace, isCapped bool) *collectionCopySession {
-	//nolint:gosec // G118 false positive: cancel is stored on session and called later via session.cancel().
 	sessionCtx, cancel := context.WithCancel(ctx)
 
 	return &collectionCopySession{
@@ -570,7 +568,7 @@ func (s *collectionCopySession) readSegment(ctx context.Context, cur *mongo.Curs
 				Dur("elapsed", elapsed.Round(time.Millisecond)).
 				Msgf("read batch %d", batchID)
 
-			metrics.AddCopyReadSize(uint64(sizeBytes)) //nolint:gosec
+			metrics.AddCopyReadSize(uint64(sizeBytes))
 			metrics.AddCopyReadDocumentCount(len(documents))
 			metrics.SetCopyReadBatchDurationSeconds(elapsed)
 
@@ -616,7 +614,7 @@ func (s *collectionCopySession) readSegment(ctx context.Context, cur *mongo.Curs
 		Dur("elapsed", elapsed.Round(time.Millisecond)).
 		Msgf("read batch %d", batchID)
 
-	metrics.AddCopyReadSize(uint64(sizeBytes)) //nolint:gosec
+	metrics.AddCopyReadSize(uint64(sizeBytes))
 	metrics.AddCopyReadDocumentCount(len(documents))
 	metrics.SetCopyReadBatchDurationSeconds(elapsed)
 
@@ -946,7 +944,7 @@ func getIDKeyRange(ctx context.Context, mcoll *mongo.Collection) (keyRange, *bso
 	minIDOptions := options.FindOne().SetSort(bson.D{{"_id", 1}}).SetProjection(bson.D{{"_id", 1}})
 
 	minRaw, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-		return mcoll.FindOne(ctx, bson.D{}, minIDOptions).Raw() //nolint:wrapcheck
+		return mcoll.FindOne(ctx, bson.D{}, minIDOptions).Raw()
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return keyRange{}, nil, errors.Wrap(err, "min _id")
@@ -958,7 +956,7 @@ func getIDKeyRange(ctx context.Context, mcoll *mongo.Collection) (keyRange, *bso
 		nanDoc = minRaw
 
 		minRaw, err = mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-			return mcoll.FindOne(ctx, bson.D{}, minIDOptions.SetSkip(1)).Raw() //nolint:wrapcheck
+			return mcoll.FindOne(ctx, bson.D{}, minIDOptions.SetSkip(1)).Raw()
 		}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 		if err != nil {
 			return keyRange{}, nil, errors.Wrap(err, "min _id (skip NaN)")
@@ -968,7 +966,7 @@ func getIDKeyRange(ctx context.Context, mcoll *mongo.Collection) (keyRange, *bso
 	maxIDOptions := options.FindOne().SetSort(bson.D{{"_id", -1}}).SetProjection(bson.D{{"_id", 1}})
 
 	maxRaw, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-		return mcoll.FindOne(ctx, bson.D{}, maxIDOptions).Raw() //nolint:wrapcheck
+		return mcoll.FindOne(ctx, bson.D{}, maxIDOptions).Raw()
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return keyRange{}, nil, errors.Wrap(err, "max _id")
@@ -978,7 +976,7 @@ func getIDKeyRange(ctx context.Context, mcoll *mongo.Collection) (keyRange, *bso
 		nanDoc = maxRaw
 
 		maxRaw, err = mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-			return mcoll.FindOne(ctx, bson.D{}, maxIDOptions.SetSkip(1)).Raw() //nolint:wrapcheck
+			return mcoll.FindOne(ctx, bson.D{}, maxIDOptions.SetSkip(1)).Raw()
 		}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 		if err != nil {
 			return keyRange{}, nil, errors.Wrap(err, "max _id (skip NaN)")
@@ -1021,7 +1019,7 @@ func getMultiTypeIDKeyRanges(ctx context.Context, mcoll *mongo.Collection) ([]ke
 			return err //nolint:wrapcheck
 		}
 
-		return cur.All(ctx, &keyRanges) //nolint:wrapcheck
+		return cur.All(ctx, &keyRanges)
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return nil, errors.Wrap(err, "query")

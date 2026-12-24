@@ -176,7 +176,7 @@ _MANAGED_SUSPENDED = False
 @pytest.fixture
 def suspend_managed_pcsm(request: pytest.FixtureRequest, pcsm_bin: str):
     """Stop the session-managed PCSM so tests running their own instances (the
-    HA group) don't compete for the lease. Restarted on teardown; while
+    PCSM group) don't compete for the lease. Restarted on teardown; while
     suspended, restart_pcsm_on_failure must not resurrect it."""
     global PCSM_PROC, _MANAGED_SUSPENDED  # pylint: disable=W0603
 

@@ -1,4 +1,4 @@
-package repl //nolint:testpackage // Exercises the run-owned worker progress tracker.
+package repl //nolint:testpackage // Exercises the execution-owned worker progress tracker.
 
 import (
 	"context"
@@ -30,7 +30,7 @@ func TestTrackPoolProgress(t *testing.T) {
 		wantIdle bool
 	}{
 		{
-			name:     "committed floor advances while pool is busy",
+			name:     "committed resume bound advances while pool is busy",
 			routed:   []bson.Timestamp{first, second},
 			want:     first,
 			wantPool: first,
@@ -42,7 +42,7 @@ func TestTrackPoolProgress(t *testing.T) {
 			wantIdle: true,
 		},
 		{
-			name:     "older committed floor cannot regress frontiers",
+			name:     "older committed resume bound cannot regress progress",
 			routed:   []bson.Timestamp{first},
 			advance:  newer,
 			want:     newer,
@@ -56,7 +56,7 @@ func TestTrackPoolProgress(t *testing.T) {
 			t.Parallel()
 
 			pool := makeTestPool(1)
-			r := &Repl{pool: pool, lastReplicatedOpTime: start, checkpointOpTime: start}
+			r := &Repl{pool: pool, lastReplicatedTime: start, resumePoint: start}
 			ticks := make(chan time.Time)
 			stop := make(chan struct{})
 			stopped := make(chan struct{})
@@ -81,7 +81,7 @@ func TestTrackPoolProgress(t *testing.T) {
 				// Commit only the first event through the real writer path.
 				commitRoutedEvent(t, pool.workers[0])
 			}
-			require.Equal(t, tt.wantPool, pool.Checkpoint())
+			require.Equal(t, tt.wantPool, pool.ResumeBound())
 			require.Equal(t, tt.wantIdle, pool.Idle())
 
 			r.lock.Lock()
@@ -104,8 +104,8 @@ func TestTrackPoolProgress(t *testing.T) {
 			require.NoError(t, err)
 
 			status := r.Status()
-			assert.Equal(t, tt.want, status.CheckpointOpTime)
-			assert.Equal(t, tt.want, status.LastReplicatedOpTime)
+			assert.Equal(t, tt.want, status.ResumePoint)
+			assert.Equal(t, tt.want, status.LastReplicatedTime)
 			assert.Equal(t, tt.wantIdle, pool.Idle(), "tracking must not drain pending events")
 		})
 	}
@@ -113,15 +113,15 @@ func TestTrackPoolProgress(t *testing.T) {
 
 // Promoted from the PCSM-383 review reproduction. Worker 0 drains after one
 // event at 101.1 and never receives another; worker 1 keeps committing its
-// backlog. The resume floor must stay at 101.1 (worker 0 still bounds it),
-// but reporting must follow worker 1's commits.
+// backlog. The resume point must stay at 101.1 (worker 0 still bounds it),
+// but the last replicated time must follow worker 1's commits.
 func TestTrackPoolProgress_DrainedWorkerDoesNotFreezeReporting(t *testing.T) {
 	t.Parallel()
 
 	pool := makeTestPool(2)
 	start := bson.Timestamp{T: 100, I: 1}
 	cold := bson.Timestamp{T: 101, I: 1}
-	r := &Repl{pool: pool, lastReplicatedOpTime: start, checkpointOpTime: start}
+	r := &Repl{pool: pool, lastReplicatedTime: start, resumePoint: start}
 	coldID := docIDForWorker(t, 0, 2)
 	hotID := docIDForWorker(t, 1, 2)
 
@@ -138,8 +138,8 @@ func TestTrackPoolProgress_DrainedWorkerDoesNotFreezeReporting(t *testing.T) {
 	before := r.Status()
 	require.Equal(t, int64(2), before.EventsApplied)
 	require.False(t, pool.Idle())
-	assert.Equal(t, cold, before.CheckpointOpTime, "drained worker 0 still bounds the resume floor")
-	assert.Equal(t, bson.Timestamp{T: 201, I: 1}, before.LastReplicatedOpTime,
+	assert.Equal(t, cold, before.ResumePoint, "drained worker 0 still bounds the resume point")
+	assert.Equal(t, bson.Timestamp{T: 201, I: 1}, before.LastReplicatedTime,
 		"reporting follows the busy worker's first commit")
 
 	commitRoutedEvent(t, pool.workers[1])
@@ -147,24 +147,24 @@ func TestTrackPoolProgress_DrainedWorkerDoesNotFreezeReporting(t *testing.T) {
 	after := r.Status()
 	require.Equal(t, int64(3), after.EventsApplied)
 	require.False(t, pool.Idle())
-	assert.Equal(t, cold, after.CheckpointOpTime, "reporting-scoped fix: the resume floor is unchanged")
-	assert.Equal(t, bson.Timestamp{T: 202, I: 1}, after.LastReplicatedOpTime,
+	assert.Equal(t, cold, after.ResumePoint, "reporting-scoped fix: the resume point is unchanged")
+	assert.Equal(t, bson.Timestamp{T: 202, I: 1}, after.LastReplicatedTime,
 		"second busy commit moves reporting; the pending 203.1 bounds it")
 
 	commitRoutedEvent(t, pool.workers[1])
 	r.advancePoolCheckpoint(pool)
 	drained := r.Status()
 	require.True(t, pool.Idle())
-	assert.Equal(t, bson.Timestamp{T: 203, I: 1}, drained.LastReplicatedOpTime,
-		"all drained: the newest committed event is the frontier")
-	assert.Equal(t, cold, drained.CheckpointOpTime,
+	assert.Equal(t, bson.Timestamp{T: 203, I: 1}, drained.LastReplicatedTime,
+		"all drained: the newest committed event is the last replicated time")
+	assert.Equal(t, cold, drained.ResumePoint,
 		"the drained worker keeps pinning Checkpoint's minimum; lifting it is the linked ticket's scope")
 }
 
-// A reconnect reopens inclusively from the checkpoint. Newer routed writes can
-// commit and lift the floor past an already-applied DDL before the redelivered
-// copy reaches the dispatcher; re-applying a drop there would discard those
-// writes. The guard must drop the redelivered DDL on every topology.
+// An event strictly before the current resume point must be skipped on every
+// topology. This injects an older drop after a newer write commits; applying
+// that drop would discard the write. It tests the replay guard directly, not
+// watchWithRetry, which reopens after the last queued token.
 func TestShouldSkipReplay_RedeliveredDropBehindNewerCommits(t *testing.T) {
 	t.Parallel()
 
@@ -179,21 +179,21 @@ func TestShouldSkipReplay_RedeliveredDropBehindNewerCommits(t *testing.T) {
 
 			drop := bson.Timestamp{T: 100, I: 1}
 			pool := makeTestPool(1)
-			r := &Repl{pool: pool, sourceIsSharded: sharded, lastReplicatedOpTime: drop, checkpointOpTime: drop}
+			r := &Repl{pool: pool, sourceIsSharded: sharded, lastReplicatedTime: drop, resumePoint: drop}
 
-			// The drop was applied and the run continued: a newer write
-			// routed after it commits and the tracker lifts the floor.
+			// The drop was applied and the execution continued: a newer write
+			// routed after it commits and the tracker lifts the resume point.
 			event := makeInsertEventWithTS("after-drop", bson.Timestamp{T: 105, I: 1})
 			pool.Route(event.change, event.ns)
 			commitRoutedEvent(t, pool.workers[0])
 			r.advancePoolCheckpoint(pool)
-			require.Equal(t, bson.Timestamp{T: 105, I: 1}, r.Status().CheckpointOpTime)
+			require.Equal(t, bson.Timestamp{T: 105, I: 1}, r.Status().ResumePoint)
 
 			redelivered := &ChangeEvent{OperationType: Drop, ClusterTime: drop}
 			assert.True(t, r.shouldSkipReplay(redelivered), "redelivered drop behind newer commits must be skipped")
 
 			atFloor := &ChangeEvent{OperationType: Drop, ClusterTime: bson.Timestamp{T: 105, I: 1}}
-			assert.False(t, r.shouldSkipReplay(atFloor), "an event at the inclusive floor is not a replay")
+			assert.False(t, r.shouldSkipReplay(atFloor), "an event at the inclusive resume point is not a replay")
 		})
 	}
 }

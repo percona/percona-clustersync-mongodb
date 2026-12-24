@@ -50,23 +50,23 @@ func makeRacePool(numWorkers int) *workerPool {
 // proof: it can only fail when the scan is not snapshot-consistent with Route.
 //
 // The first worker receives exactly one event at T=100 and never commits, so
-// the correct floor is 100 for the whole test. Every later event goes to the
+// the correct resume bound is 100 for the whole test. Every later event goes to the
 // last worker with a newer timestamp. A scan that reads the first worker before
 // its Route and the last worker after it takes the last worker's firstRoutedTS
-// as the floor and runs past the unapplied T=100, which is the
-// silent-loss-on-resume case Checkpoint's doc comment forbids. The workers in
+// as the resume bound and runs past the unapplied T=100, which is the
+// silent-loss-on-resume case ResumeBound's doc comment forbids. The workers in
 // between only widen the window between those two loads. The scanner and the
 // router run concurrently, iterations are bounded, nothing sleeps.
 //
-// ReportedFrontier has the same shape and the same hazard (worker 0 is busy:
+// ReportingBound has the same shape and the same hazard (worker 0 is busy:
 // routed, never committed), so it races routing in its own subtest rather than
-// behind Checkpoint's locked scan, which would already have serialized it.
+// behind ResumeBound's locked scan, which would already have serialized it.
 func TestCheckpoint_ConcurrentRouteNeverSkipsNewlyRoutedWorker(t *testing.T) {
 	t.Parallel()
 
 	scans := map[string]func(*workerPool) bson.Timestamp{
-		"Checkpoint":       (*workerPool).Checkpoint,
-		"ReportedFrontier": (*workerPool).ReportedFrontier,
+		"ResumeBound":    (*workerPool).ResumeBound,
+		"ReportingBound": (*workerPool).ReportingBound,
 	}
 
 	for name, scan := range scans {

@@ -1,6 +1,6 @@
 //go:build integration
 
-package repl //nolint:testpackage // Integration tests exercise unexported replication internals.
+package repl //nolint:testpackage // Integration tests exercise unexported change replication internals.
 
 import (
 	"context"
@@ -103,7 +103,7 @@ func TestRepl_Start_exposesStartAtImmediately(t *testing.T) {
 		status := r.Status()
 
 		// Then
-		require.Equal(t, startAt, status.LastReplicatedOpTime)
+		require.Equal(t, startAt, status.LastReplicatedTime)
 		stopRepl()
 	})
 }

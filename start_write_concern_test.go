@@ -1,4 +1,4 @@
-package main //nolint:testpackage // Tests request resolution before pipeline startup.
+package main
 
 import (
 	"encoding/json"
@@ -23,7 +23,7 @@ func TestResolveStartOptionsTargetWriteConcern(t *testing.T) {
 		{name: "default", body: `{}`, want: ""},
 		{name: "server setting ignored", config: "1", body: `{}`, want: ""},
 		{name: "invalid server setting ignored", config: "invalid", body: `{}`, want: ""},
-		{name: "request sets run", body: `{"targetWriteConcern":"1"}`, want: "1"},
+		{name: "request sets migration", body: `{"targetWriteConcern":"1"}`, want: "1"},
 		{name: "explicit majority", config: "1", body: `{"targetWriteConcern":"majority"}`, want: "majority"},
 		{name: "unacknowledged request", body: `{"targetWriteConcern":"0"}`, wantErr: true},
 	}

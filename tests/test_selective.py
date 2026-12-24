@@ -35,9 +35,9 @@ def check_if_target_is_subset(
 ):
     """Check if the target MongoDB is a subset of the source MongoDB.
 
-    db_map is the run's namespace mapping (source database -> target database): a target
-    database is compared with the source database that resolves to it. decoys are
-    target-only databases the run must leave alone; they are skipped here and their
+    db_map is the migration's namespace mapping (source database -> target database): a
+    target database is compared with the source database that resolves to it. decoys are
+    target-only databases the migration must leave alone; they are skipped here and their
     contents are asserted by the test.
     """
     resolved_dbs = testing.resolve_databases(testing.list_databases(source), db_map)
@@ -151,7 +151,7 @@ def test_create_collection_with_include_and_namespace_mapping(
     """The filter matches source names; selected collections land in the mapped database."""
     ns_mapping = {"db_0": "dst_0", "db_1": "dst_1"}
 
-    # Target databases named like the mapped source databases are out of scope: the run
+    # Target databases named like the mapped source databases are out of scope: the migration
     # writes into dst_0 and dst_1 and must leave these alone.
     t.target["db_0"]["coll_0"].insert_one({"_id": "decoy"})
     t.target["db_1"]["coll_1"].insert_one({"_id": "decoy"})

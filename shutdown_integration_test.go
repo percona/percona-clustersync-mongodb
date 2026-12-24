@@ -27,7 +27,7 @@ import (
 )
 
 // TestShutdownSignalReleasesHAState checks that a server stopped with SIGINT
-// or SIGTERM releases its lease and removes its member document before it
+// or SIGTERM releases its lease and removes its liveness document before it
 // exits. Kubernetes, systemd and docker stop send SIGTERM.
 //
 //nolint:paralleltest // The cases share one target, which holds a single lease.
@@ -42,7 +42,7 @@ func TestShutdownSignalReleasesHAState(t *testing.T) {
 	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
 
 	db := client.Database(config.PCSMDatabase)
-	members := db.Collection(config.MembersCollection)
+	instances := db.Collection(config.InstancesCollection)
 	lease := db.Collection(config.LeaseCollection)
 
 	for _, tt := range []struct {
@@ -58,7 +58,7 @@ func TestShutdownSignalReleasesHAState(t *testing.T) {
 			port := freePort(t, ctx)
 
 			// The source and target are standalones: the server starts as
-			// ACTIVE without a run, which needs no replica set.
+			// ACTIVE without a migration, which needs no replica set.
 			var output bytes.Buffer
 			// The TTL outlasts the exit wait, so only a release expires the lease.
 			cmd := exec.CommandContext(ctx, binaryPath,
@@ -90,13 +90,13 @@ func TestShutdownSignalReleasesHAState(t *testing.T) {
 
 			waitForMetrics(t, ctx, port, done)
 
-			var member ha.Member
-			require.NoError(t, members.FindOne(ctx, bson.D{}).Decode(&member))
-			require.NotEmpty(t, member.InstanceID)
+			var instance ha.InstanceInfo
+			require.NoError(t, instances.FindOne(ctx, bson.D{}).Decode(&instance))
+			require.NotEmpty(t, instance.InstanceID)
 
 			held, err := lease.CountDocuments(ctx, bson.D{
 				{"_id", ha.LeaseID},
-				{"instanceId", member.InstanceID},
+				{"instanceId", instance.InstanceID},
 				{"$expr", bson.D{{"$gt", bson.A{"$expiresAt", "$$NOW"}}}},
 			})
 			require.NoError(t, err)
@@ -113,13 +113,13 @@ func TestShutdownSignalReleasesHAState(t *testing.T) {
 
 			assert.NoError(t, waitErr, "pcsm exit")
 
-			left, err := members.CountDocuments(ctx, bson.D{})
+			left, err := instances.CountDocuments(ctx, bson.D{})
 			require.NoError(t, err)
-			assert.Zero(t, left, "member documents left after exit")
+			assert.Zero(t, left, "liveness documents left after exit")
 
 			released, err := lease.CountDocuments(ctx, bson.D{
 				{"_id", ha.LeaseID},
-				{"instanceId", member.InstanceID},
+				{"instanceId", instance.InstanceID},
 				{"$expr", bson.D{{"$lte", bson.A{"$expiresAt", "$$NOW"}}}},
 			})
 			require.NoError(t, err)

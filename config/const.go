@@ -22,15 +22,18 @@ const (
 const (
 	// PCSMDatabase is the name of the MongoDB database used by PCSM.
 	PCSMDatabase = "percona_clustersync_mongodb"
-	// RecoveryCollection is the name of the collection used for recovery data.
+	// RecoveryCollection is the name of the collection that holds the checkpoint.
 	RecoveryCollection = "checkpoints"
 	// LegacyHeartbeatCollection is the pre-0.10.0 heartbeat collection, dropped
-	// by reset as part of the 0.9.0 -> 0.10.0 migration.
+	// by reset for the 0.9.0 -> 0.10.0 version change.
 	LegacyHeartbeatCollection = "heartbeats"
-	// MembersCollection holds one liveness/identity document per PCSM instance.
-	MembersCollection = "members"
+	// InstancesCollection holds one liveness/identity document per PCSM instance.
+	InstancesCollection = "instances"
+	// LegacyMembersCollection is the earlier name of InstancesCollection. Nothing
+	// reads it; resetting instance state drops it.
+	LegacyMembersCollection = "members"
 	// LeaseCollection holds the single HA lease document used for
-	// active-standby election and term-based fencing.
+	// ACTIVE/STANDBY election and checkpoint fencing by lease term.
 	LeaseCollection = "lease"
 )
 
@@ -57,25 +60,23 @@ const (
 
 // High-availability (active-standby) settings.
 const (
-	// MemberHeartbeatInterval is how often an instance refreshes its member document.
-	MemberHeartbeatInterval = 3 * time.Second
-	// StaleMemberDuration is the age after which a member is dropped from the member list.
-	StaleMemberDuration = 3 * MemberHeartbeatInterval
-	// LeaseRenewInterval is how often the active instance renews the lease.
+	// InstanceHeartbeatInterval is how often an instance refreshes its liveness document.
+	InstanceHeartbeatInterval = 3 * time.Second
+	// StaleInstanceDuration is the age after which an instance is dropped from the instance list.
+	StaleInstanceDuration = 3 * InstanceHeartbeatInterval
+	// LeaseRenewInterval is how often each instance attempts to acquire or renew the lease.
 	LeaseRenewInterval = 3 * time.Second
 	// LeaseTTL is the default lease validity duration, overridable by
-	// --ha-lease-ttl / PCSM_HA_LEASE_TTL. An ACTIVE
-	// tolerates renewal errors only until this duration from its last successful
-	// attempt's start, before a standby may take over.
+	// --ha-lease-ttl / PCSM_HA_LEASE_TTL. The server adds it to $$NOW when
+	// updating the lease; the holder measures its local deadline from the
+	// start of the last successful attempt.
 	LeaseTTL = 10 * time.Second
-	// HAOperationTimeout bounds a single lease or membership MongoDB operation.
+	// HAOperationTimeout bounds a single lease or instance liveness MongoDB operation.
 	HAOperationTimeout = 5 * time.Second
 )
 
 // DefaultClientCompressors is the default compressor list for MongoDB clients.
 // The order defines preference: the driver uses the first compressor supported by the server.
-//
-//nolint:gochecknoglobals
 func DefaultClientCompressors() []string {
 	return []string{clientCompressorSnappy, clientCompressorZstd, clientCompressorZlib}
 }
@@ -86,7 +87,7 @@ const (
 	clientCompressorZlib   = "zlib"
 )
 
-// Change stream and replication settings.
+// Change stream and change replication settings.
 const (
 	// ChangeStreamBatchSize is the batch size for MongoDB change streams.
 	// Larger values reduce getMore round-trips to the source.
@@ -107,9 +108,9 @@ const (
 	// while a bulk write is in-flight. Higher values increase throughput by
 	// allowing more pre-population but use more memory.
 	WorkerBulkQueueSize = 3
-	// InitialSyncCheckInterval is the interval for checking the initial sync status.
+	// InitialSyncCheckInterval is the interval for logging catch-up progress.
 	InitialSyncCheckInterval = 10 * time.Second
-	// PrintLagTimeInterval is the interval at which the lag time is printed to the logs.
+	// PrintLagTimeInterval is the interval for logging migration lag.
 	PrintLagTimeInterval = InitialSyncCheckInterval
 )
 
@@ -123,7 +124,7 @@ const (
 
 const (
 	// DefaultCloneNumParallelCollection defines the default number of collections
-	// to clone in parallel during initial sync or cloning operations.
+	// the clone copies in parallel.
 	DefaultCloneNumParallelCollection = 2
 
 	// AutoCloneSegmentSize enables auto segment size per collection during cloning.

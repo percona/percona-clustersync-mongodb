@@ -13,7 +13,7 @@ import (
 )
 
 // A DDL event whose namespace the target can't hold under the mapping fails
-// the run before the catalog is called, so no target database is checked,
+// the migration before the catalog is called, so no target database is checked,
 // dropped or written. Source database a maps to a 30-byte name: a 210-byte
 // collection is 212 bytes on the source and 241 on the target.
 func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
@@ -111,8 +111,8 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 			},
 		},
 		{
-			// The name makes the mapping invalid, also where the run creates
-			// nothing (see TestApplyDDL_RefusesNamespaceTooLongBeforeFirstUse).
+			// The name makes the mapping invalid, also where the migration
+			// creates nothing (see TestApplyDDL_RefusesNamespaceTooLongBeforeFirstUse).
 			name:    "drop",
 			event:   bson.D{{"operationType", Drop}, {"ns", ns("a", tooLong)}},
 			wantErr: "is 256 bytes long, the limit is 255",
@@ -173,9 +173,9 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 				eventTS := bson.Timestamp{T: 20}
 				r := &Repl{
 					catalog: cat, pool: pool, resolver: resolver, targetIsSharded: tt.targetSharded,
-					checkpointOpTime: before, lastReplicatedOpTime: before,
+					resumePoint: before, lastReplicatedTime: before,
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-					recordedAt: map[string]bson.Timestamp{},
+					claimedAt: map[string]bson.Timestamp{},
 				}
 				defer close(r.doneCh)
 
@@ -190,7 +190,7 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 				if tt.wantErr == "" {
 					require.True(t, applied, "%v", status.Err)
 					require.NoError(t, status.Err)
-					require.Equal(t, eventTS, status.CheckpointOpTime)
+					require.Equal(t, eventTS, status.ResumePoint)
 
 					// A later event still replays.
 					later := bson.Timestamp{T: 30}
@@ -201,7 +201,7 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 					next := &ChangeEvent{RawData: raw}
 					require.NoError(t, parseEventHeader(raw, &next.EventHeader))
 					require.True(t, r.applyDDL(t.Context(), next), "%v", r.Status().Err)
-					require.Equal(t, later, r.Status().CheckpointOpTime)
+					require.Equal(t, later, r.Status().ResumePoint)
 
 					return
 				}
@@ -209,7 +209,7 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 				require.False(t, applied)
 				require.ErrorContains(t, status.Err, "invalid namespace mapping: target namespace")
 				require.ErrorContains(t, status.Err, tt.wantErr)
-				assert.Equal(t, before, status.CheckpointOpTime)
+				assert.Equal(t, before, status.ResumePoint)
 				assert.Zero(t, status.EventsApplied)
 				assert.Empty(t, cat.mappingChecks, "the gate must not be called")
 				assert.Zero(t, cat.useDatabaseCalls, "the database check must not run")
@@ -223,8 +223,8 @@ func TestApplyDDL_RefusesTargetNamespaceTooLong(t *testing.T) {
 }
 
 // Under a failing resolution a rename out of the scope writes only at its old
-// name, which drops the run's copy: an excluded destination too long for the
-// target is neither checked nor gated.
+// name, which drops the migration's copy: an excluded destination too long
+// for the target is neither checked nor gated.
 func TestApplyDDL_RenameOutOfScopeIgnoresExcludedDestinationLength(t *testing.T) {
 	t.Parallel()
 
@@ -239,9 +239,9 @@ func TestApplyDDL_RenameOutOfScopeIgnoresExcludedDestinationLength(t *testing.T)
 	eventTS := bson.Timestamp{T: 20}
 	r := &Repl{
 		catalog: cat, pool: pool, resolver: resolver,
-		checkpointOpTime: bson.Timestamp{T: 10}, lastReplicatedOpTime: bson.Timestamp{T: 10},
+		resumePoint: bson.Timestamp{T: 10}, lastReplicatedTime: bson.Timestamp{T: 10},
 		pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-		recordedAt: map[string]bson.Timestamp{},
+		claimedAt: map[string]bson.Timestamp{},
 	}
 
 	raw, err := bson.Marshal(bson.D{
@@ -260,10 +260,10 @@ func TestApplyDDL_RenameOutOfScopeIgnoresExcludedDestinationLength(t *testing.T)
 
 	require.True(t, applied, "%v", status.Err)
 	require.NoError(t, status.Err)
-	assert.Equal(t, eventTS, status.CheckpointOpTime)
+	assert.Equal(t, eventTS, status.ResumePoint)
 	assert.Equal(t, [][]string{{"a"}}, cat.mappingChecks)
 	assert.Equal(t, 1, cat.useDatabaseCalls)
-	assert.Equal(t, 1, cat.dropCollectionCalls, "the run's copy is dropped")
+	assert.Equal(t, 1, cat.dropCollectionCalls, "the migration's copy is dropped")
 	assert.Equal(t, "c", cat.dropCollectionColl)
 	assert.Zero(t, cat.renameCalls)
 }

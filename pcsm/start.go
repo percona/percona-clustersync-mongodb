@@ -14,7 +14,7 @@ var (
 	errStartSaved   = errors.New("start checkpoint saved but not launched here; check /status on ACTIVE before retrying")
 )
 
-// Start starts replication once its initial checkpoint is acknowledged.
+// Start starts a migration once its initial checkpoint is acknowledged.
 func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 	err := p.lockAfterRun(ctx, false)
 	if err != nil {
@@ -41,7 +41,7 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 		opts = *options
 	}
 
-	settings, err := newRunSettings(&opts)
+	settings, err := newMigrationSettings(&opts)
 	if err != nil {
 		p.lock.Unlock()
 
@@ -55,7 +55,7 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 		return p.launchStartLocked(parent, settings, opts.PauseOnInitialSync)
 	}
 
-	// A fresh run has no catalog entries, clone progress or repl progress.
+	// A new migration has no catalog entries, clone progress or change replication progress.
 	data, err := bson.Marshal(settings.checkpoint(StateRunning, opts.PauseOnInitialSync))
 	if err != nil {
 		p.lock.Unlock()
@@ -76,8 +76,8 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 		}
 		launchErr := p.launchStartLocked(parent, settings, opts.PauseOnInitialSync)
 		if launchErr != nil {
-			// The next ACTIVE can restore this run even though we cannot
-			// launch it on the tenure that saved it.
+			// The next ACTIVE tenure can restore this migration even though
+			// it cannot launch in the tenure that saved it.
 			return errStartSaved
 		}
 
@@ -93,7 +93,7 @@ func (p *PCSM) checkStartStateLocked() error {
 	case StateRunning, StatePausing, StateFinalizing:
 		return errors.New("already running")
 	case StateFailed:
-		// Re-clone only if the clone never finished. A repl-phase failure
+		// Re-clone only if the clone never finished. A change replication failure
 		// must be recovered with resume --from-failure.
 		if p.clone != nil {
 			status := p.clone.Status()
@@ -108,7 +108,7 @@ func (p *PCSM) checkStartStateLocked() error {
 	return nil
 }
 
-func (p *PCSM) launchStartLocked(parent context.Context, settings runSettings, pauseOnInitialSync bool) error {
+func (p *PCSM) launchStartLocked(parent context.Context, settings migrationSettings, pauseOnInitialSync bool) error {
 	execCtx, execution, err := p.admitExecution(parent, &p.runExec)
 	if err != nil {
 		return err

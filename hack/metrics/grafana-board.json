@@ -121,7 +121,7 @@
         "type": "prometheus",
         "uid": "pcsm-prometheus"
       },
-      "description": "Current HA lease term (the ACTIVE instance's term). Increments on every takeover. Holds the last known value during a brief failover window.",
+      "description": "Current lease term (the ACTIVE instance's lease term). Increments with each new ACTIVE tenure. Holds the last known value during a brief PCSM failover window.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -174,7 +174,7 @@
           "editorMode": "code",
           "expr": "max(percona_clustersync_mongodb_ha_term and on(instance) (percona_clustersync_mongodb_ha_active == 1))",
           "instant": false,
-          "legendFormat": "Term",
+          "legendFormat": "Lease Term",
           "range": true,
           "refId": "A"
         }
@@ -187,7 +187,7 @@
         "type": "prometheus",
         "uid": "pcsm-prometheus"
       },
-      "description": "Role transitions per instance within the selected time range. 0 = stable, 1 = involved in one failover, >=3 = flapping. Uses $__range so it reflects the dashboard time picker.",
+      "description": "Role transitions per instance within the selected time range. 0 = stable, 1 = one role change, >=3 = flapping. Uses $__range so it reflects the dashboard time picker.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -398,7 +398,7 @@
         "type": "prometheus",
         "uid": "pcsm-prometheus"
       },
-      "description": "Time difference between the latest event on the source and the latest event applied on the target. Includes both change replication lag and initial sync lag.",
+      "description": "Estimated migration lag: source cluster time minus the last replicated time, in logical seconds. Catch-up lag: the clone's finish time minus the last replicated time, updated only until catch-up completes, so its last sample can stay on the graph afterwards.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -486,7 +486,7 @@
           "editorMode": "code",
           "expr": "(percona_clustersync_mongodb_lag_time_seconds) and on(instance) (percona_clustersync_mongodb_ha_active == 1)",
           "instant": false,
-          "legendFormat": "Lag Time — {{instance}}",
+          "legendFormat": "Migration Lag — {{instance}}",
           "range": true,
           "refId": "A"
         },
@@ -498,12 +498,12 @@
           "editorMode": "code",
           "expr": "(percona_clustersync_mongodb_initial_sync_lag_time_seconds) and on(instance) (percona_clustersync_mongodb_ha_active == 1)",
           "instant": false,
-          "legendFormat": "Initial Sync Lag Time — {{instance}}",
+          "legendFormat": "Catch-up Lag — {{instance}}",
           "range": true,
           "refId": "B"
         }
       ],
-      "title": "Lag Time",
+      "title": "Migration Lag",
       "type": "timeseries"
     },
     {

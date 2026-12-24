@@ -8,18 +8,19 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-// nameClaims gives each clone task its target name alone. A collection
-// renamed during the clone can resolve to a name another task is copying; the
-// later task waits for the earlier one, then works on the run's own copy
-// through the catalog's guarded commands.
-type nameClaims struct {
+// nameHolds serializes clone tasks by source namespace while they write
+// their target copies. A rename can move a collection onto a name another
+// task is copying; the later task waits for the earlier one, then works on
+// the migration's own copy through the catalog. These process-local holds
+// are separate from the catalog's checkpointed claims.
+type nameHolds struct {
 	mu   sync.Mutex
 	held map[string]chan struct{}
 }
 
-// claim waits until ns is free, takes it and returns its release, which may
+// hold waits until ns is free, takes it and returns its release, which may
 // be called more than once.
-func (n *nameClaims) claim(ctx context.Context, ns catalog.Namespace) (func(), error) {
+func (n *nameHolds) hold(ctx context.Context, ns catalog.Namespace) (func(), error) {
 	key := ns.String()
 
 	for {
@@ -51,9 +52,9 @@ func (n *nameClaims) claim(ctx context.Context, ns catalog.Namespace) (func(), e
 	}
 }
 
-// tryClaim takes ns when it is free and reports whether it did. It never
+// tryHold takes ns when it is free and reports whether it did. It never
 // waits: a task holding one name may not wait for another.
-func (n *nameClaims) tryClaim(ns catalog.Namespace) (func(), bool) {
+func (n *nameHolds) tryHold(ns catalog.Namespace) (func(), bool) {
 	key := ns.String()
 
 	n.mu.Lock()

@@ -80,7 +80,7 @@ func TestCheckpoint(t *testing.T) {
 				t.Parallel()
 				r := &mockReplicator{checkpoint: &repl.Checkpoint{
 					StartTime: time.Unix(1, 0), Error: cause,
-					CheckpointOpTime: bson.Timestamp{T: 7, I: 3},
+					ResumePoint: bson.Timestamp{T: 7, I: 3},
 				}}
 				p := &PCSM{
 					state: StatePausing, repl: r, clone: finishedLifecycleCloner(),
@@ -103,7 +103,7 @@ func TestCheckpoint(t *testing.T) {
 					require.Contains(t, cp.Error, cause)
 				}
 
-				require.Equal(t, bson.Timestamp{T: 7, I: 3}, cp.Repl.CheckpointOpTime)
+				require.Equal(t, bson.Timestamp{T: 7, I: 3}, cp.Repl.ResumePoint)
 			})
 		}
 	})
@@ -114,7 +114,7 @@ func TestCheckpoint(t *testing.T) {
 		p := &PCSM{
 			state:          StatePaused,
 			onStateChanged: func(State) {},
-			settings: runSettings{
+			settings: migrationSettings{
 				nsInclude: []string{"db1.*", "db2.coll"},
 				nsExclude: []string{"db1.excluded"},
 			},
@@ -281,7 +281,7 @@ func TestRecover_QuiescentPipeline(t *testing.T) {
 				repl:           &mockReplicator{doneCh: doneCh, pauseTime: time.Unix(1, 0)},
 				finalizeStatus: &FinalizeStatus{Completed: true},
 				err:            errors.New("stale pipeline error"),
-				settings:       runSettings{nsInclude: []string{"old.*"}, nsExclude: []string{"old.excluded"}},
+				settings:       migrationSettings{nsInclude: []string{"old.*"}, nsExclude: []string{"old.excluded"}},
 			}
 
 			cp := checkpoint{
@@ -413,8 +413,8 @@ func TestRecover(t *testing.T) {
 		t.Parallel()
 
 		// A running checkpoint with a started-but-unfinished clone means the
-		// clone was interrupted by failover. Recover must fail instead of
-		// resuming.
+		// clone was interrupted by a restart or PCSM failover. Recover returns
+		// successfully but restores the migration as failed instead of resuming.
 		cp := checkpoint{
 			State: StateRunning,
 			Clone: &clone.Checkpoint{
@@ -514,9 +514,8 @@ func TestRecover(t *testing.T) {
 		assert.Nil(t, p.finalizeStatus)
 	})
 
-	// Note: Recovery from StateRunning triggers doResume() which spawns run() goroutine.
-	// This requires real MongoDB clients to function properly. The goroutine will exit
-	// gracefully when the mocks don't behave like real clients. This path is tested via E2E.
+	// Recover launches run for StateRunning unless the clone was
+	// interrupted; that case restores as failed without launching work.
 }
 
 func TestSetOnStateChanged(t *testing.T) {
@@ -586,7 +585,7 @@ func TestStatus_ReportsComponentFailureBeforeRunStops(t *testing.T) {
 			wantErr: "clone: component failed while stopping",
 		},
 		{
-			name: "replication failure", state: StateRunning, replErr: cause,
+			name: "change replication failure", state: StateRunning, replErr: cause,
 			wantErr: "change replication: component failed while stopping",
 		},
 		{
@@ -677,7 +676,7 @@ func TestStatus(t *testing.T) {
 		status := p.Status(context.Background())
 
 		assert.Equal(t, now, status.Repl.StartTime)
-		assert.Equal(t, bson.Timestamp{T: 100, I: 1}, status.Repl.LastReplicatedOpTime)
+		assert.Equal(t, bson.Timestamp{T: 100, I: 1}, status.Repl.LastReplicatedTime)
 	})
 
 	t.Run("error from pcsm", func(t *testing.T) {

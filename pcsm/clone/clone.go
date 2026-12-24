@@ -36,7 +36,7 @@ type Catalog interface {
 	CheckCollections(ctx context.Context, nss []catalog.Namespace) error
 	CollisionResolution() catalog.CollisionResolution
 	Rename(ctx context.Context, db, coll, targetDB, targetColl string) error
-	// CollectionSharded reports whether the run sharded collection db.coll
+	// CollectionSharded reports whether the migration sharded collection db.coll
 	// on the target, and whether the catalog holds it.
 	CollectionSharded(db, coll string) (sharded, held bool)
 }
@@ -72,8 +72,8 @@ type Clone struct {
 	target   *mongo.Client // Target MongoDB client
 	catalog  Catalog       // Catalog for managing collections and indexes
 	resolver sel.Resolver  // Namespace resolver
-	// claims gives each clone task its target name alone.
-	claims  nameClaims
+	// holds serializes clone tasks by source namespace for their target copies.
+	holds   nameHolds
 	options *Options // Clone options
 
 	targetIsSharded bool
@@ -84,17 +84,17 @@ type Clone struct {
 
 	doneCh chan struct{}
 
-	// namespaces is the inventory Start collected.
+	// namespaces is the clone inventory Start collected.
 	namespaces []namespaceInfo
-	// startSaver saves a checkpoint of the run; see [Clone.SetStartSaver].
+	// startSaver saves a checkpoint of the migration; see [Clone.SetStartSaver].
 	startSaver func(ctx context.Context) error
 
 	sizeMap    sizeMap
 	totalSize  uint64        // Estimated total bytes to be cloned
 	copiedSize atomic.Uint64 // Bytes copied so far
 
-	startTS  bson.Timestamp // source cluster timestamp when cloning started
-	finishTS bson.Timestamp // source cluster timestamp when cloning completed
+	startTS  bson.Timestamp // Source cluster time anchoring the start of the clone window
+	finishTS bson.Timestamp // Source cluster time ending the clone window
 
 	startTime  time.Time
 	finishTime time.Time
@@ -247,9 +247,9 @@ func (c *Clone) Done() <-chan struct{} {
 	return c.doneCh
 }
 
-// SetStartSaver installs save, which saves a checkpoint of the run and returns
+// SetStartSaver installs save, which saves a checkpoint of the migration and returns
 // once it is acknowledged. [Clone.Start] calls it after marking the clone
-// started and before the first copy write, so a run restored after that write
+// started and before the first copy write, so a migration restored after that write
 // finds the clone interrupted instead of cloning again into its own partial
 // copy.
 func (c *Clone) SetStartSaver(save func(ctx context.Context) error) {
@@ -259,12 +259,13 @@ func (c *Clone) SetStartSaver(save func(ctx context.Context) error) {
 	c.startSaver = save
 }
 
-// Start captures the oplog anchor and inventory, checks the target databases,
-// saves the started clone (see [Clone.SetStartSaver]), then starts copying. A
-// failed start leaves the clone unstarted.
+// Start captures the oplog anchor and clone inventory, checks target namespace
+// limits, prepares target databases and checks collection occupancy under
+// failColls, then saves the started clone (see [Clone.SetStartSaver]) before
+// copying. A failed start leaves the clone unstarted.
 //
 // Start reserves the clone before preparing, so a concurrent Start is rejected
-// before it can replace the anchor, the inventory or the database records.
+// before it can replace the anchor, the clone inventory or the database claims.
 func (c *Clone) Start(ctx context.Context) error {
 	c.lock.Lock()
 	err := c.checkStartableLocked()
@@ -336,7 +337,7 @@ func (c *Clone) Start(ctx context.Context) error {
 		}
 	}
 
-	log.New("clone").Info("Starting Data Clone")
+	log.New("clone").Info("Starting clone")
 
 	go c.runToCompletion(ctx)
 
@@ -377,7 +378,7 @@ func (c *Clone) runToCompletion(ctx context.Context) {
 
 	if err != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		lg.With(log.Elapsed(time.Since(c.startTime)), log.Size(c.copiedSize.Load())).
-			Info("Data Clone canceled with its tenure")
+			Info("Clone canceled with its tenure")
 
 		return
 	}
@@ -391,14 +392,14 @@ func (c *Clone) runToCompletion(ctx context.Context) {
 
 	if err != nil {
 		lg.With(log.Elapsed(elapsed)).
-			Errorf(err, "Data Clone has failed: %s in %s",
+			Errorf(err, "Clone has failed: %s in %s",
 				humanize.Bytes(c.copiedSize.Load()), elapsed.Round(time.Second))
 
 		return
 	}
 
 	lg.With(log.Elapsed(elapsed), log.Size(c.copiedSize.Load())).
-		Infof("Data Clone completed: %s in %s",
+		Infof("Clone completed: %s in %s",
 			humanize.Bytes(c.copiedSize.Load()), elapsed.Round(time.Second))
 }
 
@@ -431,7 +432,7 @@ func (c *Clone) run(ctx context.Context) error {
 	return nil
 }
 
-// prepare captures the oplog anchor and the inventory of namespaces to copy.
+// prepare captures the oplog anchor and the clone inventory.
 func (c *Clone) prepare(ctx context.Context) ([]namespaceInfo, error) {
 	lg := log.Ctx(ctx)
 
@@ -486,7 +487,7 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 	// One attempt-wide context for the manager and every collection. Inserts
 	// run on the manager's context, not the collection's, so the first fatal
 	// error cancels them too and the failing task can drain its progress and
-	// return. The run's own context is left alone: cancellation there ends the
+	// return. The execution's own context is left alone: cancellation there ends the
 	// tenure, cancellation here is a failure.
 	attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
 	defer cancelAttempt(nil)
@@ -514,7 +515,7 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 	// A fatal error aborts the attempt with itself as the cause. A sibling
 	// task can return the resulting cancellation before the failing task has
 	// drained its progress, and the group keeps whichever returned first; on a
-	// live run, report the cause rather than the cancellation.
+	// live execution, report the cause rather than the cancellation.
 	if ctx.Err() == nil && errors.Is(err, context.Canceled) {
 		cause := context.Cause(attemptCtx)
 		if !errors.Is(cause, context.Canceled) {
@@ -522,10 +523,10 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 		}
 	}
 
-	return err //nolint:wrapcheck // task errors already carry their namespace
+	return err
 }
 
-// cloneTask copies one inventory entry to completion, following a rename of
+// cloneTask copies one clone inventory entry to completion, following a rename of
 // the source collection, and commits the task's accounting only once the
 // whole task succeeded.
 //
@@ -545,8 +546,8 @@ func (c *Clone) cloneTask(
 	abortTask := func(cause error) { abort(errors.Wrap(cause, ns.String())) }
 
 	// A task works on its target name alone: a sibling whose collection was
-	// renamed onto it waits for it, then works on the run's own copy.
-	release, err := c.claims.claim(ctx, ns.Namespace)
+	// renamed onto it waits for it, then works on the migration's own copy.
+	release, err := c.holds.hold(ctx, ns.Namespace)
 	if err != nil {
 		return errors.Wrap(err, ns.String())
 	}
@@ -579,7 +580,7 @@ func (c *Clone) cloneTask(
 			return errors.Wrap(err, ns.String())
 		}
 
-		// check if the collection was renamed during clone.
+		// Resolve the inventory's collection generation by UUID after each copy.
 
 		if ns.UUID == nil { // view cannot be renamed
 			break
@@ -587,7 +588,7 @@ func (c *Clone) cloneTask(
 
 		name, err := mdb.GetCollectionNameByUUID(ctx, c.source, ns.Database, *ns.UUID)
 		if err != nil {
-			if errors.Is(err, mdb.ErrNotFound) { // dropped
+			if errors.Is(err, mdb.ErrNotFound) { // UUID gone; a drop or movePrimary can cause this.
 				lg.Warnf("Collection %s not found", ns.Namespace)
 
 				break
@@ -607,11 +608,11 @@ func (c *Clone) cloneTask(
 		}
 
 		// The new name is resolved like any other: a failing resolution does
-		// not copy a collection renamed out of the run's scope.
+		// not copy a collection renamed out of the migration's scope.
 		leaves := c.catalog.CollisionResolution().Fails() && !c.resolver.Scope().Selected(ns.Database, name)
 
-		// The inventory was checked under the old name. A name the run does
-		// not copy needs no room on the target.
+		// The clone inventory was checked under the old name. A name the
+		// migration does not copy needs no room on the target.
 		if !leaves {
 			renamed := ns
 			renamed.Collection = name
@@ -667,7 +668,7 @@ func (c *Clone) cloneTask(
 
 		lg = log.Ctx(ctx).With(nsAttrs(c.resolver, ns.Namespace)...)
 
-		release, err = c.claims.claim(ctx, ns.Namespace)
+		release, err = c.holds.hold(ctx, ns.Namespace)
 		if err != nil {
 			return errors.Wrap(err, ns.String())
 		}
@@ -748,7 +749,7 @@ func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace) error
 }
 
 // checkTargetNamespaces refuses an inventory the target can't hold, before
-// PrepareDatabases lists, drops or records a target database: a mapped source
+// PrepareDatabases lists, drops or claims a target database: a mapped source
 // database can give a namespace a longer name on the target than on the source
 // (see [sel.Resolver.CheckTargetNamespace]). Every namespace is held to
 // [sel.MaxNamespaceBytes]. On a sharded target, one that only exceeds
@@ -824,7 +825,7 @@ func (c *Clone) doCollectionClone(
 	c.lock.Unlock()
 
 	lg.With(log.Count(nsSize.Count), log.Size(nsSize.Size)).
-		Debugf("Starting %q collection clone: %d documents (%s)",
+		Debugf("Starting %q collection clone: %d documents (%s)", // QA matches this line
 			ns, nsSize.Count, humanize.Bytes(nsSize.Size))
 
 	startedAt = time.Now()
@@ -843,10 +844,10 @@ func (c *Clone) doCollectionClone(
 		return 0, errors.Wrap(err, "$collStats")
 	}
 
-	// The task is the source UUID: a different collection living at this
-	// name now is a different generation. Leave it to the caller's UUID
-	// lookup, which decides between renamed and dropped; replay creates the
-	// new one from its own events.
+	// The task tracks a collection generation by its source UUID. A different
+	// UUID under this name belongs to another generation. Leave the task's
+	// collection to the caller's UUID lookup; catch-up handles the replacement's
+	// own events. A missing UUID alone does not prove a drop (movePrimary).
 	if task.UUID != nil && spec.UUID != nil && !bytes.Equal(spec.UUID.Data, task.UUID.Data) {
 		return 0, NamespaceNotFoundError{ns.Database, ns.Collection}
 	}
@@ -1006,7 +1007,7 @@ var errDroppedDuringCopy = errors.New("collection dropped during its copy")
 
 // forgetDroppedCollection drops from the target, and from the size estimate,
 // a collection dropped on the source while it was being copied. A failed drop
-// fails the clone: a collision there is a write the run may not make, and a
+// fails the clone: a collision there is a write the migration may not make, and a
 // copy left behind would be met as occupied.
 func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespace, uuid *bson.Binary) error {
 	lg := log.Ctx(ctx) // the task's, which names ns
@@ -1321,7 +1322,7 @@ func (c *Clone) ownsCopy(ns catalog.Namespace, uuid *bson.Binary) bool {
 const maxVacateChain = 16
 
 // errCrossedRenames fails a clone whose copies were renamed onto each other
-// in a way it cannot untangle without overwriting one: a new run copies them
+// in a way it cannot untangle without overwriting one: a new migration copies them
 // as they are then.
 var errCrossedRenames = errors.New("collections renamed onto each other during the clone")
 
@@ -1386,7 +1387,7 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 		return errors.Wrap(err, "check target namespaces")
 	}
 
-	release, ok := c.claims.tryClaim(dest)
+	release, ok := c.holds.tryHold(dest)
 	if !ok {
 		return errors.Wrapf(errCrossedRenames, "the copy under %q belongs under %q, which another task holds",
 			ns, dest)

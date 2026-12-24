@@ -44,7 +44,6 @@ func TestValidateHALeaseTTL(t *testing.T) {
 	}
 }
 
-//nolint:paralleltest // Viper and environment bindings are process-global.
 func TestLoadHALeaseTTL(t *testing.T) {
 	for _, tc := range []struct {
 		name string

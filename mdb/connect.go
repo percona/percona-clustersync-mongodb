@@ -26,10 +26,10 @@ const DriverDefaultMaxPoolSize uint64 = 100
 
 // abortOnCloseDialer dials like net.Dialer and sets SO_LINGER to zero on
 // every TCP connection, so Close sends RST and discards unsent data instead of
-// queuing a FIN behind it. The HA fence closes a demoted instance's target
-// connections; without this, a write that instance handed to the kernel
-// during a network partition is retransmitted once the partition heals and
-// lands on the target under a lease the instance no longer holds.
+// queuing a FIN behind it. Closing a target connection must discard unsent
+// data: otherwise a write buffered during a partition can be retransmitted
+// after the instance loses its lease. This is connection containment, not
+// server-side fencing of target data writes.
 type abortOnCloseDialer struct {
 	net.Dialer
 }
@@ -55,7 +55,7 @@ func (d *abortOnCloseDialer) DialContext(ctx context.Context, network, address s
 	return conn, nil
 }
 
-// Connect establishes a connection to a MongoDB instance using the provided URI.
+// Connect establishes a client connection to a MongoDB deployment using the provided URI.
 func Connect(ctx context.Context, uri string, cfg *config.Config) (*mongo.Client, error) {
 	if uri == "" {
 		return nil, errors.New("invalid MongoDB URI")
@@ -75,7 +75,8 @@ func Connect(ctx context.Context, uri string, cfg *config.Config) (*mongo.Client
 		SetServerAPIOptions(
 			options.ServerAPI(options.ServerAPIVersion1).
 				SetStrict(false).
-				SetDeprecationErrors(true)).
+				SetDeprecationErrors(true),
+		).
 		SetReadPreference(readpref.Primary()).
 		SetReadConcern(readconcern.Majority()).
 		SetWriteConcern(writeconcern.Majority()).

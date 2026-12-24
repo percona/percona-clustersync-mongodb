@@ -79,7 +79,7 @@ func newRootCmd() *cobra.Command {
 
 	rootCmd := &cobra.Command{
 		Use:   "pcsm",
-		Short: "Percona ClusterSync for MongoDB replication tool",
+		Short: "Percona ClusterSync for MongoDB: replicates one MongoDB cluster into another",
 
 		SilenceUsage: true,
 
@@ -148,12 +148,12 @@ func newRootCmd() *cobra.Command {
 		mongoDBOperationTimeoutHelp)
 
 	rootCmd.Flags().String("group-name", config.DefaultGroup,
-		"HA group name, recorded and advertised for observability "+
+		"PCSM group name, recorded and advertised for observability "+
 			"(cross-group isolation is not yet enforced)")
 	rootCmd.Flags().Duration("ha-lease-ttl", config.LeaseTTL,
 		"How long the HA lease stays valid after a renewal. "+
 			"The ACTIVE tolerates target outages up to this long before it steps down, "+
-			"a standby takes over after it. Set the same value on every instance.")
+			"a STANDBY becomes ACTIVE after it. Set the same value on every instance.")
 
 	rootCmd.Flags().StringSlice("source-client-compressors", nil,
 		fmt.Sprintf("Compressors for the source MongoDB client (comma-separated: zstd,zlib,snappy; default: %s)",
@@ -209,7 +209,7 @@ func newVersionCmd() *cobra.Command {
 func newStatusCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
-		Short: "Get the status of the replication process",
+		Short: "Get the status of the migration",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return NewClient(cfg.Port).Status(cmd.Context())
 		},
@@ -224,9 +224,9 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "start",
-		Short: "Start Cluster Replication",
+		Short: "Start a migration",
 		// A value after a list flag is a separate argument: without this,
-		// "--namespace-mapping a=b c=d" would start a run that maps a only.
+		// "--namespace-mapping a=b c=d" would start a migration that maps a only.
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			pauseOnInitialSync, _ := cmd.Flags().GetBool("pause-on-initial-sync")
@@ -336,19 +336,19 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 
 	cmd.Flags().Bool("pause-on-initial-sync", false, "")
 	cmd.Flags().String("target-write-concern", "majority",
-		"Write concern for clone and replication data writes (majority or a positive integer)")
+		"Write concern for clone and change replication data writes (majority or a positive integer)")
 	cmd.Flags().MarkHidden("pause-on-initial-sync") //nolint:errcheck
 
 	cmd.Flags().StringSlice("include-namespaces", nil,
-		"Namespaces to include in the replication (e.g. db1.collection1,db2.collection2)")
+		"Namespaces to include in the migration (e.g. db1.collection1,db2.collection2)")
 	cmd.Flags().StringSlice("exclude-namespaces", nil,
-		"Namespaces to exclude from the replication (e.g. db3.collection3,db4.*)")
+		"Namespaces to exclude from the migration (e.g. db3.collection3,db4.*)")
 	cmd.Flags().String("ns-collision-resolution", string(catalog.CollisionFailDatabases),
-		"What to do when the target already holds a namespace the run is about to write into: "+
+		"What to do when the target already holds a namespace the migration is about to write into: "+
 			"failDbs (fail on an existing database), failColls (fail on an existing collection or view), "+
 			"dropDbs (drop the database) or dropColls (drop each collection before creating it)")
 	// StringArray, not StringSlice: StringSlice turns an empty occurrence into
-	// zero entries, which would start a run without the mapping.
+	// zero entries, which would start a migration without the mapping.
 	cmd.Flags().StringArrayVar(&namespaceMappingArgs, "namespace-mapping", nil,
 		"Source databases to write into another target database, as src=dst "+
 			"(e.g. db1=db1_copy,db2=db2_copy). Unlisted databases keep their name; "+
@@ -370,9 +370,9 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 		"Skip chunk pre-splitting of sharded collections on the target (keeps the native chunk layout)")
 
 	cmd.Flags().Int("repl-num-workers", 0,
-		"Number of replication workers (0 = auto)")
+		"Number of change replication workers (0 = auto)")
 	cmd.Flags().Int("repl-change-stream-batch-size", 0,
-		fmt.Sprintf("Change stream batch size for replication (default: %d)",
+		fmt.Sprintf("Change stream batch size for change replication (default: %d)",
 			config.ChangeStreamBatchSize))
 	cmd.Flags().Int("repl-event-queue-size", 0,
 		fmt.Sprintf("Event queue size between change stream reader and dispatcher (default: %d)",
@@ -399,7 +399,7 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 func newFinalizeCmd(cfg *config.Config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "finalize",
-		Short: "Finalize Cluster Replication",
+		Short: "Finalize the migration",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return NewClient(cfg.Port).Finalize(cmd.Context())
 		},
@@ -411,7 +411,7 @@ func newFinalizeCmd(cfg *config.Config) *cobra.Command {
 func newPauseCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
 		Use:   "pause",
-		Short: "Pause Cluster Replication",
+		Short: "Pause change replication",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return NewClient(cfg.Port).Pause(cmd.Context())
 		},
@@ -421,7 +421,7 @@ func newPauseCmd(cfg *config.Config) *cobra.Command {
 func newResumeCmd(cfg *config.Config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "resume",
-		Short: "Resume Cluster Replication",
+		Short: "Resume change replication",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			fromFailure, _ := cmd.Flags().GetBool("from-failure")
 
@@ -441,7 +441,10 @@ func newResumeCmd(cfg *config.Config) *cobra.Command {
 func newResetCmd(cfg *config.Config) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "reset",
-		Short: "Reset PCSM state (heartbeat and recovery data)",
+		Short: "Clear the PCSM group's lease, checkpoint and instance state",
+		// An argument the parent accepted would run the full reset in place of
+		// a misspelled or removed partial one.
+		Args: cobra.NoArgs,
 		// Reset command has an override for the --target flag
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			err := cmd.Root().PersistentPreRunE(cmd, args)
@@ -473,7 +476,7 @@ func newResetCmd(cfg *config.Config) *cobra.Command {
 
 	cmd.AddCommand(
 		newResetRecoveryCmd(cfg),
-		newResetMembersCmd(cfg),
+		newResetInstancesCmd(cfg),
 		newResetLeaseCmd(cfg),
 	)
 
@@ -484,10 +487,11 @@ func newResetLeaseCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
 		Use:    "lease",
 		Hidden: true,
+		Args:   cobra.NoArgs,
 		Short:  "Reset HA lease state",
-		Long: "Delete the HA lease document only. Lease terms restart at 1, below the term of a " +
-			"surviving checkpoint, so the next instance opens one fenced tenure per term until it " +
-			"reaches the checkpoint's. Use 'pcsm reset' to reset the lease and recovery state " +
+		Long: "Delete the HA lease document only. Lease terms restart at 1, below the lease term of a " +
+			"surviving checkpoint, so the next instance opens one fenced tenure per lease term until it " +
+			"reaches the checkpoint's. Use 'pcsm reset' to reset the lease and checkpoint " +
 			"together. Stop every instance before running either.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
@@ -520,7 +524,8 @@ func newResetRecoveryCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
 		Use:    "recovery",
 		Hidden: true,
-		Short:  "Reset recovery state",
+		Args:   cobra.NoArgs,
+		Short:  "Delete the checkpoint only",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 
@@ -536,7 +541,7 @@ func newResetRecoveryCmd(cfg *config.Config) *cobra.Command {
 				}
 			}()
 
-			err = DeleteRecoveryData(ctx, target)
+			err = DeleteCheckpoint(ctx, target)
 			if err != nil {
 				return err
 			}
@@ -548,11 +553,15 @@ func newResetRecoveryCmd(cfg *config.Config) *cobra.Command {
 	}
 }
 
-func newResetMembersCmd(cfg *config.Config) *cobra.Command {
+func newResetInstancesCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
-		Use:    "members",
-		Hidden: true,
-		Short:  "Reset HA member state",
+		Use: "instances",
+		// members is the name this command had before instances: existing
+		// automation must keep resetting instance state, not everything.
+		Aliases: []string{"members"},
+		Hidden:  true,
+		Args:    cobra.NoArgs,
+		Short:   "Reset HA instance state",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx := cmd.Context()
 
@@ -568,12 +577,12 @@ func newResetMembersCmd(cfg *config.Config) *cobra.Command {
 				}
 			}()
 
-			err = ha.DeleteMembers(ctx, target)
+			err = ha.DeleteInstances(ctx, target)
 			if err != nil {
-				return errors.Wrap(err, "delete members")
+				return errors.Wrap(err, "delete instances")
 			}
 
-			log.New("cli").Info("OK: reset members")
+			log.New("cli").Info("OK: reset instances")
 
 			return nil
 		},
@@ -593,26 +602,29 @@ func resetState(ctx context.Context, cfg *config.Config) error {
 		}
 	}()
 
-	err = ha.DeleteLease(ctx, target)
+	// Liveness and legacy cleanup run before the lease goes: a failure between
+	// deleting the lease and deleting the checkpoint would restart lease terms
+	// below the surviving checkpoint's.
+	err = ha.DeleteInstances(ctx, target)
 	if err != nil {
-		return errors.Wrap(err, "delete lease")
+		return errors.Wrap(err, "delete instances")
 	}
 
-	err = ha.DeleteMembers(ctx, target)
-	if err != nil {
-		return errors.Wrap(err, "delete members")
-	}
-
-	// Part of the 0.9.0 -> 0.10.0 migration; startup separately refuses to run
+	// Part of the 0.9.0 -> 0.10.0 version change; startup separately refuses to run
 	// against a live 0.9 instance via checkNoLegacyInstance.
 	err = dropLegacyHeartbeat(ctx, target)
 	if err != nil {
 		return errors.Wrap(err, "drop legacy heartbeat")
 	}
 
-	err = DeleteRecoveryData(ctx, target)
+	err = ha.DeleteLease(ctx, target)
 	if err != nil {
-		return errors.Wrap(err, "delete recovery data")
+		return errors.Wrap(err, "delete lease")
+	}
+
+	err = DeleteCheckpoint(ctx, target)
+	if err != nil {
+		return errors.Wrap(err, "delete checkpoint")
 	}
 
 	return nil
@@ -624,7 +636,7 @@ var errLegacyInstance = errors.New(
 )
 
 // checkNoLegacyInstance detects a live pre-0.10.0 PCSM instance on the target.
-// 0.9 checkpoints carry no term and would bypass 0.10's fence.
+// Pre-0.10 writers do not enforce the checkpoint fence.
 func checkNoLegacyInstance(ctx context.Context, target *mongo.Client) error {
 	var doc struct {
 		Time int64 `bson:"time"`
@@ -673,7 +685,6 @@ func runServer(cfg *config.Config) error {
 	go func() {
 		<-ctx.Done()
 
-		//nolint:contextcheck // Cleanup must outlive shutdown cancellation while retaining context values.
 		err := util.CtxWithTimeout(context.WithoutCancel(ctx), config.DisconnectTimeout, srv.Close)
 		if err != nil {
 			log.New("server").Error(err, "Close server")
@@ -718,34 +729,34 @@ type server struct {
 	sourceVersion  mdb.ServerVersion
 	sourceIsMongos bool
 	targetIsMongos bool
-	// membership maintains this instance's member document and runs the lease
-	// loop whose ownership reports drive the lifecycle; see observeOwnership.
-	membership *ha.Membership
+	// instance maintains this instance's liveness document and runs the lease
+	// loop whose holding reports drive the lifecycle; see observeHolding.
+	instance *ha.Instance
 
 	// promRegistry is the Prometheus registry for metrics.
 	promRegistry *prometheus.Registry
 
-	// mu serializes the lifecycle: ownership reports, fenced checkpoints,
+	// mu serializes the lifecycle: holding reports, fenced checkpoints,
 	// shutdown and request admission. It guards tenure, term and minTerm. The
-	// advertised (role, term) lives in membership; read it via
-	// membership.CurrentRole().
+	// advertised (role, term) lives in instance; read it via
+	// instance.CurrentRole().
 	mu sync.Mutex
 	// tenure is the current ACTIVE tenure, nil while STANDBY.
 	tenure *tenure
 	// term is the last lease term this instance held; advertised with the role.
-	term ha.Term
-	// minTerm is the lowest term a new tenure may open at: above every term a
+	term ha.LeaseTerm
+	// minTerm is the lowest lease term a new tenure may open at: above every lease term a
 	// tenure of this process ran at, so no two tenures ever write under one
-	// term. Ownership below it is advanced through the lease instead of acted
+	// lease term. Holding below it is advanced through the lease instead of acted
 	// on.
-	minTerm ha.Term
+	minTerm ha.LeaseTerm
 }
 
 // createServer creates a new server with the given options.
 //
 // Source and target connections are established eagerly, before the HA role is
 // known, so an unreachable source or incompatible version fails at boot rather
-// than on the failover path, and promotion stays low-latency. A STANDBY's idle
+// than on the PCSM failover path, and becoming ACTIVE stays low-latency. A STANDBY's idle
 // source connection carries only driver monitoring traffic.
 func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 	lg := log.Ctx(ctx)
@@ -814,7 +825,7 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 	}
 
 	if crossVersion {
-		lg.Infof("Cross-version replication: source %s → target %s", sourceVersion, targetVersion)
+		lg.Infof("Cross-version migration: source %s → target %s", sourceVersion, targetVersion)
 	}
 
 	if srcHello == nil {
@@ -843,7 +854,7 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 	lg.Infof("FCV: source %s, target %s", sourceFCV, targetFCV)
 
 	if sourceFCV.Compare(targetFCV) < 0 {
-		lg.Warnf("Source FCV %[1]s is lower than target FCV %[2]s: reversing the replication "+
+		lg.Warnf("Source FCV %[1]s is lower than target FCV %[2]s: a migration in the other "+
 			"direction (target to source) will not be possible unless the source FCV is raised to %[2]s",
 			sourceFCV, targetFCV)
 	}
@@ -858,25 +869,25 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 		groupName = config.DefaultGroup
 	}
 
-	membership, err := ha.JoinMembership(ctx, target, ha.MembershipOptions{
+	instance, err := ha.JoinGroup(ctx, target, ha.InstanceOptions{
 		Group:       groupName,
 		LeaseTTL:    cfg.HALeaseTTL,
 		Port:        cfg.Port,
 		PCSMVersion: buildVersion(),
 	})
 	if err != nil {
-		return nil, errors.Wrap(err, "join membership")
+		return nil, errors.Wrap(err, "join PCSM group")
 	}
 
-	lg.Infof("Config: HALeaseTTL: %s", membership.LeaseTTL())
+	lg.Infof("Config: HALeaseTTL: %s", instance.LeaseTTL())
 
 	promRegistry := prometheus.NewRegistry()
 	metrics.Init(promRegistry)
 
 	// Publish HA identity and seed the role gauges so a STANDBY exports its
 	// state from the first scrape, before FirstLeaseTick settles the role.
-	metrics.SetHAInfo(membership.InstanceID(), membership.Group())
-	initialRole, initialTerm := membership.CurrentRole()
+	metrics.SetHAInfo(instance.InstanceID(), instance.Group())
+	initialRole, initialTerm := instance.CurrentRole()
 	metrics.SetHARoleAndTerm(initialRole == ha.RoleActive, int64(initialTerm))
 
 	s := &server{
@@ -886,17 +897,17 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 		sourceVersion:  sourceVersion,
 		sourceIsMongos: srcHello.IsMongos(),
 		targetIsMongos: tgtHello.IsMongos(),
-		membership:     membership,
+		instance:       instance,
 		promRegistry:   promRegistry,
 	}
 
-	// Settle ownership before the HTTP server serves any request; see
+	// Settle holding before the HTTP server serves any request; see
 	// FirstLeaseTick. A won lease opens the first tenure.
-	s.membership.FirstLeaseTick(ctx, s.ownershipObserver(ctx))
+	s.instance.FirstLeaseTick(ctx, s.holdingObserver(ctx))
 
 	s.logInitialRole()
 
-	go s.membership.RunLease(ctx, s.ownershipObserver(ctx))
+	go s.instance.RunLease(ctx, s.holdingObserver(ctx))
 
 	return s, nil
 }
@@ -904,7 +915,7 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 // logInitialRole logs the role settled at startup. The lifecycle only logs
 // transitions, which never happen for an instance that starts and stays STANDBY.
 func (s *server) logInitialRole() {
-	role, term := s.membership.CurrentRole()
+	role, term := s.instance.CurrentRole()
 	lg := log.New("ha:role").With(log.Int64("term", int64(term)))
 
 	if role == ha.RoleActive {
@@ -917,17 +928,17 @@ func (s *server) logInitialRole() {
 }
 
 // Close ends the ACTIVE tenure and joins its pipeline's work, releases the
-// lease (so a standby can take over promptly), leaves the membership set, and
+// lease (so a STANDBY can become ACTIVE promptly), leaves the PCSM group, and
 // closes the server connections. The tenure ends before the lease is released,
-// so no pipeline execution outlives the lease; a command already on the wire
-// may still apply.
+// so pipeline cancellation precedes lease release. A join cut short by ctx
+// may leave cleanup running, and a command already on the wire may still apply.
 func (s *server) Close(ctx context.Context) error {
 	s.mu.Lock()
 	s.endTenure(ctx, log.New("ha:role"))
 	s.mu.Unlock()
 
-	err0 := s.membership.Release(ctx)
-	err1 := s.membership.Stop(ctx)
+	err0 := s.instance.Release(ctx)
+	err1 := s.instance.Stop(ctx)
 	err2 := s.sourceCluster.Disconnect(ctx)
 	err3 := s.targetCluster.Disconnect(ctx)
 
@@ -1016,15 +1027,15 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	res.EventsApplied = status.Repl.EventsApplied
 	res.LagTimeSeconds = status.TotalLagTimeSeconds
 
-	if !status.Repl.LastReplicatedOpTime.IsZero() {
+	if !status.Repl.LastReplicatedTime.IsZero() {
 		ts := fmt.Sprintf("%d.%d",
-			status.Repl.LastReplicatedOpTime.T,
-			status.Repl.LastReplicatedOpTime.I)
+			status.Repl.LastReplicatedTime.T,
+			status.Repl.LastReplicatedTime.I)
 
-		isoDate := time.Unix(int64(status.Repl.LastReplicatedOpTime.T),
-			int64(status.Repl.LastReplicatedOpTime.I)).UTC()
+		isoDate := time.Unix(int64(status.Repl.LastReplicatedTime.T),
+			int64(status.Repl.LastReplicatedTime.I)).UTC()
 
-		res.LastReplicatedOpTime = &lastReplicatedOpTime{
+		res.LastReplicatedTime = &lastReplicatedTime{
 			TS:      ts,
 			ISODate: isoDate.Format(time.RFC3339),
 		}
@@ -1434,25 +1445,23 @@ type meInfo struct {
 	InstanceID string `json:"instanceId"`
 }
 
-// groupMember is one instance in the HA group, as advertised in the members
-// collection.
-type groupMember struct {
+// groupInstance describes one live PCSM instance in the group.members response field.
+type groupInstance struct {
 	InstanceID string  `json:"instanceId"`
 	Host       string  `json:"host,omitempty"`
 	Port       int     `json:"port,omitempty"`
 	Role       ha.Role `json:"role"`
 }
 
-// groupInfo describes the HA group this instance belongs to.
+// groupInfo is the responding instance's view of its PCSM group.
 type groupInfo struct {
-	Name    string        `json:"name,omitempty"`
-	Term    ha.Term       `json:"term"`
-	Members []groupMember `json:"members"`
+	Name      string          `json:"name,omitempty"`
+	Term      ha.LeaseTerm    `json:"term"`
+	Instances []groupInstance `json:"members"`
 }
 
-// ResponseEnvelope is embedded in every API response. It advertises the
-// responding instance's identity and role plus the HA group view, so an
-// operator hitting any node can see who is ACTIVE and where.
+// ResponseEnvelope advertises the responding instance's identity and role,
+// plus its view of the PCSM group.
 //
 // Embedded as a pointer so a single-instance deployment (nil envelope) omits
 // the fields entirely. Must stay exported: encoding/json cannot decode into an
@@ -1463,38 +1472,38 @@ type ResponseEnvelope struct {
 	Group groupInfo `json:"group"`
 }
 
-// buildEnvelope assembles the response envelope from membership state and the
-// live member list. It returns nil unless more than one live member is
+// buildEnvelope assembles the response envelope from instance state and the
+// live instance list. It returns nil unless more than one live instance is
 // observed, so a single-instance deployment keeps responses byte-identical to
-// the pre-HA API. Pessimistic by design: a member-read error or a group
-// momentarily degraded to one node also omits the envelope, so HA consumers
+// the pre-HA API. Pessimistic by design: an instance-read error or a PCSM group
+// momentarily observed as a single instance also omits the envelope, so clients
 // must treat it as optional.
 func (s *server) buildEnvelope(ctx context.Context) *ResponseEnvelope {
-	members, err := ha.Members(ctx, s.targetCluster)
+	instances, err := ha.Instances(ctx, s.targetCluster)
 	if err != nil {
-		log.New("http:envelope").Warn("list members: " + err.Error())
+		log.New("http:envelope").Warn("list instances: " + err.Error())
 
 		return nil
 	}
 
-	if len(members) <= 1 {
+	if len(instances) <= 1 {
 		return nil
 	}
 
-	role, term := s.membership.CurrentRole()
+	role, term := s.instance.CurrentRole()
 
 	env := &ResponseEnvelope{
-		Me:   meInfo{InstanceID: s.membership.InstanceID()},
+		Me:   meInfo{InstanceID: s.instance.InstanceID()},
 		Role: role,
 		Group: groupInfo{
-			Name:    s.membership.Group(),
-			Term:    term,
-			Members: make([]groupMember, 0, len(members)),
+			Name:      s.instance.Group(),
+			Term:      term,
+			Instances: make([]groupInstance, 0, len(instances)),
 		},
 	}
 
-	for _, mem := range members {
-		env.Group.Members = append(env.Group.Members, groupMember{
+	for _, mem := range instances {
+		env.Group.Instances = append(env.Group.Instances, groupInstance{
 			InstanceID: mem.InstanceID,
 			Host:       mem.Host,
 			Port:       mem.Port,
@@ -1505,14 +1514,14 @@ func (s *server) buildEnvelope(ctx context.Context) *ResponseEnvelope {
 	return env
 }
 
-// activeMemberAddr returns the ACTIVE member's "host:port", or "" when the
+// activeInstanceAddr returns the ACTIVE instance's "host:port", or "" when the
 // envelope is nil or no ACTIVE is known.
-func activeMemberAddr(env *ResponseEnvelope) string {
+func activeInstanceAddr(env *ResponseEnvelope) string {
 	if env == nil {
 		return ""
 	}
 
-	for _, mem := range env.Group.Members {
+	for _, mem := range env.Group.Instances {
 		if mem.Role == ha.RoleActive {
 			return fmt.Sprintf("%s:%d", mem.Host, mem.Port)
 		}
@@ -1521,8 +1530,8 @@ func activeMemberAddr(env *ResponseEnvelope) string {
 	return ""
 }
 
-// notActiveResponse is the HTTP 409 body returned by a non-ACTIVE instance. It
-// carries the envelope so the caller can locate the ACTIVE instance.
+// notActiveResponse is the HTTP 409 body for a request without a ready ACTIVE
+// tenure. The optional envelope can identify the advertised ACTIVE instance.
 type notActiveResponse struct {
 	Ok      bool   `json:"ok"`
 	Err     string `json:"error"`
@@ -1536,7 +1545,7 @@ type notActiveResponse struct {
 // pipeline: work the request launches ends with the tenure and is refused
 // once the tenure has ended. A tenure still restoring its pipeline admits the
 // request once the restore is done, within the request's context, so a client
-// that reached a just-promoted instance is served rather than bounced. With
+// that reached an instance that just became ACTIVE is served rather than bounced. With
 // no tenure open for requests (STANDBY, or a tenure that has ended) it
 // answers 409 not_active and reports false.
 func (s *server) admit(ctx context.Context, w http.ResponseWriter) (context.Context, *pcsm.PCSM, bool) {
@@ -1555,23 +1564,23 @@ func (s *server) admit(ctx context.Context, w http.ResponseWriter) (context.Cont
 	// A request that expired while waiting is refused even if the tenure is
 	// ready by now: nothing may launch for a caller that has gone away.
 	if t == nil || t.ctx.Err() != nil || !t.isReady() || ctx.Err() != nil {
-		role, _ := s.membership.CurrentRole()
+		role, _ := s.instance.CurrentRole()
 		s.writeNotActive(ctx, w, role)
 
 		return ctx, nil, false
 	}
 
-	return pcsm.WithEpoch(ctx, t.ctx), t.pipeline, true
+	return pcsm.WithTenure(ctx, t.ctx), t.pipeline, true
 }
 
 // refusedNotActive answers 409 not_active when the pipeline refused a launch
-// because the request's epoch had ended, and reports whether it did.
+// because the request's tenure had ended, and reports whether it did.
 func (s *server) refusedNotActive(ctx context.Context, w http.ResponseWriter, err error) bool {
 	if !errors.Is(err, pcsm.ErrNotActive) {
 		return false
 	}
 
-	role, _ := s.membership.CurrentRole()
+	role, _ := s.instance.CurrentRole()
 	s.writeNotActive(ctx, w, role)
 
 	return true
@@ -1584,8 +1593,8 @@ func (s *server) writeNotActive(ctx context.Context, w http.ResponseWriter, role
 	switch {
 	case role == ha.RoleActive:
 		msg += " Its ACTIVE tenure is not open for requests; retry."
-	case activeMemberAddr(env) != "":
-		msg += " Active is running on " + activeMemberAddr(env) + "."
+	case activeInstanceAddr(env) != "":
+		msg += " Active is running on " + activeInstanceAddr(env) + "."
 	default:
 		msg += " No active instance is currently known."
 	}
@@ -1608,20 +1617,20 @@ func (s *server) writeNotActive(ctx context.Context, w http.ResponseWriter, role
 
 // startRequest represents the request body for the /start endpoint.
 type startRequest struct {
-	// TargetWriteConcern sets this run's data write concern; omitted means majority.
+	// TargetWriteConcern sets this migration's data write concern; omitted means majority.
 	TargetWriteConcern *string `json:"targetWriteConcern,omitempty"`
 
 	// PauseOnInitialSync indicates whether to pause after the initial sync.
 	PauseOnInitialSync bool `json:"pauseOnInitialSync,omitempty"`
 
-	// IncludeNamespaces are the namespaces to include in the replication.
+	// IncludeNamespaces are the namespaces to include in the migration.
 	IncludeNamespaces []string `json:"includeNamespaces,omitempty"`
-	// ExcludeNamespaces are the namespaces to exclude from the replication.
+	// ExcludeNamespaces are the namespaces to exclude from the migration.
 	ExcludeNamespaces []string `json:"excludeNamespaces,omitempty"`
-	// NSCollisionResolution is what the run does on a namespace collision:
-	// fail (also when omitted), dropDbs or dropColls.
+	// NSCollisionResolution is what the migration does on a namespace collision:
+	// failDbs (also when omitted), failColls, dropDbs or dropColls.
 	NSCollisionResolution string `json:"nsCollisionResolution,omitempty"`
-	// NamespaceMapping maps a source database to the target database the run
+	// NamespaceMapping maps a source database to the target database the migration
 	// writes it into. Omitted or {} means no mapping; null is refused, and so
 	// is a body that holds the field more than once.
 	NamespaceMapping namespaceMapping `json:"namespaceMapping,omitempty"`
@@ -1640,9 +1649,9 @@ type startRequest struct {
 	// CloneSkipPresplit indicates whether to skip target chunk pre-splitting.
 	CloneSkipPresplit *bool `json:"cloneSkipPresplit,omitempty"`
 
-	// ReplNumWorkers is the number of replication workers.
+	// ReplNumWorkers is the number of change replication workers.
 	ReplNumWorkers *int `json:"replNumWorkers,omitempty"`
-	// ReplChangeStreamBatchSize is the change stream batch size for replication.
+	// ReplChangeStreamBatchSize is the change stream batch size for change replication.
 	ReplChangeStreamBatchSize *int `json:"replChangeStreamBatchSize,omitempty"`
 	// ReplEventQueueSize is the event queue size between change stream reader and dispatcher.
 	ReplEventQueueSize *int `json:"replEventQueueSize,omitempty"`
@@ -1665,7 +1674,7 @@ const namespaceMappingField = "namespaceMapping"
 
 // UnmarshalJSON decodes the /start body as the struct alone decodes, after
 // refusing one that holds the namespace mapping more than once: the decoder
-// keeps the last value of a repeated field, so the run would start with
+// keeps the last value of a repeated field, so the migration would start with
 // whichever mapping came last, or with none. The field is repeated under
 // every key the decoder reads into it: its own and any that differs from it
 // by case alone ([strings.EqualFold]), such as "NamespaceMapping".
@@ -1722,7 +1731,7 @@ type namespaceMapping map[string]string
 // UnmarshalJSON accepts only an object whose every value is a string. A null,
 // a value of another type, or an entry whose value is null or not a string is
 // an error: decoding those into a plain map would drop the mapping the caller
-// supplied and start a run without it. A name the decoder cannot represent is
+// supplied and start a migration without it. A name the decoder cannot represent is
 // an error too: it reads bytes that are not UTF-8 and an escape of a
 // surrogate without its pair as U+FFFD, which names another database. A
 // U+FFFD the caller wrote is kept. A repeated source keeps its last target.
@@ -1884,13 +1893,13 @@ func (r finalizeResponse) GetError() string { return r.Err }
 
 // statusResponse represents the response body for the /status endpoint.
 type statusResponse struct {
-	// PauseOnInitialSync indicates whether the run pauses once the initial
-	// sync completes.
+	// PauseOnInitialSync indicates whether an automatic pause on initial sync
+	// is still pending.
 	PauseOnInitialSync bool `json:"pauseOnInitialSync,omitempty"`
-	// NSCollisionResolution is the run's namespace collision resolution.
+	// NSCollisionResolution is the migration's namespace collision resolution.
 	NSCollisionResolution catalog.CollisionResolution `json:"nsCollisionResolution,omitempty"`
-	// NamespaceMapping is the run's namespace mapping, source database to
-	// target database. Omitted when the run has none.
+	// NamespaceMapping is the migration's namespace mapping, source database to
+	// target database. Omitted when the migration has none.
 	NamespaceMapping map[string]string `json:"namespaceMapping,omitempty"`
 
 	// Ok indicates if the operation was successful.
@@ -1898,19 +1907,20 @@ type statusResponse struct {
 	// Err is the error message if the operation failed.
 	Err string `json:"error,omitempty"`
 
-	// State is the current state of the replication.
+	// State is the current state of the migration.
 	State pcsm.State `json:"state"`
 	// Info provides additional information about the current state.
 	Info string `json:"info,omitempty"`
 
-	// LagTimeSeconds is the current lag time in logical seconds.
+	// LagTimeSeconds is the current migration lag in logical seconds.
 	LagTimeSeconds int64 `json:"lagTimeSeconds"`
 	// EventsRead is the number of events read from the source. Not counting tick events.
 	EventsRead int64 `json:"eventsRead"`
 	// EventsApplied is the number of events applied.
 	EventsApplied int64 `json:"eventsApplied"`
-	// LastReplicatedOpTime is the last replicated operation time.
-	LastReplicatedOpTime *lastReplicatedOpTime `json:"lastReplicatedOpTime,omitempty"`
+	// LastReplicatedTime is the last replicated time; a highwatermark token
+	// can advance it beyond the inclusive resume point.
+	LastReplicatedTime *lastReplicatedTime `json:"lastReplicatedOpTime,omitempty"`
 
 	// InitialSync contains the initial sync status details.
 	InitialSync *statusInitialSyncResponse `json:"initialSync,omitempty"`
@@ -1925,14 +1935,14 @@ type statusResponse struct {
 func (r statusResponse) IsOk() bool       { return r.Ok }
 func (r statusResponse) GetError() string { return r.Err }
 
-type lastReplicatedOpTime struct {
+type lastReplicatedTime struct {
 	TS      string `json:"ts"`
 	ISODate string `json:"isoDate"`
 }
 
 // statusInitialSyncResponse represents the initial sync status in the /status response.
 type statusInitialSyncResponse struct {
-	// LagTimeSeconds is the lag time in logical seconds until the initial sync completed.
+	// LagTimeSeconds is the migration lag in logical seconds until the initial sync completed.
 	LagTimeSeconds int64 `json:"lagTimeSeconds,omitempty"`
 
 	// EstimatedCloneSizeBytes is the estimated total size of the clone in bytes.
@@ -1958,7 +1968,7 @@ type statusFinalizationResponse struct {
 	CompletedAt *time.Time `json:"completedAt,omitempty"`
 
 	// UnsuccessfulIndexes lists indexes that did not complete cleanly during
-	// replication and were not recovered during finalize. Empty until the
+	// the migration and were not recovered during finalize. Empty until the
 	// finalize stage completes.
 	UnsuccessfulIndexes []unsuccessfulIndexResponse `json:"unsuccessfulIndexes,omitempty"`
 }
@@ -2111,28 +2121,28 @@ func NewClient(port int) PCSMClient {
 	return PCSMClient{port: port}
 }
 
-// Status sends a request to get the status of the cluster replication.
+// Status sends a request to get the status of the migration.
 // It always prints the full JSON response.
 func (c PCSMClient) Status(ctx context.Context) error {
 	return doStatusRequest(ctx, c.port)
 }
 
-// Start sends a request to start the cluster replication.
+// Start sends a request to start a migration.
 func (c PCSMClient) Start(ctx context.Context, req startRequest) error {
 	return doClientRequest[startResponse](ctx, c.port, http.MethodPost, "start", req)
 }
 
-// Finalize sends a request to finalize the cluster replication.
+// Finalize sends a request to finalize the migration.
 func (c PCSMClient) Finalize(ctx context.Context) error {
 	return doClientRequest[finalizeResponse](ctx, c.port, http.MethodPost, "finalize", nil)
 }
 
-// Pause sends a request to pause the cluster replication.
+// Pause sends a request to pause change replication.
 func (c PCSMClient) Pause(ctx context.Context) error {
 	return doClientRequest[pauseResponse](ctx, c.port, http.MethodPost, "pause", nil)
 }
 
-// Resume sends a request to resume the cluster replication.
+// Resume sends a request to resume change replication.
 func (c PCSMClient) Resume(ctx context.Context, req resumeRequest) error {
 	return doClientRequest[resumeResponse](ctx, c.port, http.MethodPost, "resume", req)
 }

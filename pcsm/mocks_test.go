@@ -138,16 +138,16 @@ func (m *mockReplicator) Done() <-chan struct{} {
 
 func (m *mockReplicator) Status() repl.Status {
 	return repl.Status{
-		StartTime:            m.startTime,
-		PauseTime:            m.pauseTime,
-		Pausing:              m.pausing,
-		LastReplicatedOpTime: m.lastOpTime,
-		Err:                  m.err,
+		StartTime:          m.startTime,
+		PauseTime:          m.pauseTime,
+		Pausing:            m.pausing,
+		LastReplicatedTime: m.lastOpTime,
+		Err:                m.err,
 	}
 }
 func (m *mockReplicator) Checkpoint() *repl.Checkpoint { return m.checkpoint }
 func (m *mockReplicator) Recover(context.Context, *repl.Checkpoint) error {
 	return m.recoverErr
 }
-func (m *mockReplicator) ResetError()        { m.resetErrorCalled = true }
-func (m *mockReplicator) SnapshotHeld() bool { return false }
+func (m *mockReplicator) ResetError()          { m.resetErrorCalled = true }
+func (m *mockReplicator) CheckpointHeld() bool { return false }

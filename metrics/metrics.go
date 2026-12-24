@@ -42,7 +42,7 @@ var (
 
 const labelWorker = "worker"
 
-// Replication pipeline metrics.
+// Change replication pipeline metrics.
 var (
 	//nolint:gochecknoglobals
 	replEventQueueSize = prometheus.NewGauge(prometheus.GaugeOpts{
@@ -92,16 +92,17 @@ var (
 // Gauges.
 var (
 	//nolint:gochecknoglobals
-	lagTimeSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
+	migrationLagSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name:      "lag_time_seconds",
-		Help:      "Lag time in logical seconds between source and target clusters.",
+		Help:      "Estimated migration lag: source cluster time minus the last replicated time, in logical seconds.",
 		Namespace: metricNamespace,
 	})
 
 	//nolint:gochecknoglobals
-	intialSyncLagTimeSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
-		Name:      "initial_sync_lag_time_seconds",
-		Help:      "Lag time during the initial sync in seconds.",
+	catchUpLagSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "initial_sync_lag_time_seconds",
+		Help: "Catch-up lag: the clone's finish time minus the last replicated time, " +
+			"in logical seconds; not updated after catch-up completes.",
 		Namespace: metricNamespace,
 	})
 
@@ -190,8 +191,8 @@ func Init(reg prometheus.Registerer) {
 
 		eventsReadTotal,
 		eventsAppliedTotal,
-		lagTimeSeconds,
-		intialSyncLagTimeSeconds,
+		migrationLagSeconds,
+		catchUpLagSeconds,
 
 		replEventQueueSize,
 		replWorkerEventQueueSize,
@@ -254,14 +255,14 @@ func AddEventsApplied(v int) {
 	eventsAppliedTotal.Add(float64(v))
 }
 
-// SetLagTimeSeconds sets the lag time in seconds gauge.
-func SetLagTimeSeconds(v uint32) {
-	lagTimeSeconds.Set(float64(v))
+// SetMigrationLagSeconds sets the migration lag gauge in logical seconds.
+func SetMigrationLagSeconds(v uint32) {
+	migrationLagSeconds.Set(float64(v))
 }
 
-// SetInitialSyncLagTimeSeconds sets the initial sync lag time in seconds gauge.
-func SetInitialSyncLagTimeSeconds(v uint32) {
-	intialSyncLagTimeSeconds.Set(float64(v))
+// SetCatchUpLagSeconds sets the catch-up lag gauge in logical seconds.
+func SetCatchUpLagSeconds(v uint32) {
+	catchUpLagSeconds.Set(float64(v))
 }
 
 // SetReplEventQueueSize sets the current size of the reader-to-dispatcher event queue.
@@ -294,7 +295,7 @@ func SetReplWorkerBulkQueueSize(worker string, v int) {
 	replWorkerBulkQueueSize.WithLabelValues(worker).Set(float64(v))
 }
 
-// SetHARoleAndTerm sets the HA role and term gauges for this instance.
+// SetHARoleAndTerm sets the HA role and lease term gauges for this PCSM instance.
 func SetHARoleAndTerm(active bool, term int64) {
 	if active {
 		haActive.Set(1)

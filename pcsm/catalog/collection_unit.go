@@ -12,15 +12,15 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
-// CollectionRecord is a failColls run's record of a target collection or view
+// CollectionClaim is a failColls migration's claim on a target collection or view
 // it created: the target UUID read right after the create, which can differ
 // from the catalog's source UUID, or the view's definition.
 //
 // The functions of this file take source namespaces, as the rest of the
-// catalog does. A record is kept, and the target is read and written, under
+// catalog does. A claim is kept, and the target is read and written, under
 // the target namespace the source namespace resolves to ([Catalog.targetNS]);
 // catalog entries stay keyed by the source namespace.
-type CollectionRecord struct {
+type CollectionClaim struct {
 	UUID *bson.Binary        `bson:"uuid,omitempty"`
 	View *mdb.ViewDefinition `bson:"view,omitempty"`
 }
@@ -30,10 +30,11 @@ const uuidLength = 16
 
 // identified reports whether rec holds exactly one guard: a collection UUID
 // (16 bytes of the UUID binary subtype, as the server takes it in
-// collectionUUID), or a view definition naming what the view is on. Every destructive command
-// on the run's own name carries that guard; a record without one would let a
-// drop be sent against whatever holds the name.
-func (rec CollectionRecord) identified() bool {
+// collectionUUID), or a view definition naming what the view is on.
+// Destructive commands use UUID guards where the server accepts them;
+// view definitions are compared before sending a command. A claim without
+// either would let a drop be sent against whatever holds the name.
+func (rec CollectionClaim) identified() bool {
 	switch {
 	case rec.UUID != nil && rec.View != nil:
 		return false
@@ -62,11 +63,11 @@ func isReplay(ctx context.Context) bool {
 	return replay
 }
 
-// collectionUnitPolicy is failColls: the run owns only the collections and
-// views it created, never a database. The database record only maps the
-// target database to its source database; collection admission is done by
-// the commands themselves (see the *Owned methods).
-type collectionUnitPolicy struct{ recordOnlyPolicy }
+// collectionUnitPolicy is failColls: its collision unit is the collection.
+// The migration claims target databases to prevent mapping collisions, but
+// judges no database occupied. It claims the collections and views it creates;
+// the commands admit each name themselves (see the *Owned methods).
+type collectionUnitPolicy struct{ claimOnlyPolicy }
 
 func (collectionUnitPolicy) sourceDropDatabase(
 	ctx context.Context, c *Catalog, pair databasePair, selected, afterClone bool,
@@ -84,20 +85,19 @@ func (collectionUnitPolicy) readsTarget() bool { return true }
 
 func (collectionUnitPolicy) overwritesOnRename(*Catalog, Namespace) bool { return false }
 
-// ownsCollections reports whether the run's collision unit is the collection.
+// ownsCollections reports whether the migration uses failColls collection claims.
 func (c *Catalog) ownsCollections() bool {
 	return c.resolution == CollisionFailCollections
 }
 
-// recordKey is the key of the record of target namespace ns.
-func recordKey(ns targetNamespace) string {
+// claimKey keys a collection claim by target namespace.
+func claimKey(ns targetNamespace) string {
 	return ns.db + "." + ns.coll
 }
 
-// recordKeyOf is the key of the record of source namespace ns: the record is
-// kept under the target namespace.
-func (c *Catalog) recordKeyOf(ns Namespace) string {
-	return recordKey(c.targetNS(ns))
+// claimKeyOf resolves a source namespace to its collection claim key.
+func (c *Catalog) claimKeyOf(ns Namespace) string {
+	return claimKey(c.targetNS(ns))
 }
 
 // collision is the error of a write into the occupied target collection or
@@ -106,47 +106,48 @@ func (c *Catalog) collision(ns Namespace) error {
 	return collectionCollision(c.targetNS(ns))
 }
 
-// CollectionRecorded reports whether the run recorded creating db.coll.
-func (c *Catalog) CollectionRecorded(db, coll string) bool {
-	_, ok := c.collectionRecord(Namespace{Database: db, Collection: coll})
+// CollectionClaimed reports whether the migration claims the target name of
+// source namespace db.coll. It does not check what the target lists there.
+func (c *Catalog) CollectionClaimed(db, coll string) bool {
+	_, ok := c.collectionClaim(Namespace{Database: db, Collection: coll})
 
 	return ok
 }
 
-// collectionRecord returns the run's record of source namespace ns. Records
-// are kept under the target namespace, so one in a target database recorded
+// collectionClaim returns the migration's claim on source namespace ns. Claims
+// are kept under the target namespace, so one in a target database claimed
 // for another source database is that database's, not ns's.
-func (c *Catalog) collectionRecord(ns Namespace) (CollectionRecord, bool) {
+func (c *Catalog) collectionClaim(ns Namespace) (CollectionClaim, bool) {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
 
-	return c.collectionRecordLocked(ns)
+	return c.collectionClaimLocked(ns)
 }
 
-// collectionRecordLocked is collectionRecord for a caller that holds c.lock.
-func (c *Catalog) collectionRecordLocked(ns Namespace) (CollectionRecord, bool) {
+// collectionClaimLocked is collectionClaim for a caller that holds c.lock.
+func (c *Catalog) collectionClaimLocked(ns Namespace) (CollectionClaim, bool) {
 	p := c.pair(ns.Database)
-	if c.targetDBs.class(p) == ownerOther {
-		return CollectionRecord{}, false
+	if c.targetDBs.class(p) == claimOther {
+		return CollectionClaim{}, false
 	}
 
-	rec, ok := c.targetColls[recordKey(p.targetNS(ns.Collection))]
+	rec, ok := c.targetColls[claimKey(p.targetNS(ns.Collection))]
 
 	return rec, ok
 }
 
-func (c *Catalog) setCollectionRecord(ns Namespace, rec CollectionRecord) {
+func (c *Catalog) setCollectionClaim(ns Namespace, rec CollectionClaim) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	c.targetColls[c.recordKeyOf(ns)] = rec
+	c.targetColls[c.claimKeyOf(ns)] = rec
 }
 
-func (c *Catalog) deleteCollectionRecord(ns Namespace) {
+func (c *Catalog) deleteCollectionClaim(ns Namespace) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	delete(c.targetColls, c.recordKeyOf(ns))
+	delete(c.targetColls, c.claimKeyOf(ns))
 }
 
 // guardFailed makes the error of a guarded command final: an unsupported guard
@@ -178,8 +179,8 @@ func (c *Catalog) listNamespace(ctx context.Context, ns Namespace) (mdb.Namespac
 	return states[target.coll], nil
 }
 
-// holdsRecord reports whether state is what rec recorded.
-func holdsRecord(state mdb.NamespaceState, rec CollectionRecord) bool {
+// holdsClaim reports whether state is what claim rec identifies.
+func holdsClaim(state mdb.NamespaceState, rec CollectionClaim) bool {
 	if !state.Exists {
 		return false
 	}
@@ -192,10 +193,10 @@ func holdsRecord(state mdb.NamespaceState, rec CollectionRecord) bool {
 		string(state.UUID.Data) == string(rec.UUID.Data)
 }
 
-// recordCreated records ns, which the run has just created: what the target
-// lists under it now is the run's. The caller saves the record before the
+// claimCreated claims ns, which the migration has just created, using what
+// the target lists under it now. The caller saves the claim before the
 // first write into ns.
-func (c *Catalog) recordCreated(ctx context.Context, ns Namespace) error {
+func (c *Catalog) claimCreated(ctx context.Context, ns Namespace) error {
 	state, err := c.listNamespace(ctx, ns)
 	if err != nil {
 		return err
@@ -205,47 +206,47 @@ func (c *Catalog) recordCreated(ctx context.Context, ns Namespace) error {
 		return &TargetDatabaseError{Err: errors.Errorf("target %s is gone right after its create", c.targetNS(ns))}
 	}
 
-	rec := CollectionRecord{UUID: state.UUID}
+	rec := CollectionClaim{UUID: state.UUID}
 	if state.View {
-		rec = CollectionRecord{View: state.Definition}
+		rec = CollectionClaim{View: state.Definition}
 	}
 
 	// Listed with nothing to guard with, such as a time-series collection,
-	// the name holds something the run never creates.
+	// the name holds something the migration never creates.
 	if !rec.identified() {
 		return c.collision(ns)
 	}
 
-	c.setCollectionRecord(ns, rec)
+	c.setCollectionClaim(ns, rec)
 
 	return nil
 }
 
-// occupiedUnlessOwned reads ns when the run has no record of it. It returns
-// the record and true for an owned name; false with a nil error for an absent
-// one; a collision for an occupied one.
-func (c *Catalog) occupiedUnlessOwned(ctx context.Context, ns Namespace) (CollectionRecord, bool, error) {
-	rec, ok := c.collectionRecord(ns)
+// occupiedUnlessOwned returns the claim and true when ns is claimed, without
+// checking the target. Otherwise it reads ns: an absent name returns false
+// with a nil error; an occupied one returns a collision.
+func (c *Catalog) occupiedUnlessOwned(ctx context.Context, ns Namespace) (CollectionClaim, bool, error) {
+	rec, ok := c.collectionClaim(ns)
 	if ok {
 		return rec, true, nil
 	}
 
 	state, err := c.listNamespace(ctx, ns)
 	if err != nil {
-		return CollectionRecord{}, false, err
+		return CollectionClaim{}, false, err
 	}
 
 	if state.Exists {
-		return CollectionRecord{}, false, c.collision(ns)
+		return CollectionClaim{}, false, c.collision(ns)
 	}
 
-	return CollectionRecord{}, false, nil
+	return CollectionClaim{}, false, nil
 }
 
-// createOwned creates ns under failColls. A name the run did not record must
-// be absent; one it recorded and the target still holds is already created,
-// as a replayed create finds it. The new collection or view is recorded; the
-// caller saves the record before the first write into it.
+// createOwned creates ns under failColls. An unclaimed name must be absent;
+// a claimed one the target still holds is already created, as a replayed
+// create finds it. The new collection or view is claimed; the caller saves
+// the claim before the first write into it.
 func (c *Catalog) createOwned(ctx context.Context, ns Namespace, options bson.D) (bool, error) {
 	_, err := c.admit(ctx, ns)
 	if err != nil {
@@ -257,21 +258,21 @@ func (c *Catalog) createOwned(ctx context.Context, ns Namespace, options bson.D)
 		return false, err
 	}
 
-	rec, recorded := c.collectionRecord(ns)
+	rec, recorded := c.collectionClaim(ns)
 
 	switch {
-	case state.Exists && recorded && holdsRecord(state, rec):
+	case state.Exists && recorded && holdsClaim(state, rec):
 		return false, nil
 	case state.Exists && c.takeUnreadCreate(ns):
-		// This run created ns in an attempt that failed before reading its
+		// This migration created ns in an attempt that failed before reading its
 		// UUID back.
-		return true, c.recordCreated(ctx, ns)
+		return true, c.claimCreated(ctx, ns)
 	case state.Exists:
 		return false, c.collision(ns)
 	case recorded:
-		// The run's own collection is gone from the target; its record goes
+		// The migration's own collection is gone from the target; its claim goes
 		// with it.
-		c.deleteCollectionRecord(ns)
+		c.deleteCollectionClaim(ns)
 	}
 
 	err = c.port.createCollection(ctx, c.targetNS(ns), options)
@@ -283,7 +284,7 @@ func (c *Catalog) createOwned(ctx context.Context, ns Namespace, options bson.D)
 		return false, guardFailed(err)
 	}
 
-	err = c.recordCreated(ctx, ns)
+	err = c.claimCreated(ctx, ns)
 	if err != nil && !isCollision(err) {
 		c.markUnreadCreate(ns)
 	}
@@ -292,16 +293,16 @@ func (c *Catalog) createOwned(ctx context.Context, ns Namespace, options bson.D)
 }
 
 // isCollision reports a namespace collision: the target was read and holds
-// something that isn't the run's.
+// something that isn't the migration's.
 func isCollision(err error) bool {
 	var collision NamespaceCollisionError
 
 	return errors.As(err, &collision)
 }
 
-// markUnreadCreate remembers, in this process only, that the run created ns
-// but could not read its UUID back, so a retry records it instead of meeting
-// it as occupied. A restore forgets it: a create without a saved record is
+// markUnreadCreate remembers, in this process only, that the migration created
+// ns but could not read its guard back, so a retry claims it instead of meeting
+// it as occupied. A restore forgets it: a create without a saved claim is
 // then the documented crash-window collision.
 func (c *Catalog) markUnreadCreate(ns Namespace) {
 	c.lock.Lock()
@@ -311,31 +312,31 @@ func (c *Catalog) markUnreadCreate(ns Namespace) {
 		c.unreadCreates = make(map[string]struct{})
 	}
 
-	c.unreadCreates[c.recordKeyOf(ns)] = struct{}{}
+	c.unreadCreates[c.claimKeyOf(ns)] = struct{}{}
 }
 
 func (c *Catalog) takeUnreadCreate(ns Namespace) bool {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	_, ok := c.unreadCreates[c.recordKeyOf(ns)]
-	delete(c.unreadCreates, c.recordKeyOf(ns))
+	_, ok := c.unreadCreates[c.claimKeyOf(ns)]
+	delete(c.unreadCreates, c.claimKeyOf(ns))
 
 	return ok
 }
 
-// ClaimCollection makes ns the run's before a write into it, under failColls:
-// an absent name is created with default options and recorded; an occupied
-// one the run has no record of is a collision. save, when set, saves the
-// record before returning; on a failed save the record is removed again.
-// Other resolutions claim nothing.
+// ClaimCollection claims ns before a write into it, under failColls:
+// an absent name is created with default options and claimed; an unclaimed
+// occupied one is a collision. save, when set, saves a new claim before
+// returning; on a failed save the claim is removed again.
+// Under other resolutions this method does nothing.
 func (c *Catalog) ClaimCollection(ctx context.Context, ns Namespace, save bool) error {
 	if !c.ownsCollections() {
 		return nil
 	}
 
-	// The records are kept under the target namespace: one found for a
-	// target database another source database owns is not ns's.
+	// The claims are kept under the target namespace: one found for a
+	// target database claimed for another source database is not ns's.
 	err := c.mappingCollision([]databasePair{c.pair(ns.Database)})
 	if err != nil {
 		return err
@@ -362,15 +363,15 @@ func (c *Catalog) ClaimCollection(ctx context.Context, ns Namespace, save bool) 
 		return nil
 	}
 
-	return c.saveCollectionRecord(ctx, ns)
+	return c.saveCollectionClaim(ctx, ns)
 }
 
-// saveCollectionRecord saves the record of ns just made. On error it removes
-// the record again; the collection stays, and a restored run meets it as a
+// saveCollectionClaim saves the claim on ns just made. On error it removes
+// the claim again; the collection stays, and a restored migration meets it as a
 // collision (see the README's recovery).
-func (c *Catalog) saveCollectionRecord(ctx context.Context, ns Namespace) error {
+func (c *Catalog) saveCollectionClaim(ctx context.Context, ns Namespace) error {
 	c.lock.RLock()
-	save := c.recordSaver
+	save := c.claimSaver
 	c.lock.RUnlock()
 
 	if save == nil {
@@ -379,21 +380,22 @@ func (c *Catalog) saveCollectionRecord(ctx context.Context, ns Namespace) error 
 
 	err := save(ctx)
 	if err != nil {
-		c.deleteCollectionRecord(ns)
+		c.deleteCollectionClaim(ns)
 
-		return &TargetDatabaseError{Err: errors.Wrapf(err, "save record of target collection %q", c.targetNS(ns))}
+		return &TargetDatabaseError{Err: errors.Wrapf(err, "save claim on target collection %q", c.targetNS(ns))}
 	}
 
 	return nil
 }
 
-// requireOwned admits a change to the options or indexes of ns: an owned
-// collection, a recorded view whose definition the target still holds, or an
-// absent name, which is no change (false). An occupied name is a collision.
-func (c *Catalog) requireOwned(ctx context.Context, ns Namespace) (CollectionRecord, bool, error) {
+// requireOwned admits a change to the options or indexes of ns: a claimed
+// collection, without checking its current target state, or a claimed view
+// whose definition the target still holds. An unclaimed absent name or a
+// claimed view now absent returns false; an occupied name is a collision.
+func (c *Catalog) requireOwned(ctx context.Context, ns Namespace) (CollectionClaim, bool, error) {
 	_, err := c.admit(ctx, ns)
 	if err != nil {
-		return CollectionRecord{}, false, err
+		return CollectionClaim{}, false, err
 	}
 
 	rec, owned, err := c.occupiedUnlessOwned(ctx, ns)
@@ -414,17 +416,16 @@ func (c *Catalog) requireOwned(ctx context.Context, ns Namespace) (CollectionRec
 		return rec, false, nil
 	}
 
-	if !holdsRecord(state, rec) {
+	if !holdsClaim(state, rec) {
 		return rec, false, c.collision(ns)
 	}
 
 	return rec, true, nil
 }
 
-// dropOwned drops ns under failColls when it is the run's, guarded by its
-// recorded UUID or, for a view, by its recorded definition. An unrecorded
-// absent name and an owned one already gone need nothing; an unrecorded
-// occupied name, or a recorded one holding something else, is a collision.
+// dropOwned drops a claimed collection or view under failColls, guarded by
+// its UUID or view definition. Absence is success; a different occupant is
+// a collision.
 func (c *Catalog) dropOwned(ctx context.Context, ns Namespace) error {
 	_, err := c.admit(ctx, ns)
 	if err != nil {
@@ -442,7 +443,7 @@ func (c *Catalog) dropOwned(ctx context.Context, ns Namespace) error {
 			return err
 		}
 
-		c.deleteCollectionRecord(ns)
+		c.deleteCollectionClaim(ns)
 	}
 
 	c.lock.Lock()
@@ -452,11 +453,10 @@ func (c *Catalog) dropOwned(ctx context.Context, ns Namespace) error {
 	return nil
 }
 
-// sendOwnedDrop drops the run's own ns. A collection is dropped with its UUID
-// guard; a mismatch is told apart by a listing: the name absent means the
-// drop took effect, another occupant is a collision. A view has no UUID: its
-// definition is compared first.
-func (c *Catalog) sendOwnedDrop(ctx context.Context, ns Namespace, rec CollectionRecord) error {
+// sendOwnedDrop uses the claim's UUID to guard a collection drop. After a
+// mismatch, a listing distinguishes absence (success) from a different
+// occupant (a collision). For a view it compares the definition first.
+func (c *Catalog) sendOwnedDrop(ctx context.Context, ns Namespace, rec CollectionClaim) error {
 	if rec.View != nil {
 		state, err := c.listNamespace(ctx, ns)
 		if err != nil {
@@ -467,7 +467,7 @@ func (c *Catalog) sendOwnedDrop(ctx context.Context, ns Namespace, rec Collectio
 			return nil
 		}
 
-		if !holdsRecord(state, rec) {
+		if !holdsClaim(state, rec) {
 			return c.collision(ns)
 		}
 
@@ -491,14 +491,15 @@ func (c *Catalog) sendOwnedDrop(ctx context.Context, ns Namespace, rec Collectio
 	return nil
 }
 
-// renameOwned renames from onto to under failColls. The old name must be the
-// run's (an unrecorded absent one is the NamespaceNotFound of other
-// resolutions); the destination must be absent or the run's. Within one
-// database the server guards both names by UUID. Across databases it guards
-// neither: the rename's feasibility is checked first, the run's destination is
-// dropped with its guard, and the rename may not replace anything. The
-// destination's record is the old name's UUID within a database and the UUID
-// read back across databases.
+// renameOwned renames from onto to under failColls. An unclaimed absent old
+// name is skipped; otherwise the old name must be claimed. The new name must
+// be absent or claimed. Within one database the server guards collections by
+// UUID; a claimed view under the new name is compared and dropped first.
+// Across databases the server accepts no UUID guards: the old collection is
+// checked, and before dropping a claimed destination the rename's feasibility
+// is checked. The destination is dropped with its guard, and the rename may
+// not replace anything. The new name's claim keeps the old UUID within a
+// database and uses the UUID read back across databases.
 func (c *Catalog) renameOwned(ctx context.Context, from, to Namespace) error {
 	// Both names are admitted together, the old one first: a mapping
 	// collision between their databases is returned before anything is read
@@ -535,14 +536,14 @@ func (c *Catalog) renameOwned(ctx context.Context, from, to Namespace) error {
 		return err
 	}
 
-	c.deleteCollectionRecord(from)
+	c.deleteCollectionClaim(from)
 	c.renameCollectionInCatalog(ctx, from.Database, from.Collection, to.Database, to.Collection)
 
 	return nil
 }
 
 func (c *Catalog) renameWithinDatabase(
-	ctx context.Context, from, to Namespace, fromRec, toRec CollectionRecord, toOwned bool,
+	ctx context.Context, from, to Namespace, fromRec, toRec CollectionClaim, toOwned bool,
 ) error {
 	var dropTarget any = false
 
@@ -577,7 +578,7 @@ func (c *Catalog) renameWithinDatabase(
 		return guardFailed(err)
 	}
 
-	c.setCollectionRecord(to, fromRec)
+	c.setCollectionClaim(to, fromRec)
 
 	return nil
 }
@@ -585,7 +586,7 @@ func (c *Catalog) renameWithinDatabase(
 // renameApplied tells a guard mismatch of a rename within a database apart:
 // the old name gone and the destination holding the old name's UUID is the
 // rename itself, applied by an earlier attempt.
-func (c *Catalog) renameApplied(ctx context.Context, from, to Namespace, fromRec CollectionRecord) (bool, error) {
+func (c *Catalog) renameApplied(ctx context.Context, from, to Namespace, fromRec CollectionClaim) (bool, error) {
 	target := c.targetNS(from)
 
 	states, err := c.port.listCollections(ctx, target.db, []string{from.Collection, to.Collection})
@@ -593,20 +594,20 @@ func (c *Catalog) renameApplied(ctx context.Context, from, to Namespace, fromRec
 		return false, &TargetDatabaseError{Err: errors.Wrapf(err, "check target %s", target)}
 	}
 
-	return !states[from.Collection].Exists && holdsRecord(states[to.Collection], fromRec), nil
+	return !states[from.Collection].Exists && holdsClaim(states[to.Collection], fromRec), nil
 }
 
 func (c *Catalog) renameAcrossDatabases(
-	ctx context.Context, from, to Namespace, fromRec, toRec CollectionRecord, toOwned bool,
+	ctx context.Context, from, to Namespace, fromRec, toRec CollectionClaim, toOwned bool,
 ) error {
 	// The server takes no UUID guard across databases: the old name must hold
-	// the run's collection before anything is dropped or moved for it.
+	// the claimed collection before anything is dropped or moved for it.
 	state, err := c.listNamespace(ctx, from)
 	if err != nil {
 		return err
 	}
 
-	if !holdsRecord(state, fromRec) {
+	if !holdsClaim(state, fromRec) {
 		if !state.Exists {
 			return guardFailed(errors.Wrapf(mdb.ErrNotFound, "rename %s to %s: no collection under the old name",
 				from, to))
@@ -621,7 +622,7 @@ func (c *Catalog) renameAcrossDatabases(
 			return &TargetDatabaseError{Err: errors.Wrapf(err, "rename %s to %s", from, to)}
 		}
 
-		// The destination's record stays until the rename succeeded: a
+		// The destination's claim stays until the rename succeeded: a
 		// pending replay judges the destination against it.
 		err = c.sendOwnedDrop(ctx, to, toRec)
 		if err != nil {
@@ -638,11 +639,11 @@ func (c *Catalog) renameAcrossDatabases(
 		return guardFailed(err)
 	}
 
-	return c.recordCreated(ctx, to)
+	return c.claimCreated(ctx, to)
 }
 
-// dropOwnedIndex drops index of the run's own ns with its UUID guard. An
-// unrecorded absent name has no index to drop; an occupied one is a
+// dropOwnedIndex drops an index on a claimed collection using its UUID guard.
+// An unclaimed absent name has no index to drop; an occupied one is a
 // collision, and so is a guard mismatch: absence settles only a drop.
 func (c *Catalog) dropOwnedIndex(ctx context.Context, ns Namespace, index string) error {
 	rec, owned, err := c.requireOwned(ctx, ns)
@@ -661,29 +662,28 @@ func (c *Catalog) dropOwnedIndex(ctx context.Context, ns Namespace, index string
 	}
 }
 
-// refreshViewRecord records the definition the target holds for the run's own
-// view ns after a collMod changed it.
-func (c *Catalog) refreshViewRecord(ctx context.Context, ns Namespace) error {
-	rec, ok := c.collectionRecord(ns)
+// refreshViewClaim updates the view claim with the target definition after collMod.
+func (c *Catalog) refreshViewClaim(ctx context.Context, ns Namespace) error {
+	rec, ok := c.collectionClaim(ns)
 	if !ok || rec.View == nil {
 		return nil
 	}
 
-	return c.recordCreated(ctx, ns)
+	return c.claimCreated(ctx, ns)
 }
 
 // dropOwnedDatabase applies a source dropDatabase of the source database of
 // p under failColls: it drops every collection and view of its target
-// database the run created, each with its guard, and after the clone window
-// releases the target database when all are gone. Collections of other
-// writers in it are untouched; no dropDatabase is ever sent. Its caller has
-// decided that the target database is not recorded for another source
-// database.
+// database the migration claimed, each with its guard. After the clone window
+// it disowns the target database when all guarded drops succeed. Collections
+// of other writers in it are untouched; no dropDatabase is ever sent.
+// Its caller has decided that the target database is not claimed for another
+// source database.
 func (c *Catalog) dropOwnedDatabase(ctx context.Context, p databasePair, release bool) error {
 	c.lock.RLock()
 
-	// owned are source namespaces: the records are kept under the target
-	// database, the catalog entries under the source database.
+	// Claims are keyed by target namespace, but the guarded drops and catalog
+	// updates take source namespaces.
 	var owned []Namespace
 
 	for key := range c.targetColls {
@@ -696,11 +696,11 @@ func (c *Catalog) dropOwnedDatabase(ctx context.Context, p databasePair, release
 
 	slices.SortFunc(owned, func(a, b Namespace) int { return strings.Compare(a.Collection, b.Collection) })
 
-	// Every guarded drop first; the records go only once all succeeded, so a
-	// replay of a failed release judges each name against the set it began
+	// Every guarded drop first; the claims go only once all succeeded, so a
+	// replay of a failed disownment judges each name against the set it began
 	// with.
 	for _, ns := range owned {
-		rec, ok := c.collectionRecord(ns)
+		rec, ok := c.collectionClaim(ns)
 		if !ok {
 			continue
 		}
@@ -713,13 +713,13 @@ func (c *Catalog) dropOwnedDatabase(ctx context.Context, p databasePair, release
 
 	c.lock.Lock()
 	for _, ns := range owned {
-		delete(c.targetColls, c.recordKeyOf(ns))
+		delete(c.targetColls, c.claimKeyOf(ns))
 		c.deleteCollectionFromCatalog(ctx, ns.Database, ns.Collection)
 	}
 	c.lock.Unlock()
 
 	if !release {
-		log.Ctx(ctx).Infof("Collections of database %q created by the run have been dropped", p.source)
+		log.Ctx(ctx).Infof("Collections of database %q created by the migration have been dropped", p.source)
 
 		return nil
 	}
@@ -728,7 +728,7 @@ func (c *Catalog) dropOwnedDatabase(ctx context.Context, p databasePair, release
 	delete(c.Databases, p.source)
 	delete(c.targetDBs, p.target)
 
-	// A note of a create whose read-back failed is the run's word for a name
+	// A note of a create whose read-back failed is the migration's word for a name
 	// in this target database: the next source database to use it meets
 	// whatever is there as any other writer's.
 	for key := range c.unreadCreates {
@@ -738,16 +738,16 @@ func (c *Catalog) dropOwnedDatabase(ctx context.Context, p databasePair, release
 	}
 	c.lock.Unlock()
 
-	log.Ctx(ctx).Infof("Collections of target database %q created by the run dropped and released", p.target)
+	log.Ctx(ctx).Infof("Collections of target database %q created by the migration dropped and disowned", p.target)
 
 	return nil
 }
 
 // CheckCollections is the clone's start check under failColls: it lists every
-// inventory name once and fails with one collision naming every occupied
-// namespace, before any copy write. It records nothing: a name absent now can
-// be taken before the clone reaches it, and only the run's own create makes a
-// record. Other resolutions check nothing here.
+// clone inventory name once and fails with one collision naming every occupied
+// namespace, before any copy write. It claims nothing: a name absent now can
+// be taken before the clone reaches it, and only the migration's own create
+// makes a collection claim. Other resolutions check nothing here.
 func (c *Catalog) CheckCollections(ctx context.Context, nss []Namespace) error {
 	if !c.ownsCollections() {
 		return nil

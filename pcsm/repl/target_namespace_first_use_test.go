@@ -16,12 +16,12 @@ import (
 )
 
 // A namespace the target can't hold under the mapping makes the mapping
-// invalid: the run fails at the first event that names one, before the event
-// is accepted. That holds for a DDL event that creates nothing on the target
-// too. In a database the run has no record of, its target database would be
-// checked first, and under dropDbs that check drops an occupied one. In a
-// database the run already uses, the event would be saved as pending and sent
-// for the server to refuse.
+// invalid: the migration fails at the first event that names one, before the
+// event is accepted. That holds for a DDL event that creates nothing on the
+// target too. In a source database whose target database the migration has not
+// claimed, that target database would be checked first, and under dropDbs that
+// check drops an occupied one. In a database the migration already uses, the
+// event would be saved as pending and sent for the server to refuse.
 //
 // The collection came into the scope by a rename the dispatcher skips under
 // dropDbs, so the catalog holds no entry. Source database a maps to a 30-byte
@@ -89,15 +89,15 @@ func TestApplyDDL_RefusesNamespaceTooLongBeforeFirstUse(t *testing.T) {
 				eventTS := bson.Timestamp{T: 20}
 				r := &Repl{
 					catalog: cat, pool: pool, resolver: resolver,
-					checkpointOpTime: before, lastReplicatedOpTime: before,
+					resumePoint: before, lastReplicatedTime: before,
 					pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-					recordedAt: map[string]bson.Timestamp{},
+					claimedAt: map[string]bson.Timestamp{},
 				}
 				defer close(r.doneCh)
 
 				if recorded {
 					cat.recorded = map[string]struct{}{"a": {}}
-					r.recordedAt["a"] = bson.Timestamp{}
+					r.claimedAt["a"] = bson.Timestamp{}
 				}
 
 				saves := 0
@@ -120,7 +120,7 @@ func TestApplyDDL_RefusesNamespaceTooLongBeforeFirstUse(t *testing.T) {
 				assert.Zero(t, cat.useDatabaseCalls, "the database check must not run")
 				require.False(t, applied, "the event passed the dispatcher")
 				require.ErrorContains(t, status.Err, "is 256 bytes long, the limit is 255")
-				assert.Equal(t, before, status.CheckpointOpTime)
+				assert.Equal(t, before, status.ResumePoint)
 				assert.Zero(t, status.EventsApplied)
 				assert.Zero(t, saves, "the refused event was saved")
 				assert.Zero(t, cat.stateReads, "the target was read for the pending save of a refused event")
@@ -204,9 +204,9 @@ func TestApplyDDL_NamespaceThatFitsIsSavedAndSent(t *testing.T) {
 			eventTS := bson.Timestamp{T: 20}
 			r := &Repl{
 				catalog: cat, pool: pool, resolver: resolver,
-				checkpointOpTime: before, lastReplicatedOpTime: before,
+				resumePoint: before, lastReplicatedTime: before,
 				pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-				recordedAt: map[string]bson.Timestamp{"a": {}},
+				claimedAt: map[string]bson.Timestamp{"a": {}},
 			}
 
 			saves := 0
@@ -227,21 +227,23 @@ func TestApplyDDL_NamespaceThatFitsIsSavedAndSent(t *testing.T) {
 
 			require.True(t, applied, "%v", status.Err)
 			require.NoError(t, status.Err)
-			assert.Equal(t, eventTS, status.CheckpointOpTime)
+			assert.Equal(t, eventTS, status.ResumePoint)
 			assert.Equal(t, 2, saves, "saved as pending, then as applied")
 			assert.Equal(t, 1, tt.sent(cat))
 			assert.Zero(t, cat.useDatabaseCalls, "a database in use is not checked again")
-			assert.Equal(t, map[string]bson.Timestamp{"a": {}}, r.recordedAt, "its stamp is unchanged")
+			assert.Equal(t, map[string]bson.Timestamp{"a": {}}, r.claimedAt, "its stamp is unchanged")
 		})
 	}
 }
 
 // Every database of one event is checked for a mapping collision in one call,
-// the recorded ones included, before the first is checked for occupancy:
-// under dropDbs that check drops it. A collision fails the run with nothing
-// checked, read, saved or sent, and the recorded database keeps its stamp.
-// The collision is the one a catalog holding the same record returns: the
-// recorded database owns the target, the other one claims it.
+// those already in use included, before the first is checked for occupancy:
+// under dropDbs that check drops it. A collision fails the migration with
+// nothing checked, read, saved or sent, and a database in use keeps its
+// stamp. The collision is the one a catalog holding the same claims returns:
+// its Owner is the source database the target is claimed for, or the one
+// named first when there is no claim, and its Claimant the other one, which
+// was about to use the target too.
 func TestApplyDDL_ChecksEveryDatabaseForMappingCollisionFirst(t *testing.T) {
 	t.Parallel()
 
@@ -258,10 +260,10 @@ func TestApplyDDL_ChecksEveryDatabaseForMappingCollisionFirst(t *testing.T) {
 	} {
 		recorded := tt.recorded
 
-		t.Run(fmt.Sprintf("recorded %v", recorded), func(t *testing.T) {
+		t.Run(fmt.Sprintf("claimed for %v", recorded), func(t *testing.T) {
 			t.Parallel()
 
-			// No client: the catalog decides the collision from its record.
+			// No client: the catalog decides the collision from its claims.
 			owners := map[string]string{}
 			for _, db := range recorded {
 				owners[resolver.Target(db)] = db
@@ -285,16 +287,16 @@ func TestApplyDDL_ChecksEveryDatabaseForMappingCollisionFirst(t *testing.T) {
 			before := bson.Timestamp{T: 10}
 			r := &Repl{
 				catalog: cat, pool: pool, resolver: resolver,
-				checkpointOpTime: before, lastReplicatedOpTime: before,
+				resumePoint: before, lastReplicatedTime: before,
 				pauseCh: make(chan struct{}), doneCh: make(chan struct{}),
-				recordedAt: map[string]bson.Timestamp{},
+				claimedAt: map[string]bson.Timestamp{},
 			}
 			defer close(r.doneCh)
 
 			for _, db := range recorded {
 				cat.recorded[db] = struct{}{}
 				stamps[db] = bson.Timestamp{T: 5}
-				r.recordedAt[db] = bson.Timestamp{T: 5}
+				r.claimedAt[db] = bson.Timestamp{T: 5}
 			}
 
 			saves := 0
@@ -326,9 +328,9 @@ func TestApplyDDL_ChecksEveryDatabaseForMappingCollisionFirst(t *testing.T) {
 			assert.Zero(t, saves, "the event was saved")
 			assert.Zero(t, cat.stateReads, "the target was read for the pending save")
 			assert.Zero(t, cat.renameCalls)
-			assert.Equal(t, before, status.CheckpointOpTime)
-			assert.Equal(t, stamps, r.recordedAt, "a recorded database keeps its stamp, no other gets one")
-			assert.Len(t, cat.recorded, len(recorded), "a database was recorded")
+			assert.Equal(t, before, status.ResumePoint)
+			assert.Equal(t, stamps, r.claimedAt, "a database in use keeps its stamp, no other gets one")
+			assert.Len(t, cat.recorded, len(recorded), "a database was claimed")
 		})
 	}
 }

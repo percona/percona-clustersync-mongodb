@@ -15,13 +15,14 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-// settle waits until the run has applied every source event made so far, or
-// has stopped, and reports whether it is still running.
+// settle waits until change replication has applied every source event made
+// so far, or has stopped, and reports whether it is still running.
 //
 // It creates a collection in the marker database on the source: a DDL event,
 // which the dispatcher applies behind a worker barrier, after every earlier
 // event. The filter of the case must select the marker database as a whole.
-// Unlike mark it does not fail when the run stopped on an earlier event.
+// Unlike mark it does not fail when change replication stopped on an earlier
+// event.
 func (f *mappedFixture) settle(parent context.Context, id string) bool {
 	f.t.Helper()
 
@@ -48,7 +49,7 @@ func (f *mappedFixture) settle(parent context.Context, id string) bool {
 
 				return nil
 			case <-ctx.Done():
-				require.FailNow(f.t, "run neither settled nor stopped", "%s: repl=%v", name, f.r.Status().Err)
+				require.FailNow(f.t, "change replication neither settled nor stopped", "%s: repl=%v", name, f.r.Status().Err)
 			case <-poll.C:
 			}
 		}
@@ -80,12 +81,13 @@ func (f *mappedFixture) listed(ctx context.Context, db, name string) listedNames
 }
 
 // Under dropColls a source dropDatabase the filter hides, after the clone
-// window, releases the target database once the catalog holds no collection
-// of the dropped source database. The release sends nothing, and the catalog
-// knows neither a view nor a collection the run created by a write alone, so
-// the target database can still hold them. The next source database of the
-// run finds them as it finds any other content of a dropColls target
-// database: a name it creates is dropped first, anything else stays.
+// window, disowns the target database once the catalog holds no collection
+// of the dropped source database. The disownment sends nothing, and the catalog
+// knows neither a view nor a collection the migration created by a write
+// alone, so the target database can still hold them. The next source
+// database of the migration finds them as it finds any other content of a
+// dropColls target database: a name it creates is dropped first, anything
+// else stays.
 //
 // Each case also holds the target database named like source database a, the
 // decoy, to what it held, and the commands that address target database b to
@@ -103,7 +105,7 @@ func testMappedHandoffUnderDropColls(ctx context.Context, t *testing.T, newCase 
 		require.NoError(t, f.source.Database(f.a).CreateView(ctx, "v", "base", mongo.Pipeline{}))
 
 		f.prepare(ctx)
-		// The view where an initial clone puts it: target database b.
+		// The view where a clone puts it: target database b.
 		require.NoError(t, f.cat.CreateCollection(ctx, f.a, "v",
 			&catalog.CreateCollectionOptions{ViewOn: "base", Pipeline: bson.A{}}))
 
@@ -116,7 +118,7 @@ func testMappedHandoffUnderDropColls(ctx context.Context, t *testing.T, newCase 
 		started := f.mark(ctx, "started")
 
 		// The filter names only a.v, so it hides the dropDatabase: the
-		// release sends nothing.
+		// disownment sends nothing.
 		require.NoError(t, f.source.Database(f.a).Drop(ctx))
 		require.True(t, f.settle(ctx, "dropped"), "%v", f.r.Status().Err)
 
@@ -141,7 +143,7 @@ func testMappedHandoffUnderDropColls(ctx context.Context, t *testing.T, newCase 
 		require.Equal(t, decoy, f.data(ctx, f.a))
 	})
 
-	// A collection the run created by a write alone and renamed out of the
+	// A collection the migration created by a write alone and renamed out of the
 	// filter stays. Source database b then creates a collection under its
 	// name, which replaces it.
 	t.Run("dropColls_leftover_collection_is_replaced_at_create", func(t *testing.T) {
@@ -165,7 +167,7 @@ func testMappedHandoffUnderDropColls(ctx context.Context, t *testing.T, newCase 
 		require.True(t, f.settle(ctx, "dropped"), "%v", f.r.Status().Err)
 
 		// The rename is the only schema command: the drops of a.archive and
-		// of the database are hidden, and the release sends nothing.
+		// of the database are hidden, and the disownment sends nothing.
 		dropped := f.commands()
 		require.Equal(t, []wireCommand{renameOf(f.b, "orders", f.b, "archive")},
 			schemaCommands(addressing(f.window(started, dropped), f.b)))
@@ -224,10 +226,8 @@ func testMappedHandoffUnderDropColls(ctx context.Context, t *testing.T, newCase 
 	})
 }
 
-// What a dropColls release leaves in the target database, and how the next
-// source database of the run meets it.
-//
-//nolint:tparallel // The cases share one source: see withMappedClusters.
+// What a dropColls disownment leaves in the target database, and how the next
+// source database of the migration meets it.
 func TestRepl_MappedHandoffIntegration(t *testing.T) {
 	t.Parallel()
 

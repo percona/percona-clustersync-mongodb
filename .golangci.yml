@@ -5,7 +5,6 @@ linters:
   disable:
     - cyclop
     - depguard
-    - dupl
     # Both exhaustruct major versions conflict with the project's
     # selective struct literals.
     - exhaustruct
@@ -14,7 +13,6 @@ linters:
     - gocognit
     # gomodguard is deprecated; gomodguard_v2 remains enabled by default.
     - gomodguard
-    - nolintlint
     - varnamelen
     - wsl
     - wsl_v5
@@ -81,6 +79,17 @@ formatters:
     - gofmt
     - gofumpt
     - goimports
+  settings:
+    gofumpt:
+      # Same rules as the gofumpt -extra reviewdog job in go.yml.
+      extra:
+        group-params: true
+        clothe-returns: true
+        balance-calls: true
+    goimports:
+      # Same grouping as goimports -local in go.yml.
+      local-prefixes:
+        - github.com/percona
   exclusions:
     generated: lax
     paths:

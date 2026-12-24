@@ -268,7 +268,7 @@ func TestAssignLargestFirstZeroSizeChunks(t *testing.T) {
 			shards:      []string{"s0", "s1", "s2"},
 		},
 		{
-			name:        "empty collections spread across a run",
+			name:        "empty collections spread across a clone",
 			collections: [][]int64{{0, 0}, {0, 0}, {0, 0}, {0, 0}},
 			shards:      []string{"s0", "s1"},
 		},

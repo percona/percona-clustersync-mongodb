@@ -31,7 +31,8 @@ func componentOptions(t *testing.T, component any) reflect.Value {
 	return f.Elem()
 }
 
-// A restore keeps the tuning and pauseOnInitialSync the run was started with.
+// A restore keeps the tuning and pauseOnInitialSync the migration was started
+// with.
 func TestRecoverRunOptions(t *testing.T) {
 	t.Parallel()
 
@@ -69,15 +70,15 @@ func TestRecoverRunOptions(t *testing.T) {
 	data, err = p.Checkpoint(t.Context())
 	require.NoError(t, err)
 	opts, err := bson.Raw(data).LookupErr("options")
-	require.NoError(t, err, "a checkpoint must record the run's options")
+	require.NoError(t, err, "a checkpoint must record the migration's options")
 	assert.True(t, opts.Document().Lookup("pauseOnInitialSync").Boolean())
 	assert.Equal(t, int32(3), opts.Document().Lookup("clone", "readWorkers").Int32())
 	assert.Equal(t, int32(2), opts.Document().Lookup("repl", "numWorkers").Int32())
 	assert.Equal(t, int32(100), opts.Document().Lookup("repl", "bulkOpsSize").Int32())
 }
 
-// A checkpoint written before run options were persisted restores with
-// built-in defaults, as before.
+// A checkpoint written before the migration's options were persisted restores
+// with built-in defaults, as before.
 func TestRecoverOldCheckpointUsesDefaults(t *testing.T) {
 	t.Parallel()
 
@@ -91,11 +92,11 @@ func TestRecoverOldCheckpointUsesDefaults(t *testing.T) {
 	assert.Equal(t, int64(runtime.NumCPU()), componentOptions(t, p.repl).FieldByName("NumWorkers").Int())
 }
 
-// Status reports whether the run pauses once the initial sync completes.
+// Status reports whether the migration pauses once the initial sync completes.
 func TestStatusReportsPauseOnInitialSync(t *testing.T) {
 	t.Parallel()
 
-	// A failed run's status is complete before the source is queried.
+	// A failed migration's status is complete before the source is queried.
 	data, err := bson.Marshal(bson.D{
 		{"state", StateFailed},
 		{"error", "boom"},
@@ -108,10 +109,8 @@ func TestStatusReportsPauseOnInitialSync(t *testing.T) {
 	assert.True(t, p.Status(t.Context()).PauseOnInitialSync)
 }
 
-// The pause on initial sync happens once. The checkpoint written for the pause
-// records it as done: a restored run can find the initial sync incomplete again,
-// since ticks don't move the persisted resume checkpoint, and must not pause
-// a second time.
+// The checkpoint for the initial-sync pause clears the pending pause option,
+// so restoring that checkpoint does not request another pause.
 func TestPauseOnInitialSyncPausesOnce(t *testing.T) {
 	t.Parallel()
 
@@ -140,7 +139,7 @@ func TestPauseOnInitialSyncPausesOnce(t *testing.T) {
 			close(monitorDone)
 		}()
 		synctest.Wait()
-		r.lastOp.Store(2) // the frontier passes the clone's finish
+		r.lastOp.Store(2) // last replicated time passes the clone's finish
 		<-monitorDone
 		synctest.Wait()
 
@@ -163,7 +162,7 @@ func TestRunOptionsKeepEveryOption(t *testing.T) {
 
 	data, err := bson.Marshal(newRunOptions(true, &cloneIn, &replIn))
 	require.NoError(t, err)
-	var out runOptions
+	var out migrationOptions
 	require.NoError(t, bson.Unmarshal(data, &out))
 
 	assert.True(t, out.PauseOnInitialSync)
@@ -171,7 +170,7 @@ func TestRunOptionsKeepEveryOption(t *testing.T) {
 	assert.Equal(t, replIn, out.replOptions())
 }
 
-// A run's settings keep the checkpoint layout earlier binaries write and
+// A migration's settings keep the checkpoint layout earlier binaries write and
 // read. layout is what Start wrote before the settings were one value, for a
 // request that sets every one of them.
 func TestCheckpointLayoutOfRunSettings(t *testing.T) {
@@ -244,7 +243,7 @@ func TestCheckpointLayoutOfRunSettings(t *testing.T) {
 		p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
 		require.NoError(t, p.Recover(t.Context(), data))
 
-		// A setting added to runSettings needs a value in layout.
+		// A setting added to migrationSettings needs a value in layout.
 		settings := reflect.ValueOf(p.settings)
 		for i := range settings.NumField() {
 			assert.False(t, settings.Field(i).IsZero(), "layout sets no %s", settings.Type().Field(i).Name)
@@ -293,8 +292,9 @@ func fillNonZero(t *testing.T, v reflect.Value) {
 	}
 }
 
-// Auto tuning stays auto in the checkpoint: the instance that restores the run
-// resolves it for its own host instead of inheriting another host's NumCPU.
+// Auto tuning stays auto in the checkpoint: the instance that restores the
+// migration resolves it for its own host instead of inheriting another host's
+// NumCPU.
 func TestCheckpointKeepsAutoTuning(t *testing.T) {
 	t.Parallel()
 
@@ -313,7 +313,7 @@ func TestCheckpointKeepsAutoTuning(t *testing.T) {
 	require.NoError(t, err)
 	raw := bson.Raw(data)
 	_, err = raw.LookupErr("options", "repl")
-	require.NoError(t, err, "a checkpoint must record the run's options, even when all are auto")
+	require.NoError(t, err, "a checkpoint must record the migration's options, even when all are auto")
 	_, err = raw.LookupErr("options", "repl", "numWorkers")
 	require.ErrorIs(t, err, bsoncore.ErrElementNotFound, "auto workers must not be pinned to this host's NumCPU")
 }

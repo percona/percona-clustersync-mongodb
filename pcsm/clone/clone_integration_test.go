@@ -284,7 +284,7 @@ func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 	require.NoError(t, status.Err, "clone should complete without error")
 	require.False(t, status.StartTS.IsZero(), "clone must record a startTS")
 
-	// Open the change stream at startTS, exactly as replication does (repl.go).
+	// Open the change stream at startTS, exactly as change replication does (repl.go).
 	startTS := status.StartTS
 	stream, err := coll.Watch(ctx, mongo.Pipeline{},
 		options.ChangeStream().SetStartAtOperationTime(&startTS))
@@ -297,13 +297,13 @@ func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 	require.NoError(t, <-boundaryInserted, "insert boundaryDoc")
 
 	// Sentinel is strictly after startTS; draining until it arrives means we have
-	// seen every event replication would apply, so a missing lostDoc is real loss.
+	// seen every event change replication would apply, so a missing lostDoc is real loss.
 	_, err = coll.InsertOne(ctx, bson.D{{"_id", "sentinel"}})
 	require.NoError(t, err, "sentinel insert")
 
 	streamed := drainUntil(t, ctx, stream, "sentinel")
 
-	// What the target ends up with: cloned rows plus rows replication would apply.
+	// What the target ends up with: cloned rows plus rows change replication would apply.
 	cloned := scanIDs(t, ctx, target.Database(dbName).Collection("c"))
 	replicated := union(cloned, streamed)
 

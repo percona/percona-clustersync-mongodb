@@ -146,7 +146,7 @@ func dropAfter(t *testing.T, clients []*mongo.Client, dbs ...string) {
 	})
 }
 
-// With fail, an occupied target database the inventory copies into stops the
+// With failDbs, an occupied target database the clone inventory copies into stops the
 // clone in Start: the target is only listed, the same-named collection keeps
 // its documents, and the clone is not started.
 func TestCloneStart_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
@@ -191,7 +191,7 @@ func TestCloneStart_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 	assert.False(t, status.IsStarted())
 	assert.True(t, status.FinishTime.IsZero())
 	assert.Nil(t, c.Checkpoint(), "an unstarted clone has no checkpoint")
-	assert.Empty(t, cat.RecordedDatabases())
+	assert.Empty(t, cat.ClaimedDatabases())
 
 	var docs []bson.M
 	cur, err := targetOrders.Find(ctx, bson.D{}, nil)
@@ -205,8 +205,8 @@ func TestCloneStart_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 
 var errStartNotSaved = errors.New("start not saved")
 
-// Start saves the started clone before its first target write. A failed save
-// leaves the clone unstarted and the target unwritten.
+// Under failDbs, Start saves the started clone before its first target write.
+// A failed save leaves the clone unstarted and the target unwritten.
 func TestCloneStart_SavesStartedCloneBeforeFirstWrite(t *testing.T) {
 	t.Parallel()
 
@@ -278,7 +278,7 @@ func TestCloneStart_SavesStartedCloneBeforeFirstWrite(t *testing.T) {
 	}
 }
 
-// A source database the filter selects nothing of is not in the inventory and
+// A source database the filter selects nothing of is not in the clone inventory and
 // is not checked, even when the target holds a database of that name.
 func TestCloneStart_ChecksOnlyInventoryDatabases(t *testing.T) {
 	t.Parallel()
@@ -303,7 +303,7 @@ func TestCloneStart_ChecksOnlyInventoryDatabases(t *testing.T) {
 	c := clone.NewClone(source, target, cat, includeResolver(t, selected+".*"), &clone.Options{}, false)
 
 	require.NoError(t, c.Start(ctx))
-	assert.Equal(t, map[string]struct{}{selected: {}}, cat.RecordedDatabases())
+	assert.Equal(t, map[string]struct{}{selected: {}}, cat.ClaimedDatabases())
 	awaitClone(ctx, t, c.Done(), "clone did not finish")
 	require.NoError(t, c.Status().Err)
 
@@ -312,8 +312,8 @@ func TestCloneStart_ChecksOnlyInventoryDatabases(t *testing.T) {
 	assert.Equal(t, int64(1), count)
 }
 
-// A run restored from a checkpoint that has records and no clone prepares
-// again: a record whose source database was dropped meanwhile is not kept.
+// A clone starting with recovered database claims prepares again from its
+// clone inventory: a claim whose source database is absent is not kept.
 func TestCloneStart_RestoredRecordsFollowTheNewInventory(t *testing.T) {
 	t.Parallel()
 
@@ -339,13 +339,13 @@ func TestCloneStart_RestoredRecordsFollowTheNewInventory(t *testing.T) {
 	require.NoError(t, c.Start(ctx))
 	awaitClone(ctx, t, c.Done(), "clone did not finish")
 	require.NoError(t, c.Status().Err)
-	assert.Equal(t, map[string]struct{}{kept: {}}, cat.RecordedDatabases())
+	assert.Equal(t, map[string]struct{}{kept: {}}, cat.ClaimedDatabases())
 }
 
-// With failColls, the start check lists every inventory name once and stops
+// With failColls, the start check lists every clone inventory name once and stops
 // the clone on those the target already holds, naming each, before any write.
 // Other collections of the database never collide, and the database itself
-// is no collision: the run copies next to them.
+// is no collision: the migration copies next to them.
 func TestCloneStart_FailCollsChecksOnlyInventoryNames(t *testing.T) {
 	t.Parallel()
 
@@ -385,7 +385,7 @@ func TestCloneStart_FailCollsChecksOnlyInventoryNames(t *testing.T) {
 	status := c.Status()
 	assert.False(t, status.IsStarted())
 
-	// Only the foreign collection is left: the run copies next to it.
+	// Only the foreign collection is left: the migration copies next to it.
 	require.NoError(t, target.Database(db).Collection("orders").Drop(ctx))
 	require.NoError(t, target.Database(db).Collection("items").Drop(ctx))
 	cat = catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailCollections, sel.Resolver{})
@@ -402,6 +402,6 @@ func TestCloneStart_FailCollsChecksOnlyInventoryNames(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, n, "another writer's collection is never touched")
 	for _, coll := range []string{"orders", "items", "fresh"} {
-		assert.True(t, cat.CollectionRecorded(db, coll), "the clone records what it created")
+		assert.True(t, cat.CollectionClaimed(db, coll), "the clone claims what it created")
 	}
 }

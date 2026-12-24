@@ -129,11 +129,9 @@ func TestClone_MappedDatabaseIsClonedIntoResolvedTarget(t *testing.T) {
 	}
 }
 
-// Two inventory source databases that resolve to one target database are a
-// mapping collision. Start fails with it under every collision resolution
-// before it writes to the target: the occupied target database is not what
-// fails the run under fail, and it is neither dropped nor copied into under
-// dropDbs and dropColls.
+// Two source databases in the clone inventory that resolve to one target
+// database are a mapping collision. Start fails with it under every collision
+// resolution without sending a target write.
 func TestCloneStart_MappingCollisionFailsBeforeAnyTargetWrite(t *testing.T) {
 	t.Parallel()
 
@@ -192,7 +190,7 @@ func TestCloneStart_MappingCollisionFailsBeforeAnyTargetWrite(t *testing.T) {
 			status := c.Status()
 			assert.False(t, status.IsStarted())
 			assert.Nil(t, c.Checkpoint(), "an unstarted clone has no checkpoint")
-			assert.Empty(t, cat.RecordedDatabases())
+			assert.Empty(t, cat.ClaimedDatabases())
 
 			assert.ElementsMatch(t, []bson.M{
 				{"_id": int32(1), "v": "sentinel"},
@@ -255,7 +253,7 @@ func TestCloneStart_MappedNamespaceTooLongFailsBeforePreparing(t *testing.T) {
 
 			status := c.Status()
 			assert.False(t, status.IsStarted())
-			assert.Empty(t, cat.RecordedDatabases())
+			assert.Empty(t, cat.ClaimedDatabases())
 			assert.Equal(t, []bson.M{{"_id": int32(1), "v": "sentinel"}}, allDocuments(ctx, t, sentinel),
 				"the occupied target database must keep its documents")
 		})

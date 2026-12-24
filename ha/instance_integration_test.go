@@ -87,25 +87,25 @@ func connectToMongoDB(t *testing.T) *mongo.Client {
 	return client
 }
 
-func membersCollection(client *mongo.Client) *mongo.Collection {
-	return client.Database(config.PCSMDatabase).Collection(config.MembersCollection)
+func instancesCollection(client *mongo.Client) *mongo.Collection {
+	return client.Database(config.PCSMDatabase).Collection(config.InstancesCollection)
 }
 
-// cleanState drops the members collection so each test starts from a known baseline.
+// cleanState drops the instances collection so each test starts from a known baseline.
 func cleanState(t *testing.T, ctx context.Context, client *mongo.Client) {
 	t.Helper()
 
-	require.NoError(t, membersCollection(client).Drop(ctx))
+	require.NoError(t, instancesCollection(client).Drop(ctx))
 }
 
-func TestJoinMembershipWritesMemberDoc(t *testing.T) {
+func TestJoinGroupWritesInstanceDoc(t *testing.T) {
 	ctx := t.Context()
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
 	cleanState(t, ctx, client)
 
-	m, err := JoinMembership(ctx, client, MembershipOptions{
+	m, err := JoinGroup(ctx, client, InstanceOptions{
 		InstanceID:  "pcsm-test-1",
 		Host:        "test-host",
 		Port:        2242,
@@ -115,77 +115,77 @@ func TestJoinMembershipWritesMemberDoc(t *testing.T) {
 
 	defer func() { _ = m.Stop(ctx) }()
 
-	var doc Member
-	err = membersCollection(client).FindOne(ctx, bson.D{{"_id", "pcsm-test-1"}}).Decode(&doc)
-	require.NoError(t, err, "member document should exist after JoinMembership")
+	var doc InstanceInfo
+	err = instancesCollection(client).FindOne(ctx, bson.D{{"_id", "pcsm-test-1"}}).Decode(&doc)
+	require.NoError(t, err, "liveness document should exist after JoinGroup")
 
 	assert.Equal(t, "pcsm-test-1", doc.InstanceID)
 	assert.Equal(t, "test-host", doc.Host)
 	assert.Equal(t, 2242, doc.Port)
 	assert.Equal(t, "v-test", doc.PCSMVersion)
 	assert.Equal(t, RoleStandby, doc.Role, "default advertised role is STANDBY")
-	assert.Equal(t, Term(0), doc.Term)
+	assert.Equal(t, LeaseTerm(0), doc.Term)
 	assert.False(t, doc.LastHeartbeat.IsZero(), "lastHeartbeat should be stamped by the server")
 }
 
-func TestMembershipRefreshesHeartbeat(t *testing.T) {
+func TestInstanceRefreshesHeartbeat(t *testing.T) {
 	ctx := t.Context()
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
 	cleanState(t, ctx, client)
 
-	m, err := JoinMembership(ctx, client, MembershipOptions{InstanceID: "pcsm-refresh"})
+	m, err := JoinGroup(ctx, client, InstanceOptions{InstanceID: "pcsm-refresh"})
 	require.NoError(t, err)
 
 	defer func() { _ = m.Stop(ctx) }()
 
-	var first Member
+	var first InstanceInfo
 	require.NoError(t,
-		membersCollection(client).FindOne(ctx, bson.D{{"_id", "pcsm-refresh"}}).Decode(&first))
+		instancesCollection(client).FindOne(ctx, bson.D{{"_id", "pcsm-refresh"}}).Decode(&first))
 
 	// SetRole triggers an immediate beat; the doc should reflect the new role
 	// and a newer lastHeartbeat shortly after.
 	m.SetRole(RoleActive, 3)
 
 	require.Eventually(t, func() bool {
-		var cur Member
-		if err := membersCollection(client).
+		var cur InstanceInfo
+		if err := instancesCollection(client).
 			FindOne(ctx, bson.D{{"_id", "pcsm-refresh"}}).Decode(&cur); err != nil {
 			return false
 		}
 
 		return cur.Role == RoleActive && cur.Term == 3 && cur.LastHeartbeat.After(first.LastHeartbeat)
-	}, 5*time.Second, 100*time.Millisecond, "member doc should reflect promoted role and a refreshed heartbeat")
+	}, 5*time.Second, 100*time.Millisecond, "liveness document should reflect the ACTIVE role and a refreshed heartbeat")
 }
 
-func TestStopRemovesMemberDoc(t *testing.T) {
+func TestStopRemovesInstanceDoc(t *testing.T) {
 	ctx := t.Context()
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
 	cleanState(t, ctx, client)
 
-	m, err := JoinMembership(ctx, client, MembershipOptions{InstanceID: "pcsm-stop"})
+	m, err := JoinGroup(ctx, client, InstanceOptions{InstanceID: "pcsm-stop"})
 	require.NoError(t, err)
 
 	require.NoError(t, m.Stop(ctx))
 
-	count, err := membersCollection(client).CountDocuments(ctx, bson.D{{"_id", "pcsm-stop"}})
+	count, err := instancesCollection(client).CountDocuments(ctx, bson.D{{"_id", "pcsm-stop"}})
 	require.NoError(t, err)
-	assert.Equal(t, int64(0), count, "Stop should remove the member document")
+	assert.Equal(t, int64(0), count, "Stop should remove the liveness document")
 }
 
-func TestMembersFiltersStale(t *testing.T) {
+func TestInstancesFiltersStale(t *testing.T) {
 	ctx := t.Context()
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
 	cleanState(t, ctx, client)
 
-	// A fresh member (recent heartbeat) and a stale member (old heartbeat).
+	// A fresh instance (recent heartbeat) and a stale instance (old heartbeat).
 	now := time.Now().UTC()
-	_, err := membersCollection(client).InsertMany(ctx, []any{
+	_, err := instancesCollection(client).InsertMany(ctx, []any{
 		bson.D{
 			{"_id", "fresh"},
 			{"role", RoleActive},
@@ -196,39 +196,52 @@ func TestMembersFiltersStale(t *testing.T) {
 			{"_id", "stale"},
 			{"role", RoleStandby},
 			{"term", int64(1)},
-			{"lastHeartbeat", now.Add(-2 * config.StaleMemberDuration)},
+			{"lastHeartbeat", now.Add(-2 * config.StaleInstanceDuration)},
 		},
 	})
 	require.NoError(t, err)
 
-	members, err := Members(ctx, client)
+	instances, err := Instances(ctx, client)
 	require.NoError(t, err)
 
-	ids := make(map[string]bool, len(members))
-	for _, mem := range members {
+	ids := make(map[string]bool, len(instances))
+	for _, mem := range instances {
 		ids[mem.InstanceID] = true
 	}
 
-	assert.True(t, ids["fresh"], "fresh member should be returned")
-	assert.False(t, ids["stale"], "stale member should be filtered out")
+	assert.True(t, ids["fresh"], "fresh instance should be returned")
+	assert.False(t, ids["stale"], "stale instance should be filtered out")
 }
 
-func TestDeleteMembers(t *testing.T) {
+func TestDeleteInstances(t *testing.T) {
 	ctx := t.Context()
 	client := connectToMongoDB(t)
 	defer func() { _ = client.Disconnect(ctx) }()
 
 	cleanState(t, ctx, client)
 
-	_, err := membersCollection(client).InsertMany(ctx, []any{
+	_, err := instancesCollection(client).InsertMany(ctx, []any{
 		bson.D{{"_id", "a"}, {"lastHeartbeat", time.Now()}},
 		bson.D{{"_id", "b"}, {"lastHeartbeat", time.Now()}},
 	})
 	require.NoError(t, err)
 
-	require.NoError(t, DeleteMembers(ctx, client))
-
-	count, err := membersCollection(client).CountDocuments(ctx, bson.D{})
+	// A document an earlier version left under the old collection name.
+	legacy := client.Database(config.PCSMDatabase).Collection(config.LegacyMembersCollection)
+	_, err = legacy.InsertOne(ctx, bson.D{{"_id", "old"}, {"lastHeartbeat", time.Now()}})
 	require.NoError(t, err)
-	assert.Equal(t, int64(0), count, "DeleteMembers should remove all member documents")
+
+	require.NoError(t, DeleteInstances(ctx, client))
+
+	count, err := instancesCollection(client).CountDocuments(ctx, bson.D{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), count, "DeleteInstances should remove all liveness documents")
+
+	names, err := client.Database(config.PCSMDatabase).ListCollectionNames(ctx,
+		bson.D{{"name", config.LegacyMembersCollection}})
+	require.NoError(t, err)
+	assert.Empty(t, names, "DeleteInstances should drop the legacy members collection")
+
+	// Nothing left to drop is not an error.
+	require.NoError(t, DeleteInstances(ctx, client))
 }

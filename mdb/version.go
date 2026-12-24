@@ -53,7 +53,7 @@ func (v ServerVersion) FullString() string {
 
 func Version(ctx context.Context, m *mongo.Client) (ServerVersion, error) {
 	raw, err := RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-		return m.Database("admin").RunCommand(ctx, bson.D{{"buildInfo", 1}}).Raw() //nolint:wrapcheck
+		return m.Database("admin").RunCommand(ctx, bson.D{{"buildInfo", 1}}).Raw()
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		return ServerVersion{}, errors.Wrap(err, "$buildInfo")
@@ -106,11 +106,11 @@ func parseServerVersion(s string) (ServerVersion, error) {
 	return version, nil
 }
 
-var ErrDowngrade = errors.New("downgrade not supported") //nolint:gochecknoglobals
+var ErrDowngrade = errors.New("downgrade not supported")
 
 // CheckVersionCompat validates source and target MongoDB major versions.
 // Returns ErrDowngrade if source major > target major (downgrade).
-// Returns true if source major < target major (lower-to-higher replication).
+// Returns true if source major < target major (a lower-to-higher migration).
 func CheckVersionCompat(source, target ServerVersion) (bool, error) {
 	if source.Major() > target.Major() {
 		return false, errors.Wrapf(ErrDowngrade, "source %s > target %s", source, target)
@@ -217,7 +217,7 @@ func GetFCV(ctx context.Context, m *mongo.Client, isMongos bool) (FCV, error) {
 		return m.Database("admin").RunCommand(ctx, bson.D{
 			{"getParameter", 1},
 			{"featureCompatibilityVersion", 1},
-		}).Raw() //nolint:wrapcheck // raw for retry; wrapped below
+		}).Raw()
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		return FCV{}, errors.Wrap(err, "getParameter featureCompatibilityVersion")
@@ -230,7 +230,7 @@ func GetFCV(ctx context.Context, m *mongo.Client, isMongos bool) (FCV, error) {
 func fcvFromSystemVersion(ctx context.Context, m *mongo.Client) (FCV, error) {
 	doc, err := RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
 		return m.Database("admin").Collection("system.version").
-			FindOne(ctx, bson.D{{"_id", "featureCompatibilityVersion"}}).Raw() //nolint:wrapcheck // raw for retry; wrapped below
+			FindOne(ctx, bson.D{{"_id", "featureCompatibilityVersion"}}).Raw()
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		return FCV{}, errors.Wrap(err, "read featureCompatibilityVersion from admin.system.version")
@@ -309,7 +309,7 @@ type FCVDowngradeError struct {
 }
 
 func (e FCVDowngradeError) Error() string {
-	return fmt.Sprintf("source FCV %s is higher than target FCV %s; replication is not supported",
+	return fmt.Sprintf("source FCV %s is higher than target FCV %s; a migration between them is not supported",
 		e.Source, e.Target)
 }
 

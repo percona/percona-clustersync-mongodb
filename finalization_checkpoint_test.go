@@ -1,4 +1,4 @@
-package main //nolint:testpackage // Exercise the tenure writer and finalization together.
+package main
 
 import (
 	"context"
@@ -90,18 +90,18 @@ func checkFinalizationCheckpoint(t *testing.T, ack bool) {
 		cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
 		sourceCluster: source,
 		targetCluster: target,
-		membership:    &ha.Membership{},
+		instance:      &ha.Instance{},
 	}
-	s.observeOwnership(ctx, ha.Ownership{Held: true, Term: 2})
+	s.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
 	synctest.Wait()
 	tn := currentTenure(s)
 	require.NotNil(t, tn)
 	require.True(t, tn.isReady())
 
-	require.NoError(t, tn.pipeline.Finalize(pcsm.WithEpoch(ctx, tn.ctx)),
+	require.NoError(t, tn.pipeline.Finalize(pcsm.WithTenure(ctx, tn.ctx)),
 		"finalize should still acknowledge scheduling")
 	synctest.Wait()
-	require.Len(t, issued, 1, "the finalized snapshot must be pending")
+	require.Len(t, issued, 1, "the finalized checkpoint must be pending")
 
 	before := tn.pipeline.Status(ctx)
 	require.Equal(t, pcsm.State(pcsm.StateFinalizing), before.State, "finalized leaked before checkpoint acknowledgment")

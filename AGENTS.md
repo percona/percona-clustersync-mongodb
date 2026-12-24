@@ -1,87 +1,86 @@
 # PROJECT KNOWLEDGE BASE
 
-**Generated:** 2026-11-05T06:25:51.505Z
-**Commit:** a84b36e
-**Branch:** main
+**Generated:** 2026-12-17T00:28:09.676Z
+**Commit:** 0a6c3d3
+**Branch:** glossary-vocabulary
 
 ## OVERVIEW
 
-Percona ClusterSync for MongoDB (PCSM): Go service for initial clone plus continuous replication between replica sets or sharded clusters. One binary = HTTP server, HTTP client subcommands, direct target-state reset; MongoDB-backed HA always on.
+Percona ClusterSync for MongoDB (PCSM): Go service for initial sync plus continuous change replication between replica sets or sharded clusters. One binary = HTTP server, HTTP client subcommands, direct reset of PCSM group state; MongoDB-backed HA always on. Go 1.27, mongo driver v2, Cobra/Viper, zerolog, Prometheus.
 
 ## STRUCTURE
 
 ```text
 ./
 |-- main.go               # CLI, HTTP server/client, startup, reset subcommands
-|-- recovery.go           # Checkpoint claim/restore and single checkpoint writer
+|-- recovery.go           # Checkpoint fence/restore and single checkpoint writer
 |-- transition_checkpoint.go # Start and finalize checkpoint handoff
 |-- tenure.go             # ACTIVE tenure lifecycle controller
-|-- config/ ha/ mdb/      # Flags/env, lease+membership, driver boundary
+|-- config/ ha/ mdb/      # Flags/env, lease+instance liveness, driver boundary
 |-- pcsm/                 # Pipeline state machine; catalog/ clone/ repl/
-|-- errors/ util/ sel/    # Global helpers (root-owned), namespace selection
-|-- log/ metrics/         # Structured logging, telemetry contract
+|-- errors/ util/         # Global helpers (root-owned, no child guide)
+|-- log/ metrics/ sel/    # Logging, telemetry contract, namespace resolution
 |-- hack/ tests/          # Local topologies/HA drill/monitoring, Python E2E
 `-- .github/ packaging/   # Root-owned CI and release automation
 ```
 
 ## WHERE TO LOOK
 
-Deeper guidance owns local invariants; read it before changing that domain.
+Child guides own local invariants; read one before changing its domain.
 
-| Task                                 | Location                                               | Notes                                |
-| ------------------------------------ | ------------------------------------------------------ | ------------------------------------ |
-| CLI, HTTP routing, startup           | `main.go`                                              | `startRequest` defines `/start` body |
-| Checkpoint fencing, tenures          | `recovery.go`, `tenure.go`; `ha/AGENTS.md`             | Read `ha/README.md`                   |
-| Flags, env bindings, defaults        | `config/AGENTS.md`                                     | Hidden/deprecated flags there        |
-| Lease, membership, failure timing    | `ha/AGENTS.md`                                         |                                      |
-| Driver policy, retry, compat         | `mdb/AGENTS.md`                                        |                                      |
-| States, pause/finalize, recovery     | `pcsm/AGENTS.md`                                       | Includes `pausing`                   |
-| Target collections, indexes          | `pcsm/catalog/AGENTS.md`                               |                                      |
-| Initial copy, presplit               | `pcsm/clone/AGENTS.md`                                 |                                      |
-| Ordered replay, frontier             | `pcsm/repl/AGENTS.md`                                  |                                      |
-| Logging                              | `log/AGENTS.md`                                        |                                      |
-| Metrics, Grafana panels              | `metrics/AGENTS.md`                                    |                                      |
-| Hosts, topologies, cleanup, HA drill | `hack/AGENTS.md`                                       |                                      |
-| E2E fixtures, CI vs local scope      | `tests/AGENTS.md`                                      |                                      |
-| CI, packaging                        | `.github/workflows/{go,e2etests,ci}.yml`, `packaging/` | No child guide                       |
-| PR/issue automation | `.github/opencode/*.md`, `.github/workflows/opencode*.yml`, `.github/workflows/jira-*.yml` | Agent artifacts; workflows publish |
+| Task | Location | Notes |
+| --- | --- | --- |
+| CLI, HTTP routing, startup | `main.go` | `startRequest` defines `/start` body |
+| Checkpoint fencing, tenures | `recovery.go`, `tenure.go`, `transition_checkpoint.go` | Read `ha/README.md` |
+| Lease, instance liveness, lease terms, timing | `ha/AGENTS.md` | |
+| Flags, `PCSM_*` env, defaults, write concern | `config/AGENTS.md` | Hidden/deprecated flags there |
+| Driver policy, retry, version/FCV | `mdb/AGENTS.md` | |
+| Namespace filter, scope, mapping | `sel/AGENTS.md` | |
+| States, pause/finalize, recovery | `pcsm/AGENTS.md` | Includes `pausing` |
+| Target catalog, claims, collisions, indexes | `pcsm/catalog/AGENTS.md` | |
+| Clone, presplit | `pcsm/clone/AGENTS.md` | |
+| Change replication, DDL replay, resume point | `pcsm/repl/AGENTS.md` | |
+| Logging; metrics, Grafana panels | `log/AGENTS.md`; `metrics/AGENTS.md` | |
+| Hosts, topologies, cleanup, HA drill | `hack/AGENTS.md` | |
+| E2E fixtures, CI vs local scope | `tests/AGENTS.md` | |
+| CI, packaging, PR/issue automation | `.github/workflows/`, `.github/opencode/`, `packaging/` | No child guide; `opencode*`/`jira-*` workflows publish to PRs and Jira |
 
 ## CODE MAP
 
-Refs unmeasured: reference centrality not measured with LSP/ast-grep.
+Refs: `gopls references` count per symbol, declaration excluded, default build tags (`integration`-tagged tests not counted).
 
-| Symbol                                          | Type        | Location                   | Refs       | Role                                                                  |
-| ----------------------------------------------- | ----------- | -------------------------- | ---------- | --------------------------------------------------------------------- |
-| `pcsm.PCSM` / `pcsm.New`                        | struct/func | `pcsm/pcsm.go`             | unmeasured | Pipeline, fresh per tenure                                            |
-| `createServer`                                  | func        | `main.go`                  | unmeasured | Connect both sides, version compat, join membership, first lease tick |
-| `runServer`                                     | func        | `main.go`                  | unmeasured | Serves HTTP                                                           |
-| `server.Handler`                                | method      | `main.go`                  | unmeasured | Routes API, `/metrics`, pprof                                         |
-| `server.admit` / `writeNotActive`               | method      | `main.go`                  | unmeasured | 409 `not_active` gate                                                 |
-| `startRequest`                                  | struct      | `main.go`                  | unmeasured | `/start` body; pointer fields = omitted vs zero                       |
-| `Restore`                                       | func        | `recovery.go`              | unmeasured | Claim checkpoint at term, then recover                                |
-| `RunCheckpointing` / `observeOwnership`         | func/method | `recovery.go`, `tenure.go` | unmeasured | Single writer / lifecycle controller                                  |
-| `openTenure` / `endTenure` / `onCheckpointLost` | method      | `tenure.go`                | unmeasured | ACTIVE epoch; `minTerm = term+1`                                      |
-| `mdb.CheckVersionCompat`                        | func        | `mdb/version.go`           | unmeasured | Source major must not exceed target; FCV check: `GetFCV`/`CheckFCVCompat` |
-| `Membership.SetRole`                            | method      | `ha/membership.go`         | unmeasured | Role/term gauges, transition counter                                  |
-| `errors.Wrap*`                                  | func        | `errors/errors.go`         | unmeasured | Project error wrapping                                                |
-| `util.CtxWithTimeout`                           | func        | `util/context.go`          | unmeasured | Bounded op; nil parent -> Background                                  |
+| Symbol | Type | Location | Refs | Role |
+| --- | --- | --- | --- | --- |
+| `pcsm.PCSM` / `pcsm.New` | struct/func | `pcsm/pcsm.go` | 103/25 | Pipeline, fresh per tenure |
+| `clone.Clone` / `repl.Repl` / `catalog.Catalog` | struct | `pcsm/{clone,repl,catalog}/` | 34/123/154 | Pipeline components |
+| `sel.Resolver` / `NewResolver` | struct/func | `sel/resolver.go` | 113/28 | Namespace resolution |
+| `createServer` / `runServer` | func | `main.go` | 1/1 | Connect, version compat, register instance, first lease tick / serve HTTP |
+| `server.Handler` / `admit` / `writeNotActive` | method | `main.go` | 1/7/2 | Routes API, `/metrics`, pprof; 409 `not_active` gate |
+| `startRequest` | struct | `main.go` | 17 | `/start` body; pointer fields = omitted vs zero |
+| `Restore` | func | `recovery.go` | 3 | Fence checkpoint at lease term, then recover |
+| `RunCheckpointing` / `DoCheckpoint` | func | `recovery.go` | 2/2 | Single checkpoint writer; never creates the checkpoint document |
+| `openTenure` / `endTenure` / `onCheckpointLost` | method | `tenure.go` | 1/4/3 | ACTIVE tenure; `minTerm` = lease term + 1 |
+| `mdb.CheckVersionCompat` | func | `mdb/version.go` | 3 | Version/FCV compatibility gate (`GetFCV`/`CheckFCVCompat`); rules in `mdb/AGENTS.md` |
+| `Instance.SetRole` | method | `ha/instance.go` | 12 | Role/lease term gauges, transition counter |
+| `errors.Wrap` | func | `errors/errors.go` | 399 | Project error wrapping |
+| `util.CtxWithTimeout` | func | `util/context.go` | 42 | Bounded op; nil parent -> Background |
 
 ## CONVENTIONS
 
 - Use project `errors.Wrap`/`Wrapf`/`Join`, not stdlib; `Wrap(nil, ...)` returns nil.
 - Bound MongoDB ops with `util.CtxWithTimeout(ctx, <op-specific const>, fn)`, e.g. `config.DisconnectTimeout`.
-- Format: `goimports -local github.com/percona` plus `gofumpt -extra` (CI suggests).
+- Format: `goimports -local github.com/percona` plus `gofumpt -extra`; `make lint` enforces both.
 - Go unit tests: `-race`, testify `assert`/`require`, table-driven; `t.Parallel()` only for independent cases.
-- `nolint` narrow and justified (`wrapcheck` for intentional driver errors, `gochecknoglobals`, `err113`, `gosec`); `nolintlint` disabled, so review enforces it.
+- `nolint` narrow and justified (`wrapcheck` for intentional driver errors, `gochecknoglobals`, `err113`, `gosec`); `nolintlint` flags unused directives, review enforces the rest.
 - Code changes: run `make lint`, `make test`, `make test-integration`, `make pytest` where prerequisites exist; report blocked checks.
 
 ## ANTI-PATTERNS (THIS PROJECT)
 
-- Never call a replication checkpoint wholly applied: inclusive, timestamp may be uncommitted.
-- Never run any `pcsm reset*` while a server runs; resets are stopped-system procedures. Prefer full `pcsm reset` (or `--reset-state`) over hidden `reset lease`: lease-only reset restarts terms below a surviving checkpoint term.
-- Never switch RS/sharded topologies without `./hack/cleanup.sh`: host ports overlap.
+- Never call the resume point wholly applied: it is inclusive, and the change at it may not be applied.
+- Never run any `pcsm reset*` while a server runs; resets are stopped-system procedures. Prefer full `pcsm reset` (or `--reset-state`) over hidden `reset lease`: that partial reset can restart lease terms below a surviving checkpoint's lease term.
+- Never switch RS/sharded topologies without stopping PCSM, then running `./hack/cleanup.sh` (destructive: removes cluster volumes): host ports overlap.
 - Never probe health with `/status`: STANDBY returns 409 `not_active`. Use `/metrics`.
-- Never require the `me`/`role`/`group` envelope: present only with >1 observed live member.
+- Never require the `me`/`role`/`group` envelope: present only with >1 observed live instance.
 - Never change telemetry without checking `metrics/AGENTS.md` and its dashboard contract.
 - Never infer Go coverage from packaging builds or equate local E2E scope with CI selection.
 
@@ -89,9 +88,9 @@ Refs unmeasured: reference centrality not measured with LSP/ast-grep.
 
 - Server on localhost:2242 by default; `status/start/pause/resume/finalize` subcommands are HTTP clients; reset/version bypass HTTP.
 - `/status` GET; `/start`, `/pause`, `/resume`, `/finalize` POST; `/metrics`, `/debug/pprof/*` on every role. Wrong-method check precedes role check.
-- Pause lifecycle: `running -> pausing -> paused`. `pausing` means the request was accepted and work is draining; only `paused` confirms the stop.
-- Finalize needs `initialSync.completed`; a running pipeline pauses first. Deadline and retry behavior: [pipeline reference](pcsm/README.md#pausing-replication).
-- Failed replication resumes only explicitly: `--from-failure` / `{"fromFailure":true}`; interrupted clone restores as failed, needs new `/start`.
+- Pause lifecycle: `running -> pausing -> paused`. `pausing` means the request was accepted and work is draining; only a live `paused` confirms the stop (a restored `paused` may be a checkpointed `pausing`).
+- Finalize needs `initialSync.completed`, except a retry while already `finalizing`; a running migration pauses first. Deadline and retry behavior: [migration reference](pcsm/README.md#pausing-change-replication).
+- Failed change replication resumes only explicitly: `--from-failure` / `{"fromFailure":true}`; interrupted clone restores as failed, needs new `/start`.
 - Local topology and exact URI/hosts setup: [CONTRIBUTING.md](CONTRIBUTING.md#running-pcsm-locally).
 
 ## COMMANDS
@@ -101,11 +100,9 @@ make build              # bin/pcsm
 make test-build         # race debug bin/pcsm_test
 make test               # race unit tests
 make test-integration   # Docker; -tags integration -count=1 -timeout 10m: . catalog clone repl mdb ha
-make lint               # golangci-lint
-make lint-py; make fmt-py
+make lint; make lint-py; make fmt-py   # golangci-lint; ruff
 make pytest             # live-cluster E2E; slow skipped unless --runslow
-./hack/rs/run.sh       # one topology; sharded alternative: ./hack/sh/run.sh
-./hack/cleanup.sh       # before switching topology
+./hack/rs/run.sh        # one topology; sharded alternative: ./hack/sh/run.sh
 make metrics-up; make metrics-down
 ```
 
@@ -128,12 +125,13 @@ The generated header records the baseline scan, not later authored-note revision
 ### Reference owners
 
 Read [HA](ha/README.md) before changing election, tenure, recovery, HA-facing HTTP,
-or failover tooling, including files outside `ha/`.
+or PCSM failover tooling, including files outside `ha/`.
 
 | Topic | Canonical reference |
 | --- | --- |
-| States, status, pause/finalize, target write concern | [Pipeline/API](pcsm/README.md) |
-| HA, fencing, failover, resets/upgrades, monitoring, drills | [HA](ha/README.md) |
+| States, status, pause/finalize, target write concern | [Migration/API](pcsm/README.md) |
+| HA, fencing, PCSM failover, resets/upgrades, monitoring, drills | [HA](ha/README.md) |
+| Vocabulary: terms to use and terms to avoid | [Glossary](GLOSSARY.md) |
 | Local setup, configuration, diagnostics | [Contributing](CONTRIBUTING.md#running-pcsm-locally) |
 | Tests, CI matrix and QA branch selection | [Contributing](CONTRIBUTING.md#running-tests-locally) |
 

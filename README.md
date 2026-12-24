@@ -2,7 +2,7 @@
 
 [![Go Report Card](https://goreportcard.com/badge/github.com/percona/percona-clustersync-mongodb)](https://goreportcard.com/report/github.com/percona/percona-clustersync-mongodb) [![CLA assistant](https://cla-assistant.percona.com/readme/badge/percona/percona-clustersync-mongodb)](https://cla-assistant.percona.com/percona/percona-clustersync-mongodb)
 
-Percona ClusterSync for MongoDB (PCSM) is a tool for cloning and replicating data between MongoDB clusters. It supports both replica sets and sharded clusters, handling initial data cloning followed by continuous change replication.
+Percona ClusterSync for MongoDB (PCSM) is a tool for cloning and replicating data between MongoDB clusters. It supports both replica sets and sharded clusters, handling a clone followed by continuous change replication.
 
 For more information about PCSM and how to use it, see [Percona ClusterSync for MongoDB documentation](https://docs.percona.com/percona-clustersync-for-mongodb/).
 
@@ -35,14 +35,14 @@ PCSM is a CLI tool, but also exposes HTTP API as well.
 
 For reference see [PCSM commands](https://docs.percona.com/percona-clustersync-for-mongodb/pcsm-commands.html) and [HTTP API](https://docs.percona.com/percona-clustersync-for-mongodb/api.html) docs.
 
-For pipeline states, status fields, pause/finalize behavior, and target write
-concern, see the [pipeline and API reference](pcsm/README.md).
+For migration states, status fields, pause/finalize behavior, and target write
+concern, see the [migration and API reference](pcsm/README.md).
 
 ## High availability
 
 See [HA architecture and operations](ha/README.md) for election, tenure and
-checkpoint fencing, failover timing, reset and upgrade procedures, monitoring,
-and local failover drills.
+checkpoint fencing, PCSM failover timing, reset and upgrade procedures,
+monitoring, and local PCSM failover drills.
 
 ## Submit Bug Report / Feature Request
 

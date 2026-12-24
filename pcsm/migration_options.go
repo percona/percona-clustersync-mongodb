@@ -7,12 +7,12 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/repl"
 )
 
-// runOptions is what a run was started with, persisted in the checkpoint so a
-// restore keeps it: pauseOnInitialSync and the clone and repl tuning as
-// requested. Zero values stay auto, so the instance that restores the run
-// resolves them for its own host instead of inheriting another host's NumCPU.
+// migrationOptions persists the pending pauseOnInitialSync and the requested initial
+// clone and change replication tuning. Zero values stay auto, so the instance
+// that restores the migration resolves them for its own host instead of
+// inheriting another host's NumCPU.
 // Write concern and namespace filters are stored next to it.
-type runOptions struct {
+type migrationOptions struct {
 	PauseOnInitialSync bool            `bson:"pauseOnInitialSync,omitempty"`
 	Clone              cloneRunOptions `bson:"clone"`
 	Repl               replRunOptions  `bson:"repl"`
@@ -40,8 +40,8 @@ type replRunOptions struct {
 
 // newRunOptions captures the requested options. The caller passes them before
 // the components resolve their defaults in place.
-func newRunOptions(pauseOnInitialSync bool, c *clone.Options, r *repl.Options) *runOptions {
-	return &runOptions{
+func newRunOptions(pauseOnInitialSync bool, c *clone.Options, r *repl.Options) *migrationOptions {
+	return &migrationOptions{
 		PauseOnInitialSync: pauseOnInitialSync,
 		Clone: cloneRunOptions{
 			Parallelism:        c.Parallelism,
@@ -65,7 +65,7 @@ func newRunOptions(pauseOnInitialSync bool, c *clone.Options, r *repl.Options) *
 }
 
 // cloneOptions returns the requested clone tuning, without a write concern.
-func (o *runOptions) cloneOptions() clone.Options {
+func (o *migrationOptions) cloneOptions() clone.Options {
 	return clone.Options{
 		Parallelism:        o.Clone.Parallelism,
 		ReadWorkers:        o.Clone.ReadWorkers,
@@ -77,7 +77,7 @@ func (o *runOptions) cloneOptions() clone.Options {
 }
 
 // replOptions returns the requested repl tuning, without a write concern.
-func (o *runOptions) replOptions() repl.Options {
+func (o *migrationOptions) replOptions() repl.Options {
 	return repl.Options{
 		UseCollectionBulkWrite: o.Repl.UseCollectionBulkWrite,
 		NumWorkers:             o.Repl.NumWorkers,

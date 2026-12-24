@@ -22,15 +22,15 @@ const renameReplayPreDocs = 5
 
 // How the documents written before the rename reached the target.
 const (
-	// renameReplayCloned copies them the way the initial clone does: the
+	// renameReplayCloned copies them the way the clone does: the
 	// catalog holds db.a with its source UUID and the stream starts after them.
 	renameReplayCloned = "cloned"
 	// renameReplayReplicated replicates them, then a later DDL advances the
-	// resume floor past them, as steady-state replication does.
+	// resume point past them, as steady-state change replication does.
 	renameReplayReplicated = "replicated"
 )
 
-// Which acknowledged checkpoint the crashed run restores.
+// Which acknowledged checkpoint the crashed migration restores.
 const (
 	// renameReplayPending is the save taken right before the rename was
 	// sent: the crash lands between the rename and its own save.
@@ -66,11 +66,12 @@ func renameReplayCollections(ctx context.Context, t *testing.T, client *mongo.Cl
 	return names
 }
 
-// TestRepl_ReplayRenameAfterRestore_KeepsDestinationData crashes a run after
-// it applied a source insert into db.a and a rename of db.a to db.b, and
-// restores it from a checkpoint the run actually saved. Before the fix the
-// restored stream reopened at an older floor, replayed the insert into a new
-// db.a and the rename then replaced the complete db.b with it.
+// TestRepl_ReplayRenameAfterRestore_KeepsDestinationData crashes a migration
+// after it applied a source insert into db.a and a rename of db.a to db.b,
+// and restores it from a checkpoint the migration actually saved. Before the
+// fix the restored stream reopened at an older resume point, replayed the
+// insert into a new db.a and the rename then replaced the complete db.b with
+// it.
 //
 // The rename is saved as pending before it is sent, after the token of the
 // event before it. Restoring that save replays only the rename, which finds
@@ -90,7 +91,8 @@ func TestRepl_ReplayRenameAfterRestore_KeepsDestinationData(t *testing.T) {
 			history            string
 			insertBeforeRename bool
 			// first makes the rename the first event of the stream: its
-			// pending save has no token before it and resumes at the floor.
+			// pending save has no token before it and resumes at the resume
+			// point.
 			first bool
 		}{
 			{name: "insert_then_rename", history: renameReplayCloned, insertBeforeRename: true},
@@ -141,15 +143,15 @@ func TestRepl_ReplayRenameAfterRestore_KeepsDestinationData(t *testing.T) {
 						}
 						f.start(ctx, start, bson.Timestamp{}, f.db+".*")
 						if shape.history == renameReplayReplicated {
-							// A DDL applies behind a barrier and moves the floor to
-							// its own time; idle workers no longer pin it.
+							// A DDL applies behind a barrier and moves the resume
+							// point to its own time; idle workers no longer pin it.
 							require.NoError(t, f.source.Database(f.db).CreateCollection(ctx, "other"))
 						}
 						if !shape.first {
 							f.marker(ctx, "baseline")
 						}
 
-						// The live run applies the insert (optional) and the rename.
+						// The live migration applies the insert (optional) and the rename.
 						if shape.insertBeforeRename {
 							f.insert(ctx, f.source, f.db, "a", "post")
 							want = append(want, "post")
@@ -181,8 +183,8 @@ func TestRepl_ReplayRenameAfterRestore_KeepsDestinationData(t *testing.T) {
 						}
 						if shape.first && crash == renameReplayPending {
 							require.Nil(t, saved.repl.ResumeToken, "no event precedes the rename")
-							require.Equal(t, start, saved.repl.CheckpointOpTime,
-								"the floor reopens the stream at the rename")
+							require.Equal(t, start, saved.repl.ResumePoint,
+								"the resume point reopens the stream at the rename")
 						} else {
 							require.NotNil(t, saved.repl.ResumeToken, "a save around a DDL holds a resume token")
 						}
