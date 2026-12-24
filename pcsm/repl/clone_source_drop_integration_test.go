@@ -117,7 +117,7 @@ func (h *sourceDropHooks) sourceMonitor() *event.CommandMonitor {
 // reader's error by milliseconds.
 func (h *sourceDropHooks) targetMonitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
-		Started: func(_ context.Context, e *event.CommandStartedEvent) {
+		Started: func(ctx context.Context, e *event.CommandStartedEvent) {
 			if e.DatabaseName != h.db {
 				return
 			}
@@ -129,7 +129,7 @@ func (h *sourceDropHooks) targetMonitor() *event.CommandMonitor {
 					return
 				}
 
-				err := h.source.Database(h.db).Collection("a").Drop(h.ctx)
+				err := h.source.Database(h.db).Collection("a").Drop(ctx)
 				close(h.sourceDropped)
 
 				select {

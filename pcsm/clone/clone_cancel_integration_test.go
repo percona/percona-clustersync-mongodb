@@ -28,7 +28,7 @@ func TestClone_CancellationPreservesInterruptedCheckpoint(t *testing.T) {
 	defer cancel()
 
 	var armed atomic.Bool
-	source := connectWithMonitor(t, sourceURI, &event.CommandMonitor{
+	source := connectWithMonitor(ctx, t, sourceURI, &event.CommandMonitor{
 		Started: func(_ context.Context, e *event.CommandStartedEvent) {
 			// The first ping after Start's inventory is the clone's finish
 			// timestamp request. Cancel there, after the copy has started.

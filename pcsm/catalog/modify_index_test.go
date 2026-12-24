@@ -37,6 +37,7 @@ func seedIndex(t *testing.T, cat *Catalog, db, coll string, spec *mdb.IndexSpeci
 	dbCat.Collections[coll] = collCat
 }
 
+//nolint:paralleltest,tparallel // The subtests change one index in turn.
 func TestDropAndRecreateIndex(t *testing.T) {
 	t.Parallel()
 
@@ -98,6 +99,7 @@ func TestDropAndRecreateIndex(t *testing.T) {
 	})
 }
 
+//nolint:paralleltest,tparallel // The subtests change one index in turn.
 func TestDoModifyIndexOption(t *testing.T) {
 	t.Parallel()
 

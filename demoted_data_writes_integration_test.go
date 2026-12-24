@@ -320,7 +320,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		source, err := mongo.Connect(options.Client().
 			ApplyURI(sourceURI).SetServerSelectionTimeout(30 * time.Second))
 		require.NoError(t, err)
-		defer func() { _ = source.Disconnect(context.Background()) }()
+		defer func() { _ = source.Disconnect(context.WithoutCancel(ctx)) }()
 
 		// The gate is installed up front but only parks writes once enabled, so
 		// the clone and the catalog setup run unimpeded.
@@ -333,7 +333,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 			SetRetryWrites(false).
 			SetMonitor(gate.monitor()))
 		require.NoError(t, err)
-		defer func() { _ = target.Disconnect(context.Background()) }()
+		defer func() { _ = target.Disconnect(context.WithoutCancel(ctx)) }()
 
 		require.NoError(t, source.Database(demotedTestDB).Drop(ctx))
 		require.NoError(t, target.Database(demotedTestDB).Drop(ctx))

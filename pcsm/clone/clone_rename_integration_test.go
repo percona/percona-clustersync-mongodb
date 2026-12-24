@@ -22,7 +22,9 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-func connectWithMonitor(t *testing.T, uri string, mon *event.CommandMonitor) *mongo.Client {
+func connectWithMonitor(
+	ctx context.Context, t *testing.T, uri string, mon *event.CommandMonitor,
+) *mongo.Client {
 	t.Helper()
 
 	client, err := mongo.Connect(options.Client().
@@ -31,7 +33,7 @@ func connectWithMonitor(t *testing.T, uri string, mon *event.CommandMonitor) *mo
 		SetRetryWrites(false).
 		SetMonitor(mon))
 	require.NoError(t, err)
-	require.NoError(t, util.CtxWithTimeout(t.Context(), 5*time.Second, func(ctx context.Context) error {
+	require.NoError(t, util.CtxWithTimeout(ctx, 5*time.Second, func(ctx context.Context) error {
 		require.NoError(t, client.Ping(ctx, nil))
 
 		return nil
@@ -119,7 +121,7 @@ func TestClone_RenameBeforeCopyFollowsNewName(t *testing.T) {
 	require.NoError(t, util.CtxWithTimeout(t.Context(), 2*time.Minute, func(ctx context.Context) error {
 		dbName := "pcsm388_" + bson.NewObjectID().Hex()
 
-		renamer := connect(t, sourceURI)
+		renamer := connect(ctx, t, sourceURI)
 		defer func() { _ = renamer.Disconnect(ctx) }()
 		defer func() { _ = renamer.Database(dbName).Drop(ctx) }()
 
@@ -128,10 +130,10 @@ func TestClone_RenameBeforeCopyFollowsNewName(t *testing.T) {
 			renamer: renamer,
 			renamed: make(chan error, 1),
 		}
-		source := connectWithMonitor(t, sourceURI, hook.monitor())
+		source := connectWithMonitor(ctx, t, sourceURI, hook.monitor())
 		defer func() { _ = source.Disconnect(ctx) }()
 
-		target := connect(t, targetURI)
+		target := connect(ctx, t, targetURI)
 		defer func() { _ = target.Disconnect(ctx) }()
 		defer func() { _ = target.Database(dbName).Drop(ctx) }()
 
@@ -187,7 +189,7 @@ func TestClone_MappedRenameTooLongFailsBeforeCopying(t *testing.T) {
 		dstName := "pcsm403_long_target_" + bson.NewObjectID().Hex() // 44 bytes
 		long := strings.Repeat("r", 215)                             // 248 bytes on the source, 260 on the target
 
-		renamer := connect(t, sourceURI)
+		renamer := connect(ctx, t, sourceURI)
 		defer func() { _ = renamer.Disconnect(ctx) }()
 		defer func() { _ = renamer.Database(dbName).Drop(ctx) }()
 
@@ -196,10 +198,10 @@ func TestClone_MappedRenameTooLongFailsBeforeCopying(t *testing.T) {
 			renamer: renamer,
 			renamed: make(chan error, 1),
 		}
-		source := connectWithMonitor(t, sourceURI, hook.monitor())
+		source := connectWithMonitor(ctx, t, sourceURI, hook.monitor())
 		defer func() { _ = source.Disconnect(ctx) }()
 
-		target := connect(t, targetURI)
+		target := connect(ctx, t, targetURI)
 		defer func() { _ = target.Disconnect(ctx) }()
 		defer func() { _ = target.Database(dstName).Drop(ctx) }()
 
@@ -249,7 +251,7 @@ func TestClone_RenameOutOfScopeDuringClone(t *testing.T) {
 			require.NoError(t, util.CtxWithTimeout(t.Context(), 2*time.Minute, func(ctx context.Context) error {
 				dbName := "pcsm232_" + bson.NewObjectID().Hex()
 
-				renamer := connect(t, sourceURI)
+				renamer := connect(ctx, t, sourceURI)
 				defer func() { _ = renamer.Disconnect(ctx) }()
 				defer func() { _ = renamer.Database(dbName).Drop(ctx) }()
 
@@ -258,10 +260,10 @@ func TestClone_RenameOutOfScopeDuringClone(t *testing.T) {
 					renamer: renamer,
 					renamed: make(chan error, 1),
 				}
-				source := connectWithMonitor(t, sourceURI, hook.monitor())
+				source := connectWithMonitor(ctx, t, sourceURI, hook.monitor())
 				defer func() { _ = source.Disconnect(ctx) }()
 
-				target := connect(t, targetURI)
+				target := connect(ctx, t, targetURI)
 				defer func() { _ = target.Disconnect(ctx) }()
 				defer func() { _ = target.Database(dbName).Drop(ctx) }()
 

@@ -31,10 +31,10 @@ func runReplIntegrationTest(t *testing.T, fn func(context.Context)) {
 	}))
 }
 
-func disconnectReplTestClient(t *testing.T, client *mongo.Client) {
+func disconnectReplTestClient(ctx context.Context, t *testing.T, client *mongo.Client) {
 	t.Helper()
 
-	require.NoError(t, util.CtxWithTimeout(context.Background(), 10*time.Second, client.Disconnect))
+	require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), 10*time.Second, client.Disconnect))
 }
 
 func newReplTestReplicaSet(ctx context.Context, t *testing.T) string {

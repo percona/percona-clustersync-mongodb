@@ -152,10 +152,10 @@ func waitForPrimary(ctx context.Context, container testcontainers.Container) err
 	}
 }
 
-func connect(t *testing.T, uri string) *mongo.Client {
+func connect(ctx context.Context, t *testing.T, uri string) *mongo.Client {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetServerSelectionTimeout(5 * time.Second))
@@ -218,10 +218,10 @@ func setFailpoint(t *testing.T, client *mongo.Client, name, mode string, data bs
 func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 	ctx := t.Context()
 
-	source := connect(t, sourceURI)
+	source := connect(ctx, t, sourceURI)
 	defer func() { _ = source.Disconnect(ctx) }()
 
-	target := connect(t, targetURI)
+	target := connect(ctx, t, targetURI)
 	defer func() { _ = target.Disconnect(ctx) }()
 
 	dbName := "pcsm241_" + bson.NewObjectID().Hex()
@@ -248,7 +248,7 @@ func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			_, insErr := coll.InsertOne(context.Background(), bson.D{{"_id", id}})
+			_, insErr := coll.InsertOne(context.WithoutCancel(ctx), bson.D{{"_id", id}})
 			done <- insErr
 		}()
 

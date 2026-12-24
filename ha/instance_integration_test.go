@@ -1,5 +1,6 @@
 //go:build integration
 
+//nolint:paralleltest // The HA integration suite shares one instances collection.
 package ha //nolint:testpackage
 
 import (

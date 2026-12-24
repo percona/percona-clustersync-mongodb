@@ -39,7 +39,7 @@ func TestWatchChangeEvents_EmitsMonotonicTimestampsWhenWritesCommitAroundAppendO
 		)
 		require.NoError(t, err)
 		t.Cleanup(func() {
-			disconnectReplTestClient(t, writeClient)
+			disconnectReplTestClient(setupCtx, t, writeClient)
 		})
 		require.NoError(t, writeClient.Ping(setupCtx, nil))
 
@@ -96,7 +96,7 @@ func TestWatchChangeEvents_EmitsMonotonicTimestampsWhenWritesCommitAroundAppendO
 		)
 		require.NoError(t, err)
 		t.Cleanup(func() {
-			disconnectReplTestClient(t, sourceClient)
+			disconnectReplTestClient(setupCtx, t, sourceClient)
 		})
 		require.NoError(t, sourceClient.Ping(setupCtx, nil))
 
@@ -116,7 +116,7 @@ func TestWatchChangeEvents_EmitsMonotonicTimestampsWhenWritesCommitAroundAppendO
 				)
 			}()
 			t.Cleanup(func() {
-				require.NoError(t, util.CtxWithTimeout(context.Background(), 10*time.Second,
+				require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(watchCtx), 10*time.Second,
 					func(cleanupCtx context.Context) error {
 						for {
 							select {

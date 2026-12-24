@@ -125,7 +125,7 @@ func connectReplTestClient(
 
 	client, err := mongo.Connect(opts)
 	require.NoError(t, err)
-	t.Cleanup(func() { disconnectReplTestClient(t, client) })
+	t.Cleanup(func() { disconnectReplTestClient(ctx, t, client) })
 	require.NoError(t, client.Ping(ctx, nil))
 
 	return client

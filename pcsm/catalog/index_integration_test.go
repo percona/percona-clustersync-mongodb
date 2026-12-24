@@ -185,6 +185,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsMissingSourceIndex(t *testing.T) {
 	require.Nil(t, listedIndexByName(t, ctx, target, db, coll, indexName))
 }
 
+//nolint:paralleltest // failCommand is shared by every client of the source process.
 func TestFinalizeUnsuccessfulIndexes_ReportsDroppedSourceCollection(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -278,6 +279,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsDroppedSourceCollection(t *testing.T
 	}
 }
 
+//nolint:paralleltest // failCommand is shared by every client of the source process.
 func TestFinalizeUnsuccessfulIndexes_ContinuesAfterSourceProbeFailure(t *testing.T) {
 	ctx := t.Context()
 	source := connectToMongoDB(t)
@@ -431,6 +433,8 @@ func TestFinalizeUnsuccessfulIndexes_CheckpointRace(t *testing.T) {
 }
 
 func TestFinalizeUnsuccessfulIndexes_ReportsAttemptedSourceKeysOnRecreateFailure(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	source := connectToMongoDB(t)
 	defer func() { _ = source.Disconnect(ctx) }()
@@ -475,6 +479,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsAttemptedSourceKeysOnRecreateFailure
 	require.Equal(t, mustMarshal(t, bson.D{{"current", 1}}), report[0].Keys)
 }
 
+//nolint:paralleltest // failCommand is shared by every client of the source process.
 func TestFinalizeUnsuccessfulIndexes_FailedIndexRetriesStoredSpecWithoutSourceProbe(t *testing.T) {
 	ctx := t.Context()
 	source := connectToMongoDB(t)

@@ -1,5 +1,6 @@
 //go:build integration
 
+//nolint:paralleltest // The recovery integration suite shares one checkpoint document.
 package main
 
 import (
@@ -212,8 +213,6 @@ func TestDoCheckpointFencedByNewerTerm(t *testing.T) {
 // another fencing tenure is settled by the stored lease term, not by the collision: an
 // older lease term's late bootstrap does not end this fencing tenure, which still
 // fences the document; a newer lease term fences.
-//
-//nolint:paralleltest // the cases share the suite's single checkpoint document
 func TestRestoreBootstrapCollision(t *testing.T) {
 	tests := []struct {
 		name       string

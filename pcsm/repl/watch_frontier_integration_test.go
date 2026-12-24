@@ -28,7 +28,7 @@ func TestWatchChangeEvents_TickMatchesServerScannedFrontier(t *testing.T) {
 		writeClient, err := mongo.Connect(options.Client().ApplyURI(mongoURI).
 			SetServerSelectionTimeout(30 * time.Second).SetWriteConcern(writeconcern.Majority()))
 		require.NoError(t, err)
-		t.Cleanup(func() { disconnectReplTestClient(t, writeClient) })
+		t.Cleanup(func() { disconnectReplTestClient(setupCtx, t, writeClient) })
 		require.NoError(t, writeClient.Ping(setupCtx, nil))
 		version, err := mdb.Version(setupCtx, writeClient)
 		require.NoError(t, err)
@@ -69,7 +69,7 @@ func TestWatchChangeEvents_TickMatchesServerScannedFrontier(t *testing.T) {
 		source, err := mongo.Connect(options.Client().ApplyURI(mongoURI).
 			SetServerSelectionTimeout(30 * time.Second).SetMonitor(monitor))
 		require.NoError(t, err)
-		t.Cleanup(func() { disconnectReplTestClient(t, source) })
+		t.Cleanup(func() { disconnectReplTestClient(setupCtx, t, source) })
 		require.NoError(t, source.Ping(setupCtx, nil))
 		opts := &Options{ChangeStreamBatchSize: 2}
 		opts.applyDefaults()
@@ -85,7 +85,7 @@ func TestWatchChangeEvents_TickMatchesServerScannedFrontier(t *testing.T) {
 					options.ChangeStream().SetStartAtOperationTime(&startAt), changeCh, nil)
 			}()
 			t.Cleanup(func() {
-				require.NoError(t, util.CtxWithTimeout(context.Background(), 10*time.Second,
+				require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(watchCtx), 10*time.Second,
 					func(cleanupCtx context.Context) error {
 						for {
 							select {
