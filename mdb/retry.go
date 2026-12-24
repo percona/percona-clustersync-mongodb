@@ -75,8 +75,6 @@ func runWithRetry(
 
 // RunWithRetryVal is the value-returning variant of RunWithRetry. It runs fn
 // under the same transient-error retry logic and returns fn's value on success.
-//
-//nolint:ireturn // Generic retry helper must return caller-selected value type.
 func RunWithRetryVal[T any](
 	ctx context.Context,
 	fn func(context.Context) (T, error),

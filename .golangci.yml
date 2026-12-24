@@ -1,5 +1,9 @@
 ---
 version: "2"
+run:
+  # Without the tag, integration tests are not linted at all.
+  build-tags:
+    - integration
 linters:
   default: all
   disable:
@@ -37,7 +41,8 @@ linters:
       disabled-checks:
         # Contradicts nonamedreturns.
         - unnamedResult
-        # Same rule as nolintlint's require-explanation.
+        # nolintlint's require-explanation is the same rule; it is not
+        # enabled yet.
         - whyNoLint
         # Option, event and error structs are passed by value on purpose:
         # they are at most a few hundred bytes, and a copy can't be changed
@@ -49,6 +54,14 @@ linters:
         - shadow
       disable:
         - composites
+    ireturn:
+      allow:
+        # The defaults, and type parameters: the caller picks the type.
+        - anon
+        - error
+        - empty
+        - stdlib
+        - generic
     misspell:
       locale: US
     nolintlint:
