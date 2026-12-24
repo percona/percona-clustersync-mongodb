@@ -1020,30 +1020,45 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 		defer close(watchDone)
 		defer close(changeEventCh)
 
-		// A pause cancels only the watch; the execution's ctx stays alive so
-		// the pool drains. Its cancellation reaches the watch through the
-		// parent.
-		watchCtx, cancelWatch := context.WithCancel(ctx)
-		defer cancelWatch()
+		r.watchUntilPaused(ctx, start, changeEventCh)
+	}()
 
-		go func() {
-			select {
-			case <-r.pauseCh:
-				cancelWatch()
-			case <-watchCtx.Done():
-			}
-		}()
+	r.seedDispatcher(start)
+	r.dispatchEvents(ctx, changeEventCh, awaitPending)
+}
 
-		err := r.watchWithRetry(watchCtx, start, changeEventCh)
-		if err != nil && watchCtx.Err() == nil && !errors.Is(err, context.Canceled) {
-			if mdb.IsChangeStreamHistoryLost(err) || mdb.IsCappedPositionLost(err) {
-				err = ErrOplogHistoryLost
-			}
+// watchUntilPaused reads the stream from start into changeEventCh until a
+// pause or the end of ctx, and fails the migration on any other end.
+func (r *Repl) watchUntilPaused(ctx context.Context, start streamStart, changeEventCh chan<- *ChangeEvent) {
+	// A pause cancels only the watch; the execution's ctx stays alive so
+	// the pool drains. Its cancellation reaches the watch through the
+	// parent.
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
 
-			r.setFailed(err, "Watch change stream")
+	go func() {
+		select {
+		case <-r.pauseCh:
+			cancelWatch()
+		case <-watchCtx.Done():
 		}
 	}()
 
+	err := r.watchWithRetry(watchCtx, start, changeEventCh)
+	if err == nil || watchCtx.Err() != nil || errors.Is(err, context.Canceled) {
+		return
+	}
+
+	if mdb.IsChangeStreamHistoryLost(err) || mdb.IsCappedPositionLost(err) {
+		err = ErrOplogHistoryLost
+	}
+
+	r.setFailed(err, "Watch change stream")
+}
+
+// seedDispatcher sets the state only the dispatcher goroutine touches from the
+// catalog and from where the stream starts.
+func (r *Repl) seedDispatcher(start streamStart) {
 	r.uuidMap = r.catalog.UUIDMap()
 	// The catalog returns source databases, the key of claimedAt.
 	r.claimedAt = make(map[string]bson.Timestamp)
@@ -1057,7 +1072,16 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 	if start.token != nil {
 		r.lastHandledTS, _ = mdb.ResumeTokenTimestamp(start.token)
 	}
+}
 
+// dispatchEvents handles the events of changeEventCh in order until the watch
+// ends, ctx is canceled or the migration fails. awaitPending, when set, must
+// be the first event that is neither a tick nor a skipped replay.
+func (r *Repl) dispatchEvents(
+	ctx context.Context,
+	changeEventCh <-chan *ChangeEvent,
+	awaitPending *PendingDDL,
+) {
 	lg := log.New("repl")
 
 	// lastRoutedTS tracks the ClusterTime of the last event routed to the pool.
@@ -1065,22 +1089,8 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 	var lastRoutedTS bson.Timestamp
 
 	for {
-		var change *ChangeEvent
-
-		var ok bool
-
-		select {
-		case change, ok = <-changeEventCh:
-			if !ok {
-				return
-			}
-		case err := <-r.pool.Err():
-			// Workers report actual failures only, never abandonment.
-			r.setFailed(err, "Worker error")
-
-			return
-		case <-ctx.Done():
-			// Undispatched events are at or after the resume point; they replay.
+		change, ok := r.nextEvent(ctx, changeEventCh)
+		if !ok {
 			return
 		}
 
@@ -1100,76 +1110,94 @@ func (r *Repl) run(ctx context.Context, start streamStart, awaitPending *Pending
 			continue
 		}
 
-		if !r.redeliversPending(change, &awaitPending) {
+		if !r.redeliversPending(change, &awaitPending) || !r.dispatch(ctx, change, &lastRoutedTS) {
 			return
-		}
-
-		if change.Namespace.Database == config.PCSMDatabase {
-			if r.poolIdle(lastRoutedTS) {
-				r.lock.Lock()
-				r.advanceCheckpoint(change.ClusterTime)
-				r.eventsApplied++
-				r.lock.Unlock()
-
-				metrics.AddEventsApplied(1)
-			}
-
-			r.markHandled(change)
-
-			continue
-		}
-
-		// An invalidate names no namespace: it is handled before the scope
-		// is asked, and acknowledged only after the workers drained.
-		if change.OperationType == Invalidate {
-			err := r.handleInvalidate(ctx, change, r.pool)
-			if err != nil {
-				return
-			}
-
-			lastRoutedTS = bson.Timestamp{}
-			r.markHandled(change)
-
-			continue
-		}
-
-		handled, ok := r.selects(change)
-		if !ok {
-			return
-		}
-
-		if !handled {
-			if r.poolIdle(lastRoutedTS) {
-				r.lock.Lock()
-				r.advanceCheckpoint(change.ClusterTime)
-				r.eventsApplied++
-				r.lock.Unlock()
-
-				metrics.AddEventsApplied(1)
-			}
-
-			r.markHandled(change)
-
-			continue
-		}
-
-		switch change.OperationType { //nolint:exhaustive
-		case Insert, Update, Delete, Replace:
-			if !r.dispatchDML(ctx, change, &lastRoutedTS) {
-				return
-			}
-
-		default:
-			if !r.applyDDL(ctx, change) {
-				return
-			}
-
-			r.uuidMap = r.catalog.UUIDMap()
-			lastRoutedTS = bson.Timestamp{} // barrier flushed everything
 		}
 
 		r.markHandled(change)
 	}
+}
+
+// nextEvent waits for the next event of changeEventCh. It returns false when
+// the execution must stop, after failing the migration on a worker error.
+func (r *Repl) nextEvent(ctx context.Context, changeEventCh <-chan *ChangeEvent) (*ChangeEvent, bool) {
+	select {
+	case change, ok := <-changeEventCh:
+		return change, ok
+	case err := <-r.pool.Err():
+		// Workers report actual failures only, never abandonment.
+		r.setFailed(err, "Worker error")
+
+		return nil, false
+	case <-ctx.Done():
+		// Undispatched events are at or after the resume point; they replay.
+		return nil, false
+	}
+}
+
+// dispatch applies change, routes it to the workers or passes over it.
+// It returns false when the execution must stop.
+func (r *Repl) dispatch(ctx context.Context, change *ChangeEvent, lastRoutedTS *bson.Timestamp) bool {
+	if change.Namespace.Database == config.PCSMDatabase {
+		r.passOver(change, *lastRoutedTS)
+
+		return true
+	}
+
+	// An invalidate names no namespace: it is handled before the scope
+	// is asked, and acknowledged only after the workers drained.
+	if change.OperationType == Invalidate {
+		err := r.handleInvalidate(ctx, change, r.pool)
+		if err != nil {
+			return false
+		}
+
+		*lastRoutedTS = bson.Timestamp{}
+
+		return true
+	}
+
+	handled, ok := r.selects(change)
+	if !ok {
+		return false
+	}
+
+	if !handled {
+		r.passOver(change, *lastRoutedTS)
+
+		return true
+	}
+
+	switch change.OperationType { //nolint:exhaustive
+	case Insert, Update, Delete, Replace:
+		return r.dispatchDML(ctx, change, lastRoutedTS)
+
+	default:
+		if !r.applyDDL(ctx, change) {
+			return false
+		}
+
+		r.uuidMap = r.catalog.UUIDMap()
+		*lastRoutedTS = bson.Timestamp{} // barrier flushed everything
+
+		return true
+	}
+}
+
+// passOver advances the resume point past an event that changes nothing on the
+// target, unless a routed event is still pending: the pool's progress moves the
+// resume point then.
+func (r *Repl) passOver(change *ChangeEvent, lastRoutedTS bson.Timestamp) {
+	if !r.poolIdle(lastRoutedTS) {
+		return
+	}
+
+	r.lock.Lock()
+	r.advanceCheckpoint(change.ClusterTime)
+	r.eventsApplied++
+	r.lock.Unlock()
+
+	metrics.AddEventsApplied(1)
 }
 
 // dispatchDML routes a DML event to the workers under the namespace of its
@@ -1193,14 +1221,7 @@ func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedT
 			With(log.OpTime(change.ClusterTime.T, change.ClusterTime.I)).
 			Trace("event of a collection gone before the clone inventory skipped")
 
-		if r.poolIdle(*lastRoutedTS) {
-			r.lock.Lock()
-			r.advanceCheckpoint(change.ClusterTime)
-			r.eventsApplied++
-			r.lock.Unlock()
-
-			metrics.AddEventsApplied(1)
-		}
+		r.passOver(change, *lastRoutedTS)
 
 		return true
 	}

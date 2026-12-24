@@ -10,7 +10,6 @@ linters:
     - exhaustruct
     - exhaustruct_v5
     - funlen
-    - gocognit
     # gomodguard is deprecated; gomodguard_v2 remains enabled by default.
     - gomodguard
     - varnamelen
@@ -28,6 +27,8 @@ linters:
         # built from a bare name can address the wrong database.
         - pattern: '^\w+\.target\.Database$'
           msg: Catalog target database handles come from targetHandle.
+    gocognit:
+      min-complexity: 40
     gocritic:
       enable-all: true
       disabled-checks:

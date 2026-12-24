@@ -229,111 +229,23 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 		// "--namespace-mapping a=b c=d" would start a migration that maps a only.
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pauseOnInitialSync, _ := cmd.Flags().GetBool("pause-on-initial-sync")
-			includeNamespaces, _ := cmd.Flags().GetStringSlice("include-namespaces")
-			excludeNamespaces, _ := cmd.Flags().GetStringSlice("exclude-namespaces")
-
-			startOptions := startRequest{
-				PauseOnInitialSync: pauseOnInitialSync,
-				IncludeNamespaces:  includeNamespaces,
-				ExcludeNamespaces:  excludeNamespaces,
-			}
-
-			if cmd.Flags().Changed("ns-collision-resolution") {
-				v, _ := cmd.Flags().GetString("ns-collision-resolution")
-				_, err := catalog.ParseCollisionResolution(v)
-				if err != nil {
-					return errors.Wrap(err, "ns-collision-resolution")
-				}
-				startOptions.NSCollisionResolution = v
-			}
-
-			mapping, err := parseNamespaceMappingArgs(namespaceMappingArgs)
+			req, err := startRequestFromFlags(cmd, cfg, namespaceMappingArgs)
 			if err != nil {
 				return err
 			}
-			startOptions.NamespaceMapping = mapping
 
-			if cmd.Flags().Changed("target-write-concern") || cfg.TargetWriteConcern != "majority" {
-				_, err := config.ParseTargetWriteConcern(cfg.TargetWriteConcern)
-				if err != nil {
-					return errors.Wrap(err, "invalid target write concern")
-				}
-				v := cfg.TargetWriteConcern
-				startOptions.TargetWriteConcern = &v
-			}
-
-			if cfg.Clone.NumParallelCollections != 0 {
-				v := cfg.Clone.NumParallelCollections
-				startOptions.CloneNumParallelCollections = &v
-			}
-			if cfg.Clone.NumReadWorkers != 0 {
-				v := cfg.Clone.NumReadWorkers
-				startOptions.CloneNumReadWorkers = &v
-			}
-			if cfg.Clone.NumInsertWorkers != 0 {
-				v := cfg.Clone.NumInsertWorkers
-				startOptions.CloneNumInsertWorkers = &v
-			}
-			if cfg.Clone.SegmentSize != "" {
-				_, err := config.ParseAndValidateCloneSegmentSize(cfg.Clone.SegmentSize)
-				if err != nil {
-					return errors.Wrap(err, "invalid clone segment size")
-				}
-				v := cfg.Clone.SegmentSize
-				startOptions.CloneSegmentSize = &v
-			}
-			if cfg.Clone.ReadBatchSize != "" {
-				_, err := config.ParseAndValidateCloneReadBatchSize(cfg.Clone.ReadBatchSize)
-				if err != nil {
-					return errors.Wrap(err, "invalid clone read batch size")
-				}
-				v := cfg.Clone.ReadBatchSize
-				startOptions.CloneReadBatchSize = &v
-			}
-			if cmd.Flags().Changed("clone-skip-presplit") || cfg.Clone.SkipPresplit {
-				v := cfg.Clone.SkipPresplit
-				startOptions.CloneSkipPresplit = &v
-			}
-
-			if cfg.Repl.NumWorkers != 0 {
-				v := cfg.Repl.NumWorkers
-				startOptions.ReplNumWorkers = &v
-			}
-			if cfg.Repl.ChangeStreamBatchSize != 0 {
-				v := cfg.Repl.ChangeStreamBatchSize
-				startOptions.ReplChangeStreamBatchSize = &v
-			}
-			if cfg.Repl.EventQueueSize != 0 {
-				v := cfg.Repl.EventQueueSize
-				startOptions.ReplEventQueueSize = &v
-			}
-			if cfg.Repl.WorkerQueueSize != 0 {
-				v := cfg.Repl.WorkerQueueSize
-				startOptions.ReplWorkerQueueSize = &v
-			}
-			if cfg.Repl.BulkOpsSize != 0 {
-				v := cfg.Repl.BulkOpsSize
-				startOptions.ReplBulkOpsSize = &v
-			}
-			if cfg.Repl.WorkerFlushInterval != 0 {
-				v := cfg.Repl.WorkerFlushInterval.String()
-				startOptions.ReplWorkerFlushInterval = &v
-			}
-			if cfg.Repl.WorkerBulkQueueSize != 0 {
-				v := cfg.Repl.WorkerBulkQueueSize
-				startOptions.ReplWorkerBulkQueueSize = &v
-			}
-
-			if cfg.UseCollectionBulkWrite {
-				v := cfg.UseCollectionBulkWrite
-				startOptions.UseCollectionBulkWrite = &v
-			}
-
-			return NewClient(cfg.Port).Start(cmd.Context(), startOptions)
+			return NewClient(cfg.Port).Start(cmd.Context(), req)
 		},
 	}
 
+	addStartFlags(cmd, &namespaceMappingArgs)
+	addCloneTuningFlags(cmd)
+	addReplTuningFlags(cmd)
+
+	return cmd
+}
+
+func addStartFlags(cmd *cobra.Command, namespaceMappingArgs *[]string) {
 	cmd.Flags().Bool("pause-on-initial-sync", false, "")
 	cmd.Flags().String("target-write-concern", "majority",
 		"Write concern for clone and change replication data writes (majority or a positive integer)")
@@ -349,12 +261,14 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 			"dropDbs (drop the database) or dropColls (drop each collection before creating it)")
 	// StringArray, not StringSlice: StringSlice turns an empty occurrence into
 	// zero entries, which would start a migration without the mapping.
-	cmd.Flags().StringArrayVar(&namespaceMappingArgs, "namespace-mapping", nil,
+	cmd.Flags().StringArrayVar(namespaceMappingArgs, "namespace-mapping", nil,
 		"Source databases to write into another target database, as src=dst "+
 			"(e.g. db1=db1_copy,db2=db2_copy). Unlisted databases keep their name; "+
 			"the namespace filters match source names. A name holding ',' or '=' "+
 			"can only be mapped in the namespaceMapping field of the /start body")
+}
 
+func addCloneTuningFlags(cmd *cobra.Command) {
 	cmd.Flags().Int("clone-num-parallel-collections", 0,
 		"Number of collections to clone in parallel (0 = auto)")
 	cmd.Flags().Int("clone-num-read-workers", 0,
@@ -368,7 +282,9 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 	cmd.Flags().MarkHidden("clone-read-batch-size") //nolint:errcheck
 	cmd.Flags().Bool("clone-skip-presplit", false,
 		"Skip chunk pre-splitting of sharded collections on the target (keeps the native chunk layout)")
+}
 
+func addReplTuningFlags(cmd *cobra.Command) {
 	cmd.Flags().Int("repl-num-workers", 0,
 		"Number of change replication workers (0 = auto)")
 	cmd.Flags().Int("repl-change-stream-batch-size", 0,
@@ -392,8 +308,64 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 
 	cmd.Flags().Bool("use-collection-bulk-write", false,
 		"Use collection-level bulk write instead of client bulk write")
+}
 
-	return cmd
+// startRequestFromFlags builds the /start body from the command's flags and
+// cfg. Values the server would refuse are refused before the request is sent.
+func startRequestFromFlags(
+	cmd *cobra.Command,
+	cfg *config.Config,
+	namespaceMappingArgs []string,
+) (startRequest, error) {
+	var req startRequest
+
+	req.PauseOnInitialSync, _ = cmd.Flags().GetBool("pause-on-initial-sync")
+	req.IncludeNamespaces, _ = cmd.Flags().GetStringSlice("include-namespaces")
+	req.ExcludeNamespaces, _ = cmd.Flags().GetStringSlice("exclude-namespaces")
+
+	if cmd.Flags().Changed("ns-collision-resolution") {
+		req.NSCollisionResolution, _ = cmd.Flags().GetString("ns-collision-resolution")
+
+		_, err := catalog.ParseCollisionResolution(req.NSCollisionResolution)
+		if err != nil {
+			return startRequest{}, errors.Wrap(err, "ns-collision-resolution")
+		}
+	}
+
+	mapping, err := parseNamespaceMappingArgs(namespaceMappingArgs)
+	if err != nil {
+		return startRequest{}, err
+	}
+	req.NamespaceMapping = mapping
+
+	if cmd.Flags().Changed("target-write-concern") || cfg.TargetWriteConcern != "majority" {
+		_, err = config.ParseTargetWriteConcern(cfg.TargetWriteConcern)
+		if err != nil {
+			return startRequest{}, errors.Wrap(err, "invalid target write concern")
+		}
+		req.TargetWriteConcern = &cfg.TargetWriteConcern
+	}
+
+	err = req.setCloneTuning(&cfg.Clone, cmd.Flags().Changed("clone-skip-presplit"))
+	if err != nil {
+		return startRequest{}, err
+	}
+
+	req.setReplTuning(&cfg.Repl)
+	req.UseCollectionBulkWrite = nonZero(cfg.UseCollectionBulkWrite)
+
+	return req, nil
+}
+
+// nonZero returns a pointer to v, or nil when v is its zero value: the request
+// omits what the user left unset.
+func nonZero[T comparable](v T) *T {
+	var zero T
+	if v == zero {
+		return nil
+	}
+
+	return &v
 }
 
 func newFinalizeCmd(cfg *config.Config) *cobra.Command {
@@ -1631,6 +1603,50 @@ type startRequest struct {
 	// UseCollectionBulkWrite indicates whether to use collection-level bulk write
 	// instead of client bulk write.
 	UseCollectionBulkWrite *bool `json:"useCollectionBulkWrite,omitempty"`
+}
+
+// setCloneTuning sets the clone options cfg holds a value for. skipPresplitSet
+// sends the pre-split option even when it is false.
+func (r *startRequest) setCloneTuning(cfg *config.CloneConfig, skipPresplitSet bool) error {
+	r.CloneNumParallelCollections = nonZero(cfg.NumParallelCollections)
+	r.CloneNumReadWorkers = nonZero(cfg.NumReadWorkers)
+	r.CloneNumInsertWorkers = nonZero(cfg.NumInsertWorkers)
+
+	if cfg.SegmentSize != "" {
+		_, err := config.ParseAndValidateCloneSegmentSize(cfg.SegmentSize)
+		if err != nil {
+			return errors.Wrap(err, "invalid clone segment size")
+		}
+		r.CloneSegmentSize = &cfg.SegmentSize
+	}
+
+	if cfg.ReadBatchSize != "" {
+		_, err := config.ParseAndValidateCloneReadBatchSize(cfg.ReadBatchSize)
+		if err != nil {
+			return errors.Wrap(err, "invalid clone read batch size")
+		}
+		r.CloneReadBatchSize = &cfg.ReadBatchSize
+	}
+
+	if skipPresplitSet || cfg.SkipPresplit {
+		r.CloneSkipPresplit = &cfg.SkipPresplit
+	}
+
+	return nil
+}
+
+// setReplTuning sets the change replication options cfg holds a value for.
+func (r *startRequest) setReplTuning(cfg *config.ReplConfig) {
+	r.ReplNumWorkers = nonZero(cfg.NumWorkers)
+	r.ReplChangeStreamBatchSize = nonZero(cfg.ChangeStreamBatchSize)
+	r.ReplEventQueueSize = nonZero(cfg.EventQueueSize)
+	r.ReplWorkerQueueSize = nonZero(cfg.WorkerQueueSize)
+	r.ReplBulkOpsSize = nonZero(cfg.BulkOpsSize)
+	r.ReplWorkerBulkQueueSize = nonZero(cfg.WorkerBulkQueueSize)
+
+	if cfg.WorkerFlushInterval != 0 {
+		r.ReplWorkerFlushInterval = new(cfg.WorkerFlushInterval.String())
+	}
 }
 
 // namespaceMappingField is the key of [startRequest.NamespaceMapping].
