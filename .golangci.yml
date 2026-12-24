@@ -29,6 +29,8 @@ linters:
         - pattern: '^\w+\.target\.Database$'
           msg: Catalog target database handles come from targetHandle.
     govet:
+      enable:
+        - shadow
       disable:
         - composites
     misspell:

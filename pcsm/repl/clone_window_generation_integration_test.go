@@ -632,8 +632,8 @@ func TestCloneThenRepl_GenerationChangeInCloneWindow(t *testing.T) {
 					awaitSignal(ctx, t, c.Done(), "clone did not finish")
 					hook.armed.Store(false)
 					select {
-					case err := <-hook.done:
-						require.NoError(t, err, "window writes on the source")
+					case windowErr := <-hook.done:
+						require.NoError(t, windowErr, "window writes on the source")
 					default:
 						require.FailNow(t, "the injection point was never reached")
 					}

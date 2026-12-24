@@ -1014,7 +1014,7 @@ func TestExtractRecoverableUpdateTarget_ClientBulk(t *testing.T) {
 		t.Parallel()
 
 		// Build a longer writes slice with an update at idx 1 and idx 2.
-		writes := []mongo.ClientBulkWrite{
+		longerWrites := []mongo.ClientBulkWrite{
 			writes[0],
 			writes[1],
 			{
@@ -1034,7 +1034,7 @@ func TestExtractRecoverableUpdateTarget_ClientBulk(t *testing.T) {
 			},
 		}
 
-		idx, gotNS, _ := cbw.extractRecoverableUpdateTarget(bulkErr, writes)
+		idx, gotNS, _ := cbw.extractRecoverableUpdateTarget(bulkErr, longerWrites)
 		assert.Equal(t, 1, idx, "minimum index must be selected")
 		assert.Equal(t, ns, gotNS)
 	})

@@ -100,7 +100,8 @@ func TestMain(m *testing.M) {
 		fail("init replica set: err=%v exit=%d", err, exitCode)
 	}
 
-	if err := waitForPrimary(ctx, source); err != nil {
+	err = waitForPrimary(ctx, source)
+	if err != nil {
 		fail("wait for primary: %v", err)
 	}
 

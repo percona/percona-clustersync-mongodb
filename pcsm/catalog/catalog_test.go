@@ -98,7 +98,8 @@ func TestMain(m *testing.M) {
 		exitWithError("Failed to init replica set: err=%v exit=%d", err, exitCode)
 	}
 
-	if err := waitForPrimary(ctx, mongod); err != nil {
+	err = waitForPrimary(ctx, mongod)
+	if err != nil {
 		exitWithError("Failed waiting for primary: %v", err)
 	}
 

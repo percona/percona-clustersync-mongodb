@@ -123,9 +123,9 @@ func BenchmarkRead(b *testing.B) {
 	b.ResetTimer()
 
 	for cur.Next(ctx) {
-		n, err := file.Write(cur.Current)
-		if err != nil {
-			b.Fatal(err)
+		n, writeErr := file.Write(cur.Current)
+		if writeErr != nil {
+			b.Fatal(writeErr)
 		}
 		if n != len(cur.Current) {
 			b.Fatal(io.ErrShortWrite)
@@ -180,13 +180,13 @@ func BenchmarkInsert(b *testing.B) {
 	docs := make([]any, 0, batchSize)
 
 	for {
-		raw, err := bson.ReadDocument(file)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
+		raw, readErr := bson.ReadDocument(file)
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
 				break
 			}
 
-			b.Fatal(err)
+			b.Fatal(readErr)
 		}
 
 		if size+len(raw) > config.MaxWriteBatchSizeBytes || len(docs) >= batchSize {
@@ -212,13 +212,13 @@ func BenchmarkInsert(b *testing.B) {
 			mcoll := mc.Database(ns.Database).Collection(ns.Collection)
 
 			for t := range docCh {
-				_, err = mcoll.InsertMany(grpCtx, t.docs, insertOptions)
-				if err != nil {
-					if mongo.IsDuplicateKeyError(err) {
+				_, insertErr := mcoll.InsertMany(grpCtx, t.docs, insertOptions)
+				if insertErr != nil {
+					if mongo.IsDuplicateKeyError(insertErr) {
 						continue
 					}
 
-					return err //nolint:wrapcheck
+					return insertErr //nolint:wrapcheck
 				}
 			}
 

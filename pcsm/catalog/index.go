@@ -52,8 +52,7 @@ type UnsuccessfulIndex struct {
 // paused, but source DDL is not blocked, so the current-source-state decision
 // is best-effort.
 func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []finalizeTarget) []UnsuccessfulIndex {
-	lg := log.Ctx(ctx)
-	lg.Info("Finalizing unsuccessful indexes")
+	log.Ctx(ctx).Info("Finalizing unsuccessful indexes")
 
 	var report []UnsuccessfulIndex
 
@@ -65,7 +64,7 @@ func (c *Catalog) finalizeUnsuccessfulIndexes(ctx context.Context, targets []fin
 		p := c.pair(db)
 		target := c.targetHandle(p)
 		targetNS := p.targetNSForReport(coll)
-		lg := p.withTargetNS(lg.With(log.NS(db, coll)), coll)
+		lg := p.withTargetNS(log.Ctx(ctx).With(log.NS(db, coll)), coll)
 
 		originalType := index.unsuccessfulType()
 		selectedSpec := index.IndexSpecification

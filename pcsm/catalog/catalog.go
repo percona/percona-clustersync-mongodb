@@ -637,15 +637,13 @@ func (c *Catalog) dropDatabaseCollections(ctx context.Context, p databasePair) e
 	for _, coll := range colls {
 		eg.Go(func() error {
 			drop := func(ctx context.Context) error {
-				err := target.Collection(coll).Drop(ctx)
-
-				return errors.Wrapf(err, "drop namespace %s.%s", p.target, coll)
+				return errors.Wrapf(target.Collection(coll).Drop(ctx), "drop namespace %s.%s", p.target, coll)
 			}
 
 			//nolint:forbidigo // Legacy source database drops do not acquire a database claim.
-			err := mdb.RunWithRetry(grpCtx, drop, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-			if err != nil {
-				return err //nolint:wrapcheck // The send closure wraps the command error.
+			dropErr := mdb.RunWithRetry(grpCtx, drop, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+			if dropErr != nil {
+				return dropErr //nolint:wrapcheck // The send closure wraps the command error.
 			}
 
 			lg.Debugf("Dropped collection %s.%s", p.target, coll)
@@ -1229,9 +1227,8 @@ func (c *Catalog) DropIndex(ctx context.Context, db, coll, index string) error {
 		err = c.dropOwnedIndex(ctx, ns, index)
 	} else {
 		err = c.runAdmitted(ctx, []Namespace{ns}, func(ctx context.Context, targets []*mongo.Database) error {
-			err := targets[0].Collection(coll).Indexes().DropOne(ctx, index)
-
-			return errors.Wrapf(err, "drop index %s.%s.%s", db, coll, index)
+			return errors.Wrapf(targets[0].Collection(coll).Indexes().DropOne(ctx, index),
+				"drop index %s.%s.%s", db, coll, index)
 		})
 	}
 	if err != nil {
@@ -1901,9 +1898,9 @@ func (c *Catalog) ShardCollection(
 		}
 
 		//nolint:forbidigo // shardCollection is an admin command; the admitted database is in its payload.
-		err := c.target.Database("admin").RunCommand(ctx, cmd).Err()
+		result := c.target.Database("admin").RunCommand(ctx, cmd)
 
-		return errors.Wrap(err, "shard collection")
+		return errors.Wrap(result.Err(), "shard collection")
 	})
 	if err != nil {
 		return err

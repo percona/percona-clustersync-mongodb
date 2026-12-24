@@ -261,9 +261,9 @@ func copyDocuments(b *testing.B, source, target *mongo.Client, db, coll string) 
 		for doc := range documentCh {
 			docSize := len(doc)
 			if len(batch)+1 > cap(batch) || batchSize+docSize > maxWriteSize {
-				_, err := targetCollection.InsertMany(ctx, batch, insertOptions)
-				if err != nil {
-					doneCh <- err
+				_, insertErr := targetCollection.InsertMany(ctx, batch, insertOptions)
+				if insertErr != nil {
+					doneCh <- insertErr
 
 					return
 				}
@@ -283,9 +283,9 @@ func copyDocuments(b *testing.B, source, target *mongo.Client, db, coll string) 
 		}
 
 		if len(batch) != 0 {
-			_, err := targetCollection.InsertMany(ctx, batch, insertOptions)
-			if err != nil {
-				doneCh <- err
+			_, insertErr := targetCollection.InsertMany(ctx, batch, insertOptions)
+			if insertErr != nil {
+				doneCh <- insertErr
 
 				return
 			}

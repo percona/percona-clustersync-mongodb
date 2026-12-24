@@ -501,12 +501,7 @@ func newResetLeaseCmd(cfg *config.Config) *cobra.Command {
 				return errors.Wrap(err, "connect")
 			}
 
-			defer func() {
-				err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
-				if err != nil {
-					log.Ctx(ctx).Warn("Disconnect: " + err.Error())
-				}
-			}()
+			defer disconnectTarget(ctx, target)
 
 			err = ha.DeleteLease(ctx, target)
 			if err != nil {
@@ -534,12 +529,7 @@ func newResetRecoveryCmd(cfg *config.Config) *cobra.Command {
 				return errors.Wrap(err, "connect")
 			}
 
-			defer func() {
-				err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
-				if err != nil {
-					log.Ctx(ctx).Warn("Disconnect: " + err.Error())
-				}
-			}()
+			defer disconnectTarget(ctx, target)
 
 			err = DeleteCheckpoint(ctx, target)
 			if err != nil {
@@ -570,12 +560,7 @@ func newResetInstancesCmd(cfg *config.Config) *cobra.Command {
 				return errors.Wrap(err, "connect")
 			}
 
-			defer func() {
-				err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
-				if err != nil {
-					log.Ctx(ctx).Warn("Disconnect: " + err.Error())
-				}
-			}()
+			defer disconnectTarget(ctx, target)
 
 			err = ha.DeleteInstances(ctx, target)
 			if err != nil {
@@ -589,18 +574,22 @@ func newResetInstancesCmd(cfg *config.Config) *cobra.Command {
 	}
 }
 
+// disconnectTarget closes the target connection of a reset. The reset already
+// has its result, so a failed disconnect is only logged.
+func disconnectTarget(ctx context.Context, target *mongo.Client) {
+	err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
+	if err != nil {
+		log.Ctx(ctx).Warn("Disconnect: " + err.Error())
+	}
+}
+
 func resetState(ctx context.Context, cfg *config.Config) error {
 	target, err := mdb.Connect(ctx, cfg.Target, cfg)
 	if err != nil {
 		return errors.Wrap(err, "connect")
 	}
 
-	defer func() {
-		err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
-		if err != nil {
-			log.Ctx(ctx).Warn("Disconnect: " + err.Error())
-		}
-	}()
+	defer disconnectTarget(ctx, target)
 
 	// Liveness and legacy cleanup run before the lease goes: a failure between
 	// deleting the lease and deleting the checkpoint would restart lease terms

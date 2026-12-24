@@ -1058,9 +1058,23 @@ type sizeMapElem struct {
 	Count int64
 }
 
-func (c *Clone) collectSizeMap(ctx context.Context) error {
-	lg := log.Ctx(ctx)
+// sizeCollector gathers the inventory of the source collections from
+// concurrent readers.
+type sizeCollector struct {
+	mu    sync.Mutex
+	sizes sizeMap
+	total uint64
+}
 
+func (s *sizeCollector) add(ns string, elem sizeMapElem) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.sizes[ns] = elem
+	s.total += elem.Size
+}
+
+func (c *Clone) collectSizeMap(ctx context.Context) error {
 	databases, err := mdb.ListDatabaseNames(ctx, c.source)
 	if err != nil {
 		return errors.Wrap(err, "list database names")
@@ -1069,9 +1083,7 @@ func (c *Clone) collectSizeMap(ctx context.Context) error {
 	dbGrp, dbGrpCtx := errgroup.WithContext(ctx)
 	dbGrp.SetLimit(runtime.NumCPU() * 2) //nolint:mnd
 
-	mu := &sync.Mutex{}
-	sm := make(sizeMap)
-	total := uint64(0)
+	collected := &sizeCollector{sizes: make(sizeMap)}
 
 	for _, db := range databases {
 		if db == config.PCSMDatabase {
@@ -1079,69 +1091,7 @@ func (c *Clone) collectSizeMap(ctx context.Context) error {
 		}
 
 		dbGrp.Go(func() error {
-			collSpecs, err := mdb.ListCollectionSpecs(dbGrpCtx, c.source, db)
-			if err != nil {
-				return errors.Wrap(err, "listCollections")
-			}
-
-			collGrp, collGrpCtx := errgroup.WithContext(dbGrpCtx)
-			collGrp.SetLimit(runtime.NumCPU() * 2) //nolint:mnd
-
-			for _, spec := range collSpecs {
-				if spec.Type == mdb.TypeTimeseries {
-					lg.With(log.NS(db, spec.Name)).
-						Warnf("Timeseries is not supported: %q. skipping", db+"."+spec.Name)
-
-					continue
-				}
-
-				if !c.resolver.Scope().Selected(db, spec.Name) {
-					lg.With(log.NS(db, spec.Name)).Infof("Namespace %q excluded", db+"."+spec.Name)
-
-					continue
-				}
-
-				lg.With(nsAttrs(c.resolver, catalog.Namespace{Database: db, Collection: spec.Name})...).
-					Infof("Namespace %q included", db+"."+spec.Name)
-
-				collGrp.Go(func() error {
-					ns := db + "." + spec.Name
-					if spec.Type == mdb.TypeView {
-						mu.Lock()
-						sm[ns] = sizeMapElem{}
-						mu.Unlock()
-
-						return nil
-					}
-
-					stats, err := mdb.GetCollStats(collGrpCtx, c.source, db, spec.Name)
-					if err != nil {
-						if errors.Is(err, mdb.ErrNotFound) {
-							return nil
-						}
-
-						return errors.Wrapf(err, "get collection stats for %q", ns)
-					}
-
-					mu.Lock()
-					sm[ns] = sizeMapElem{
-						UUID:  spec.UUID,
-						Size:  uint64(stats.Size), //nolint:gosec
-						Count: stats.Count,
-					}
-					total += uint64(stats.Size) //nolint:gosec
-					mu.Unlock()
-
-					return nil
-				})
-			}
-
-			err = collGrp.Wait()
-			if err != nil {
-				return errors.Wrapf(err, "collect collections for %q", db)
-			}
-
-			return nil
+			return c.collectDatabaseSizes(dbGrpCtx, db, collected)
 		})
 	}
 
@@ -1151,9 +1101,85 @@ func (c *Clone) collectSizeMap(ctx context.Context) error {
 	}
 
 	c.lock.Lock()
-	c.sizeMap = sm
-	c.totalSize = total
+	c.sizeMap = collected.sizes
+	c.totalSize = collected.total
 	c.lock.Unlock()
+
+	return nil
+}
+
+// collectDatabaseSizes adds every selected collection and view of db to
+// collected.
+func (c *Clone) collectDatabaseSizes(ctx context.Context, db string, collected *sizeCollector) error {
+	lg := log.Ctx(ctx)
+
+	collSpecs, err := mdb.ListCollectionSpecs(ctx, c.source, db)
+	if err != nil {
+		return errors.Wrap(err, "listCollections")
+	}
+
+	collGrp, collGrpCtx := errgroup.WithContext(ctx)
+	collGrp.SetLimit(runtime.NumCPU() * 2) //nolint:mnd
+
+	for _, spec := range collSpecs {
+		if spec.Type == mdb.TypeTimeseries {
+			lg.With(log.NS(db, spec.Name)).
+				Warnf("Timeseries is not supported: %q. skipping", db+"."+spec.Name)
+
+			continue
+		}
+
+		if !c.resolver.Scope().Selected(db, spec.Name) {
+			lg.With(log.NS(db, spec.Name)).Infof("Namespace %q excluded", db+"."+spec.Name)
+
+			continue
+		}
+
+		lg.With(nsAttrs(c.resolver, catalog.Namespace{Database: db, Collection: spec.Name})...).
+			Infof("Namespace %q included", db+"."+spec.Name)
+
+		collGrp.Go(func() error {
+			return c.collectCollectionSize(collGrpCtx, db, spec, collected)
+		})
+	}
+
+	err = collGrp.Wait()
+	if err != nil {
+		return errors.Wrapf(err, "collect collections for %q", db)
+	}
+
+	return nil
+}
+
+// collectCollectionSize adds one collection or view to collected. A collection
+// dropped since it was listed is left out.
+func (c *Clone) collectCollectionSize(
+	ctx context.Context,
+	db string,
+	spec mdb.CollectionSpecification,
+	collected *sizeCollector,
+) error {
+	ns := db + "." + spec.Name
+	if spec.Type == mdb.TypeView {
+		collected.add(ns, sizeMapElem{})
+
+		return nil
+	}
+
+	stats, err := mdb.GetCollStats(ctx, c.source, db, spec.Name)
+	if err != nil {
+		if errors.Is(err, mdb.ErrNotFound) {
+			return nil
+		}
+
+		return errors.Wrapf(err, "get collection stats for %q", ns)
+	}
+
+	collected.add(ns, sizeMapElem{
+		UUID:  spec.UUID,
+		Size:  uint64(stats.Size), //nolint:gosec
+		Count: stats.Count,
+	})
 
 	return nil
 }

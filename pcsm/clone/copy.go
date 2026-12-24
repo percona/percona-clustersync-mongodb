@@ -295,7 +295,7 @@ func (cm *CopyManager) runReadDispatcher(
 				}
 			}()
 
-			err = session.readSegment(ctx, cursor)
+			err := session.readSegment(ctx, cursor)
 			if err != nil {
 				progressUpdateCh <- CopyProgressUpdate{Err: errors.Wrap(err, "read worker")}
 

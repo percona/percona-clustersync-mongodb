@@ -151,8 +151,8 @@ func TestClone_RenameBeforeCopyFollowsNewName(t *testing.T) {
 		awaitClone(ctx, t, c.Done(), "clone did not finish")
 
 		select {
-		case err := <-hook.renamed:
-			require.NoError(t, err, "rename on the source")
+		case renameErr := <-hook.renamed:
+			require.NoError(t, renameErr, "rename on the source")
 		default:
 			require.FailNow(t, "the segmenter's $collStats on src was never issued")
 		}
@@ -217,8 +217,8 @@ func TestClone_MappedRenameTooLongFailsBeforeCopying(t *testing.T) {
 		awaitClone(ctx, t, c.Done(), "clone did not finish")
 
 		select {
-		case err := <-hook.renamed:
-			require.NoError(t, err, "rename on the source")
+		case renameErr := <-hook.renamed:
+			require.NoError(t, renameErr, "rename on the source")
 		default:
 			require.FailNow(t, "the segmenter's $collStats on src was never issued")
 		}

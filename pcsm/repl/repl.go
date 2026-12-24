@@ -1385,10 +1385,10 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 
 	gen := r.matchDDLGeneration(r.uuidMap, change)
 	if gen == generationUnknown {
-		adopted, err := r.adoptMovedGeneration(ctx, change)
-		if err != nil {
+		adopted, adoptErr := r.adoptMovedGeneration(ctx, change)
+		if adoptErr != nil {
 			if ctx.Err() == nil {
-				r.setFailed(err, "Match source generation")
+				r.setFailed(adoptErr, "Match source generation")
 			}
 
 			return false
@@ -1466,13 +1466,13 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 			attemptCtx = replayCtx
 		}
 
-		err := r.applyDDLChange(attemptCtx, change, attempt)
+		applyErr := r.applyDDLChange(attemptCtx, change, attempt)
 
 		r.lock.Lock()
 		attempt = r.pending
 		r.lock.Unlock()
 
-		return err
+		return applyErr
 	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
 	if err != nil {
 		r.lock.Lock()
