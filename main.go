@@ -968,17 +968,13 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if r.Method != http.MethodGet {
-		http.Error(w,
-			http.StatusText(http.StatusMethodNotAllowed),
-			http.StatusMethodNotAllowed)
+		writeErrorStatus(w, http.StatusMethodNotAllowed)
 
 		return
 	}
 
 	if r.ContentLength > MaxRequestSize {
-		http.Error(w,
-			http.StatusText(http.StatusRequestEntityTooLarge),
-			http.StatusRequestEntityTooLarge)
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge)
 
 		return
 	}
@@ -1208,17 +1204,13 @@ func (s *server) HandleStart(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if r.Method != http.MethodPost {
-		http.Error(w,
-			http.StatusText(http.StatusMethodNotAllowed),
-			http.StatusMethodNotAllowed)
+		writeErrorStatus(w, http.StatusMethodNotAllowed)
 
 		return
 	}
 
 	if r.ContentLength > MaxRequestSize {
-		http.Error(w,
-			http.StatusText(http.StatusRequestEntityTooLarge),
-			http.StatusRequestEntityTooLarge)
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge)
 
 		return
 	}
@@ -1233,9 +1225,7 @@ func (s *server) HandleStart(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 {
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
-			http.Error(w,
-				http.StatusText(http.StatusInternalServerError),
-				http.StatusInternalServerError)
+			writeErrorStatus(w, http.StatusInternalServerError)
 
 			return
 		}
@@ -1279,17 +1269,13 @@ func (s *server) HandleFinalize(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if r.Method != http.MethodPost {
-		http.Error(w,
-			http.StatusText(http.StatusMethodNotAllowed),
-			http.StatusMethodNotAllowed)
+		writeErrorStatus(w, http.StatusMethodNotAllowed)
 
 		return
 	}
 
 	if r.ContentLength > MaxRequestSize {
-		http.Error(w,
-			http.StatusText(http.StatusRequestEntityTooLarge),
-			http.StatusRequestEntityTooLarge)
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge)
 
 		return
 	}
@@ -1319,17 +1305,13 @@ func (s *server) HandlePause(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if r.Method != http.MethodPost {
-		http.Error(w,
-			http.StatusText(http.StatusMethodNotAllowed),
-			http.StatusMethodNotAllowed)
+		writeErrorStatus(w, http.StatusMethodNotAllowed)
 
 		return
 	}
 
 	if r.ContentLength > MaxRequestSize {
-		http.Error(w,
-			http.StatusText(http.StatusRequestEntityTooLarge),
-			http.StatusRequestEntityTooLarge)
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge)
 
 		return
 	}
@@ -1355,17 +1337,13 @@ func (s *server) HandleResume(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if r.Method != http.MethodPost {
-		http.Error(w,
-			http.StatusText(http.StatusMethodNotAllowed),
-			http.StatusMethodNotAllowed)
+		writeErrorStatus(w, http.StatusMethodNotAllowed)
 
 		return
 	}
 
 	if r.ContentLength > MaxRequestSize {
-		http.Error(w,
-			http.StatusText(http.StatusRequestEntityTooLarge),
-			http.StatusRequestEntityTooLarge)
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge)
 
 		return
 	}
@@ -1380,18 +1358,14 @@ func (s *server) HandleResume(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 {
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
-			http.Error(w,
-				http.StatusText(http.StatusInternalServerError),
-				http.StatusInternalServerError)
+			writeErrorStatus(w, http.StatusInternalServerError)
 
 			return
 		}
 
 		err = json.Unmarshal(data, &params)
 		if err != nil {
-			http.Error(w,
-				http.StatusText(http.StatusBadRequest),
-				http.StatusBadRequest)
+			writeErrorStatus(w, http.StatusBadRequest)
 
 			return
 		}
@@ -1419,13 +1393,16 @@ func (s *server) HandleMetrics() http.Handler {
 	return promhttp.HandlerFor(s.promRegistry, promhttp.HandlerOpts{})
 }
 
+// writeErrorStatus replies with an HTTP error whose body is the text of its status code.
+func writeErrorStatus(w http.ResponseWriter, code int) {
+	http.Error(w, http.StatusText(code), code)
+}
+
 // writeResponse writes the response as JSON to the ResponseWriter.
 func writeResponse[T any](w http.ResponseWriter, resp T) {
 	err := json.NewEncoder(w).Encode(resp)
 	if err != nil {
-		http.Error(w,
-			http.StatusText(http.StatusInternalServerError),
-			http.StatusInternalServerError)
+		writeErrorStatus(w, http.StatusInternalServerError)
 	}
 }
 
@@ -1598,9 +1575,7 @@ func (s *server) writeNotActive(ctx context.Context, w http.ResponseWriter, role
 		Message:          msg,
 	})
 	if err != nil {
-		http.Error(w,
-			http.StatusText(http.StatusInternalServerError),
-			http.StatusInternalServerError)
+		writeErrorStatus(w, http.StatusInternalServerError)
 	}
 }
 

@@ -1,6 +1,7 @@
 package mdb
 
 import (
+	"bytes"
 	"context"
 	"slices"
 
@@ -211,7 +212,7 @@ func (s NamespaceState) SameAs(other NamespaceState) bool {
 		return s.UUID == nil && other.UUID == nil
 	}
 
-	return s.UUID.Subtype == other.UUID.Subtype && string(s.UUID.Data) == string(other.UUID.Data)
+	return s.UUID.Subtype == other.UUID.Subtype && bytes.Equal(s.UUID.Data, other.UUID.Data)
 }
 
 // GetNamespaceStates returns what the cluster lists under the names colls of

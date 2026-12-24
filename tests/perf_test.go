@@ -233,7 +233,6 @@ func copyDocuments(b *testing.B, source, target *mongo.Client, db, coll string) 
 	}
 
 	if collStats.Count == 0 {
-		// b.Log("empty collection")
 		return 0, nil
 	}
 
@@ -248,9 +247,6 @@ func copyDocuments(b *testing.B, source, target *mongo.Client, db, coll string) 
 
 	go func() {
 		defer close(doneCh)
-
-		// b.Logf("avg_doc_size=%d max_read_count=%d max_write_size=%d max_write_count=%d",
-		// 	averageDocumentSize, maxReadCount, maxWriteSize, maxWriteCount)
 
 		targetCollection := target.Database(db).Collection(coll)
 		insertOptions := options.InsertMany().SetOrdered(false)
@@ -267,8 +263,6 @@ func copyDocuments(b *testing.B, source, target *mongo.Client, db, coll string) 
 
 					return
 				}
-
-				// b.Logf("inserted_count=%d inserted_size=%d", len(batch), batchSize)
 
 				totalCopiedBytes += int64(batchSize)
 
@@ -289,8 +283,6 @@ func copyDocuments(b *testing.B, source, target *mongo.Client, db, coll string) 
 
 				return
 			}
-
-			// b.Logf("inserted_count=%d inserted_size=%d", len(batch), batchSize)
 
 			totalCopiedBytes += int64(batchSize)
 		}

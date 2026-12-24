@@ -146,21 +146,21 @@ func NewCopyManager(
 	ctx context.Context,
 	source, target *mongo.Client,
 	resolver sel.Resolver,
-	options CopyManagerOptions,
+	opts CopyManagerOptions,
 ) *CopyManager {
-	options.applyDefaults()
+	opts.applyDefaults()
 
 	lg := log.New("copy")
-	lg.Infof("Config: NumReadWorkers: %d", options.NumReadWorkers)
-	lg.Infof("Config: NumInsertWorkers: %d", options.NumInsertWorkers)
-	if options.SegmentSizeBytes == config.AutoCloneSegmentSize {
+	lg.Infof("Config: NumReadWorkers: %d", opts.NumReadWorkers)
+	lg.Infof("Config: NumInsertWorkers: %d", opts.NumInsertWorkers)
+	if opts.SegmentSizeBytes == config.AutoCloneSegmentSize {
 		lg.Info("Config: SegmentSizeBytes: auto (per collection)")
 	} else {
-		lg.Infof("Config: SegmentSizeBytes: %d (%s)", options.SegmentSizeBytes,
-			humanize.Bytes(uint64(options.SegmentSizeBytes))) //nolint:gosec
+		lg.Infof("Config: SegmentSizeBytes: %d (%s)", opts.SegmentSizeBytes,
+			humanize.Bytes(uint64(opts.SegmentSizeBytes))) //nolint:gosec
 	}
-	lg.Infof("Config: ReadBatchSizeBytes: %d (%s)", options.ReadBatchSizeBytes,
-		humanize.Bytes(uint64(options.ReadBatchSizeBytes))) //nolint:gosec
+	lg.Infof("Config: ReadBatchSizeBytes: %d (%s)", opts.ReadBatchSizeBytes,
+		humanize.Bytes(uint64(opts.ReadBatchSizeBytes))) //nolint:gosec
 
 	insertCtx, cancelInsert := context.WithCancel(ctx)
 
@@ -168,10 +168,10 @@ func NewCopyManager(
 		source:   source,
 		target:   target,
 		resolver: resolver,
-		options:  options,
+		options:  opts,
 
 		insertTaskCh: make(chan insertTask),
-		readSem:      make(chan struct{}, options.NumReadWorkers),
+		readSem:      make(chan struct{}, opts.NumReadWorkers),
 	}
 
 	// Start an insert worker goroutine that processes insertBatchTask from the queue.
@@ -696,7 +696,7 @@ func NewSegmenter(
 	ctx context.Context,
 	m *mongo.Client,
 	ns catalog.Namespace,
-	options SegmentOptions,
+	opts SegmentOptions,
 ) (*Segmenter, error) {
 	stats, err := mdb.GetCollStats(ctx, m, ns.Database, ns.Collection)
 	if err != nil {
@@ -716,14 +716,14 @@ func NewSegmenter(
 		segmentSizeBytes int64
 		segmentMode      string
 	)
-	if options.SegmentSizeBytes == config.AutoCloneSegmentSize {
+	if opts.SegmentSizeBytes == config.AutoCloneSegmentSize {
 		segmentSizeBytes = max(
-			stats.Size/int64(options.AutoSegmentCount),
+			stats.Size/int64(opts.AutoSegmentCount),
 			config.MinCloneSegmentSizeBytes,
 		)
 		segmentMode = "auto"
 	} else {
-		segmentSizeBytes = options.SegmentSizeBytes
+		segmentSizeBytes = opts.SegmentSizeBytes
 		segmentMode = "explicit"
 	}
 	// Guard against AvgObjSize > segmentSizeBytes (tiny collection / huge docs)
@@ -746,7 +746,7 @@ func NewSegmenter(
 	)
 
 	//nolint:gosec
-	batchSize := int32(min(int64(options.BatchSizeBytes)/stats.AvgObjSize, math.MaxInt32))
+	batchSize := int32(min(int64(opts.BatchSizeBytes)/stats.AvgObjSize, math.MaxInt32))
 
 	mcoll := m.Database(ns.Database).Collection(ns.Collection)
 

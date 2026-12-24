@@ -28,6 +28,18 @@ linters:
         # built from a bare name can address the wrong database.
         - pattern: '^\w+\.target\.Database$'
           msg: Catalog target database handles come from targetHandle.
+    gocritic:
+      enable-all: true
+      disabled-checks:
+        # Contradicts nonamedreturns.
+        - unnamedResult
+        # Same rule as nolintlint's require-explanation.
+        - whyNoLint
+        # Option, event and error structs are passed by value on purpose:
+        # they are at most a few hundred bytes, and a copy can't be changed
+        # by the callee.
+        - hugeParam
+        - rangeValCopy
     govet:
       enable:
         - shadow

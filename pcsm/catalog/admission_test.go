@@ -1,6 +1,7 @@
 package catalog //nolint:testpackage // Drives the admission policies through the in-memory target port.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
@@ -148,10 +149,10 @@ func (t *memoryTarget) putAt(ns targetNamespace, s mdb.NamespaceState) {
 }
 
 func sameUUID(a, b *bson.Binary) bool {
-	return a != nil && b != nil && string(a.Data) == string(b.Data)
+	return a != nil && b != nil && bytes.Equal(a.Data, b.Data)
 }
 
-func (t *memoryTarget) createCollection(_ context.Context, ns targetNamespace, options bson.D) error {
+func (t *memoryTarget) createCollection(_ context.Context, ns targetNamespace, opts bson.D) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -160,7 +161,7 @@ func (t *memoryTarget) createCollection(_ context.Context, ns targetNamespace, o
 		return commandError(48, "NamespaceExists")
 	}
 
-	for _, opt := range options {
+	for _, opt := range opts {
 		if opt.Key == "viewOn" {
 			pipeline, _ := bson.Marshal(bson.D{})
 			t.putAt(ns, mdb.NamespaceState{

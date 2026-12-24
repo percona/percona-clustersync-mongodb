@@ -183,7 +183,7 @@ func waitForMetrics(t *testing.T, ctx context.Context, port int, done <-chan str
 	deadline := time.After(30 * time.Second)
 
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 		require.NoError(t, err)
 
 		resp, err := http.DefaultClient.Do(req)

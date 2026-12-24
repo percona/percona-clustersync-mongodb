@@ -64,37 +64,37 @@ func TestServerVersion(t *testing.T) {
 	t.Run("build without patch", func(t *testing.T) {
 		t.Parallel()
 
-		assert := assertAs(t, &InvalidVersionError{})
-		assert(parseServerVersion("8.0-2"))
-		assert(parseServerVersion("8.0"))
+		assertInvalid := assertAs(t, &InvalidVersionError{})
+		assertInvalid(parseServerVersion("8.0-2"))
+		assertInvalid(parseServerVersion("8.0"))
 	})
 
 	t.Run("empty", func(t *testing.T) {
 		t.Parallel()
 
-		assert := assertAs(t, &InvalidVersionError{})
-		assert(parseServerVersion(""))
-		assert(parseServerVersion("."))
-		assert(parseServerVersion(".."))
-		assert(parseServerVersion(".1."))
-		assert(parseServerVersion("..-"))
+		assertInvalid := assertAs(t, &InvalidVersionError{})
+		assertInvalid(parseServerVersion(""))
+		assertInvalid(parseServerVersion("."))
+		assertInvalid(parseServerVersion(".."))
+		assertInvalid(parseServerVersion(".1."))
+		assertInvalid(parseServerVersion("..-"))
 	})
 
 	t.Run("invalid minor", func(t *testing.T) {
 		t.Parallel()
 
-		assert := assertAs(t, &InvalidVersionError{})
-		assert(parseServerVersion("8..0"))
-		assert(parseServerVersion("8.a.0"))
+		assertInvalid := assertAs(t, &InvalidVersionError{})
+		assertInvalid(parseServerVersion("8..0"))
+		assertInvalid(parseServerVersion("8.a.0"))
 	})
 
 	t.Run("invalid patch", func(t *testing.T) {
 		t.Parallel()
 
-		assert := assertAs(t, &InvalidVersionError{})
-		assert(parseServerVersion("8.0."))
-		assert(parseServerVersion("8.0.-2"))
-		assert(parseServerVersion("8.0.a-2"))
+		assertInvalid := assertAs(t, &InvalidVersionError{})
+		assertInvalid(parseServerVersion("8.0."))
+		assertInvalid(parseServerVersion("8.0.-2"))
+		assertInvalid(parseServerVersion("8.0.a-2"))
 	})
 }
 

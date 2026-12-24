@@ -143,8 +143,8 @@ func TestPause_Success(t *testing.T) {
 		},
 		repl: &mockReplicator{
 			doneCh:    make(chan struct{}),
-			startTime: time.Now(), // IsStarted() = true
-			// pauseTime is zero, so IsRunning() = true
+			startTime: time.Now(), // started
+			// Without pauseTime it is running.
 		},
 	}
 
@@ -262,8 +262,8 @@ func TestResume_Success(t *testing.T) {
 
 			mockRepl := &mockReplicator{
 				doneCh:    make(chan struct{}),
-				startTime: time.Now(), // IsStarted() = true
-				pauseTime: time.Now(), // IsPaused() = true
+				startTime: time.Now(), // started
+				pauseTime: time.Now(), // paused
 			}
 
 			// Verify the preconditions for doResume() would pass
@@ -352,8 +352,8 @@ func TestResume_FailsFromInvalidState(t *testing.T) {
 			fromFailure:  true,
 			repl: &mockReplicator{
 				doneCh:    make(chan struct{}),
-				startTime: time.Now(), // IsStarted() = true
-				// pauseTime is zero, so IsPaused() = false
+				startTime: time.Now(), // started
+				// Without pauseTime it is not paused.
 			},
 			errorContains: "replication is not paused",
 		},

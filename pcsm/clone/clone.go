@@ -551,7 +551,7 @@ func (c *Clone) cloneTask(
 	if err != nil {
 		return errors.Wrap(err, ns.String())
 	}
-	defer func() { release() }()
+	defer func() { release() }() //nolint:gocritic // release is replaced when the task moves to another name.
 
 	for {
 		n, err := c.doCollectionClone(lg.WithContext(ctx), copyManager, abortTask, ns)

@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"strings"
@@ -190,7 +191,7 @@ func holdsClaim(state mdb.NamespaceState, rec CollectionClaim) bool {
 	}
 
 	return !state.View && state.UUID != nil && rec.UUID != nil &&
-		string(state.UUID.Data) == string(rec.UUID.Data)
+		bytes.Equal(state.UUID.Data, rec.UUID.Data)
 }
 
 // claimCreated claims ns, which the migration has just created, using what

@@ -2147,12 +2147,7 @@ func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent, replay *
 
 		lg.Infof("Collection %q has been sharded", change.Namespace)
 
-	case ReshardCollection:
-		fallthrough
-	case RefineCollectionShardKey:
-		fallthrough
-
-	default:
+	default: // reshardCollection and refineCollectionShardKey among them
 		lg.Warn("Unsupported type: " + string(change.OperationType))
 
 		return nil

@@ -34,7 +34,7 @@ type targetPort interface {
 	// is not success.
 	dropDatabase(ctx context.Context, db string) error
 	// createCollection creates ns with the create command's options.
-	createCollection(ctx context.Context, ns targetNamespace, options bson.D) error
+	createCollection(ctx context.Context, ns targetNamespace, opts bson.D) error
 	// dropCollection drops ns. A non-nil uuid guards it: the server drops ns
 	// only while ns holds the collection with that UUID.
 	dropCollection(ctx context.Context, ns targetNamespace, uuid *bson.Binary) error
@@ -178,8 +178,8 @@ func (t mongoTarget) dropDatabase(ctx context.Context, db string) error {
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }
 
-func (t mongoTarget) createCollection(ctx context.Context, ns targetNamespace, options bson.D) error {
-	cmd := append(bson.D{{createCommand, ns.coll}}, options...)
+func (t mongoTarget) createCollection(ctx context.Context, ns targetNamespace, opts bson.D) error {
+	cmd := append(bson.D{{createCommand, ns.coll}}, opts...)
 	cmd = append(cmd, bson.E{writeConcernOption, bson.D{{"w", majorityWriteConcern}}})
 
 	//nolint:forbidigo,wrapcheck // Admitted by the caller; the closure wraps the error.
