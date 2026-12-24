@@ -8,7 +8,6 @@ linters:
     # selective struct literals.
     - exhaustruct
     - exhaustruct_v5
-    - funlen
     # gomodguard is deprecated; gomodguard_v2 remains enabled by default.
     - gomodguard
     - varnamelen
@@ -28,6 +27,9 @@ linters:
         # built from a bare name can address the wrong database.
         - pattern: '^\w+\.target\.Database$'
           msg: Catalog target database handles come from targetHandle.
+    funlen:
+      lines: 100
+      statements: 60
     gocognit:
       min-complexity: 30
     gocritic:
@@ -77,6 +79,9 @@ linters:
       - path: _test\.go
         linters:
           - goconst
+          # Case tables make long functions that are easy to read.
+          # gocognit and cyclop still cover tests.
+          - funlen
       - linters:
           - goconst
         text: "string `(_id|name|size|count|avgObjSize|\
