@@ -2312,6 +2312,41 @@ func (r *Repl) doModify(ctx context.Context, ns catalog.Namespace, event *Modify
 		log.Ctx(ctx).Warn("Unknown modify options")
 	}
 
+	err := r.modifyCollectionOptions(ctx, ns, opts)
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case opts.Index != nil:
+		err = r.catalog.ModifyIndex(ctx, ns.Database, ns.Collection, opts.Index)
+
+		return errors.Wrapf(err, "Modify index: %s", opts.Index.Name)
+
+	case opts.CappedSize != nil || opts.CappedMax != nil:
+		return r.modifyCapped(ctx, ns, opts)
+
+	case strings.HasPrefix(opts.ViewOn, catalog.TimeseriesPrefix):
+		log.Ctx(ctx).Warn("Timeseries is not supported. skipping")
+
+	case opts.ViewOn != "":
+		err = r.catalog.ModifyView(ctx, ns.Database, ns.Collection, opts.ViewOn, opts.Pipeline)
+
+		return errors.Wrap(err, "Modify view")
+
+	case opts.ExpireAfterSeconds != nil:
+		log.Ctx(ctx).Warn("Collection TTL modification is not supported")
+
+	case opts.ChangeStreamPreAndPostImages != nil:
+		log.Ctx(ctx).Warn("changeStreamPreAndPostImages is not supported")
+	}
+
+	return nil
+}
+
+// modifyCollectionOptions applies the options of a modify event that can come
+// with any other.
+func (r *Repl) modifyCollectionOptions(ctx context.Context, ns catalog.Namespace, opts modifyOpDesc) error {
 	if opts.ChangeStreamPreAndPostImages != nil {
 		err := r.catalog.ModifyChangeStreamPreAndPostImages(ctx,
 			ns.Database, ns.Collection, opts.ChangeStreamPreAndPostImages.Enabled)
@@ -2328,48 +2363,22 @@ func (r *Repl) doModify(ctx context.Context, ns catalog.Namespace, event *Modify
 		}
 	}
 
-	switch {
-	case opts.Index != nil:
-		err := r.catalog.ModifyIndex(ctx, ns.Database, ns.Collection, opts.Index)
-		if err != nil {
-			return errors.Wrapf(err, "Modify index: %s", opts.Index.Name)
-		}
+	return nil
+}
 
-	case opts.CappedSize != nil || opts.CappedMax != nil:
-		cappedSize := opts.CappedSize
-		if cappedSize != nil && r.sourceVer.Major() == 6 {
-			// MongoDB 6.x rounds capped sizes up to a 256-byte boundary
-			// internally. Replicate this alignment when applying collMod events
-			// from a 6.x source so source and target store identical values.
-			aligned := alignCappedSize(*cappedSize)
-			cappedSize = &aligned
-		}
-		err := r.catalog.ModifyCappedCollection(ctx,
-			ns.Database, ns.Collection, cappedSize, opts.CappedMax)
-		if err != nil {
-			return errors.Wrap(err, "Resize capped collection")
-		}
-
-	case opts.ViewOn != "":
-		if strings.HasPrefix(opts.ViewOn, catalog.TimeseriesPrefix) {
-			log.Ctx(ctx).Warn("Timeseries is not supported. skipping")
-
-			return nil
-		}
-
-		err := r.catalog.ModifyView(ctx, ns.Database, ns.Collection, opts.ViewOn, opts.Pipeline)
-		if err != nil {
-			return errors.Wrap(err, "Modify view")
-		}
-
-	case opts.ExpireAfterSeconds != nil:
-		log.Ctx(ctx).Warn("Collection TTL modification is not supported")
-
-	case opts.ChangeStreamPreAndPostImages != nil:
-		log.Ctx(ctx).Warn("changeStreamPreAndPostImages is not supported")
+func (r *Repl) modifyCapped(ctx context.Context, ns catalog.Namespace, opts modifyOpDesc) error {
+	cappedSize := opts.CappedSize
+	if cappedSize != nil && r.sourceVer.Major() == 6 {
+		// MongoDB 6.x rounds capped sizes up to a 256-byte boundary
+		// internally. Replicate this alignment when applying collMod events
+		// from a 6.x source so source and target store identical values.
+		aligned := alignCappedSize(*cappedSize)
+		cappedSize = &aligned
 	}
 
-	return nil
+	err := r.catalog.ModifyCappedCollection(ctx, ns.Database, ns.Collection, cappedSize, opts.CappedMax)
+
+	return errors.Wrap(err, "Resize capped collection")
 }
 
 // loggerForEvent returns the logger of a change event's replay.

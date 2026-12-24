@@ -22,30 +22,36 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
+// updateMonitor sends each update command and its success to the channels,
+// dropping what does not fit.
+func updateMonitor(commands chan<- bson.Raw, completed chan<- struct{}) *event.CommandMonitor {
+	return &event.CommandMonitor{
+		Started: func(_ context.Context, e *event.CommandStartedEvent) {
+			if e.CommandName == "update" {
+				select {
+				case commands <- append(bson.Raw(nil), e.Command...):
+				default:
+				}
+			}
+		},
+		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
+			if e.CommandName == "update" {
+				select {
+				case completed <- struct{}{}:
+				default:
+				}
+			}
+		},
+	}
+}
+
 func TestInstancePeriodicHeartbeatWithoutSetRole(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		commands := make(chan bson.Raw, 1)
 		completed := make(chan struct{}, 1)
-		opts := options.Client().SetMonitor(&event.CommandMonitor{
-			Started: func(_ context.Context, e *event.CommandStartedEvent) {
-				if e.CommandName == "update" {
-					select {
-					case commands <- append(bson.Raw(nil), e.Command...):
-					default:
-					}
-				}
-			},
-			Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
-				if e.CommandName == "update" {
-					select {
-					case completed <- struct{}{}:
-					default:
-					}
-				}
-			},
-		})
+		opts := options.Client().SetMonitor(updateMonitor(commands, completed))
 		require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment",
 			drivertest.NewMockDeployment(bson.D{{"ok", 1}, {"n", 1}})))
 		client, err := mongo.Connect(opts)

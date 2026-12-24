@@ -457,6 +457,35 @@ func (c *Catalog) CreateCollection(
 	return c.doCreateCollection(ctx, db, coll, opts)
 }
 
+// createCollectionOptions returns the options of the create command that are set
+// in opts.
+func createCollectionOptions(opts *CreateCollectionOptions) bson.D {
+	var options bson.D
+
+	add := func(name string, isSet bool, value any) {
+		if isSet {
+			options = append(options, bson.E{name, value})
+		}
+	}
+
+	capped := opts.Capped != nil
+
+	add("clusteredIndex", opts.ClusteredIndex != nil, opts.ClusteredIndex)
+	add("capped", capped, opts.Capped)
+	add("size", capped && opts.Size != nil, opts.Size)
+	add("max", capped && opts.Max != nil, opts.Max)
+	add("collation", opts.Collation != nil, opts.Collation)
+	add("changeStreamPreAndPostImages",
+		opts.ChangeStreamPreAndPostImages != nil, opts.ChangeStreamPreAndPostImages)
+	add("validator", opts.Validator != nil, opts.Validator)
+	add("validationLevel", opts.ValidationLevel != nil, opts.ValidationLevel)
+	add("validationAction", opts.ValidationAction != nil, opts.ValidationAction)
+	add("storageEngine", opts.StorageEngine != nil, opts.StorageEngine)
+	add("indexOptionDefaults", opts.IndexOptionDefaults != nil, opts.IndexOptionDefaults)
+
+	return options
+}
+
 // doCreateCollection creates a new collection in the target MongoDB.
 func (c *Catalog) doCreateCollection(
 	ctx context.Context,
@@ -464,58 +493,19 @@ func (c *Catalog) doCreateCollection(
 	coll string,
 	opts *CreateCollectionOptions,
 ) error {
-	cmd := bson.D{{createCommand, coll}, {writeConcernOption, bson.D{{"w", majorityWriteConcern}}}}
-	if opts.ClusteredIndex != nil {
-		cmd = append(cmd, bson.E{"clusteredIndex", opts.ClusteredIndex})
-	}
-
-	if opts.Capped != nil {
-		cmd = append(cmd, bson.E{"capped", opts.Capped})
-		if opts.Size != nil {
-			cmd = append(cmd, bson.E{"size", opts.Size})
-		}
-
-		if opts.Max != nil {
-			cmd = append(cmd, bson.E{"max", opts.Max})
-		}
-	}
-
-	if opts.Collation != nil {
-		cmd = append(cmd, bson.E{"collation", opts.Collation})
-	}
-
-	if opts.ChangeStreamPreAndPostImages != nil {
-		cmd = append(cmd, bson.E{"changeStreamPreAndPostImages", opts.ChangeStreamPreAndPostImages})
-	}
-
-	if opts.Validator != nil {
-		cmd = append(cmd, bson.E{"validator", opts.Validator})
-	}
-
-	if opts.ValidationLevel != nil {
-		cmd = append(cmd, bson.E{"validationLevel", opts.ValidationLevel})
-	}
-
-	if opts.ValidationAction != nil {
-		cmd = append(cmd, bson.E{"validationAction", opts.ValidationAction})
-	}
-
-	if opts.StorageEngine != nil {
-		cmd = append(cmd, bson.E{"storageEngine", opts.StorageEngine})
-	}
-
-	if opts.IndexOptionDefaults != nil {
-		cmd = append(cmd, bson.E{"indexOptionDefaults", opts.IndexOptionDefaults})
-	}
-
+	options := createCollectionOptions(opts)
 	ns := Namespace{Database: db, Collection: coll}
 	if c.ownsCollections() {
-		// cmd[2:] are the options after create and the write concern.
-		_, err := c.createOwned(ctx, ns, cmd[2:])
+		_, err := c.createOwned(ctx, ns, options)
 		if err != nil {
 			return err
 		}
 	} else {
+		cmd := append(bson.D{
+			{createCommand, coll},
+			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
+		}, options...)
+
 		create := func(ctx context.Context, targets []*mongo.Database) error {
 			err := targets[0].RunCommand(ctx, cmd).Err()
 

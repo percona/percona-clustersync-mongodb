@@ -1453,8 +1453,8 @@ func (c *Clone) vacateForeignCopy(ctx context.Context, ns catalog.Namespace, uui
 }
 
 func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Binary, depth int) error {
-	other, ok := c.catalog.CollectionUUID(ns.Database, ns.Collection)
-	if !ok || other == nil || uuid == nil || bytes.Equal(other.Data, uuid.Data) {
+	other, ok := c.foreignCopy(ns, uuid)
+	if !ok {
 		return nil
 	}
 
@@ -1467,38 +1467,15 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 	// previous hop's.
 	lg := log.New("clone").With(nsAttrs(c.resolver, ns)...)
 
-	name, err := mdb.GetCollectionNameByUUID(lg.WithContext(ctx), c.source, ns.Database, *other)
-	if errors.Is(err, mdb.ErrNotFound) {
-		lg.Infof("Copy of a collection dropped on the source is removed from %q", ns)
-
-		return errors.Wrapf(c.catalog.DropCollection(lg.WithContext(ctx), ns.Database, ns.Collection),
-			"drop copy of a dropped collection under %q", ns)
+	dest, follows, err := c.copyDestination(lg.WithContext(ctx), ns, *other)
+	if err != nil || !follows {
+		return err
 	}
 
+	// The check comes before the recursion, which drops or moves another copy.
+	err = c.checkCopyMove(ns, dest)
 	if err != nil {
-		return errors.Wrapf(err, "find the collection copied under %q", ns)
-	}
-
-	dest := catalog.Namespace{Database: ns.Database, Collection: name}
-	if c.catalog.CollisionResolution().Fails() && !c.resolver.Scope().Selected(dest.Database, dest.Collection) {
-		lg.Infof("Copy under %q left the replicated namespaces as %q; dropped", ns, dest)
-
-		return errors.Wrapf(c.catalog.DropCollection(lg.WithContext(ctx), ns.Database, ns.Collection),
-			"drop copy under %q", ns)
-	}
-
-	// The copy moves to dest, which the target must hold under the mapping.
-	// The limit is the copy's own, as for a replicated rename: the source can
-	// have renamed dest again, and then reads as unsharded. The check comes
-	// before the recursion, which drops or moves another copy.
-	limit := sel.MaxNamespaceBytes
-	if sharded, held := c.catalog.CollectionSharded(ns.Database, ns.Collection); c.targetIsSharded && held && sharded {
-		limit = sel.MaxShardedNamespaceBytes
-	}
-
-	err = c.resolver.CheckTargetNamespace(dest.Database, dest.Collection, limit)
-	if err != nil {
-		return errors.Wrap(err, "check target namespaces")
+		return err
 	}
 
 	release, ok := c.holds.tryHold(dest)
@@ -1522,4 +1499,62 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 
 	return errors.Wrapf(c.catalog.Rename(lg.WithContext(ctx), ns.Database, ns.Collection, dest.Database, dest.Collection),
 		"move the copy under %q to %q", ns, dest)
+}
+
+// foreignCopy returns the source UUID of the copy under ns when it is of
+// another collection than the one with uuid.
+func (c *Clone) foreignCopy(ns catalog.Namespace, uuid *bson.Binary) (*bson.Binary, bool) {
+	other, ok := c.catalog.CollectionUUID(ns.Database, ns.Collection)
+	if !ok || other == nil || uuid == nil || bytes.Equal(other.Data, uuid.Data) {
+		return nil, false
+	}
+
+	return other, true
+}
+
+// copyDestination returns the name that the collection with uuid, copied under
+// ns, has on the source now. When there is none to move the copy to, it drops
+// the copy and returns false.
+func (c *Clone) copyDestination(
+	ctx context.Context, ns catalog.Namespace, uuid bson.Binary,
+) (catalog.Namespace, bool, error) {
+	lg := log.Ctx(ctx)
+
+	name, err := mdb.GetCollectionNameByUUID(ctx, c.source, ns.Database, uuid)
+	if errors.Is(err, mdb.ErrNotFound) {
+		lg.Infof("Copy of a collection dropped on the source is removed from %q", ns)
+
+		err = c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
+
+		return catalog.Namespace{}, false, errors.Wrapf(err, "drop copy of a dropped collection under %q", ns)
+	}
+
+	if err != nil {
+		return catalog.Namespace{}, false, errors.Wrapf(err, "find the collection copied under %q", ns)
+	}
+
+	dest := catalog.Namespace{Database: ns.Database, Collection: name}
+	if c.catalog.CollisionResolution().Fails() && !c.resolver.Scope().Selected(dest.Database, dest.Collection) {
+		lg.Infof("Copy under %q left the replicated namespaces as %q; dropped", ns, dest)
+
+		err = c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
+
+		return catalog.Namespace{}, false, errors.Wrapf(err, "drop copy under %q", ns)
+	}
+
+	return dest, true, nil
+}
+
+// checkCopyMove reports whether the target can hold the copy under ns as dest
+// under the mapping. The limit is the copy's own, as for a replicated rename:
+// the source can have renamed dest again, and then reads as unsharded.
+func (c *Clone) checkCopyMove(ns, dest catalog.Namespace) error {
+	limit := sel.MaxNamespaceBytes
+	if sharded, held := c.catalog.CollectionSharded(ns.Database, ns.Collection); c.targetIsSharded && held && sharded {
+		limit = sel.MaxShardedNamespaceBytes
+	}
+
+	err := c.resolver.CheckTargetNamespace(dest.Database, dest.Collection, limit)
+
+	return errors.Wrap(err, "check target namespaces")
 }

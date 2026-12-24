@@ -27,6 +27,31 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
+// holdFirstCheckpoint closes saved when the first checkpoint is saved and holds
+// its writer until released is closed.
+func holdFirstCheckpoint(ctx context.Context, saved chan<- struct{}, released <-chan struct{}) *event.CommandMonitor {
+	var first atomic.Int64
+
+	return &event.CommandMonitor{
+		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
+			data := cmd.Command.Lookup("update", "$set", "data")
+			if cmd.CommandName == "findAndModify" && !data.IsZero() {
+				first.CompareAndSwap(0, cmd.RequestID)
+			}
+		},
+		Succeeded: func(_ context.Context, cmd *event.CommandSucceededEvent) {
+			if cmd.CommandName == "findAndModify" && cmd.RequestID == first.Load() {
+				close(saved)
+
+				select {
+				case <-released:
+				case <-ctx.Done():
+				}
+			}
+		},
+	}
+}
+
 func TestLifecycleCheckpointSurvivesFailover(t *testing.T) {
 	t.Parallel()
 
@@ -53,24 +78,7 @@ func TestLifecycleCheckpointSurvivesFailover(t *testing.T) {
 	released := make(chan struct{})
 	release := sync.OnceFunc(func() { close(released) })
 	defer release()
-	var first atomic.Int64
-	gated := connectLifecycleTestClient(t, targetURI, &event.CommandMonitor{
-		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
-			data := cmd.Command.Lookup("update", "$set", "data")
-			if cmd.CommandName == "findAndModify" && !data.IsZero() {
-				first.CompareAndSwap(0, cmd.RequestID)
-			}
-		},
-		Succeeded: func(_ context.Context, cmd *event.CommandSucceededEvent) {
-			if cmd.CommandName == "findAndModify" && cmd.RequestID == first.Load() {
-				close(saved)
-				select {
-				case <-released:
-				case <-ctx.Done():
-				}
-			}
-		},
-	})
+	gated := connectLifecycleTestClient(t, targetURI, holdFirstCheckpoint(ctx, saved, released))
 	old := &server{
 		cfg: cfg, sourceCluster: source, targetCluster: gated, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
@@ -144,6 +152,86 @@ func TestLifecycleCheckpointSurvivesFailover(t *testing.T) {
 	requireStatusNSCollisionResolution(t, ctx, promoted, catalog.CollisionDropCollections)
 }
 
+// cloneStartRecorder watches the target commands of an instance that starts a
+// clone into database db and holds the clone after its first create.
+type cloneStartRecorder struct {
+	db string
+
+	writes       sync.Map // request ID -> whether the checkpoint holds a started clone
+	launchWrites atomic.Int32
+	startedSaved atomic.Bool
+
+	// copyAfter tells whether the first create followed a saved checkpoint of
+	// the started clone.
+	copyAfter       atomic.Bool
+	recordFirstCopy func()
+
+	// launchSaved is called when the second checkpoint without a started
+	// clone is saved.
+	launchSaved func()
+
+	created       chan struct{} // the first create has landed
+	notifyCreated func()
+	released      chan struct{}
+	release       func()
+}
+
+func newCloneStartRecorder(db string, launchSaved func()) *cloneStartRecorder {
+	r := &cloneStartRecorder{
+		db:          db,
+		launchSaved: launchSaved,
+		created:     make(chan struct{}),
+		released:    make(chan struct{}),
+	}
+	r.recordFirstCopy = sync.OnceFunc(func() { r.copyAfter.Store(r.startedSaved.Load()) })
+	r.notifyCreated = sync.OnceFunc(func() { close(r.created) })
+	r.release = sync.OnceFunc(func() { close(r.released) })
+
+	return r
+}
+
+func (r *cloneStartRecorder) monitor(ctx context.Context) *event.CommandMonitor {
+	return &event.CommandMonitor{
+		Started: r.onStarted,
+		Succeeded: func(_ context.Context, cmd *event.CommandSucceededEvent) {
+			r.recordSaved(cmd)
+
+			if cmd.CommandName == "create" && cmd.DatabaseName == r.db {
+				r.notifyCreated()
+
+				select {
+				case <-r.released:
+				case <-ctx.Done():
+				}
+			}
+		},
+	}
+}
+
+func (r *cloneStartRecorder) onStarted(_ context.Context, cmd *event.CommandStartedEvent) {
+	switch {
+	case cmd.CommandName == "findAndModify" && !cmd.Command.Lookup("update", "$set", "data").IsZero():
+		clone := cmd.Command.Lookup("update", "$set", "data", "clone", "startTime")
+		r.writes.Store(cmd.RequestID, !clone.IsZero())
+	case cmd.CommandName == "create" && cmd.DatabaseName == r.db:
+		r.recordFirstCopy()
+	}
+}
+
+func (r *cloneStartRecorder) recordSaved(cmd *event.CommandSucceededEvent) {
+	started, ok := r.writes.LoadAndDelete(cmd.RequestID)
+	if !ok || !checkpointAcked(cmd.Reply) {
+		return
+	}
+
+	switch {
+	case started.(bool): //nolint:forcetypeassert // onStarted stores bools only.
+		r.startedSaved.Store(true)
+	case r.launchWrites.Add(1) == 2:
+		r.launchSaved()
+	}
+}
+
 // A tenure that ends after the clone's first target write leaves a checkpoint
 // of the started clone, so the next tenure restores the migration as an interrupted
 // clone. Restored from the start checkpoint, it would clone again and, with
@@ -168,7 +256,6 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 	// first two checkpoints. The clone prepares only after both are saved, so
 	// neither can hold a started clone.
 	launchSaved := make(chan struct{})
-	notifyLaunchSaved := sync.OnceFunc(func() { close(launchSaved) })
 	gatedSource := connectLifecycleTestClient(t, sourceURI, &event.CommandMonitor{
 		// The operation's context ends with the tenure, so teardown never waits on the gate.
 		Started: func(opCtx context.Context, cmd *event.CommandStartedEvent) {
@@ -181,52 +268,14 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 		},
 	})
 
-	var (
-		writes       sync.Map // request ID -> whether the checkpoint holds a started clone
-		launchWrites atomic.Int32
-		startedSaved atomic.Bool
-		copyAfter    atomic.Bool
-	)
-	recordFirstCopy := sync.OnceFunc(func() { copyAfter.Store(startedSaved.Load()) })
-	created := make(chan struct{})
-	notifyCreated := sync.OnceFunc(func() { close(created) })
-	released := make(chan struct{})
-	release := sync.OnceFunc(func() { close(released) })
-	gated := connectLifecycleTestClient(t, targetURI, &event.CommandMonitor{
-		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
-			switch {
-			case cmd.CommandName == "findAndModify" && !cmd.Command.Lookup("update", "$set", "data").IsZero():
-				clone := cmd.Command.Lookup("update", "$set", "data", "clone", "startTime")
-				writes.Store(cmd.RequestID, !clone.IsZero())
-			case cmd.CommandName == "create" && cmd.DatabaseName == db:
-				recordFirstCopy()
-			}
-		},
-		Succeeded: func(_ context.Context, cmd *event.CommandSucceededEvent) {
-			if started, ok := writes.LoadAndDelete(cmd.RequestID); ok && checkpointAcked(cmd.Reply) {
-				switch {
-				case started.(bool): //nolint:forcetypeassert // Started stores bools only.
-					startedSaved.Store(true)
-				case launchWrites.Add(1) == 2:
-					notifyLaunchSaved()
-				}
-			}
-
-			if cmd.CommandName == "create" && cmd.DatabaseName == db {
-				notifyCreated()
-				select {
-				case <-released:
-				case <-ctx.Done():
-				}
-			}
-		},
-	})
+	recorder := newCloneStartRecorder(db, func() { close(launchSaved) })
+	gated := connectLifecycleTestClient(t, targetURI, recorder.monitor(ctx))
 	old := &server{
 		cfg: cfg, sourceCluster: gatedSource, targetCluster: gated, sourceVersion: sourceVer, instance: &ha.Instance{},
 	}
 	defer closeTenure(ctx, old)
 	// Runs first: closing the tenure joins the clone blocked on the gate.
-	defer release()
+	defer recorder.release()
 	old.observeHolding(ctx, ha.Holding{Held: true, Term: 1})
 	before := awaitTenure(t, ctx, old)
 
@@ -239,15 +288,15 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 
 	// The clone's first target write has landed. End the tenure before the
 	// clone goes on, then let the blocked clone see the cancellation.
-	awaitCheckpointSignal(t, ctx, created)
-	require.True(t, copyAfter.Load(), "the first copy write must follow a saved checkpoint of the started clone")
+	awaitCheckpointSignal(t, ctx, recorder.created)
+	require.True(t, recorder.copyAfter.Load(), "the first copy write must follow a saved checkpoint of the started clone")
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
 		old.observeHolding(ctx, ha.Holding{})
 	}()
 	awaitCheckpointSignal(t, ctx, before.ctx.Done())
-	release()
+	recorder.release()
 	awaitCheckpointSignal(t, ctx, ended)
 
 	active := &server{

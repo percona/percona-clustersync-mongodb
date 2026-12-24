@@ -1000,21 +1000,22 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 
 	status := pipeline.Status(ctx)
 
+	writeResponse(w, makeStatusResponse(s.buildEnvelope(ctx), status))
+}
+
+func makeStatusResponse(envelope *ResponseEnvelope, status *pcsm.Status) statusResponse {
 	res := statusResponse{
-		ResponseEnvelope: s.buildEnvelope(ctx),
+		ResponseEnvelope: envelope,
 		Ok:               status.Error == nil,
 		State:            status.State,
 	}
 
-	err := status.Error
-	if err != nil {
-		res.Err = err.Error()
+	if status.Error != nil {
+		res.Err = status.Error.Error()
 	}
 
 	if status.State == pcsm.StateIdle {
-		writeResponse(w, res)
-
-		return
+		return res
 	}
 
 	res.PauseOnInitialSync = status.PauseOnInitialSync
@@ -1023,20 +1024,7 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	res.EventsRead = status.Repl.EventsRead
 	res.EventsApplied = status.Repl.EventsApplied
 	res.LagTimeSeconds = status.TotalLagTimeSeconds
-
-	if !status.Repl.LastReplicatedTime.IsZero() {
-		ts := fmt.Sprintf("%d.%d",
-			status.Repl.LastReplicatedTime.T,
-			status.Repl.LastReplicatedTime.I)
-
-		isoDate := time.Unix(int64(status.Repl.LastReplicatedTime.T),
-			int64(status.Repl.LastReplicatedTime.I)).UTC()
-
-		res.LastReplicatedTime = &lastReplicatedTime{
-			TS:      ts,
-			ISODate: isoDate.Format(time.RFC3339),
-		}
-	}
+	res.LastReplicatedTime = makeLastReplicatedTime(status.Repl.LastReplicatedTime)
 
 	res.InitialSync = &statusInitialSyncResponse{
 		Completed:      status.InitialSyncCompleted,
@@ -1048,25 +1036,42 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res.Finalization = makeFinalizationResponse(status.FinalizeStatus)
+	res.Info = statusInfo(status)
 
-	switch {
-	case status.State == pcsm.StateRunning && !status.Clone.IsFinished():
-		res.Info = "Initial Sync: Cloning Data"
-	case status.State == pcsm.StateRunning && !status.InitialSyncCompleted:
-		res.Info = "Initial Sync: Replicating Changes"
-	case status.State == pcsm.StateRunning:
-		res.Info = "Replicating Changes"
-	case status.State == pcsm.StatePausing:
-		res.Info = "Pausing Change Replication"
-	case status.State == pcsm.StateFinalizing:
-		res.Info = "Finalizing"
-	case status.State == pcsm.StateFinalized:
-		res.Info = "Finalized"
-	case status.State == pcsm.StateFailed:
-		res.Info = "Failed"
+	return res
+}
+
+func makeLastReplicatedTime(ts bson.Timestamp) *lastReplicatedTime {
+	if ts.IsZero() {
+		return nil
 	}
 
-	writeResponse(w, res)
+	return &lastReplicatedTime{
+		TS:      fmt.Sprintf("%d.%d", ts.T, ts.I),
+		ISODate: time.Unix(int64(ts.T), int64(ts.I)).UTC().Format(time.RFC3339),
+	}
+}
+
+// statusInfo describes what the pipeline is doing, for the /status response.
+func statusInfo(status *pcsm.Status) string {
+	switch {
+	case status.State == pcsm.StateRunning && !status.Clone.IsFinished():
+		return "Initial Sync: Cloning Data"
+	case status.State == pcsm.StateRunning && !status.InitialSyncCompleted:
+		return "Initial Sync: Replicating Changes"
+	case status.State == pcsm.StateRunning:
+		return "Replicating Changes"
+	case status.State == pcsm.StatePausing:
+		return "Pausing Change Replication"
+	case status.State == pcsm.StateFinalizing:
+		return "Finalizing"
+	case status.State == pcsm.StateFinalized:
+		return "Finalized"
+	case status.State == pcsm.StateFailed:
+		return "Failed"
+	}
+
+	return ""
 }
 
 // buildStartOptions builds StartOptions from config, validating clone size options.

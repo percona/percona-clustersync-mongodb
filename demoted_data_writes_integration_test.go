@@ -233,70 +233,72 @@ func isDataWrite(cmd *event.CommandStartedEvent) bool {
 // cancellation that ending the tenure must deliver. Signal sends never
 // block: every channel is buffered and written at most once per event.
 func (g *markerWriteGate) monitor() *event.CommandMonitor {
-	return &event.CommandMonitor{
-		Started: func(opCtx context.Context, cmd *event.CommandStartedEvent) {
-			if !isDataWrite(cmd) {
-				return
-			}
+	return &event.CommandMonitor{Started: g.onStarted, Failed: g.onFailed, Succeeded: g.onSucceeded}
+}
 
-			g.mu.Lock()
-			if g.demoted {
-				g.late++
-			}
+func (g *markerWriteGate) onStarted(opCtx context.Context, cmd *event.CommandStartedEvent) {
+	if !isDataWrite(cmd) {
+		return
+	}
 
-			carries := bytes.Contains(cmd.Command, g.marker)
-			if carries {
-				g.started[cmd.RequestID] = struct{}{}
-			}
+	g.mu.Lock()
+	if g.demoted {
+		g.late++
+	}
 
-			park := carries && g.enabled && !g.parkedSet
-			if park {
-				g.parkedSet = true
-				g.parkedID = cmd.RequestID
-			}
-			g.mu.Unlock()
+	carries := bytes.Contains(cmd.Command, g.marker)
+	if carries {
+		g.started[cmd.RequestID] = struct{}{}
+	}
 
-			if !park {
-				return
-			}
+	park := carries && g.enabled && !g.parkedSet
+	if park {
+		g.parkedSet = true
+		g.parkedID = cmd.RequestID
+	}
+	g.mu.Unlock()
 
-			g.armOnce.Do(func() { close(g.armed) })
+	if !park {
+		return
+	}
 
-			select {
-			case <-opCtx.Done():
-				g.parked <- true
-			case <-g.release:
-				g.parked <- false
-			}
-		},
-		Failed: func(_ context.Context, evt *event.CommandFailedEvent) {
-			g.mu.Lock()
-			isParked := g.parkedSet && evt.RequestID == g.parkedID
-			g.mu.Unlock()
+	g.armOnce.Do(func() { close(g.armed) })
 
-			if !isParked {
-				return
-			}
+	select {
+	case <-opCtx.Done():
+		g.parked <- true
+	case <-g.release:
+		g.parked <- false
+	}
+}
 
-			select {
-			case g.parkedFailed <- struct{}{}:
-			default:
-			}
-		},
-		Succeeded: func(_ context.Context, evt *event.CommandSucceededEvent) {
-			g.mu.Lock()
-			_, carries := g.started[evt.RequestID]
-			g.mu.Unlock()
+func (g *markerWriteGate) onFailed(_ context.Context, evt *event.CommandFailedEvent) {
+	g.mu.Lock()
+	isParked := g.parkedSet && evt.RequestID == g.parkedID
+	g.mu.Unlock()
 
-			if !carries {
-				return
-			}
+	if !isParked {
+		return
+	}
 
-			select {
-			case g.markerSucceeded <- struct{}{}:
-			default:
-			}
-		},
+	select {
+	case g.parkedFailed <- struct{}{}:
+	default:
+	}
+}
+
+func (g *markerWriteGate) onSucceeded(_ context.Context, evt *event.CommandSucceededEvent) {
+	g.mu.Lock()
+	_, carries := g.started[evt.RequestID]
+	g.mu.Unlock()
+
+	if !carries {
+		return
+	}
+
+	select {
+	case g.markerSucceeded <- struct{}{}:
+	default:
 	}
 }
 

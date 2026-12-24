@@ -20,7 +20,7 @@ linters:
     - funcorder
   settings:
     cyclop:
-      max-complexity: 20
+      max-complexity: 15
     forbidigo:
       forbid:
         # Preserve forbidigo's default print restrictions.

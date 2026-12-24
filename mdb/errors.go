@@ -127,6 +127,12 @@ func IsTransient(err error) bool {
 		return true
 	}
 
+	return isRetryable(err) || hasTransientCode(err)
+}
+
+// isRetryable reports whether the driver marks err as retryable, or leaves a
+// dial failure unmarked.
+func isRetryable(err error) bool {
 	// A dial failure the driver leaves unlabeled surfaces as a
 	// topology.ConnectionError wrapping a *net.OpError. wrapConnectionError
 	// labels connection errors NetworkError except for DNS, x509 and TLS-record
@@ -146,31 +152,33 @@ func IsTransient(err error) bool {
 	}
 
 	var re interface{ Retryable() bool }
-	if errors.As(err, &re) && re.Retryable() {
-		return true
-	}
 
-	transientErrorCodes := map[int]struct{}{
+	return errors.As(err, &re) && re.Retryable()
+}
+
+func isTransientCode(code int) bool {
+	codes := []int{
 		// KeyNotFound (no cluster time signing key is available yet). The driver
 		// converts the error of a failed authentication to a CommandError too.
 		// It is matched by code: a message can name a database KeyNotFound.
-		211:   {},
-		11602: {}, // InterruptedDueToReplStateChange
-		91:    {}, // ShutdownInProgress
-		189:   {}, // PrimarySteppedDown
-		117:   {}, // ConflictingOperationInProgress (concurrent chunk migration/DDL)
-		91331: {}, // RetriableRemoteCommandFailure (config server remote moveRange)
-		24:    {}, // LockTimeout (donor migration lock)
-		262:   {}, // ExceededTimeLimit (chunk migration in flight)
-		10107: {}, // NotWritablePrimary
-		13435: {}, // NotPrimaryNoSecondaryOk
-	}
-	isTransientCode := func(code int) bool {
-		_, ok := transientErrorCodes[code]
-
-		return ok
+		211,
+		11602, // InterruptedDueToReplStateChange
+		91,    // ShutdownInProgress
+		189,   // PrimarySteppedDown
+		117,   // ConflictingOperationInProgress (concurrent chunk migration/DDL)
+		91331, // RetriableRemoteCommandFailure (config server remote moveRange)
+		24,    // LockTimeout (donor migration lock)
+		262,   // ExceededTimeLimit (chunk migration in flight)
+		10107, // NotWritablePrimary
+		13435, // NotPrimaryNoSecondaryOk
 	}
 
+	return slices.Contains(codes, code)
+}
+
+// hasTransientCode reports whether err holds a server error code that is
+// expected to clear on retry.
+func hasTransientCode(err error) bool {
 	// ServerError covers CommandError, WriteException, BulkWriteException and
 	// WriteError, and ErrorCodes includes their write errors and write concern
 	// error. The driver retries only labeled errors, so an unlabeled transient
