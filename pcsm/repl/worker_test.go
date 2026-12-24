@@ -1,4 +1,4 @@
-package repl //nolint
+package repl //nolint:testpackage // Drives the unexported worker pool.
 
 import (
 	"context"

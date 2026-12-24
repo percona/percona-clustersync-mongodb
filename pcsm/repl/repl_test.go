@@ -1,4 +1,4 @@
-package repl //nolint
+package repl //nolint:testpackage // Drives the unexported dispatcher and generation matching.
 
 import (
 	"cmp"

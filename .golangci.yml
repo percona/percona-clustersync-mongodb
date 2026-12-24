@@ -33,6 +33,9 @@ linters:
         - composites
     misspell:
       locale: US
+    nolintlint:
+      # A bare nolint silences every linter, later ones included.
+      require-specific: true
     revive:
       rules:
         - name: var-naming

@@ -71,7 +71,7 @@ Refs: `gopls references` count per symbol, declaration excluded, default build t
 - Bound MongoDB ops with `util.CtxWithTimeout(ctx, <op-specific const>, fn)`, e.g. `config.DisconnectTimeout`.
 - Format: `goimports -local github.com/percona` plus `gofumpt -extra`; `make lint` enforces both.
 - Go unit tests: `-race`, testify `assert`/`require`, table-driven; `t.Parallel()` only for independent cases.
-- `nolint` narrow and justified (`wrapcheck` for intentional driver errors, `gochecknoglobals`, `err113`, `gosec`); `nolintlint` flags unused directives, review enforces the rest.
+- `nolint` narrow and justified (`wrapcheck` for intentional driver errors, `gochecknoglobals`, `err113`, `gosec`); `nolintlint` flags unused and bare directives, review enforces the rest.
 - Code changes: run `make lint`, `make test`, `make test-integration`, `make pytest` where prerequisites exist; report blocked checks.
 
 ## ANTI-PATTERNS (THIS PROJECT)

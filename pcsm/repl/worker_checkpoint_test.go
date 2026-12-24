@@ -1,4 +1,4 @@
-package repl //nolint
+package repl //nolint:testpackage // Sets the unexported commit timestamps of the workers.
 
 import (
 	"testing"

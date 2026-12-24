@@ -1,4 +1,4 @@
-package repl //nolint
+package repl //nolint:testpackage // Drives the unexported async bulk queue.
 
 import (
 	"fmt"
