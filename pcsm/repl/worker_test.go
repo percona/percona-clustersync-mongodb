@@ -434,6 +434,25 @@ func makeTestPoolLiveWithParent(
 // Kept short to fail fast on deadlock, but long enough for goroutine scheduling.
 const barrierTimeout = 3 * time.Second
 
+// TestBarrier_ParseFailureDuringDrain verifies that a barrier does not report
+// success when an event it drains cannot be parsed: the caller would apply its
+// DDL and save a resume point past the lost event.
+func TestBarrier_ParseFailureDuringDrain(t *testing.T) {
+	t.Parallel()
+
+	// A worker picks at random between a waiting barrier and a waiting event,
+	// and only drains the event when it picks the barrier.
+	for range 50 {
+		pool := makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}})
+
+		event := makeInsertEvent("doc")
+		event.change.RawData = bson.Raw("not a document")
+		pool.workers[0].routedEventCh <- event
+
+		require.Error(t, pool.Barrier())
+	}
+}
+
 // TestBarrier_WorkerDiesDuringFlush verifies that Barrier() does not deadlock
 // when a worker's write fails while the barrier drains it (Race 1).
 // It checks that Barrier returns; the separate release test checks the error.

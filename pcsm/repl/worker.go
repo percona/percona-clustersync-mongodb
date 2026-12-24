@@ -269,8 +269,9 @@ func (w *worker) run(ctx context.Context) {
 			lg.Trace("Barrier requested")
 
 			// Drain all buffered events routed before the barrier was requested.
-			if !w.drainRoutedEvents() {
-				w.barrierDone <- errors.Wrap(w.writerErr, "writer failed during barrier drain")
+			err := w.drainRoutedEvents()
+			if err != nil {
+				w.barrierDone <- err
 
 				return
 			}
@@ -438,8 +439,8 @@ func (w *worker) enqueueBulk() bool {
 // to the current batch, enqueuing when the batch is full. This must be called
 // when handling a barrier request to ensure all events routed before the
 // barrier are included in the bulk.
-// Returns true on success, false if a parse error or writer failure occurred.
-func (w *worker) drainRoutedEvents() bool {
+// It returns the parse error or writer failure that stopped the drain.
+func (w *worker) drainRoutedEvents() error {
 	for {
 		select {
 		case event := <-w.routedEventCh:
@@ -447,16 +448,16 @@ func (w *worker) drainRoutedEvents() bool {
 			if err != nil {
 				w.reportError(err)
 
-				return false
+				return err
 			}
 
 			if w.currentBulkWrite.Full() {
 				if !w.enqueueBulk() {
-					return false
+					return errors.Wrap(w.writerErr, "writer failed during barrier drain")
 				}
 			}
 		default:
-			return true
+			return nil
 		}
 	}
 }
