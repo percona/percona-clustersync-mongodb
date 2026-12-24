@@ -764,7 +764,7 @@ func isSet(option *bool) bool {
 }
 
 // sendCreateIndexes creates indexes on the target one by one and returns the
-// error of each that failed, by index name. It stops at an error about the
+// outcome of each by index name, nil for a created one. It stops at an error about the
 // target database, which fails the migration.
 func (c *Catalog) sendCreateIndexes(
 	ctx context.Context,
@@ -793,15 +793,13 @@ func (c *Catalog) sendCreateIndexes(
 			return nil, err
 		}
 
-		if err != nil {
-			failures[index.Name] = err
-		}
+		failures[index.Name] = err
 	}
 
 	return failures, nil
 }
 
-// addCreatedIndexes adds indexes to the catalog, those with an entry in failures
+// addCreatedIndexes adds indexes to the catalog, those with an error in failures
 // as failed.
 func (c *Catalog) addCreatedIndexes(
 	ctx context.Context,
