@@ -180,19 +180,27 @@ func (r *Repl) judgeRename(ctx context.Context, pending *PendingDDL) (renameOutc
 		// The destination was cleared for the rename, which has not run.
 		return renameNotStarted, nil
 
-	case preOld.Exists && !oldNow.Exists && newNow.Exists:
-		sameDB := pending.DB == pending.ToDB
-		if sameDB && newNow.SameAs(preOld) {
-			return renameApplied, nil
-		}
-
-		if !sameDB && !newNow.SameAs(preNew) {
-			return renameApplied, nil
-		}
+	case preOld.Exists && !oldNow.Exists && pending.renamedInto(newNow):
+		return renameApplied, nil
 	}
 
 	return 0, errors.Wrapf(ErrAmbiguousRename,
 		"%s: before %s, now %s", pending, describeStates(preOld, preNew), describeStates(oldNow, newNow))
+}
+
+// renamedInto reports whether the destination, now in state, holds what the
+// rename moved. A rename within a database keeps the collection; one across
+// databases makes a new collection, so the destination must only have changed.
+func (p *PendingDDL) renamedInto(state mdb.NamespaceState) bool {
+	if !state.Exists {
+		return false
+	}
+
+	if p.DB == p.ToDB {
+		return state.SameAs(p.Pre[0].State)
+	}
+
+	return !state.SameAs(p.Pre[1].State)
 }
 
 func describeStates(oldName, newName mdb.NamespaceState) string {

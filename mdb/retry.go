@@ -2,6 +2,7 @@ package mdb
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
@@ -108,7 +109,7 @@ func RetryWithBackoff(
 	delay := initialDelay
 	unlimited := maxRetries <= 0
 
-	for attempt := 1; unlimited || attempt <= maxRetries; attempt++ {
+	for attempt := 1; ; attempt++ {
 		err := fn()
 		if err == nil {
 			return nil
@@ -122,24 +123,31 @@ func RetryWithBackoff(
 			return err
 		}
 
-		if unlimited {
-			log.Ctx(ctx).Warnf("Retryable error (attempt %d): %v, retrying in %s",
-				attempt, err, delay)
-		} else {
-			log.Ctx(ctx).Warnf("Retryable error (attempt %d/%d): %v, retrying in %s",
-				attempt, maxRetries, err, delay)
+		attempts := strconv.Itoa(attempt)
+		if !unlimited {
+			attempts += "/" + strconv.Itoa(maxRetries)
 		}
 
-		if unlimited || attempt < maxRetries {
-			select {
-			case <-time.After(delay):
-			case <-ctx.Done():
-				return errors.Wrap(ctx.Err(), "retry wait")
-			}
+		log.Ctx(ctx).Warnf("Retryable error (attempt %s): %v, retrying in %s", attempts, err, delay)
 
-			delay = min(delay*2, maxDelay) //nolint:mnd
+		if !unlimited && attempt >= maxRetries {
+			return errors.New("max retries exhausted")
 		}
+
+		err = waitRetry(ctx, delay)
+		if err != nil {
+			return err
+		}
+
+		delay = min(delay*2, maxDelay) //nolint:mnd
 	}
+}
 
-	return errors.New("max retries exhausted")
+func waitRetry(ctx context.Context, delay time.Duration) error {
+	select {
+	case <-time.After(delay):
+		return nil
+	case <-ctx.Done():
+		return errors.Wrap(ctx.Err(), "retry wait")
+	}
 }

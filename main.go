@@ -2198,15 +2198,10 @@ func doClientRequest[T clientResponse](ctx context.Context, port int, method, pa
 		return errors.Wrap(err, "read response")
 	}
 
-	// A STANDBY rejects commands with 409 and a not_active envelope. Print the
-	// envelope so the operator can locate the ACTIVE, then return the message
-	// as the error for a non-zero exit.
 	if res.StatusCode == http.StatusConflict {
-		var na notActiveResponse
-		if json.Unmarshal(data, &na) == nil && na.Message != "" {
-			_ = printJSON(na) // best-effort; the message error below is authoritative
-
-			return errors.New(na.Message)
+		message, ok := printNotActive(data)
+		if ok {
+			return errors.New(message)
 		}
 	}
 
@@ -2222,6 +2217,20 @@ func doClientRequest[T clientResponse](ctx context.Context, port int, method, pa
 	}
 
 	return errors.Wrap(printJSON(resp), "print response")
+}
+
+// printNotActive prints a not_active envelope and returns its message, or false
+// when data is not one. A STANDBY rejects commands with 409 and the envelope,
+// which lets the operator locate the ACTIVE.
+func printNotActive(data []byte) (string, bool) {
+	var na notActiveResponse
+	if json.Unmarshal(data, &na) != nil || na.Message == "" {
+		return "", false
+	}
+
+	_ = printJSON(na) // best-effort; the message is authoritative
+
+	return na.Message, true
 }
 
 // printJSON writes v to stdout as indented JSON.

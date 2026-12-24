@@ -960,16 +960,8 @@ func collectUpdateOps(event *UpdateEvent) updateOps {
 	if len(event.UpdateDescription.TruncatedArrays) != 0 {
 		prefixes := truncatedPrefixes(event)
 
-		for _, u := range event.UpdateDescription.UpdatedFields {
-			if conflictsWithTruncation(u.Key, prefixes) {
-				return collectUpdateOpsWithConflicts(event, prefixes)
-			}
-		}
-
-		for _, rf := range event.UpdateDescription.RemovedFields {
-			if conflictsWithTruncation(rf, prefixes) {
-				return collectUpdateOpsWithConflicts(event, prefixes)
-			}
+		if hasTruncationConflict(event, prefixes) {
+			return collectUpdateOpsWithConflicts(event, prefixes)
 		}
 	}
 
@@ -1115,6 +1107,16 @@ func appendFieldChunks(followUp []bson.D, op string, fields bson.D) []bson.D {
 	}
 
 	return followUp
+}
+
+// hasTruncationConflict reports whether event sets or removes a field in conflict
+// with one of the truncated-array paths in prefixes.
+func hasTruncationConflict(event *UpdateEvent, prefixes []string) bool {
+	return slices.ContainsFunc(event.UpdateDescription.UpdatedFields, func(field bson.E) bool {
+		return conflictsWithTruncation(field.Key, prefixes)
+	}) || slices.ContainsFunc(event.UpdateDescription.RemovedFields, func(field string) bool {
+		return conflictsWithTruncation(field, prefixes)
+	})
 }
 
 // conflictsWithTruncation reports whether key is the same as, or a sub-path of, any

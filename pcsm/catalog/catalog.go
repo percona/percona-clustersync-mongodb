@@ -1517,8 +1517,38 @@ func (c *Catalog) finalizeIndexOptions(ctx context.Context, lg log.Logger, targe
 	index := target.index
 	db, coll := target.ns.Database, target.ns.Collection
 
+	err := c.finalizeUniqueIndex(ctx, lg, target)
+	if err != nil {
+		return err
+	}
+
+	if index.ExpireAfterSeconds != nil {
+		lg.Info("Modify index expireAfterSeconds: " + index.Name)
+
+		err = c.doModifyIndexOption(ctx, db, coll, index.Name, "expireAfterSeconds", *index.ExpireAfterSeconds)
+		if err != nil {
+			return errors.Wrap(err, "modify expireAfterSeconds: "+index.Name)
+		}
+	}
+
+	if index.Hidden != nil {
+		lg.Info("Modify index hidden: " + index.Name)
+
+		err = c.doModifyIndexOption(ctx, db, coll, index.Name, "hidden", index.Hidden)
+		if err != nil {
+			return errors.Wrap(err, "modify hidden: "+index.Name)
+		}
+	}
+
+	return nil
+}
+
+func (c *Catalog) finalizeUniqueIndex(ctx context.Context, lg log.Logger, target finalizeTarget) error {
+	index := target.index
+	db, coll := target.ns.Database, target.ns.Collection
+
 	switch { // unique and prepareUnique are mutually exclusive.
-	case index.Unique != nil && *index.Unique:
+	case isSet(index.Unique):
 		lg.Info("Convert index to prepareUnique: " + index.Name)
 
 		err := c.doModifyIndexOption(ctx, db, coll, index.Name, "prepareUnique", true)
@@ -1533,30 +1563,12 @@ func (c *Catalog) finalizeIndexOptions(ctx context.Context, lg log.Logger, targe
 			return errors.Wrap(err, "convert to unique: "+index.Name)
 		}
 
-	case index.PrepareUnique != nil && *index.PrepareUnique:
+	case isSet(index.PrepareUnique):
 		lg.Info("Convert prepareUnique index to unique: " + index.Name)
 
 		err := c.doModifyIndexOption(ctx, db, coll, index.Name, "prepareUnique", true)
 		if err != nil {
 			return errors.Wrap(err, "convert to prepareUnique: "+index.Name)
-		}
-	}
-
-	if index.ExpireAfterSeconds != nil {
-		lg.Info("Modify index expireAfterSeconds: " + index.Name)
-
-		err := c.doModifyIndexOption(ctx, db, coll, index.Name, "expireAfterSeconds", *index.ExpireAfterSeconds)
-		if err != nil {
-			return errors.Wrap(err, "modify expireAfterSeconds: "+index.Name)
-		}
-	}
-
-	if index.Hidden != nil {
-		lg.Info("Modify index hidden: " + index.Name)
-
-		err := c.doModifyIndexOption(ctx, db, coll, index.Name, "hidden", index.Hidden)
-		if err != nil {
-			return errors.Wrap(err, "modify hidden: "+index.Name)
 		}
 	}
 

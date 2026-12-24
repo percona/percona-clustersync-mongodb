@@ -255,14 +255,12 @@ func (t mongoTarget) renameFeasible(ctx context.Context, from, to targetNamespac
 		return nil
 	}
 
-	config := t.client.Database("config")
-
 	var coll struct {
 		Unsplittable bool `bson:"unsplittable"`
 		Dropped      bool `bson:"dropped"`
 	}
 
-	err = config.Collection("collections").FindOne(ctx, bson.D{{"_id", from.String()}}).Decode(&coll)
+	err = t.client.Database("config").Collection("collections").FindOne(ctx, bson.D{{"_id", from.String()}}).Decode(&coll)
 	switch {
 	case err == nil && !coll.Unsplittable && !coll.Dropped:
 		return errors.Wrapf(ErrRenameInfeasible, "%s is sharded on the target", from)
@@ -270,10 +268,25 @@ func (t mongoTarget) renameFeasible(ctx context.Context, from, to targetNamespac
 		return errors.Wrap(err, "read config.collections")
 	}
 
-	cur, err := config.Collection("databases").Find(ctx,
-		bson.D{{"_id", bson.D{{inOperator, bson.A{from.db, to.db}}}}})
+	primaries, err := t.primaryShards(ctx, from.db, to.db)
 	if err != nil {
-		return errors.Wrap(err, "read config.databases")
+		return err
+	}
+
+	if primaries[from.db] != primaries[to.db] {
+		return errors.Wrapf(ErrRenameInfeasible, "%s and %s have different primary shards on the target",
+			from.db, to.db)
+	}
+
+	return nil
+}
+
+// primaryShards returns the primary shard of each database by name.
+func (t mongoTarget) primaryShards(ctx context.Context, names ...string) (map[string]string, error) {
+	cur, err := t.client.Database("config").Collection("databases").Find(ctx,
+		bson.D{{"_id", bson.D{{inOperator, names}}}})
+	if err != nil {
+		return nil, errors.Wrap(err, "read config.databases")
 	}
 
 	var dbs []struct {
@@ -283,7 +296,7 @@ func (t mongoTarget) renameFeasible(ctx context.Context, from, to targetNamespac
 
 	err = cur.All(ctx, &dbs)
 	if err != nil {
-		return errors.Wrap(err, "read config.databases")
+		return nil, errors.Wrap(err, "read config.databases")
 	}
 
 	primaries := map[string]string{}
@@ -291,10 +304,5 @@ func (t mongoTarget) renameFeasible(ctx context.Context, from, to targetNamespac
 		primaries[db.ID] = db.Primary
 	}
 
-	if primaries[from.db] != primaries[to.db] {
-		return errors.Wrapf(ErrRenameInfeasible, "%s and %s have different primary shards on the target",
-			from.db, to.db)
-	}
-
-	return nil
+	return primaries, nil
 }

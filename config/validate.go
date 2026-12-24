@@ -20,7 +20,20 @@ func Validate(cfg *Config) error {
 		return errors.Errorf("--ha-lease-ttl must be at least %s, got %s", LeaseTTL, cfg.HALeaseTTL)
 	}
 
-	port := cfg.Port
+	err := checkPort(cfg.Port)
+	if err != nil {
+		return err
+	}
+
+	_, _, err = net.SplitHostPort(cfg.ListenHost)
+	if err == nil {
+		return errors.New("listen-host must not include a port")
+	}
+
+	return checkURIs(cfg.Source, cfg.Target)
+}
+
+func checkPort(port int) error {
 	if port == 0 {
 		port = DefaultServerPort
 	}
@@ -29,19 +42,18 @@ func Validate(cfg *Config) error {
 		return errors.New("port value is outside the supported range [1024 - 65535]")
 	}
 
-	_, _, err := net.SplitHostPort(cfg.ListenHost)
-	if err == nil {
-		return errors.New("listen-host must not include a port")
-	}
+	return nil
+}
 
+func checkURIs(source, target string) error {
 	switch {
-	case cfg.Source == "" && cfg.Target == "":
+	case source == "" && target == "":
 		return errors.New("source URI and target URI are empty")
-	case cfg.Source == "":
+	case source == "":
 		return errors.New("source URI is empty")
-	case cfg.Target == "":
+	case target == "":
 		return errors.New("target URI is empty")
-	case cfg.Source == cfg.Target:
+	case source == target:
 		return errors.New("source URI and target URI are identical")
 	}
 

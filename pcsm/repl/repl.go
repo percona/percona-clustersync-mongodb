@@ -453,15 +453,9 @@ func (r *Repl) Recover(ctx context.Context, cp *Checkpoint) error {
 		r.lastReplicatedTime = r.resumePoint
 	}
 
-	if len(cp.ResumeToken) != 0 {
-		tokenTS, err := mdb.ResumeTokenTimestamp(cp.ResumeToken)
-		if err != nil {
-			return errors.Wrap(err, "decode saved resume token")
-		}
-
-		r.resumeToken = cloneRaw(cp.ResumeToken)
-		r.resumeTokenTS = tokenTS
-		r.resumeTokenInvalidate = cp.ResumeTokenInvalidate
+	err := r.recoverResumeToken(cp)
+	if err != nil {
+		return err
 	}
 
 	r.pending = cp.PendingDDL
@@ -477,6 +471,25 @@ func (r *Repl) Recover(ctx context.Context, cp *Checkpoint) error {
 	if cp.Error != "" {
 		r.err = errors.New(cp.Error)
 	}
+
+	return nil
+}
+
+// recoverResumeToken takes the resume token of cp, if it has one. The caller
+// holds r.lock.
+func (r *Repl) recoverResumeToken(cp *Checkpoint) error {
+	if len(cp.ResumeToken) == 0 {
+		return nil
+	}
+
+	tokenTS, err := mdb.ResumeTokenTimestamp(cp.ResumeToken)
+	if err != nil {
+		return errors.Wrap(err, "decode saved resume token")
+	}
+
+	r.resumeToken = cloneRaw(cp.ResumeToken)
+	r.resumeTokenTS = tokenTS
+	r.resumeTokenInvalidate = cp.ResumeTokenInvalidate
 
 	return nil
 }
@@ -883,94 +896,130 @@ func (r *Repl) drainChangeStream(
 	advance func(context.Context) (bson.Timestamp, error),
 	pos *readPosition,
 ) error {
-	var invalidateErr *changeStreamInvalidateError
-
 	for {
-		hasEvents := false
-
-		for cur.TryNext(ctx) {
-			hasEvents = true
-			r.eventsRead.Add(1)
-			metrics.IncEventsRead()
-
-			change := &ChangeEvent{}
-			change.RawData = append(change.RawData, cur.Current()...)
-
-			err := parseEventHeader(change.RawData, &change.EventHeader)
-			if err != nil {
-				return err
-			}
-
-			// The dispatcher parses a DDL event's body into this same struct
-			// after receiving it, so everything this loop needs is read before
-			// the send.
-			token, isInvalidate := change.ID, change.OperationType == Invalidate
-
-			var invalidate *changeStreamInvalidateError
-			if isInvalidate {
-				invalidate = &changeStreamInvalidateError{
-					invalidEventID: append(bson.Raw(nil), change.ID...),
-					clusterTime:    change.ClusterTime,
-				}
-			}
-
-			// The dispatcher is the only consumer and it returns on failure
-			// without draining the queue. A plain send parks here forever with a
-			// full queue and leaks this goroutine and the cursor behind it.
-			select {
-			case changeCh <- change:
-			case <-ctx.Done():
-				return nil
-			}
-
-			pos.queued(token, isInvalidate)
-
-			if invalidate != nil {
-				invalidateErr = invalidate
-			}
+		batch, err := r.forwardEvents(ctx, cur, changeCh, pos)
+		if err != nil || batch.canceled {
+			return err
 		}
 
-		err := isChangeStreamTerminationError(invalidateErr, cur.Err(), cur.ID())
+		err = isChangeStreamTerminationError(batch.invalidateErr, cur.Err(), cur.ID())
 		if err != nil {
 			return err
 		}
 
-		if hasEvents {
+		if batch.hasEvents {
 			continue
 		}
 
-		// An empty batch's postBatchResumeToken is the server's scanned
-		// frontier: no matching event before it remains undelivered. The spec
-		// states only that the token marks the oplog position scanned so far;
-		// the "nothing undelivered before it" property is inferred from the
-		// token's documented purpose, resuming a stream without missing events.
-		// Re-check this inference first if ticks ever run ahead of applied data.
-		ts, err := mdb.ResumeTokenTimestamp(cur.ResumeToken())
-		if err != nil {
-			log.New("repl:watch").Debugf("Unable to decode change stream resume token: %v", err)
-		} else {
-			select {
-			case changeCh <- &ChangeEvent{
-				OperationType: advanceTimePseudoEvent,
-				ClusterTime:   ts,
-			}:
-			case <-ctx.Done():
-				return nil
-			}
+		if !forwardTick(ctx, cur, changeCh) {
+			return nil
 		}
 
 		// Stimulate the idle source oplog at the getMore cadence instead of
 		// waiting for periodic server no-ops. The note is never the tick value.
 		// Worker progress is tracked independently by trackPoolProgress.
 		_, err = advance(ctx)
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return nil
-			}
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
 
+		if err != nil {
 			log.New("watch").Error(err, "Unable to advance the source cluster time")
 		}
 	}
+}
+
+// forwardedBatch is what [Repl.forwardEvents] took from the cursor.
+type forwardedBatch struct {
+	hasEvents bool
+	// canceled is set when the context ended before an event was queued.
+	canceled bool
+	// invalidateErr is set when the batch held an invalidate.
+	invalidateErr *changeStreamInvalidateError
+}
+
+// forwardEvents queues the events the cursor returns until its next empty batch.
+func (r *Repl) forwardEvents(
+	ctx context.Context, cur changeCursor, changeCh chan<- *ChangeEvent, pos *readPosition,
+) (forwardedBatch, error) {
+	var batch forwardedBatch
+
+	for cur.TryNext(ctx) {
+		batch.hasEvents = true
+		r.eventsRead.Add(1)
+		metrics.IncEventsRead()
+
+		change := &ChangeEvent{}
+		change.RawData = append(change.RawData, cur.Current()...)
+
+		err := parseEventHeader(change.RawData, &change.EventHeader)
+		if err != nil {
+			return batch, err
+		}
+
+		// The dispatcher parses a DDL event's body into this same struct
+		// after receiving it, so everything this loop needs is read before
+		// the send.
+		token, isInvalidate := change.ID, change.OperationType == Invalidate
+
+		var invalidateErr *changeStreamInvalidateError
+		if isInvalidate {
+			invalidateErr = &changeStreamInvalidateError{
+				invalidEventID: append(bson.Raw(nil), change.ID...),
+				clusterTime:    change.ClusterTime,
+			}
+		}
+
+		if !queueChange(ctx, changeCh, change) {
+			batch.canceled = true
+
+			return batch, nil
+		}
+
+		pos.queued(token, isInvalidate)
+
+		if invalidateErr != nil {
+			batch.invalidateErr = invalidateErr
+		}
+	}
+
+	return batch, nil
+}
+
+// queueChange sends change to the dispatcher and reports false when ctx ended
+// first. The dispatcher is the only consumer and it returns on failure without
+// draining the queue. A plain send parks here forever with a full queue and
+// leaks this goroutine and the cursor behind it.
+func queueChange(ctx context.Context, changeCh chan<- *ChangeEvent, change *ChangeEvent) bool {
+	select {
+	case changeCh <- change:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// forwardTick queues the scanned frontier of an empty batch and reports false
+// when ctx ended first.
+//
+// An empty batch's postBatchResumeToken is the server's scanned frontier: no
+// matching event before it remains undelivered. The spec states only that the
+// token marks the oplog position scanned so far; the "nothing undelivered
+// before it" property is inferred from the token's documented purpose, resuming
+// a stream without missing events. Re-check this inference first if ticks ever
+// run ahead of applied data.
+func forwardTick(ctx context.Context, cur changeCursor, changeCh chan<- *ChangeEvent) bool {
+	ts, err := mdb.ResumeTokenTimestamp(cur.ResumeToken())
+	if err != nil {
+		log.New("repl:watch").Debugf("Unable to decode change stream resume token: %v", err)
+
+		return true
+	}
+
+	return queueChange(ctx, changeCh, &ChangeEvent{
+		OperationType: advanceTimePseudoEvent,
+		ClusterTime:   ts,
+	})
 }
 
 func isChangeStreamTerminationError(invalidateErr *changeStreamInvalidateError, cursorErr error, cursorID int64) error {
@@ -1226,6 +1275,20 @@ func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedT
 		return true
 	}
 
+	if !r.admitDML(ctx, change, ns, gen) {
+		return false
+	}
+
+	r.pool.Route(change, ns)
+	*lastRoutedTS = change.ClusterTime
+
+	return true
+}
+
+// admitDML checks that the event of generation gen may be written to ns, using
+// its database and claiming its collection first. It returns false when the
+// migration failed.
+func (r *Repl) admitDML(ctx context.Context, change *ChangeEvent, ns catalog.Namespace, gen generation) bool {
 	// A namespace the target can't hold under the mapping fails the migration
 	// before the database check, which under dropDbs drops an occupied target
 	// database.
@@ -1252,9 +1315,6 @@ func (r *Repl) dispatchDML(ctx context.Context, change *ChangeEvent, lastRoutedT
 		!r.catalog.CollectionClaimed(ns.Database, ns.Collection) && !r.claimCollection(ctx, ns) {
 		return false
 	}
-
-	r.pool.Route(change, ns)
-	*lastRoutedTS = change.ClusterTime
 
 	return true
 }
@@ -1336,11 +1396,9 @@ func (r *Repl) stopExecution(ctx context.Context, pool *workerPool, last handled
 		log.New("repl").Error(err, "Stop change replication")
 	}
 
-	if r.err == nil && ctx.Err() == nil && r.pending == nil && len(last.token) != 0 &&
-		!last.ts.Before(r.resumeTokenTS) {
-		r.resumeToken = cloneRaw(last.token)
-		r.resumeTokenTS = last.ts
-		r.resumeTokenInvalidate = last.invalidate
+	// The last handled event is the resume position of a clean stop.
+	if r.err == nil && ctx.Err() == nil && r.pending == nil {
+		r.advanceResumeToken(last)
 	}
 
 	r.expectMovePrimaryInvalidate = false
@@ -1358,6 +1416,18 @@ func (r *Repl) stopExecution(ctx context.Context, pool *workerPool, last handled
 	}
 
 	close(r.doneCh)
+}
+
+// advanceResumeToken moves the resume token to the last handled event, unless it
+// is already past it. The caller holds r.lock.
+func (r *Repl) advanceResumeToken(last handledEvent) {
+	if len(last.token) == 0 || last.ts.Before(r.resumeTokenTS) {
+		return
+	}
+
+	r.resumeToken = cloneRaw(last.token)
+	r.resumeTokenTS = last.ts
+	r.resumeTokenInvalidate = last.invalidate
 }
 
 // applyDDL applies a DDL change behind a worker barrier: every routed DML is

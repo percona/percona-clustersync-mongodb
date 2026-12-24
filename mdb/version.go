@@ -84,26 +84,31 @@ func parseServerVersion(s string) (ServerVersion, error) {
 	}
 
 	for i, p := range parts {
-		if p == "" {
+		n, ok := parseVersionPart(p)
+		if !ok {
 			return version, InvalidVersionError{s}
 		}
 
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 || n > math.MaxUint8 {
-			return version, InvalidVersionError{s}
-		}
-
-		version[i] = uint8(n)
+		version[i] = n
 	}
 
 	if hasBuildVersion {
-		n, err := strconv.Atoi(build)
-		if err == nil && n >= 0 && n <= math.MaxUint8 {
-			version[3] = uint8(n)
+		n, ok := parseVersionPart(build)
+		if ok {
+			version[3] = n
 		}
 	}
 
 	return version, nil
+}
+
+func parseVersionPart(s string) (uint8, bool) {
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 || n > math.MaxUint8 {
+		return 0, false
+	}
+
+	return uint8(n), true
 }
 
 var ErrDowngrade = errors.New("downgrade not supported")

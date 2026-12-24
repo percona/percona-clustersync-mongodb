@@ -533,14 +533,7 @@ func (p *PCSM) Status(ctx context.Context) *Status {
 		NamespaceMapping:      p.settings.resolver.Mapping(),
 	}
 
-	switch {
-	case p.err != nil:
-		s.Error = p.err
-	case s.Repl.Err != nil:
-		s.Error = errors.Wrap(s.Repl.Err, "change replication")
-	case s.Clone.Err != nil:
-		s.Error = errors.Wrap(s.Clone.Err, "clone")
-	}
+	s.Error = statusError(p.err, s)
 	if s.Error != nil {
 		// A component can fail before its execution finishes draining.
 		// Report the failure without relinquishing that execution's ownership.
@@ -560,14 +553,7 @@ func (p *PCSM) Status(ctx context.Context) *Status {
 		// Do not block status if source cluster is lost
 		log.New("pcsm").Error(err, "Status: get source cluster time")
 	} else {
-		switch {
-		case !s.Repl.LastReplicatedTime.IsZero():
-			totalLag := int64(sourceTime.T) - int64(s.Repl.LastReplicatedTime.T)
-			s.TotalLagTimeSeconds = totalLag
-		case !s.Clone.StartTS.IsZero():
-			totalLag := int64(sourceTime.T) - int64(s.Clone.StartTS.T)
-			s.TotalLagTimeSeconds = totalLag
-		}
+		s.TotalLagTimeSeconds = totalLag(sourceTime, s)
 	}
 
 	if !s.InitialSyncCompleted {
@@ -575,6 +561,34 @@ func (p *PCSM) Status(ctx context.Context) *Status {
 	}
 
 	return s
+}
+
+// statusError returns the pipeline's error, or that of the first failed
+// component.
+func statusError(pipelineErr error, s *Status) error {
+	switch {
+	case pipelineErr != nil:
+		return pipelineErr
+	case s.Repl.Err != nil:
+		return errors.Wrap(s.Repl.Err, "change replication")
+	case s.Clone.Err != nil:
+		return errors.Wrap(s.Clone.Err, "clone")
+	default:
+		return nil
+	}
+}
+
+// totalLag returns how many seconds the last replicated time, or before the
+// first one the start of the clone, is behind sourceTime.
+func totalLag(sourceTime bson.Timestamp, s *Status) int64 {
+	switch {
+	case !s.Repl.LastReplicatedTime.IsZero():
+		return int64(sourceTime.T) - int64(s.Repl.LastReplicatedTime.T)
+	case !s.Clone.StartTS.IsZero():
+		return int64(sourceTime.T) - int64(s.Clone.StartTS.T)
+	default:
+		return 0
+	}
 }
 
 func (p *PCSM) resetError() {
@@ -637,8 +651,7 @@ func (p *PCSM) lockAfterRun(ctx context.Context, joinPause bool) error {
 	p.lock.Lock()
 
 	for p.runDone != nil {
-		if p.state == StateFinalizing || (p.state == StatePausing && !joinPause) ||
-			(p.state == StateRunning && p.clone.Status().Err == nil && p.repl.Status().Err == nil) {
+		if !p.isRunEnding(joinPause) {
 			break
 		}
 
@@ -662,6 +675,21 @@ func (p *PCSM) lockAfterRun(ctx context.Context, joinPause bool) error {
 	}
 
 	return nil
+}
+
+// isRunEnding reports whether the current execution ends without a further
+// request, so waiting for it is right. The caller holds p.lock.
+func (p *PCSM) isRunEnding(joinPause bool) bool {
+	switch p.state {
+	case StateFinalizing:
+		return false
+	case StatePausing:
+		return joinPause
+	case StateRunning:
+		return p.clone.Status().Err != nil || p.repl.Status().Err != nil
+	default: // left by an execution that is ending
+		return true
+	}
 }
 
 // executionParent returns the context new work derives from: the ACTIVE tenure context

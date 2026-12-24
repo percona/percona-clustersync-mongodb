@@ -196,6 +196,36 @@ func makeResolver(scope *Scope, mapping map[string]string, rules mappingRules) (
 func (r Resolver) checkMapping(rules mappingRules) error {
 	sources := slices.Sorted(maps.Keys(r.mapping))
 
+	err := r.checkMappedNames(sources, rules)
+	if err != nil {
+		return err
+	}
+
+	err = r.checkDistinctTargets(sources)
+	if err != nil {
+		return err
+	}
+
+	if !rules.selectedSources {
+		return nil
+	}
+
+	for _, source := range sources {
+		// Not the dispatcher's database-level question,
+		// [Scope.DatabaseSelected], which asks about the database's own
+		// events: include "db.coll" selects db here and does not select its
+		// dropDatabase event there.
+		if !r.Scope().HasSelectedCollection(source) {
+			return errors.Errorf("source database %q is not selected by the namespace filter", source)
+		}
+	}
+
+	return nil
+}
+
+// checkMappedNames reports the first source or target database whose name the
+// mapping cannot hold.
+func (r Resolver) checkMappedNames(sources []string, rules mappingRules) error {
 	for _, source := range sources {
 		err := checkDatabaseName(source, rules.sourceForbidden)
 		if err != nil {
@@ -220,6 +250,12 @@ func (r Resolver) checkMapping(rules mappingRules) error {
 		}
 	}
 
+	return nil
+}
+
+// checkDistinctTargets reports the first two source databases that share a
+// target database, or whose target databases differ only in ASCII case.
+func (r Resolver) checkDistinctTargets(sources []string) error {
 	// users maps a target, ASCII lowercased, to the first source key using it.
 	users := make(map[string]string, len(sources))
 
@@ -241,20 +277,6 @@ func (r Resolver) checkMapping(rules mappingRules) error {
 
 		return errors.Errorf("source databases %q and %q resolve to the same target database %q",
 			other, source, target)
-	}
-
-	if !rules.selectedSources {
-		return nil
-	}
-
-	for _, source := range sources {
-		// Not the dispatcher's database-level question,
-		// [Scope.DatabaseSelected], which asks about the database's own
-		// events: include "db.coll" selects db here and does not select its
-		// dropDatabase event there.
-		if !r.Scope().HasSelectedCollection(source) {
-			return errors.Errorf("source database %q is not selected by the namespace filter", source)
-		}
 	}
 
 	return nil

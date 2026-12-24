@@ -281,33 +281,41 @@ func (cm *CopyManager) runReadDispatcher(
 
 		session.activeSegmentsWg.Add(1)
 
-		// Read worker for this segment.
-		// Reads documents from the segment cursor and sends batches to the insert queue.
-		go func() {
-			defer func() {
-				<-cm.readSem
-				session.activeSegmentsWg.Done()
-
-				err := util.CtxWithTimeout(context.WithoutCancel(ctx),
-					config.CloseCursorTimeout, cursor.Close)
-				if err != nil {
-					log.Ctx(ctx).Error(err, "Close cursor")
-				}
-			}()
-
-			err := session.readSegment(ctx, cursor)
-			if err != nil {
-				progressUpdateCh <- CopyProgressUpdate{Err: errors.Wrap(err, "read worker")}
-
-				session.cancel()
-			}
-		}()
+		go cm.runReadWorker(ctx, session, cursor, progressUpdateCh)
 
 		if session.isCapped {
 			// For capped collections, wait for each segment to complete
 			// before starting the next to maintain order.
 			session.activeSegmentsWg.Wait()
 		}
+	}
+}
+
+// runReadWorker reads the documents of one segment from cursor and sends them in
+// batches to the insert queue. The caller added it to activeSegmentsWg and took
+// its readSem slot.
+func (cm *CopyManager) runReadWorker(
+	ctx context.Context,
+	session *collectionCopySession,
+	cursor *mongo.Cursor,
+	progressUpdateCh chan<- CopyProgressUpdate,
+) {
+	defer func() {
+		<-cm.readSem
+		session.activeSegmentsWg.Done()
+
+		err := util.CtxWithTimeout(context.WithoutCancel(ctx),
+			config.CloseCursorTimeout, cursor.Close)
+		if err != nil {
+			log.Ctx(ctx).Error(err, "Close cursor")
+		}
+	}()
+
+	err := session.readSegment(ctx, cursor)
+	if err != nil {
+		progressUpdateCh <- CopyProgressUpdate{Err: errors.Wrap(err, "read worker")}
+
+		session.cancel()
 	}
 }
 
@@ -711,6 +719,50 @@ func NewSegmenter(
 		return nil, errEOC
 	}
 
+	segmentSize, batchSize := segmentSizes(ctx, ns, stats, opts)
+	mcoll := m.Database(ns.Database).Collection(ns.Collection)
+
+	idKeyRange, nanDoc, err := getIDKeyRange(ctx, mcoll)
+	if err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, errEOC // empty collection
+		}
+
+		return nil, errors.Wrap(err, "get ID key range")
+	}
+
+	segmenter := &Segmenter{
+		mcoll:       mcoll,
+		segmentSize: segmentSize,
+		batchSize:   batchSize,
+		currIDRange: idKeyRange,
+		nanDoc:      *nanDoc,
+	}
+
+	if idKeyRange.Min.Type == idKeyRange.Max.Type {
+		return segmenter, nil
+	}
+
+	multiTypeIDkeyRanges, err := getMultiTypeIDKeyRanges(ctx, mcoll)
+	if err != nil {
+		return nil, errors.Wrap(err, "get ID key range by type")
+	}
+
+	if len(multiTypeIDkeyRanges) == 0 {
+		return nil, errEOC // empty collection
+	}
+
+	segmenter.currIDRange = multiTypeIDkeyRanges[0]
+	segmenter.keyRanges = multiTypeIDkeyRanges[1:]
+
+	return segmenter, nil
+}
+
+// segmentSizes returns the number of documents in a segment and in a read batch
+// of ns. AvgObjSize of stats must not be zero.
+func segmentSizes(
+	ctx context.Context, ns catalog.Namespace, stats *mdb.CollStats, opts SegmentOptions,
+) (int64, int32) {
 	// AvgObjSize must be less than or equal to 16MiB [config.MaxBSONSize].
 	var (
 		segmentSizeBytes int64
@@ -748,51 +800,7 @@ func NewSegmenter(
 	//nolint:gosec
 	batchSize := int32(min(int64(opts.BatchSizeBytes)/stats.AvgObjSize, math.MaxInt32))
 
-	mcoll := m.Database(ns.Database).Collection(ns.Collection)
-
-	idKeyRange, nanDoc, err := getIDKeyRange(ctx, mcoll)
-	if err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return nil, errEOC // empty collection
-		}
-
-		return nil, errors.Wrap(err, "get ID key range")
-	}
-
-	if idKeyRange.Min.Type == idKeyRange.Max.Type {
-		s := &Segmenter{
-			mcoll:       mcoll,
-			segmentSize: segmentSize,
-			batchSize:   batchSize,
-			currIDRange: idKeyRange,
-			nanDoc:      *nanDoc,
-		}
-
-		return s, nil
-	}
-
-	multiTypeIDkeyRanges, err := getMultiTypeIDKeyRanges(ctx, mcoll)
-	if err != nil {
-		return nil, errors.Wrap(err, "get ID key range by type")
-	}
-
-	if len(multiTypeIDkeyRanges) == 0 {
-		return nil, errEOC // empty collection
-	}
-
-	currIDRange := multiTypeIDkeyRanges[0]
-	remainingKeyRanges := multiTypeIDkeyRanges[1:]
-
-	s := &Segmenter{
-		mcoll:       mcoll,
-		segmentSize: segmentSize,
-		batchSize:   batchSize,
-		keyRanges:   remainingKeyRanges,
-		currIDRange: currIDRange,
-		nanDoc:      *nanDoc,
-	}
-
-	return s, nil
+	return segmentSize, batchSize
 }
 
 // Next returns a cursor over the next segment of the collection based on the current _id range.

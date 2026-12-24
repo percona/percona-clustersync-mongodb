@@ -291,7 +291,27 @@ func (c *Clone) Start(ctx context.Context) error {
 		return err
 	}
 
-	err = c.checkTargetNamespaces(ctx, namespaces, c.isShardedOnSource)
+	err = c.checkTarget(ctx, namespaces)
+	if err != nil {
+		return err
+	}
+
+	err = c.saveStarted(ctx, namespaces)
+	if err != nil {
+		return err
+	}
+
+	log.New("clone").Info("Starting clone")
+
+	go c.runToCompletion(ctx)
+
+	return nil
+}
+
+// checkTarget checks that the target can take the clone inventory, and prepares
+// its databases.
+func (c *Clone) checkTarget(ctx context.Context, namespaces []namespaceInfo) error {
+	err := c.checkTargetNamespaces(ctx, namespaces, c.isShardedOnSource)
 	if err != nil {
 		return errors.Wrap(err, "check target namespaces")
 	}
@@ -314,10 +334,13 @@ func (c *Clone) Start(ctx context.Context) error {
 	}
 
 	err = c.catalog.CheckCollections(ctx, nss)
-	if err != nil {
-		return errors.Wrap(err, "check target collections")
-	}
 
+	return errors.Wrap(err, "check target collections")
+}
+
+// saveStarted marks the clone as started and saves its checkpoint. It undoes the
+// mark when the save fails.
+func (c *Clone) saveStarted(ctx context.Context, namespaces []namespaceInfo) error {
 	c.lock.Lock()
 	c.namespaces = namespaces
 	c.startTime = time.Now()
@@ -325,21 +348,19 @@ func (c *Clone) Start(ctx context.Context) error {
 	c.lock.Unlock()
 
 	// The save captures the clone's checkpoint, which takes c.lock.
-	if save != nil {
-		err = save(ctx)
-		if err != nil {
-			c.lock.Lock()
-			c.namespaces = nil
-			c.startTime = time.Time{}
-			c.lock.Unlock()
-
-			return errors.Wrap(err, "save started clone")
-		}
+	if save == nil {
+		return nil
 	}
 
-	log.New("clone").Info("Starting clone")
+	err := save(ctx)
+	if err != nil {
+		c.lock.Lock()
+		c.namespaces = nil
+		c.startTime = time.Time{}
+		c.lock.Unlock()
 
-	go c.runToCompletion(ctx)
+		return errors.Wrap(err, "save started clone")
+	}
 
 	return nil
 }
@@ -1366,15 +1387,32 @@ func (c *Clone) createIndexes(ctx context.Context, ns catalog.Namespace) error {
 	log.Ctx(ctx).Debugf("Indexes to create for %q: total=%d, unfinished=%d, inconsistent=%d",
 		ns.String(), len(indexes), len(unfinishedBuilds), len(inconsistentIndexes))
 
-	if len(unfinishedBuilds) == 0 && len(inconsistentIndexes) == 0 {
-		err = c.catalog.CreateIndexes(ctx, ns.Database, ns.Collection, indexes)
+	builtIndexes, incompleteIndexes := partitionIndexes(indexes, unfinishedBuilds, inconsistentIndexes)
+
+	// CreateIndexes reports a collection that has no index at all.
+	if len(builtIndexes) != 0 || len(unfinishedBuilds)+len(inconsistentIndexes) == 0 {
+		err = c.catalog.CreateIndexes(ctx, ns.Database, ns.Collection, builtIndexes)
 		if err != nil {
 			return errors.Wrap(err, "create indexes")
 		}
-
-		return nil
 	}
 
+	if len(incompleteIndexes) != 0 {
+		c.catalog.AddIncompleteIndexes(ctx, ns.Database, ns.Collection, incompleteIndexes)
+	}
+
+	if len(inconsistentIndexes) != 0 {
+		c.catalog.AddInconsistentIndexes(ctx, ns.Database, ns.Collection, inconsistentIndexes)
+	}
+
+	return nil
+}
+
+// partitionIndexes returns the built and the unfinished ones of indexes, without
+// the inconsistent ones.
+func partitionIndexes(
+	indexes []*mdb.IndexSpecification, unfinishedBuilds []string, inconsistentIndexes []*mdb.IndexSpecification,
+) ([]*mdb.IndexSpecification, []*mdb.IndexSpecification) {
 	// Inconsistent index specs come from $indexStats, which sees indexes
 	// that mongos `listIndexes` may hide. Skip those names when partitioning
 	// the mongos-visible list so we don't add the same index twice.
@@ -1402,22 +1440,7 @@ func (c *Clone) createIndexes(ctx context.Context, ns catalog.Namespace) error {
 		builtIndexes = append(builtIndexes, index)
 	}
 
-	if len(builtIndexes) != 0 {
-		err = c.catalog.CreateIndexes(ctx, ns.Database, ns.Collection, builtIndexes)
-		if err != nil {
-			return errors.Wrap(err, "create indexes")
-		}
-	}
-
-	if len(incompleteIndexes) != 0 {
-		c.catalog.AddIncompleteIndexes(ctx, ns.Database, ns.Collection, incompleteIndexes)
-	}
-
-	if len(inconsistentIndexes) != 0 {
-		c.catalog.AddInconsistentIndexes(ctx, ns.Database, ns.Collection, inconsistentIndexes)
-	}
-
-	return nil
+	return builtIndexes, incompleteIndexes
 }
 
 // ownsCopy reports whether the target copy under ns is the one a task copied

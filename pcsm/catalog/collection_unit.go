@@ -276,7 +276,13 @@ func (c *Catalog) createOwned(ctx context.Context, ns Namespace, options bson.D)
 		c.deleteCollectionClaim(ns)
 	}
 
-	err = c.port.createCollection(ctx, c.targetNS(ns), options)
+	return c.createAndClaim(ctx, ns, options)
+}
+
+// createAndClaim creates ns on the target and claims it. It reports whether the
+// collection was created.
+func (c *Catalog) createAndClaim(ctx context.Context, ns Namespace, options bson.D) (bool, error) {
+	err := c.port.createCollection(ctx, c.targetNS(ns), options)
 	if err != nil {
 		if mdb.IsNamespaceExists(err) {
 			return false, c.collision(ns)
@@ -549,15 +555,11 @@ func (c *Catalog) renameWithinDatabase(
 	var dropTarget any = false
 
 	if toOwned {
-		if toRec.View != nil {
-			// No UUID overwrite is sent against a view: its definition is
-			// compared and it is dropped first.
-			err := c.sendOwnedDrop(ctx, to, toRec)
-			if err != nil {
-				return err
-			}
-		} else {
-			dropTarget = *toRec.UUID
+		var err error
+
+		dropTarget, err = c.clearRenameTarget(ctx, to, toRec)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -582,6 +584,18 @@ func (c *Catalog) renameWithinDatabase(
 	c.setCollectionClaim(to, fromRec)
 
 	return nil
+}
+
+// clearRenameTarget prepares the migration's own collection or view under to for
+// a rename onto it, and returns the dropTarget value of the rename.
+func (c *Catalog) clearRenameTarget(ctx context.Context, to Namespace, rec CollectionClaim) (any, error) {
+	if rec.View == nil {
+		return *rec.UUID, nil
+	}
+
+	// No UUID overwrite is sent against a view: its definition is compared and
+	// it is dropped first.
+	return false, c.sendOwnedDrop(ctx, to, rec)
 }
 
 // renameApplied tells a guard mismatch of a rename within a database apart:
