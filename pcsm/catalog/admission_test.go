@@ -210,20 +210,51 @@ func (t *memoryTarget) renameCollection(
 	defer t.mu.Unlock()
 
 	t.sent = append(t.sent, "renameCollection "+from.String()+" "+to.String())
+	s, err := t.renameSource(from, to, source, dropTarget)
+	if err != nil {
+		return err
+	}
+
+	err = t.checkDropTarget(to, dropTarget)
+	if err != nil {
+		return err
+	}
+
+	delete(t.dbs[from.db], from.coll)
+	if from.db != to.db {
+		s.UUID = t.newUUID()
+	}
+
+	t.putAt(to, s)
+
+	return nil
+}
+
+// renameSource returns the state a rename moves, or the server's error for its
+// source and options. The caller holds t.mu.
+func (t *memoryTarget) renameSource(
+	from, to targetNamespace, source *bson.Binary, dropTarget any,
+) (mdb.NamespaceState, error) {
 	_, uuidTarget := dropTarget.(bson.Binary)
 	if from.db != to.db && (source != nil || uuidTarget) {
-		return commandError(72, "InvalidOptions")
+		return mdb.NamespaceState{}, commandError(72, "InvalidOptions")
 	}
 
 	s, ok := t.stateAt(from)
 	if source != nil && (!ok || !sameUUID(s.UUID, source)) {
-		return commandError(361, "CollectionUUIDMismatch")
+		return mdb.NamespaceState{}, commandError(361, "CollectionUUIDMismatch")
 	}
 
 	if !ok {
-		return commandError(26, "NamespaceNotFound")
+		return mdb.NamespaceState{}, commandError(26, "NamespaceNotFound")
 	}
 
+	return s, nil
+}
+
+// checkDropTarget returns the server's error for a rename's destination and
+// dropTarget. The caller holds t.mu.
+func (t *memoryTarget) checkDropTarget(to targetNamespace, dropTarget any) error {
 	dest, destOK := t.stateAt(to)
 	switch target := dropTarget.(type) {
 	case bson.Binary:
@@ -235,13 +266,6 @@ func (t *memoryTarget) renameCollection(
 			return commandError(48, "NamespaceExists")
 		}
 	}
-
-	delete(t.dbs[from.db], from.coll)
-	if from.db != to.db {
-		s.UUID = t.newUUID()
-	}
-
-	t.putAt(to, s)
 
 	return nil
 }

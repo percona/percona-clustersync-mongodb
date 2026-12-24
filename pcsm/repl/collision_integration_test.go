@@ -583,46 +583,7 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 	} {
 		for _, boundary := range []string{"below", "equal"} {
 			t.Run(fmt.Sprintf("hidden_clone_window_%s_%s", resolution, boundary), func(t *testing.T) {
-				f := newCase(t, resolution)
-				f.record(ctx)
-				// The dropped generation has only an excluded collection.
-				f.insert(ctx, f.source, f.db, "excluded", "old")
-				start := f.anchor(ctx)
-				f.drop(ctx)
-				_, dropTS := f.dropTimes(ctx, start)
-				f.insert(ctx, f.source, f.db, "staging", "copied_only")
-				f.rename(ctx, f.db, "staging", f.db, "orders")
-				f.copyOrders(ctx)
-				f.insert(ctx, f.target, f.db, "orders", "copied_only")
-				finish := dropTS
-				if boundary == "below" {
-					finish = f.anchor(ctx)
-				}
-				f.start(ctx, start, finish, f.db+".orders")
-				if resolution.Fails() {
-					// A rename into scope stops the migration, inside the clone
-					// window too: nothing proves the clone copied the
-					// renamed collection, here it happens to have.
-					require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
-						awaitSignal(ctx, t, f.r.Done(), "change replication did not fail")
-
-						return nil
-					}))
-					var intoScope RenameIntoScopeError
-					require.ErrorAs(t, f.r.Status().Err, &intoScope)
-					assert.Equal(t, catalog.Namespace{Database: f.db, Collection: "staging"}, intoScope.From)
-					assert.Equal(t, catalog.Namespace{Database: f.db, Collection: "orders"}, intoScope.To)
-				} else {
-					f.marker(ctx, "window")
-					f.pause(ctx)
-				}
-				require.Empty(t, f.commands.names(f.db))
-				require.Zero(t, f.commands.count("", "listDatabases"))
-				f.has(ctx, f.target, f.db, "orders", "copied_only", true)
-				f.recorded(true)
-				require.Zero(t, f.commands.count(f.db, "dropDatabase"))
-				require.Zero(t, f.commands.count(f.db, "drop"))
-				require.Zero(t, f.commands.count(f.db, "create"))
+				testHiddenCloneWindow(ctx, t, newCase, resolution, boundary)
 			})
 		}
 	}
@@ -632,30 +593,7 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 	} {
 		for _, window := range []bool{true, false} {
 			t.Run(fmt.Sprintf("selected_drop_%s_in_window_%t", resolution, window), func(t *testing.T) {
-				f := newCase(t, resolution)
-				f.record(ctx)
-				f.insert(ctx, f.source, f.db, "orders", "old")
-				f.copyOrders(ctx)
-				f.insert(ctx, f.target, f.db, "orders", "old")
-				f.insert(ctx, f.target, f.db, "sentinel", "foreign")
-				start := f.anchor(ctx)
-				f.drop(ctx)
-				finish := bson.Timestamp{}
-				if window {
-					finish = f.anchor(ctx)
-				}
-				f.start(ctx, start, finish, f.db+".*")
-				f.marker(ctx, "selected")
-				f.pause(ctx)
-				f.recorded(window)
-				f.has(ctx, f.target, f.db, "orders", "old", false)
-				f.has(ctx, f.target, f.db, "sentinel", "foreign", false)
-				if window || resolution == catalog.CollisionDropCollections {
-					require.Equal(t, 2, f.commands.count(f.db, "drop"))
-					require.Zero(t, f.commands.count(f.db, "dropDatabase"))
-				} else {
-					require.Equal(t, 1, f.commands.count(f.db, "dropDatabase"))
-				}
+				testSelectedDropCloneWindow(ctx, t, newCase, resolution, window)
 			})
 		}
 	}
@@ -707,6 +645,84 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 		require.Equal(t, []string{"orders"}, names)
 		require.Zero(t, f.commands.count(f.db, "dropDatabase"))
 	})
+}
+
+func testHiddenCloneWindow(
+	ctx context.Context, t *testing.T, newCase collisionFactory, resolution catalog.CollisionResolution, boundary string,
+) {
+	t.Helper()
+
+	f := newCase(t, resolution)
+	f.record(ctx)
+	// The dropped generation has only an excluded collection.
+	f.insert(ctx, f.source, f.db, "excluded", "old")
+	start := f.anchor(ctx)
+	f.drop(ctx)
+	_, dropTS := f.dropTimes(ctx, start)
+	f.insert(ctx, f.source, f.db, "staging", "copied_only")
+	f.rename(ctx, f.db, "staging", f.db, "orders")
+	f.copyOrders(ctx)
+	f.insert(ctx, f.target, f.db, "orders", "copied_only")
+	finish := dropTS
+	if boundary == "below" {
+		finish = f.anchor(ctx)
+	}
+	f.start(ctx, start, finish, f.db+".orders")
+	if resolution.Fails() {
+		// A rename into scope stops the migration, inside the clone
+		// window too: nothing proves the clone copied the
+		// renamed collection, here it happens to have.
+		require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
+			awaitSignal(ctx, t, f.r.Done(), "change replication did not fail")
+
+			return nil
+		}))
+		var intoScope RenameIntoScopeError
+		require.ErrorAs(t, f.r.Status().Err, &intoScope)
+		assert.Equal(t, catalog.Namespace{Database: f.db, Collection: "staging"}, intoScope.From)
+		assert.Equal(t, catalog.Namespace{Database: f.db, Collection: "orders"}, intoScope.To)
+	} else {
+		f.marker(ctx, "window")
+		f.pause(ctx)
+	}
+	require.Empty(t, f.commands.names(f.db))
+	require.Zero(t, f.commands.count("", "listDatabases"))
+	f.has(ctx, f.target, f.db, "orders", "copied_only", true)
+	f.recorded(true)
+	require.Zero(t, f.commands.count(f.db, "dropDatabase"))
+	require.Zero(t, f.commands.count(f.db, "drop"))
+	require.Zero(t, f.commands.count(f.db, "create"))
+}
+
+func testSelectedDropCloneWindow(
+	ctx context.Context, t *testing.T, newCase collisionFactory, resolution catalog.CollisionResolution, window bool,
+) {
+	t.Helper()
+
+	f := newCase(t, resolution)
+	f.record(ctx)
+	f.insert(ctx, f.source, f.db, "orders", "old")
+	f.copyOrders(ctx)
+	f.insert(ctx, f.target, f.db, "orders", "old")
+	f.insert(ctx, f.target, f.db, "sentinel", "foreign")
+	start := f.anchor(ctx)
+	f.drop(ctx)
+	finish := bson.Timestamp{}
+	if window {
+		finish = f.anchor(ctx)
+	}
+	f.start(ctx, start, finish, f.db+".*")
+	f.marker(ctx, "selected")
+	f.pause(ctx)
+	f.recorded(window)
+	f.has(ctx, f.target, f.db, "orders", "old", false)
+	f.has(ctx, f.target, f.db, "sentinel", "foreign", false)
+	if window || resolution == catalog.CollisionDropCollections {
+		require.Equal(t, 2, f.commands.count(f.db, "drop"))
+		require.Zero(t, f.commands.count(f.db, "dropDatabase"))
+	} else {
+		require.Equal(t, 1, f.commands.count(f.db, "dropDatabase"))
+	}
 }
 
 func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionFactory) {

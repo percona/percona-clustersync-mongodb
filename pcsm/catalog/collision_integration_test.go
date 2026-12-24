@@ -118,11 +118,7 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 			names := collisionCommandNames(t, commands)
 			switch resolution {
 			case CollisionFailDatabases:
-				require.Error(t, err)
-				assert.True(t, IsTargetDatabaseError(err))
-				var collision NamespaceCollisionError
-				require.ErrorAs(t, err, &collision)
-				assert.ElementsMatch(t, dbs, collision.Databases)
+				assertDatabaseCollision(t, err, dbs...)
 				for _, db := range dbs {
 					assert.Contains(t, err.Error(), db)
 				}
@@ -131,17 +127,7 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 			case CollisionDropDatabases:
 				require.NoError(t, err)
 				assert.Equal(t, []string{"listDatabases", "dropDatabase", "dropDatabase", "dropDatabase", "dropDatabase"}, names)
-				dropped := make([]string, 0, len(dbs))
-				for _, command := range commands[1:] {
-					dropped = append(dropped, command.Lookup("$db").StringValue())
-					assert.Equal(t, "majority", command.Lookup("writeConcern", "w").StringValue())
-				}
-				assert.ElementsMatch(t, dbs, dropped)
-				for _, db := range dbs {
-					colls, listErr := admin.Database(db).ListCollectionNames(t.Context(), bson.D{})
-					require.NoError(t, listErr)
-					assert.Empty(t, colls)
-				}
+				assertDatabasesDropped(t, admin, commands[1:], dbs)
 				assert.Len(t, cat.ClaimedDatabases(), len(dbs))
 			case CollisionFailCollections, CollisionDropCollections:
 				// Neither judges a database occupied.
@@ -159,6 +145,35 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 				assert.EqualValues(t, 1, count)
 			}
 		})
+	}
+}
+
+// assertDatabaseCollision checks that err names the occupied target databases dbs.
+func assertDatabaseCollision(t *testing.T, err error, dbs ...string) {
+	t.Helper()
+
+	assert.True(t, IsTargetDatabaseError(err))
+	var collision NamespaceCollisionError
+	require.ErrorAs(t, err, &collision)
+	assert.ElementsMatch(t, dbs, collision.Databases)
+}
+
+// assertDatabasesDropped checks that commands are the dropDatabase of each of
+// dbs, and that they are gone.
+func assertDatabasesDropped(t *testing.T, admin *mongo.Client, commands []bson.Raw, dbs []string) {
+	t.Helper()
+
+	dropped := make([]string, 0, len(dbs))
+	for _, command := range commands {
+		dropped = append(dropped, command.Lookup("$db").StringValue())
+		assert.Equal(t, "majority", command.Lookup("writeConcern", "w").StringValue())
+	}
+	assert.ElementsMatch(t, dbs, dropped)
+
+	for _, db := range dbs {
+		colls, err := admin.Database(db).ListCollectionNames(t.Context(), bson.D{})
+		require.NoError(t, err)
+		assert.Empty(t, colls)
 	}
 }
 

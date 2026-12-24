@@ -31,100 +31,92 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	exitCode, err := runWithContainers(m)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to set up MongoDB: %v\n", err)
+		os.Exit(1)
+	}
+
+	os.Exit(exitCode)
+}
+
+// runWithContainers runs the tests with a source replica set and a standalone
+// target.
+func runWithContainers(m *testing.M) (int, error) {
 	ctx := context.Background()
 
-	mongoVersion := os.Getenv("MONGO_VERSION")
-	if mongoVersion == "" {
-		mongoVersion = "8.0.29-13"
-	}
-	image := "percona/percona-server-mongodb:" + mongoVersion
-
-	mongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image:        image,
-		ExposedPorts: []string{"27017/tcp"},
-		Cmd: []string{
-			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-			"--wiredTigerCacheSizeGB", "0.5",
-			"--setParameter", "enableTestCommands=1",
-			"--replSet", "rs0", "--port", "27017",
-		},
-		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
-		Started:    true,
-	})
+	source, err := startMongod(ctx, "--replSet", "rs0")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to start mongod: %v\n", err)
-		os.Exit(1)
+		return 0, errors.Wrap(err, "start source mongod")
 	}
+	defer source.Terminate(ctx) //nolint:errcheck
 
-	targetMongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image:        image,
-		ExposedPorts: []string{"27017/tcp"},
-		Cmd: []string{
-			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-			"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
-			"--setParameter", "enableTestCommands=1",
-		},
-		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
-		Started:    true,
-	})
+	target, err := startMongod(ctx)
 	if err != nil {
-		_ = mongod.Terminate(ctx)
-		fmt.Fprintf(os.Stderr, "Failed to start target mongod: %v\n", err)
-		os.Exit(1)
+		return 0, errors.Wrap(err, "start target mongod")
 	}
+	defer target.Terminate(ctx) //nolint:errcheck
 
-	cleanup := func() {
-		if mongod != nil {
-			_ = mongod.Terminate(ctx)
-		}
-		if targetMongod != nil {
-			_ = targetMongod.Terminate(ctx)
-		}
-	}
-
-	exitWithError := func(format string, args ...any) {
-		fmt.Fprintf(os.Stderr, format+"\n", args...)
-		cleanup()
-		os.Exit(1)
-	}
-
-	exitCode, _, err := mongod.Exec(ctx, []string{
+	exitCode, _, err := source.Exec(ctx, []string{
 		"mongosh", "--quiet", "--eval",
 		"rs.initiate({_id:'rs0', members:[{_id:0, host:'localhost:27017'}]})",
 	})
 	if err != nil || exitCode != 0 {
-		exitWithError("Failed to init replica set: err=%v exit=%d", err, exitCode)
+		return 0, errors.Errorf("init replica set: err=%v exit=%d", err, exitCode)
 	}
 
-	err = waitForPrimary(ctx, mongod)
+	err = waitForPrimary(ctx, source)
 	if err != nil {
-		exitWithError("Failed waiting for primary: %v", err)
+		return 0, errors.Wrap(err, "wait for primary")
 	}
 
-	host, err := mongod.Host(ctx)
+	mongoURI, err = mongodURI(ctx, source)
 	if err != nil {
-		exitWithError("Failed to get host: %v", err)
+		return 0, errors.Wrap(err, "source URI")
 	}
-	mappedPort, err := mongod.MappedPort(ctx, "27017/tcp")
-	if err != nil {
-		exitWithError("Failed to get port: %v", err)
-	}
-	mongoURI = "mongodb://" + net.JoinHostPort(host, mappedPort.Port()) + "/?directConnection=true"
 
-	targetHost, err := targetMongod.Host(ctx)
+	targetMongoURI, err = mongodURI(ctx, target)
 	if err != nil {
-		exitWithError("Failed to get target host: %v", err)
+		return 0, errors.Wrap(err, "target URI")
 	}
-	targetMappedPort, err := targetMongod.MappedPort(ctx, "27017/tcp")
+
+	return m.Run(), nil
+}
+
+func startMongod(ctx context.Context, args ...string) (*testcontainers.DockerContainer, error) {
+	mongoVersion := os.Getenv("MONGO_VERSION")
+	if mongoVersion == "" {
+		mongoVersion = "8.0.29-13"
+	}
+
+	cmd := append([]string{
+		"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+		"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
+		"--setParameter", "enableTestCommands=1",
+	}, args...)
+
+	container, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+mongoVersion,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(cmd...),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(60*time.Second),
+		))
+
+	return container, errors.Wrap(err, "run container")
+}
+
+func mongodURI(ctx context.Context, container testcontainers.Container) (string, error) {
+	host, err := container.Host(ctx)
 	if err != nil {
-		exitWithError("Failed to get target port: %v", err)
+		return "", errors.Wrap(err, "get host")
 	}
-	targetMongoURI = "mongodb://" + net.JoinHostPort(targetHost, targetMappedPort.Port()) + "/?directConnection=true"
 
-	exitCode = m.Run()
+	port, err := container.MappedPort(ctx, "27017/tcp")
+	if err != nil {
+		return "", errors.Wrap(err, "get port")
+	}
 
-	cleanup()
-	os.Exit(exitCode)
+	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
 }
 
 func waitForPrimary(ctx context.Context, container testcontainers.Container) error {

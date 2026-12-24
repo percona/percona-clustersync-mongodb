@@ -179,6 +179,37 @@ func testRenameReplay(
 	require.NotContains(t, renameReplayCollections(ctx, t, f.target, f.db), "a",
 		"pre-crash target must not hold db.a")
 
+	saved := renameReplaySave(t, f, shape, crash, start)
+
+	// When: the process crashes and a fresh catalog and repl
+	// restore from the acknowledged checkpoint.
+	f.restore(ctx, saved.cat, saved.repl, f.db+".*")
+	f.marker(ctx, "restored")
+	f.pause(ctx)
+
+	// Then
+	assert.Equal(t, want, renameReplayIDs(ctx, t, f.target, f.db, "b"),
+		"target db.b after restore (replay sent %d renameCollection, %d insert)",
+		f.commands.count("admin", "renameCollection"), f.commands.count(f.db, "insert"))
+	assert.NotContains(t, renameReplayCollections(ctx, t, f.target, f.db), "a",
+		"target db.a after restore")
+	assert.Zero(t, f.commands.count("admin", "renameCollection"),
+		"the replayed rename is already reflected and sends nothing")
+	assert.Zero(t, f.commands.count(f.db, "insert"), "nothing before the rename is replayed")
+	require.NoError(t, f.r.Status().Err)
+	uuid, ok := f.cat.CollectionUUID(f.db, "b")
+	require.True(t, ok, "the catalog follows the rename")
+	require.NotNil(t, uuid)
+	assert.False(t, f.cat.CollectionExists(f.db, "a"))
+}
+
+// renameReplaySave returns the checkpoint the migration restores after crash.
+// start is where its change replication began.
+func renameReplaySave(
+	t *testing.T, f *collisionFixture, shape renameReplayShape, crash string, start bson.Timestamp,
+) savedRun {
+	t.Helper()
+
 	isRename := func(s savedRun) bool {
 		p := s.repl.PendingDDL
 
@@ -202,24 +233,5 @@ func testRenameReplay(
 		require.NotNil(t, saved.repl.ResumeToken, "a save around a DDL holds a resume token")
 	}
 
-	// When: the process crashes and a fresh catalog and repl
-	// restore from the acknowledged checkpoint.
-	f.restore(ctx, saved.cat, saved.repl, f.db+".*")
-	f.marker(ctx, "restored")
-	f.pause(ctx)
-
-	// Then
-	assert.Equal(t, want, renameReplayIDs(ctx, t, f.target, f.db, "b"),
-		"target db.b after restore (replay sent %d renameCollection, %d insert)",
-		f.commands.count("admin", "renameCollection"), f.commands.count(f.db, "insert"))
-	assert.NotContains(t, renameReplayCollections(ctx, t, f.target, f.db), "a",
-		"target db.a after restore")
-	assert.Zero(t, f.commands.count("admin", "renameCollection"),
-		"the replayed rename is already reflected and sends nothing")
-	assert.Zero(t, f.commands.count(f.db, "insert"), "nothing before the rename is replayed")
-	require.NoError(t, f.r.Status().Err)
-	uuid, ok := f.cat.CollectionUUID(f.db, "b")
-	require.True(t, ok, "the catalog follows the rename")
-	require.NotNil(t, uuid)
-	assert.False(t, f.cat.CollectionExists(f.db, "a"))
+	return saved
 }

@@ -95,48 +95,62 @@ func (h *cloneWindowHook) isPoint(e *event.CommandStartedEvent) bool {
 
 func (h *cloneWindowHook) monitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
-		Started: func(_ context.Context, e *event.CommandStartedEvent) {
-			if !h.armed.Load() {
-				return
-			}
+		Started:   h.started,
+		Succeeded: h.succeeded,
+	}
+}
 
-			// The inventory lists db with {name: {$not: /^system\./}}; the
-			// copy's lookups filter by a name string or by info.uuid.
-			if e.CommandName == "listCollections" && e.DatabaseName == h.db {
-				if _, isDoc := e.Command.Lookup("filter", "name").DocumentOK(); isDoc {
-					h.mu.Lock()
-					if h.invRequest == 0 {
-						h.invRequest = e.RequestID
-					}
-					h.mu.Unlock()
-				}
-			}
+func (h *cloneWindowHook) started(_ context.Context, e *event.CommandStartedEvent) {
+	if !h.armed.Load() {
+		return
+	}
 
-			if !h.isPoint(e) || !h.fired.CompareAndSwap(false, true) {
-				return
-			}
+	h.noteInventory(e)
 
-			h.done <- h.inject()
-		},
-		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
-			h.mu.Lock()
-			defer h.mu.Unlock()
+	if !h.isPoint(e) || !h.fired.CompareAndSwap(false, true) {
+		return
+	}
 
-			if h.invRequest == 0 || e.RequestID != h.invRequest || h.inventory != nil {
-				return
-			}
+	h.done <- h.inject()
+}
 
-			h.inventory = map[string]string{}
-			values, err := e.Reply.Lookup("cursor", "firstBatch").Array().Values()
-			if err != nil {
-				return
-			}
-			for _, v := range values {
-				doc := v.Document()
-				_, data, _ := doc.Lookup("info", "uuid").BinaryOK()
-				h.inventory[doc.Lookup("name").StringValue()] = hex.EncodeToString(data)
-			}
-		},
+// noteInventory remembers the request that lists db for the inventory, with
+// {name: {$not: /^system\./}}; the copy's lookups filter by a name string or by
+// info.uuid.
+func (h *cloneWindowHook) noteInventory(e *event.CommandStartedEvent) {
+	if e.CommandName != "listCollections" || e.DatabaseName != h.db {
+		return
+	}
+
+	if _, isDoc := e.Command.Lookup("filter", "name").DocumentOK(); !isDoc {
+		return
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.invRequest == 0 {
+		h.invRequest = e.RequestID
+	}
+}
+
+func (h *cloneWindowHook) succeeded(_ context.Context, e *event.CommandSucceededEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.invRequest == 0 || e.RequestID != h.invRequest || h.inventory != nil {
+		return
+	}
+
+	h.inventory = map[string]string{}
+	values, err := e.Reply.Lookup("cursor", "firstBatch").Array().Values()
+	if err != nil {
+		return
+	}
+	for _, v := range values {
+		doc := v.Document()
+		_, data, _ := doc.Lookup("info", "uuid").BinaryOK()
+		h.inventory[doc.Lookup("name").StringValue()] = hex.EncodeToString(data)
 	}
 }
 
@@ -635,19 +649,8 @@ func testCloneWindowShape(
 	if err == nil && hex.EncodeToString(spec.UUID.Data) != uuids[cloneWindowU1] {
 		uuids[cloneWindowU2] = hex.EncodeToString(spec.UUID.Data)
 	}
-	wantInventory := make(map[string]string, len(shape.inventory))
-	for name, gen := range shape.inventory {
-		switch gen {
-		case cloneWindowNow:
-			wantInventory[name] = cloneWindowUUID(ctx, t, source, db, name)
-		case cloneWindowView:
-			wantInventory[name] = ""
-		default:
-			wantInventory[name] = uuids[gen]
-		}
-	}
-	require.Equal(t, wantInventory, hook.listed(), "inventory listing of %s (u1=%s u2=%s)",
-		db, uuids[cloneWindowU1], uuids[cloneWindowU2])
+	require.Equal(t, shape.wantInventory(ctx, t, source, db, uuids), hook.listed(),
+		"inventory listing of %s (u1=%s u2=%s)", db, uuids[cloneWindowU1], uuids[cloneWindowU2])
 
 	sourceState := cloneWindowState(ctx, t, source, db)
 	if shape.point == cloneWindowBeforeInventory {
@@ -684,6 +687,28 @@ func testCloneWindowShape(
 		"target after catch-up from anchor %v (replay sent %d renameCollection, %d drop)",
 		status.StartTS, commands.count("admin", "renameCollection"), commands.count(db, "drop"))
 	require.NoError(t, f.r.Status().Err)
+}
+
+// wantInventory returns what the inventory of db lists: the UUID by collection
+// name, empty for a view.
+func (s cloneWindowShape) wantInventory(
+	ctx context.Context, t *testing.T, source *mongo.Client, db string, uuids map[string]string,
+) map[string]string {
+	t.Helper()
+
+	wantInventory := make(map[string]string, len(s.inventory))
+	for name, gen := range s.inventory {
+		switch gen {
+		case cloneWindowNow:
+			wantInventory[name] = cloneWindowUUID(ctx, t, source, db, name)
+		case cloneWindowView:
+			wantInventory[name] = ""
+		default:
+			wantInventory[name] = uuids[gen]
+		}
+	}
+
+	return wantInventory
 }
 
 // TestCloneThenRepl_UnknownGenerationAfterCloneWindow renames an excluded

@@ -67,6 +67,19 @@ type wireCommands struct {
 }
 
 func (w *wireCommands) started(_ context.Context, e *event.CommandStartedEvent) {
+	cmd := newWireCommand(e)
+	guard := newWireGuard(cmd, e.Command)
+
+	w.lock.Lock()
+	defer w.lock.Unlock()
+
+	w.sent = append(w.sent, cmd)
+	if guard.UUID != nil || guard.DropTarget.Type != 0 {
+		w.guards = append(w.guards, guard)
+	}
+}
+
+func newWireCommand(e *event.CommandStartedEvent) wireCommand {
 	cmd := wireCommand{Name: e.CommandName, Database: e.DatabaseName}
 
 	switch e.CommandName {
@@ -94,22 +107,20 @@ func (w *wireCommands) started(_ context.Context, e *event.CommandStartedEvent) 
 		}
 	}
 
+	return cmd
+}
+
+func newWireGuard(cmd wireCommand, payload bson.Raw) wireGuard {
 	guard := wireGuard{Command: cmd}
-	if subtype, data, ok := e.Command.Lookup("collectionUUID").BinaryOK(); ok {
+	if subtype, data, ok := payload.Lookup("collectionUUID").BinaryOK(); ok {
 		guard.UUID = &bson.Binary{Subtype: subtype, Data: slices.Clone(data)}
 	}
-	dropTarget := e.Command.Lookup("dropTarget")
+	dropTarget := payload.Lookup("dropTarget")
 	if dropTarget.Type != 0 {
 		guard.DropTarget = bson.RawValue{Type: dropTarget.Type, Value: slices.Clone(dropTarget.Value)}
 	}
 
-	w.lock.Lock()
-	defer w.lock.Unlock()
-
-	w.sent = append(w.sent, cmd)
-	if guard.UUID != nil || guard.DropTarget.Type != 0 {
-		w.guards = append(w.guards, guard)
-	}
+	return guard
 }
 
 func (w *wireCommands) all() []wireCommand {

@@ -107,24 +107,7 @@ func TestWatchChangeEvents_EmitsMonotonicTimestampsWhenWritesCommitAroundAppendO
 			changeEvents := startTestWatch(watchCtx, t, r, startAt)
 
 			// When
-			var events []*ChangeEvent
-			var sawDelete, sawInsert, tickAfterDelete, tickAfterInsert bool
-			for !tickAfterDelete || !tickAfterInsert {
-				change := awaitSignal(watchCtx, t, changeEvents,
-					"watchChangeEvents did not emit the expected event sequence")
-				events = append(events, change)
-
-				switch change.OperationType { //nolint:exhaustive // only the choreographed DML and ticks matter
-				case Delete:
-					sawDelete = true
-				case Insert:
-					require.True(t, sawDelete, "Delete must precede Insert")
-					sawInsert = true
-				case advanceTimePseudoEvent:
-					tickAfterDelete = sawDelete
-					tickAfterInsert = sawInsert
-				}
-			}
+			events := awaitTicksAfterWrites(watchCtx, t, changeEvents)
 
 			// Then
 			deleteOutcome := awaitSignal(watchCtx, t, deleteDone,
@@ -157,4 +140,31 @@ func TestWatchChangeEvents_EmitsMonotonicTimestampsWhenWritesCommitAroundAppendO
 			return nil
 		}))
 	})
+}
+
+// awaitTicksAfterWrites returns the events up to the first tick that follows a
+// delete and then an insert.
+func awaitTicksAfterWrites(ctx context.Context, t *testing.T, changeEvents <-chan *ChangeEvent) []*ChangeEvent {
+	t.Helper()
+
+	var events []*ChangeEvent
+	var sawDelete, sawInsert, tickAfterDelete, tickAfterInsert bool
+	for !tickAfterDelete || !tickAfterInsert {
+		change := awaitSignal(ctx, t, changeEvents,
+			"watchChangeEvents did not emit the expected event sequence")
+		events = append(events, change)
+
+		switch change.OperationType { //nolint:exhaustive // only the choreographed DML and ticks matter
+		case Delete:
+			sawDelete = true
+		case Insert:
+			require.True(t, sawDelete, "Delete must precede Insert")
+			sawInsert = true
+		case advanceTimePseudoEvent:
+			tickAfterDelete = sawDelete
+			tickAfterInsert = sawInsert
+		}
+	}
+
+	return events
 }

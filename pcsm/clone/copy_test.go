@@ -2,6 +2,7 @@ package clone_test
 
 import (
 	"container/list"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -167,62 +168,20 @@ func BenchmarkInsert(b *testing.B) {
 
 	insertOptions := options.InsertMany().SetBypassDocumentValidation(true).SetOrdered(false)
 
-	type task struct {
-		docs []any
-		size int
-	}
-
-	batchSize := getInsertBatchSize()
-
-	all := list.New()
-	totalSize := 0
-	size := 0
-	docs := make([]any, 0, batchSize)
-
-	for {
-		raw, readErr := bson.ReadDocument(file)
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-
-			b.Fatal(readErr)
-		}
-
-		if size+len(raw) > config.MaxWriteBatchSizeBytes || len(docs) >= batchSize {
-			all.PushBack(task{docs, size})
-			totalSize += size
-
-			docs = make([]any, 0, batchSize)
-			size = 0
-		}
-
-		docs = append(docs, raw)
-		size += len(raw)
+	all, err := readInsertBatches(file, getInsertBatchSize())
+	if err != nil {
+		b.Fatal(err)
 	}
 
 	file.Close()
 
 	concurrency := getNumInsertWorker()
-	docCh := make(chan task, concurrency)
+	docCh := make(chan []any, concurrency)
 	grp, grpCtx := errgroup.WithContext(ctx)
 
 	for range concurrency {
 		grp.Go(func() error {
-			mcoll := mc.Database(ns.Database).Collection(ns.Collection)
-
-			for t := range docCh {
-				_, insertErr := mcoll.InsertMany(grpCtx, t.docs, insertOptions)
-				if insertErr != nil {
-					if mongo.IsDuplicateKeyError(insertErr) {
-						continue
-					}
-
-					return insertErr //nolint:wrapcheck
-				}
-			}
-
-			return nil
+			return insertBatches(grpCtx, mcoll, docCh, insertOptions)
 		})
 	}
 
@@ -230,7 +189,7 @@ func BenchmarkInsert(b *testing.B) {
 
 	var next *list.Element
 	for el := all.Front(); el != nil; el = next {
-		docCh <- el.Value.(task) //nolint:forcetypeassert
+		docCh <- el.Value.([]any) //nolint:forcetypeassert
 		next = el.Next()
 		all.Remove(el)
 	}
@@ -240,4 +199,53 @@ func BenchmarkInsert(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+}
+
+// readInsertBatches splits the BSON documents of r into batches within the
+// server's write limits.
+func readInsertBatches(r io.Reader, batchSize int) (*list.List, error) {
+	batches := list.New()
+	size := 0
+	docs := make([]any, 0, batchSize)
+
+	for {
+		raw, err := bson.ReadDocument(r)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			return nil, errors.Wrap(err, "read document")
+		}
+
+		if size+len(raw) > config.MaxWriteBatchSizeBytes || len(docs) >= batchSize {
+			batches.PushBack(docs)
+
+			docs = make([]any, 0, batchSize)
+			size = 0
+		}
+
+		docs = append(docs, raw)
+		size += len(raw)
+	}
+
+	if len(docs) != 0 {
+		batches.PushBack(docs)
+	}
+
+	return batches, nil
+}
+
+func insertBatches(
+	ctx context.Context, mcoll *mongo.Collection, batches <-chan []any,
+	opts *options.InsertManyOptionsBuilder,
+) error {
+	for docs := range batches {
+		_, err := mcoll.InsertMany(ctx, docs, opts)
+		if err != nil && !mongo.IsDuplicateKeyError(err) {
+			return errors.Wrap(err, "insert batch")
+		}
+	}
+
+	return nil
 }

@@ -69,45 +69,49 @@ func newSourceDropHooks(ctx context.Context, t *testing.T, source *mongo.Client,
 // hands that batch over before its second getMore.
 func (h *sourceDropHooks) sourceMonitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
-		Started: func(_ context.Context, e *event.CommandStartedEvent) {
-			if e.CommandName != "getMore" || e.DatabaseName != h.db {
-				return
-			}
-			coll, _ := e.Command.Lookup("collection").StringValueOK()
-			if coll != "a" {
-				return
-			}
+		Started: h.sourceStarted,
+		Failed:  h.sourceFailed,
+	}
+}
 
-			h.mu.Lock()
-			h.getMoreReq[e.RequestID] = true
-			h.mu.Unlock()
+func (h *sourceDropHooks) sourceStarted(_ context.Context, e *event.CommandStartedEvent) {
+	if e.CommandName != "getMore" || e.DatabaseName != h.db {
+		return
+	}
+	coll, _ := e.Command.Lookup("collection").StringValueOK()
+	if coll != "a" {
+		return
+	}
 
-			if h.getMores.Add(1) != 2 {
-				return
-			}
+	h.mu.Lock()
+	h.getMoreReq[e.RequestID] = true
+	h.mu.Unlock()
 
-			select {
-			case <-h.sourceDropped:
-			case <-h.ctx.Done():
-			}
-		},
-		Failed: func(_ context.Context, e *event.CommandFailedEvent) {
-			h.mu.Lock()
-			isGetMore := h.getMoreReq[e.RequestID]
-			h.mu.Unlock()
+	if h.getMores.Add(1) != 2 {
+		return
+	}
 
-			// The monitor reports the driver's internal error type, which
-			// mdb.IsCollectionDropped does not unwrap; these are its messages.
-			// Another reply fails the clone itself, which the test reports.
-			msg := ""
-			if e.Failure != nil {
-				msg = e.Failure.Error()
-			}
-			if isGetMore && strings.Contains(msg, "QueryPlanKilled") &&
-				(strings.Contains(msg, "collection dropped") || strings.Contains(msg, "index '_id_' dropped")) {
-				h.metDropOnce.Do(func() { close(h.readerMetDrop) })
-			}
-		},
+	select {
+	case <-h.sourceDropped:
+	case <-h.ctx.Done():
+	}
+}
+
+func (h *sourceDropHooks) sourceFailed(_ context.Context, e *event.CommandFailedEvent) {
+	h.mu.Lock()
+	isGetMore := h.getMoreReq[e.RequestID]
+	h.mu.Unlock()
+
+	// The monitor reports the driver's internal error type, which
+	// mdb.IsCollectionDropped does not unwrap; these are its messages.
+	// Another reply fails the clone itself, which the test reports.
+	msg := ""
+	if e.Failure != nil {
+		msg = e.Failure.Error()
+	}
+	if isGetMore && strings.Contains(msg, "QueryPlanKilled") &&
+		(strings.Contains(msg, "collection dropped") || strings.Contains(msg, "index '_id_' dropped")) {
+		h.metDropOnce.Do(func() { close(h.readerMetDrop) })
 	}
 }
 
@@ -118,52 +122,60 @@ func (h *sourceDropHooks) sourceMonitor() *event.CommandMonitor {
 // reader's error by milliseconds.
 func (h *sourceDropHooks) targetMonitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
-		Started: func(ctx context.Context, e *event.CommandStartedEvent) {
-			if e.DatabaseName != h.db {
-				return
-			}
+		Started:   h.targetStarted,
+		Succeeded: h.targetSucceeded,
+	}
+}
 
-			switch e.CommandName {
-			case "insert":
-				coll, _ := e.Command.Lookup("insert").StringValueOK()
-				if coll != "a" || !h.insertHeld.CompareAndSwap(false, true) {
-					return
-				}
+func (h *sourceDropHooks) targetStarted(ctx context.Context, e *event.CommandStartedEvent) {
+	if e.DatabaseName != h.db {
+		return
+	}
 
-				err := h.source.Database(h.db).Collection("a").Drop(ctx)
-				close(h.sourceDropped)
+	switch e.CommandName {
+	case "insert":
+		coll, _ := e.Command.Lookup("insert").StringValueOK()
+		if coll != "a" || !h.insertHeld.CompareAndSwap(false, true) {
+			return
+		}
 
-				select {
-				case <-h.readerMetDrop:
-				case <-time.After(30 * time.Second):
-				}
+		h.holdInsert(ctx)
 
-				select {
-				case <-h.targetDropped:
-					h.dropWhileHeld.Store(true)
-				case <-time.After(5 * time.Second):
-				}
-
-				h.done <- err
-
-			case "drop":
-				coll, _ := e.Command.Lookup("drop").StringValueOK()
-				if coll == "a" && h.insertHeld.Load() {
-					h.mu.Lock()
-					h.dropReq = e.RequestID
-					h.mu.Unlock()
-				}
-			}
-		},
-		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
+	case "drop":
+		coll, _ := e.Command.Lookup("drop").StringValueOK()
+		if coll == "a" && h.insertHeld.Load() {
 			h.mu.Lock()
-			defer h.mu.Unlock()
+			h.dropReq = e.RequestID
+			h.mu.Unlock()
+		}
+	}
+}
 
-			if h.dropReq != 0 && e.RequestID == h.dropReq {
-				h.dropReq = 0
-				h.targetOnce.Do(func() { close(h.targetDropped) })
-			}
-		},
+func (h *sourceDropHooks) holdInsert(ctx context.Context) {
+	err := h.source.Database(h.db).Collection("a").Drop(ctx)
+	close(h.sourceDropped)
+
+	select {
+	case <-h.readerMetDrop:
+	case <-time.After(30 * time.Second):
+	}
+
+	select {
+	case <-h.targetDropped:
+		h.dropWhileHeld.Store(true)
+	case <-time.After(5 * time.Second):
+	}
+
+	h.done <- err
+}
+
+func (h *sourceDropHooks) targetSucceeded(_ context.Context, e *event.CommandSucceededEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.dropReq != 0 && e.RequestID == h.dropReq {
+		h.dropReq = 0
+		h.targetOnce.Do(func() { close(h.targetDropped) })
 	}
 }
 
@@ -264,15 +276,29 @@ func (h *replacementHooks) started(ctx context.Context, e *event.CommandStartedE
 
 	case "aggregate":
 		coll, _ := e.Command.Lookup("aggregate").StringValueOK()
-		if coll == "a" && h.specChecked.Load() && h.replaced.CompareAndSwap(false, true) {
-			h.err <- h.replace(ctx)
+		if coll == "a" {
+			h.copyOpened(ctx)
 		}
 
 	case "getMore":
 		coll, _ := e.Command.Lookup("collection").StringValueOK()
-		if coll == "a" && h.replaced.Load() && h.dropped.CompareAndSwap(false, true) {
-			h.err <- h.source.Database(h.db).Collection("a").Drop(ctx)
+		if coll == "a" {
+			h.copyContinued(ctx)
 		}
+	}
+}
+
+// copyOpened replaces a when the task's reader first opens it.
+func (h *replacementHooks) copyOpened(ctx context.Context) {
+	if h.specChecked.Load() && h.replaced.CompareAndSwap(false, true) {
+		h.err <- h.replace(ctx)
+	}
+}
+
+// copyContinued drops the replacement at the reader's first getMore on it.
+func (h *replacementHooks) copyContinued(ctx context.Context) {
+	if h.replaced.Load() && h.dropped.CompareAndSwap(false, true) {
+		h.err <- h.source.Database(h.db).Collection("a").Drop(ctx)
 	}
 }
 

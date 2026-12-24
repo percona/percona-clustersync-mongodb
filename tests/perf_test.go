@@ -128,29 +128,12 @@ type performIndexTestOptions struct {
 func performIndexTest(b *testing.B, opts performIndexTestOptions) {
 	b.Helper()
 
-	sourceURI := os.Getenv("TEST_SOURCE_URI")
-	if sourceURI == "" {
-		b.Fatal("no Source MongoDB URI provided")
-	}
-
-	targetURI := os.Getenv("TEST_TARGET_URI")
-	if targetURI == "" {
-		b.Fatal("no Target MongoDB URI provided")
-	}
-
 	ctx := b.Context()
-	cfg := &config.Config{}
 
-	source, err := mdb.Connect(ctx, sourceURI, cfg)
-	if err != nil {
-		b.Fatalf("Failed to connect to MongoDB: %v", err)
-	}
+	source := connect(b, "TEST_SOURCE_URI")
 	defer source.Disconnect(ctx) //nolint:errcheck
 
-	target, err := mdb.Connect(ctx, targetURI, cfg)
-	if err != nil {
-		b.Fatalf("Failed to connect to MongoDB: %v", err)
-	}
+	target := connect(b, "TEST_TARGET_URI")
 	defer target.Disconnect(ctx) //nolint:errcheck
 
 	b.ResetTimer()
@@ -160,7 +143,7 @@ func performIndexTest(b *testing.B, opts performIndexTestOptions) {
 
 		collection := target.Database("db_0").Collection("coll_0")
 
-		err = collection.Drop(ctx)
+		err := collection.Drop(ctx)
 		if err != nil {
 			b.Fatalf("Failed to drop collection: %v", err)
 		}
@@ -168,7 +151,7 @@ func performIndexTest(b *testing.B, opts performIndexTestOptions) {
 		b.StartTimer()
 
 		if !opts.NoIndex {
-			res := target.Database("db_0").RunCommand(ctx, bson.D{
+			runCommand(b, target, "create index", bson.D{
 				{"createIndexes", "coll_0"},
 				{"indexes", bson.A{
 					bson.D{
@@ -179,10 +162,6 @@ func performIndexTest(b *testing.B, opts performIndexTestOptions) {
 					},
 				}},
 			})
-			err := res.Err()
-			if err != nil {
-				b.Fatalf("Failed to create index: %v", err)
-			}
 		}
 
 		totalSize, err := copyDocuments(b, source, target, "db_0", "coll_0")
@@ -190,33 +169,47 @@ func performIndexTest(b *testing.B, opts performIndexTestOptions) {
 			b.Fatalf("Failed to copy documents: %v", err)
 		}
 
-		switch {
-		case opts.NoIndex:
-
-		case opts.PostBuild:
-			res := target.Database("db_0").RunCommand(ctx, bson.D{
+		if opts.PostBuild {
+			runCommand(b, target, "set prepareUnique", bson.D{
 				{"collMod", "coll_0"},
 				{"index", bson.D{{"name", "n_1"}, {"prepareUnique", true}}},
 			})
-			err := res.Err()
-			if err != nil {
-				b.Fatalf("Failed to prepareUnique: %v", err)
-			}
+		}
 
-			fallthrough
-
-		case opts.Prepared:
-			res := target.Database("db_0").RunCommand(ctx, bson.D{
+		if opts.PostBuild || opts.Prepared {
+			runCommand(b, target, "set unique", bson.D{
 				{"collMod", "coll_0"},
 				{"index", bson.D{{"name", "n_1"}, {"unique", true}}},
 			})
-			err := res.Err()
-			if err != nil {
-				b.Fatalf("Failed to prepareUnique: %v", err)
-			}
 		}
 
 		b.SetBytes(totalSize)
+	}
+}
+
+// connect connects to the deployment whose URI is in the environment variable env.
+func connect(b *testing.B, env string) *mongo.Client {
+	b.Helper()
+
+	uri := os.Getenv(env)
+	if uri == "" {
+		b.Fatalf("no MongoDB URI provided in %s", env)
+	}
+
+	client, err := mdb.Connect(b.Context(), uri, &config.Config{})
+	if err != nil {
+		b.Fatalf("Failed to connect to MongoDB: %v", err)
+	}
+
+	return client
+}
+
+func runCommand(b *testing.B, client *mongo.Client, name string, command bson.D) {
+	b.Helper()
+
+	err := client.Database("db_0").RunCommand(b.Context(), command).Err()
+	if err != nil {
+		b.Fatalf("Failed to %s: %v", name, err)
 	}
 }
 
@@ -237,61 +230,21 @@ func copyDocuments(b *testing.B, source, target *mongo.Client, db, coll string) 
 	}
 
 	averageDocumentSize := int(collStats.AvgObjSize)
-	maxWriteSize := config.MaxWriteBatchSizeBytes
-	maxWriteCount := maxWriteSize / averageDocumentSize
+	maxWriteCount := config.MaxWriteBatchSizeBytes / averageDocumentSize
 	maxReadCount := maxWriteCount
 
-	totalCopiedBytes := int64(0)
 	documentCh := make(chan bson.Raw, maxWriteCount)
-	doneCh := make(chan error)
+	doneCh := make(chan insertOutcome, 1)
 
 	go func() {
-		defer close(doneCh)
-
-		targetCollection := target.Database(db).Collection(coll)
-		insertOptions := options.InsertMany().SetOrdered(false)
-
-		batch := make([]any, 0, maxReadCount)
-		batchSize := 0
-
-		for doc := range documentCh {
-			docSize := len(doc)
-			if len(batch)+1 > cap(batch) || batchSize+docSize > maxWriteSize {
-				_, insertErr := targetCollection.InsertMany(ctx, batch, insertOptions)
-				if insertErr != nil {
-					doneCh <- insertErr
-
-					return
-				}
-
-				totalCopiedBytes += int64(batchSize)
-
-				batch = append(batch[:0], doc)
-				batchSize = docSize
-
-				continue
-			}
-
-			batch = append(batch, doc)
-			batchSize += docSize
-		}
-
-		if len(batch) != 0 {
-			_, insertErr := targetCollection.InsertMany(ctx, batch, insertOptions)
-			if insertErr != nil {
-				doneCh <- insertErr
-
-				return
-			}
-
-			totalCopiedBytes += int64(batchSize)
-		}
+		size, insertErr := insertDocuments(ctx, target.Database(db).Collection(coll), documentCh, maxReadCount)
+		doneCh <- insertOutcome{size, insertErr}
 	}()
 
 	cur, err := source.Database(db).Collection(coll).
 		Find(ctx, bson.D{}, options.Find().SetBatchSize(int32(maxReadCount))) //nolint:gosec
 	if err != nil {
-		return totalCopiedBytes, errors.Wrap(err, "open cursor")
+		return 0, errors.Wrap(err, "open cursor")
 	}
 	defer cur.Close(ctx)
 
@@ -303,10 +256,54 @@ func copyDocuments(b *testing.B, source, target *mongo.Client, db, coll string) 
 
 	err = cur.Err()
 	if err != nil {
-		return totalCopiedBytes, errors.Wrap(err, "cursor")
+		return 0, errors.Wrap(err, "cursor")
 	}
 
-	err = <-doneCh
+	inserted := <-doneCh
 
-	return totalCopiedBytes, errors.Wrap(err, "insert documents")
+	return inserted.size, errors.Wrap(inserted.err, "insert documents")
+}
+
+// insertOutcome is what [insertDocuments] returned.
+type insertOutcome struct {
+	size int64
+	err  error
+}
+
+// insertDocuments inserts the documents of documentCh in batches of at most
+// maxCount and returns the bytes inserted.
+func insertDocuments(
+	ctx context.Context, coll *mongo.Collection, documentCh <-chan bson.Raw, maxCount int,
+) (int64, error) {
+	insertOptions := options.InsertMany().SetOrdered(false)
+	totalSize := int64(0)
+	batch := make([]any, 0, maxCount)
+	batchSize := 0
+
+	for doc := range documentCh {
+		if len(batch) == maxCount || batchSize+len(doc) > config.MaxWriteBatchSizeBytes {
+			_, err := coll.InsertMany(ctx, batch, insertOptions)
+			if err != nil {
+				return totalSize, err //nolint:wrapcheck
+			}
+
+			totalSize += int64(batchSize)
+			batch = batch[:0]
+			batchSize = 0
+		}
+
+		batch = append(batch, doc)
+		batchSize += len(doc)
+	}
+
+	if len(batch) == 0 {
+		return totalSize, nil
+	}
+
+	_, err := coll.InsertMany(ctx, batch, insertOptions)
+	if err != nil {
+		return totalSize, err //nolint:wrapcheck
+	}
+
+	return totalSize + int64(batchSize), nil
 }
