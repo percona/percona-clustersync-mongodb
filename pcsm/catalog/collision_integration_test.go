@@ -100,9 +100,7 @@ func collisionDatabase(t *testing.T, client *mongo.Client) string {
 func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []CollisionResolution{
-		CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections,
-	} {
+	for _, resolution := range allResolutions {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 
@@ -111,30 +109,7 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 			client, monitor := collisionClient(t, targetMongoURI)
 			dbs := make([]string, 0, 4)
 			for _, shape := range []string{"documents", "empty", "view", "system.views"} {
-				db := collisionDatabase(t, admin)
-				dbs = append(dbs, db)
-				switch shape {
-				case "documents":
-					_, err := admin.Database(db).Collection("foreign").InsertOne(t.Context(), bson.D{{"_id", 1}})
-					require.NoError(t, err)
-				case "empty":
-					require.NoError(t, admin.Database(db).CreateCollection(t.Context(), "foreign"))
-				case "view", "system.views":
-					require.NoError(t, admin.Database(db).CreateView(t.Context(), "foreign", "absent", mongo.Pipeline{}))
-					if shape == "system.views" {
-						require.NoError(t, admin.Database(db).Collection("foreign").Drop(t.Context()))
-					}
-				}
-				colls, err := admin.Database(db).ListCollectionNames(t.Context(), bson.D{})
-				require.NoError(t, err)
-				switch shape {
-				case "view":
-					assert.ElementsMatch(t, []string{"foreign", "system.views"}, colls)
-				case "system.views":
-					assert.Equal(t, []string{"system.views"}, colls)
-				default:
-					assert.Equal(t, []string{"foreign"}, colls)
-				}
+				dbs = append(dbs, seedOccupiedShape(t, admin, shape))
 			}
 
 			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution, sel.Resolver{})
@@ -168,12 +143,13 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 					assert.Empty(t, colls)
 				}
 				assert.Len(t, cat.ClaimedDatabases(), len(dbs))
-			case CollisionDropCollections:
+			case CollisionFailCollections, CollisionDropCollections:
+				// Neither judges a database occupied.
 				require.NoError(t, err)
 				assert.Empty(t, names)
 				assert.Len(t, cat.ClaimedDatabases(), len(dbs))
 			}
-			if resolution != CollisionDropCollections {
+			if resolution == CollisionFailDatabases || resolution == CollisionDropDatabases {
 				require.NotEmpty(t, commands)
 				assertCollisionListing(t, commands[0], dbs...)
 			}
@@ -184,6 +160,37 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// seedOccupiedShape creates a target database that holds collection foreign in
+// the given shape and returns its name.
+func seedOccupiedShape(t *testing.T, admin *mongo.Client, shape string) string {
+	t.Helper()
+
+	name := collisionDatabase(t, admin)
+	db := admin.Database(name)
+	want := []string{"foreign"}
+
+	switch shape {
+	case "documents":
+		_, err := db.Collection("foreign").InsertOne(t.Context(), bson.D{{"_id", 1}})
+		require.NoError(t, err)
+	case "empty":
+		require.NoError(t, db.CreateCollection(t.Context(), "foreign"))
+	case "view":
+		require.NoError(t, db.CreateView(t.Context(), "foreign", "absent", mongo.Pipeline{}))
+		want = []string{"foreign", "system.views"}
+	case "system.views":
+		require.NoError(t, db.CreateView(t.Context(), "foreign", "absent", mongo.Pipeline{}))
+		require.NoError(t, db.Collection("foreign").Drop(t.Context()))
+		want = []string{"system.views"}
+	}
+
+	colls, err := db.ListCollectionNames(t.Context(), bson.D{})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, want, colls)
+
+	return name
 }
 
 func TestUseDatabaseRuntimeListing(t *testing.T) {

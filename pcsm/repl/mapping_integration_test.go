@@ -1068,136 +1068,143 @@ func testMappedCompetingDML(ctx context.Context, t *testing.T, newCase mappedFac
 		// one from a checkpoint that holds the claim.
 		for _, shape := range []string{"rename_into_filter", "existing_collection"} {
 			t.Run(fmt.Sprintf("competing_dml_%s_%s", resolution, shape), func(t *testing.T) {
-				f := newCase(t, resolution)
-				f.filter([]string{f.a + ".*", f.b + ".c"}, nil)
-
-				decoy := f.decoy(ctx, "c")
-				ownerDoc := bson.M{"_id": "same_id", "owner": f.a}
-
-				f.prepare(ctx)
-				f.copyCollection(ctx, "c", ownerDoc)
-
-				// The collection the claimant writes exists before the start
-				// position of change replication, under a name the filter
-				// hides or its own.
-				existing := "c"
-				if shape == "rename_into_filter" {
-					existing = "audit"
-				}
-
-				require.NoError(t, f.source.Database(f.b).CreateCollection(ctx, existing))
-
-				start := f.anchor(ctx)
-				if shape == "rename_into_filter" {
-					f.start(ctx, start, bson.Timestamp{})
-				} else {
-					cp := f.checkpoint()
-					require.Equal(t, f.a, cp.TargetDatabases[f.b])
-					f.restore(ctx, cp, start)
-				}
-
-				// The recorder sees the owner's write in the form the
-				// claimant's write would have.
-				f.insert(ctx, f.source, f.a, "c", "running")
-
-				from := f.mark(ctx, "running")
-				f.requireWrite(f.window(0, from), f.b+".c")
-
-				owned := f.data(ctx, f.b)
-				require.Equal(t, map[string][]bson.M{"c": {{"_id": "running"}, ownerDoc}}, owned)
-
-				// passed is the last source time change replication is known
-				// to have passed while running, and stopped the cluster time
-				// of the source event it fails at.
-				passed := f.marked
-
-				var stopped bson.Timestamp
-
-				// Under a failing resolution the rename into the filter
-				// stops the migration itself: the claimant's write is never made.
-				intoScope := shape == "rename_into_filter" && resolution.Fails()
-
-				if shape == "rename_into_filter" {
-					// The filter hides the rename: its namespace is b.audit.
-					f.rename(ctx, f.b, "audit", f.b, "c")
-					renamed := f.eventTime(ctx, start, Rename, f.b, "audit")
-					require.True(t, passed.Before(renamed))
-
-					if intoScope {
-						// Only the new name is selected. The rename is not
-						// judged by the target database of its names: the
-						// failure is no mapping collision.
-						stopped = renamed
-
-						f.requireRenameIntoScope(f.failed(ctx), f.b, "audit", f.b, "c")
-					} else {
-						// Change replication passes the rename and goes on: a
-						// marker made after it is applied, and nothing was sent
-						// for the rename. A migration that failed on the rename
-						// would report the same collision as one that fails on
-						// the insert.
-						to := f.mark(ctx, "renamed")
-						passed = f.marked
-
-						require.True(t, renamed.Before(passed))
-						f.running()
-
-						sent := f.window(from, to)
-						require.Empty(t, addressing(sent, f.b),
-							"the rename of source %s.audit addressed target %s", f.b, f.b)
-						require.Empty(t, schemaCommands(sent))
-						require.Equal(t, owned, f.data(ctx, f.b))
-					}
-				}
-
-				if !intoScope {
-					_, err := f.source.Database(f.b).Collection("c").InsertOne(ctx,
-						bson.D{{Key: "_id", Value: "same_id"}, {Key: "claimant", Value: f.b}})
-					require.NoError(t, err)
-
-					stopped = f.eventTime(ctx, start, Insert, f.b, "c")
-					require.True(t, passed.Before(stopped))
-
-					f.requireMappingCollision(f.failed(ctx), f.a, f.b)
-				}
-
-				// Nothing of the claimant reached the target: nothing at all
-				// addressed target database b, by its database, by a
-				// namespace of a bulk write's payload or by a listDatabases
-				// that asks about it. The collision is found in the migration's
-				// claims, before the occupancy check, and the rename into
-				// the filter by its source names.
-				sent := f.window(from, f.commands())
-				require.Empty(t, addressing(sent, f.b), "source %s.c addressed target %s", f.b, f.b)
-
-				for _, cmd := range sent {
-					if cmd.Name == "bulkWrite" {
-						require.NotContains(t, cmd.Namespaces, f.b+".c", "bulkWrite nsInfo")
-					}
-				}
-
-				var doc bson.M
-				require.NoError(t, f.admin.Database(f.b).Collection("c").
-					FindOne(ctx, bson.D{{Key: "_id", Value: "same_id"}}).Decode(&doc))
-				require.Equal(t, ownerDoc, doc)
-				require.Equal(t, owned, f.data(ctx, f.b))
-				require.Equal(t, decoy, f.data(ctx, f.a))
-
-				// The resume point is inclusive: it has not passed the
-				// event, so a resume delivers it again.
-				require.False(t, f.r.Status().ResumePoint.After(stopped))
-				require.False(t, f.r.Checkpoint().ResumePoint.After(stopped))
-
-				// The failure is at that event: change replication was
-				// running after everything up to passed, a hidden rename it
-				// went on from included, and its resume point is not
-				// behind that.
-				require.False(t, f.r.Status().ResumePoint.Before(passed))
-				require.False(t, f.r.Checkpoint().ResumePoint.Before(passed))
-				f.owner(f.a)
+				testMappedCompetingWrite(ctx, t, newCase(t, resolution), resolution, shape == "rename_into_filter")
 			})
 		}
 	}
+}
+
+func testMappedCompetingWrite(
+	ctx context.Context, t *testing.T, f *mappedFixture, resolution catalog.CollisionResolution, intoFilter bool,
+) {
+	t.Helper()
+
+	f.filter([]string{f.a + ".*", f.b + ".c"}, nil)
+
+	decoy := f.decoy(ctx, "c")
+	ownerDoc := bson.M{"_id": "same_id", "owner": f.a}
+
+	f.prepare(ctx)
+	f.copyCollection(ctx, "c", ownerDoc)
+
+	// The collection the claimant writes exists before the start
+	// position of change replication, under a name the filter
+	// hides or its own.
+	existing := "c"
+	if intoFilter {
+		existing = "audit"
+	}
+
+	require.NoError(t, f.source.Database(f.b).CreateCollection(ctx, existing))
+
+	start := f.anchor(ctx)
+	if intoFilter {
+		f.start(ctx, start, bson.Timestamp{})
+	} else {
+		cp := f.checkpoint()
+		require.Equal(t, f.a, cp.TargetDatabases[f.b])
+		f.restore(ctx, cp, start)
+	}
+
+	// The recorder sees the owner's write in the form the
+	// claimant's write would have.
+	f.insert(ctx, f.source, f.a, "c", "running")
+
+	from := f.mark(ctx, "running")
+	f.requireWrite(f.window(0, from), f.b+".c")
+
+	owned := f.data(ctx, f.b)
+	require.Equal(t, map[string][]bson.M{"c": {{"_id": "running"}, ownerDoc}}, owned)
+
+	// passed is the last source time change replication is known
+	// to have passed while running, and stopped the cluster time
+	// of the source event it fails at.
+	passed := f.marked
+
+	var stopped bson.Timestamp
+
+	// Under a failing resolution the rename into the filter
+	// stops the migration itself: the claimant's write is never made.
+	intoScope := intoFilter && resolution.Fails()
+
+	if intoFilter {
+		// The filter hides the rename: its namespace is b.audit.
+		f.rename(ctx, f.b, "audit", f.b, "c")
+		renamed := f.eventTime(ctx, start, Rename, f.b, "audit")
+		require.True(t, passed.Before(renamed))
+
+		if intoScope {
+			// Only the new name is selected. The rename is not
+			// judged by the target database of its names: the
+			// failure is no mapping collision.
+			stopped = renamed
+
+			f.requireRenameIntoScope(f.failed(ctx), f.b, "audit", f.b, "c")
+		} else {
+			// Change replication passes the rename and goes on: a
+			// marker made after it is applied, and nothing was sent
+			// for the rename. A migration that failed on the rename
+			// would report the same collision as one that fails on
+			// the insert.
+			to := f.mark(ctx, "renamed")
+			passed = f.marked
+
+			require.True(t, renamed.Before(passed))
+			f.running()
+
+			sent := f.window(from, to)
+			require.Empty(t, addressing(sent, f.b),
+				"the rename of source %s.audit addressed target %s", f.b, f.b)
+			require.Empty(t, schemaCommands(sent))
+			require.Equal(t, owned, f.data(ctx, f.b))
+		}
+	}
+
+	if !intoScope {
+		_, err := f.source.Database(f.b).Collection("c").InsertOne(ctx,
+			bson.D{{Key: "_id", Value: "same_id"}, {Key: "claimant", Value: f.b}})
+		require.NoError(t, err)
+
+		stopped = f.eventTime(ctx, start, Insert, f.b, "c")
+		require.True(t, passed.Before(stopped))
+
+		f.requireMappingCollision(f.failed(ctx), f.a, f.b)
+	}
+
+	// Nothing of the claimant reached the target: nothing at all
+	// addressed target database b, by its database, by a
+	// namespace of a bulk write's payload or by a listDatabases
+	// that asks about it. The collision is found in the migration's
+	// claims, before the occupancy check, and the rename into
+	// the filter by its source names.
+	sent := f.window(from, f.commands())
+	require.Empty(t, addressing(sent, f.b), "source %s.c addressed target %s", f.b, f.b)
+
+	for _, cmd := range sent {
+		if cmd.Name == "bulkWrite" {
+			require.NotContains(t, cmd.Namespaces, f.b+".c", "bulkWrite nsInfo")
+		}
+	}
+
+	var doc bson.M
+	require.NoError(t, f.admin.Database(f.b).Collection("c").
+		FindOne(ctx, bson.D{{Key: "_id", Value: "same_id"}}).Decode(&doc))
+	require.Equal(t, ownerDoc, doc)
+	require.Equal(t, owned, f.data(ctx, f.b))
+	require.Equal(t, decoy, f.data(ctx, f.a))
+
+	// The resume point is inclusive: it has not passed the
+	// event, so a resume delivers it again.
+	require.False(t, f.r.Status().ResumePoint.After(stopped))
+	require.False(t, f.r.Checkpoint().ResumePoint.After(stopped))
+
+	// The failure is at that event: change replication was
+	// running after everything up to passed, a hidden rename it
+	// went on from included, and its resume point is not
+	// behind that.
+	require.False(t, f.r.Status().ResumePoint.Before(passed))
+	require.False(t, f.r.Checkpoint().ResumePoint.Before(passed))
+	f.owner(f.a)
 }
 
 // Case 5: source database a is dropped after the clone window, which

@@ -17,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 
+	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
@@ -97,4 +98,43 @@ func newReplTestReplicaSet(ctx context.Context, t *testing.T) string {
 	require.NoError(t, probe.Database("pcsm_readiness").Drop(ctx))
 
 	return uri
+}
+
+// startTestWatch runs watchChangeEvents from startAt until ctx ends and returns
+// its events. The test ends only after the watcher did.
+func startTestWatch(ctx context.Context, t *testing.T, r *Repl, startAt bson.Timestamp) <-chan *ChangeEvent {
+	t.Helper()
+
+	changeCh := make(chan *ChangeEvent)
+	watchErr := make(chan error, 1)
+	go func() {
+		watchErr <- r.watchChangeEvents(ctx,
+			options.ChangeStream().SetStartAtOperationTime(&startAt), changeCh, nil)
+	}()
+
+	t.Cleanup(func() {
+		require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), 10*time.Second,
+			func(cleanupCtx context.Context) error {
+				return drainTestWatch(cleanupCtx, changeCh, watchErr)
+			}))
+	})
+
+	return changeCh
+}
+
+// drainTestWatch discards events until the watcher returns.
+func drainTestWatch(ctx context.Context, changeCh <-chan *ChangeEvent, watchErr <-chan error) error {
+	for {
+		select {
+		case <-changeCh:
+		case err := <-watchErr:
+			if err == nil || errors.Is(err, context.Canceled) {
+				return nil
+			}
+
+			return errors.Wrap(err, "watchChangeEvents stopped")
+		case <-ctx.Done():
+			return errors.Wrap(ctx.Err(), "watchChangeEvents did not stop after cancellation")
+		}
+	}
 }

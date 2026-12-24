@@ -131,13 +131,20 @@ func connectReplTestClient(
 	return client
 }
 
-func awaitSignal[T any](ctx context.Context, t *testing.T, ch <-chan T, msg string) {
+// awaitSignal returns the next value of ch, or fails the test with msg when ctx
+// ends first.
+func awaitSignal[T any](ctx context.Context, t *testing.T, ch <-chan T, msg string) T {
 	t.Helper()
 
 	select {
-	case <-ch:
+	case value := <-ch:
+		return value
 	case <-ctx.Done():
 		require.FailNow(t, msg, ctx.Err().Error())
+
+		var zero T
+
+		return zero
 	}
 }
 
