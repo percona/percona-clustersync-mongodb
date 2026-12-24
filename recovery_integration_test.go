@@ -54,16 +54,14 @@ func startRecoveryMongo(ctx context.Context) (string, error) {
 	}
 
 	mongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "percona/percona-server-mongodb:" + version,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd: []string{
-				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-				"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
-			},
-			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+		Image:        "percona/percona-server-mongodb:" + version,
+		ExposedPorts: []string{"27017/tcp"},
+		Cmd: []string{
+			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+			"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
 		},
-		Started: true,
+		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+		Started:    true,
 	})
 	if err != nil {
 		return "", errors.Wrap(err, "start mongod container")

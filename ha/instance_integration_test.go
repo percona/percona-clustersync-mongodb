@@ -23,7 +23,7 @@ import (
 
 const mongodStartupTimeout = 60 * time.Second
 
-var mongoURI string
+var mongoURI string //nolint:gochecknoglobals // test fixture set by TestMain
 
 func TestMain(m *testing.M) {
 	ctx := context.Background()
@@ -34,16 +34,14 @@ func TestMain(m *testing.M) {
 	}
 
 	mongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "percona/percona-server-mongodb:" + version,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd: []string{
-				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-				"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
-			},
-			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+		Image:        "percona/percona-server-mongodb:" + version,
+		ExposedPorts: []string{"27017/tcp"},
+		Cmd: []string{
+			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+			"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
 		},
-		Started: true,
+		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+		Started:    true,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "start mongod container: %v\n", err)
@@ -150,8 +148,9 @@ func TestInstanceRefreshesHeartbeat(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		var cur InstanceInfo
-		if err := instancesCollection(client).
-			FindOne(ctx, bson.D{{"_id", "pcsm-refresh"}}).Decode(&cur); err != nil {
+		err := instancesCollection(client).
+			FindOne(ctx, bson.D{{"_id", "pcsm-refresh"}}).Decode(&cur)
+		if err != nil {
 			return false
 		}
 

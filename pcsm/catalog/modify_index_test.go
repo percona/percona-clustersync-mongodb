@@ -1,6 +1,6 @@
 //go:build integration
 
-package catalog
+package catalog //nolint:testpackage // Seeds unexported catalog entries.
 
 import (
 	"testing"

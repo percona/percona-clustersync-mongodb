@@ -5,6 +5,7 @@ package clone_test
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
@@ -41,18 +43,16 @@ func TestMain(m *testing.M) {
 	// Source: single-node replica set with test commands enabled so the
 	// sleepBetweenInsertOpTimeGenerationAndLogOp failpoint is available.
 	source, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        image,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd: []string{
-				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-				"--wiredTigerCacheSizeGB", "0.5",
-				"--replSet", "rs0", "--port", "27017",
-				"--setParameter", "enableTestCommands=1",
-			},
-			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
+		Image:        image,
+		ExposedPorts: []string{"27017/tcp"},
+		Cmd: []string{
+			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+			"--wiredTigerCacheSizeGB", "0.5",
+			"--replSet", "rs0", "--port", "27017",
+			"--setParameter", "enableTestCommands=1",
 		},
-		Started: true,
+		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
+		Started:    true,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "start source mongod container: %v\n", err)
@@ -63,17 +63,15 @@ func TestMain(m *testing.M) {
 	// source, so the target must be a separate deployment. Test commands enable
 	// the failCommand failpoint for insert errors.
 	target, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        image,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd: []string{
-				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-				"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
-				"--setParameter", "enableTestCommands=1",
-			},
-			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
+		Image:        image,
+		ExposedPorts: []string{"27017/tcp"},
+		Cmd: []string{
+			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+			"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
+			"--setParameter", "enableTestCommands=1",
 		},
-		Started: true,
+		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
+		Started:    true,
 	})
 	if err != nil {
 		_ = source.Terminate(ctx)
@@ -122,14 +120,15 @@ func TestMain(m *testing.M) {
 func containerURI(ctx context.Context, container testcontainers.Container) (string, error) {
 	host, err := container.Host(ctx)
 	if err != nil {
-		return "", err
-	}
-	port, err := container.MappedPort(ctx, "27017/tcp")
-	if err != nil {
-		return "", err
+		return "", errors.Wrap(err, "container host")
 	}
 
-	return fmt.Sprintf("mongodb://%s:%s/?directConnection=true", host, port.Port()), nil
+	port, err := container.MappedPort(ctx, "27017/tcp")
+	if err != nil {
+		return "", errors.Wrap(err, "container mapped port")
+	}
+
+	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
 }
 
 func waitForPrimary(ctx context.Context, container testcontainers.Container) error {
@@ -140,7 +139,7 @@ func waitForPrimary(ctx context.Context, container testcontainers.Container) err
 	for {
 		select {
 		case <-timeout:
-			return fmt.Errorf("timeout waiting for primary")
+			return errors.New("timeout waiting for primary")
 		case <-ticker.C:
 			exitCode, _, err := container.Exec(ctx, []string{
 				"mongosh", "--quiet",

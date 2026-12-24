@@ -46,18 +46,16 @@ func newReplTestReplicaSet(ctx context.Context, t *testing.T) string {
 	}
 
 	mongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "percona/percona-server-mongodb:" + mongoVersion,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd: []string{
-				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-				"--wiredTigerCacheSizeGB", "0.5",
-				"--replSet", "rs0", "--port", "27017",
-				"--setParameter", "enableTestCommands=1",
-			},
-			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
+		Image:        "percona/percona-server-mongodb:" + mongoVersion,
+		ExposedPorts: []string{"27017/tcp"},
+		Cmd: []string{
+			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+			"--wiredTigerCacheSizeGB", "0.5",
+			"--replSet", "rs0", "--port", "27017",
+			"--setParameter", "enableTestCommands=1",
 		},
-		Started: true,
+		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
+		Started:    true,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {

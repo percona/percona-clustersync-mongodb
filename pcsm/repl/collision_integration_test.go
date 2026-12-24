@@ -5,6 +5,7 @@ package repl //nolint:testpackage // Exercises the real dispatcher and catalog t
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -137,9 +138,9 @@ func (l *snapshotLog) saver(t *testing.T, cat *catalog.Catalog, r *Repl) func(co
 func (l *snapshotLog) last(keep func(savedRun) bool) (savedRun, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for i := len(l.saves) - 1; i >= 0; i-- {
-		if keep(l.saves[i]) {
-			return l.saves[i], true
+	for _, v := range slices.Backward(l.saves) {
+		if keep(v) {
+			return v, true
 		}
 	}
 
@@ -398,7 +399,9 @@ type collisionFactory func(*testing.T, catalog.CollisionResolution) *collisionFi
 
 func testCollisionCreates(ctx context.Context, t *testing.T, newCase collisionFactory) {
 	t.Helper()
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropDatabases,
+	} {
 		for _, sibling := range []bool{false, true} {
 			t.Run(fmt.Sprintf("create_%s_sibling_%t", resolution, sibling), func(t *testing.T) {
 				f := newCase(t, resolution)
@@ -575,7 +578,9 @@ func testCollisionHiddenDrops(ctx context.Context, t *testing.T, newCase collisi
 func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisionFactory) {
 	t.Helper()
 
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropCollections} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropCollections,
+	} {
 		for _, boundary := range []string{"below", "equal"} {
 			t.Run(fmt.Sprintf("hidden_clone_window_%s_%s", resolution, boundary), func(t *testing.T) {
 				f := newCase(t, resolution)
@@ -622,7 +627,9 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 		}
 	}
 
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropCollections} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropCollections,
+	} {
 		for _, window := range []bool{true, false} {
 			t.Run(fmt.Sprintf("selected_drop_%s_in_window_%t", resolution, window), func(t *testing.T) {
 				f := newCase(t, resolution)
@@ -653,7 +660,9 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 		}
 	}
 
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropCollections} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropCollections,
+	} {
 		t.Run("selected_unclaimed_drop_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
 			// A bare database include selects the database event but hides
@@ -776,7 +785,9 @@ func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionF
 		require.Equal(t, 1, f.commands.count(f.db, "dropDatabase"))
 	})
 
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropDatabases,
+	} {
 		t.Run("restore_missing_claim_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
 			require.NoError(t, f.source.Database(f.db).CreateCollection(ctx, "orders"))
@@ -827,7 +838,9 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 	// A crash, restart or PCSM failover after the first write into a new database
 	// restores the checkpoint saved before that write: the migration knows
 	// the database as its own (compare restore_missing_claim).
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropDatabases,
+	} {
 		t.Run("restore_from_claim_save_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
 			cat := f.cat
@@ -888,7 +901,9 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 	// saved before the first write into the recreated database may resume at or
 	// before the drop. A replayed drop disowns the recreated database and the
 	// events after it rebuild it, so the migration neither fails nor diverges.
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropDatabases,
+	} {
 		t.Run("restore_after_drop_recreate_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
 			require.NoError(t, f.source.Database(f.db).CreateCollection(ctx, "orders"))

@@ -1,6 +1,6 @@
 //go:build integration
 
-package repl
+package repl //nolint:testpackage // Drives the real clone, dispatcher and catalog together.
 
 import (
 	"context"

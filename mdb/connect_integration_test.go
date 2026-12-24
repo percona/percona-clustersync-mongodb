@@ -38,18 +38,15 @@ func mongoImage() string {
 }
 
 // startMongod starts a standalone mongod container and returns its URI.
-func startMongod(ctx context.Context, extraArgs ...string) (testcontainers.Container, string, error) {
+func startMongod(ctx context.Context, extraArgs ...string) (*testcontainers.DockerContainer, string, error) {
 	cmd := append([]string{"mongod", "--quiet", "--bind_ip_all", "--port", "27017"}, extraArgs...)
 
-	mongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        mongoImage(),
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd:          cmd,
-			WaitingFor:   wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
-		},
-		Started: true,
-	})
+	mongod, err := testcontainers.Run(ctx, mongoImage(),
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(cmd...),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(60*time.Second),
+		))
 	if err != nil {
 		return nil, "", fmt.Errorf("start mongod container: %w", err)
 	}

@@ -100,7 +100,9 @@ func collisionDatabase(t *testing.T, client *mongo.Client) string {
 func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []CollisionResolution{CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections} {
+	for _, resolution := range []CollisionResolution{
+		CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections,
+	} {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 
@@ -187,7 +189,9 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 func TestUseDatabaseRuntimeListing(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []CollisionResolution{CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections} {
+	for _, resolution := range []CollisionResolution{
+		CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections,
+	} {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 
@@ -348,7 +352,9 @@ func TestCatalogRecordSurvivesCollectionAndViewDrops(t *testing.T) {
 func TestApplySourceDropDatabaseStaleKeepsNewerData(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []CollisionResolution{CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections} {
+	for _, resolution := range []CollisionResolution{
+		CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections,
+	} {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 

@@ -1,6 +1,6 @@
 //go:build integration
 
-package catalog
+package catalog //nolint:testpackage // Integration tests inspect unexported catalog claims.
 
 import (
 	"testing"
