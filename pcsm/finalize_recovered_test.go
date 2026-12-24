@@ -357,3 +357,18 @@ func TestFinalizeRejectsSecondCallWhileFinalizerActive(t *testing.T) {
 		require.FailNow(t, "Status did not return while finalizer was active")
 	}
 }
+
+// The error text of a checkpoint is optional: a failed pipeline restored
+// without it must be refused, not finalized.
+func TestFinalizeRefusesFailedStateWithoutErrorText(t *testing.T) {
+	t.Parallel()
+
+	p := recoveredFinalizingPipeline(t.Context(), t)
+	p.state = StateFailed
+
+	require.ErrorContains(t, p.Finalize(t.Context()), "failed state")
+	require.EqualValues(t, StateFailed, p.state)
+	require.Nil(t, p.finalizeStatus)
+
+	require.ErrorContains(t, p.checkStoppedForFinalize(), "failed state")
+}

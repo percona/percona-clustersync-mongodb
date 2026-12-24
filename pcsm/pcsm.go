@@ -1275,7 +1275,7 @@ func (p *PCSM) joinRunForFinalize(ctx, parent context.Context) error {
 // state that finalization can start from. The caller holds p.lock.
 func (p *PCSM) checkStoppedForFinalize() error {
 	if p.state == StateFailed {
-		return errors.Wrap(p.err, "failed state")
+		return failedStateError(p.err)
 	}
 
 	err := p.repl.Status().Err
@@ -1292,10 +1292,20 @@ func (p *PCSM) checkStoppedForFinalize() error {
 	return nil
 }
 
+// failedStateError returns why a failed pipeline cannot be finalized. cause is
+// nil when the pipeline was restored from a checkpoint without error text.
+func failedStateError(cause error) error {
+	if cause == nil {
+		return errors.New("failed state")
+	}
+
+	return errors.Wrap(cause, "failed state")
+}
+
 // checkFinalizePreconditions reports why the pipeline cannot start finalization.
 func checkFinalizePreconditions(status *Status) error {
 	if status.State == StateFailed {
-		return errors.Wrap(status.Error, "failed state")
+		return failedStateError(status.Error)
 	}
 
 	if !status.Clone.IsFinished() {
