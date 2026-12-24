@@ -673,7 +673,6 @@ func (c *Catalog) CreateIndexes(
 	coll string,
 	indexes []*mdb.IndexSpecification,
 ) error {
-	p := c.pair(db)
 	lg := log.Ctx(ctx)
 
 	if len(indexes) == 0 {
@@ -682,59 +681,19 @@ func (c *Catalog) CreateIndexes(
 		return nil
 	}
 
-	idxs := make([]*mdb.IndexSpecification, 0, len(indexes)-1) // -1 for ID index
+	idxs := make([]*mdb.IndexSpecification, 0, len(indexes))
 
 	for _, index := range indexes {
 		if index.Name == IDIndex {
 			continue // already created
 		}
 
-		switch { // unique and prepareUnique are mutually exclusive.
-		case index.Unique != nil && *index.Unique:
-			idxCopy := *index
-			idxCopy.Unique = nil
-			index = &idxCopy
-			lg.Info("Create unique index as non-unique: " + index.Name)
-
-		case index.PrepareUnique != nil && *index.PrepareUnique:
-			idxCopy := *index
-			idxCopy.PrepareUnique = nil
-			index = &idxCopy
-			lg.Info("Create prepareUnique index as non-unique: " + index.Name)
+		spec, err := deferIndexOptions(lg, index)
+		if err != nil {
+			return errors.Wrapf(err, "index %s.%s.%s", db, coll, index.Name)
 		}
 
-		if index.ExpireAfterSeconds != nil {
-			maxDuration := int64(math.MaxInt32)
-			idxCopy := *index
-			idxCopy.ExpireAfterSeconds = &maxDuration
-			index = &idxCopy
-			lg.Info("Create TTL index with modified expireAfterSeconds value: " + index.Name)
-		}
-
-		if index.Hidden != nil && *index.Hidden {
-			idxCopy := *index
-			idxCopy.Hidden = nil
-			index = &idxCopy
-			lg.Info("Create hidden index as unhidden: " + index.Name)
-		}
-
-		if index.Collation == nil {
-			lg.Info("Create index with missing collation, setting simple collation: " + index.Name)
-
-			d := bson.D{{"locale", "simple"}}
-
-			collation, err := bson.Marshal(d)
-			if err != nil {
-				return errors.Wrapf(err, "marshal simple collation for index %s.%s.%s",
-					db, coll, index.Name)
-			}
-
-			idxCopy := *index
-			idxCopy.Collation = collation
-			index = &idxCopy
-		}
-
-		idxs = append(idxs, index)
+		idxs = append(idxs, spec)
 	}
 
 	if len(idxs) == 0 {
@@ -750,70 +709,139 @@ func (c *Catalog) CreateIndexes(
 		return err
 	}
 
-	processedIdxs := make(map[string]error, len(idxs))
+	failures, err := c.sendCreateIndexes(ctx, ns, idxs)
+	if err != nil {
+		return err
+	}
+
+	c.addCreatedIndexes(ctx, ns, indexes, failures)
+
+	return nil
+}
+
+// deferIndexOptions returns a copy of index with the options that only finalize
+// applies left out, and with the simple collation spelled out when the source
+// has none.
+func deferIndexOptions(lg log.Logger, index *mdb.IndexSpecification) (*mdb.IndexSpecification, error) {
+	spec := *index
+
+	switch { // unique and prepareUnique are mutually exclusive.
+	case isSet(index.Unique):
+		spec.Unique = nil
+		lg.Info("Create unique index as non-unique: " + index.Name)
+
+	case isSet(index.PrepareUnique):
+		spec.PrepareUnique = nil
+		lg.Info("Create prepareUnique index as non-unique: " + index.Name)
+	}
+
+	if index.ExpireAfterSeconds != nil {
+		spec.ExpireAfterSeconds = new(int64(math.MaxInt32))
+		lg.Info("Create TTL index with modified expireAfterSeconds value: " + index.Name)
+	}
+
+	if isSet(index.Hidden) {
+		spec.Hidden = nil
+		lg.Info("Create hidden index as unhidden: " + index.Name)
+	}
+
+	if index.Collation == nil {
+		lg.Info("Create index with missing collation, setting simple collation: " + index.Name)
+
+		collation, err := bson.Marshal(bson.D{{"locale", "simple"}})
+		if err != nil {
+			return nil, errors.Wrap(err, "marshal simple collation")
+		}
+
+		spec.Collation = collation
+	}
+
+	return &spec, nil
+}
+
+func isSet(option *bool) bool {
+	return option != nil && *option
+}
+
+// sendCreateIndexes creates indexes on the target one by one and returns the
+// error of each that failed, by index name. It stops at an error about the
+// target database, which fails the migration.
+func (c *Catalog) sendCreateIndexes(
+	ctx context.Context,
+	ns Namespace,
+	indexes []*mdb.IndexSpecification,
+) (map[string]error, error) {
+	p := c.pair(ns.Database)
+	failures := make(map[string]error)
 
 	// NOTE: [mongo.IndexView.CreateMany] uses [mongo.IndexModel]
 	// which does not support `prepareUnique`.
-	for _, index := range idxs {
+	for _, index := range indexes {
 		// The catalog keeps index as the source returned it; see targetIndexSpec.
-		sent := p.targetIndexSpec(index, coll)
+		sent := p.targetIndexSpec(index, ns.Collection)
 
 		err := c.runAdmitted(ctx, []Namespace{ns}, func(ctx context.Context, targets []*mongo.Database) error {
-			err := targets[0].RunCommand(ctx, bson.D{
-				{"createIndexes", coll},
+			result := targets[0].RunCommand(ctx, bson.D{
+				{"createIndexes", ns.Collection},
 				{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
 				{"indexes", bson.A{sent}},
-			}).Err()
+			})
 
-			return errors.Wrapf(err, "create index %s.%s.%s", db, coll, index.Name)
+			return errors.Wrapf(result.Err(), "create index %s.%s", ns, index.Name)
 		})
-		if err != nil {
-			if IsTargetDatabaseError(err) {
-				return err
-			}
+		if IsTargetDatabaseError(err) {
+			return nil, err
+		}
 
-			processedIdxs[index.Name] = err
+		if err != nil {
+			failures[index.Name] = err
+		}
+	}
+
+	return failures, nil
+}
+
+// addCreatedIndexes adds indexes to the catalog, those with an entry in failures
+// as failed.
+func (c *Catalog) addCreatedIndexes(
+	ctx context.Context,
+	ns Namespace,
+	indexes []*mdb.IndexSpecification,
+	failures map[string]error,
+) {
+	lg := log.Ctx(ctx)
+
+	var (
+		created      []indexCatalogEntry
+		createdNames []string
+		failed       []*mdb.IndexSpecification
+		errs         []error
+	)
+
+	for _, index := range indexes {
+		err := failures[index.Name]
+		if err != nil {
+			failed = append(failed, index)
+			errs = append(errs, errors.Wrap(err, "create index: "+index.Name))
 
 			continue
 		}
 
-		processedIdxs[index.Name] = nil
+		created = append(created, indexCatalogEntry{IndexSpecification: index})
+		createdNames = append(createdNames, index.Name)
 	}
 
-	successfulIdxs := make([]indexCatalogEntry, 0, len(processedIdxs))
-	successfulIdxNames := make([]string, 0, len(processedIdxs))
-
-	failedIdxs := make([]*mdb.IndexSpecification, 0, len(processedIdxs))
-
-	var idxErrors []error
-
-	for _, idx := range indexes {
-		err := processedIdxs[idx.Name]
-		if err != nil {
-			failedIdxs = append(failedIdxs, idx)
-			idxErrors = append(idxErrors, errors.Wrap(err, "create index: "+idx.Name))
-
-			continue
-		}
-
-		successfulIdxs = append(successfulIdxs, indexCatalogEntry{IndexSpecification: idx})
-		successfulIdxNames = append(successfulIdxNames, idx.Name)
-	}
-
-	lg.Debugf("Created indexes on %s.%s: %s", db, coll, strings.Join(successfulIdxNames, ", "))
+	lg.Debugf("Created indexes on %s: %s", ns, strings.Join(createdNames, ", "))
 
 	c.lock.Lock()
-	c.addIndexesToCatalog(ctx, db, coll, successfulIdxs)
+	c.addIndexesToCatalog(ctx, ns.Database, ns.Collection, created)
 	c.lock.Unlock()
 
-	if len(idxErrors) > 0 {
-		c.AddFailedIndexes(ctx, db, coll, failedIdxs)
+	if len(errs) > 0 {
+		c.AddFailedIndexes(ctx, ns.Database, ns.Collection, failed)
 
-		lg.Errorf(errors.Join(idxErrors...),
-			"One or more indexes failed to create on %s.%s", db, coll)
+		lg.Errorf(errors.Join(errs...), "One or more indexes failed to create on %s", ns)
 	}
-
-	return nil
 }
 
 // AddIncompleteIndexes adds indexes in the catalog but do not create them on the target cluster.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -720,146 +721,47 @@ type server struct {
 // than on the PCSM failover path, and becoming ACTIVE stays low-latency. A STANDBY's idle
 // source connection carries only driver monitoring traffic.
 func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
-	lg := log.Ctx(ctx)
-
-	source, err := mdb.Connect(ctx, cfg.Source, cfg)
-	if err != nil {
-		return nil, errors.Wrap(err, "connect to source cluster")
-	}
-
-	defer func() {
-		if err == nil {
-			return
-		}
-
-		err1 := util.CtxWithTimeout(ctx, config.DisconnectTimeout, source.Disconnect)
-		if err1 != nil {
-			log.Ctx(ctx).Warn("Disconnect Source Cluster: " + err1.Error())
-		}
-	}()
-
-	sourceVersion, err := mdb.Version(ctx, source)
-	if err != nil {
-		return nil, errors.Wrap(err, "source version")
-	}
-	srcHello, err := mdb.SayHello(ctx, source)
-	if err != nil {
-		return nil, errors.Wrap(err, "source hello")
-	}
-
-	cs, _ := connstring.Parse(cfg.Source)
-	lg.Infof("Connected to source cluster [%s]: %s://%s",
-		sourceVersion.FullString(), cs.Scheme, strings.Join(cs.Hosts, ","))
-
-	target, err := mdb.Connect(ctx, cfg.Target, cfg)
-	if err != nil {
-		return nil, errors.Wrap(err, "connect to target cluster")
-	}
-
-	defer func() {
-		if err == nil {
-			return
-		}
-
-		err1 := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
-		if err1 != nil {
-			log.Ctx(ctx).Warn("Disconnect Target Cluster: " + err1.Error())
-		}
-	}()
-
-	targetVersion, err := mdb.Version(ctx, target)
-	if err != nil {
-		return nil, errors.Wrap(err, "target version")
-	}
-	tgtHello, err := mdb.SayHello(ctx, target)
-	if err != nil {
-		return nil, errors.Wrap(err, "target hello")
-	}
-
-	cs, _ = connstring.Parse(cfg.Target)
-	lg.Infof("Connected to target cluster [%s]: %s://%s",
-		targetVersion.FullString(), cs.Scheme, strings.Join(cs.Hosts, ","))
-
-	crossVersion, err := mdb.CheckVersionCompat(sourceVersion, targetVersion)
-	if err != nil {
-		return nil, errors.Wrap(err, "version check")
-	}
-
-	if crossVersion {
-		lg.Infof("Cross-version migration: source %s → target %s", sourceVersion, targetVersion)
-	}
-
-	if srcHello == nil {
-		return nil, errors.New("source hello response is nil")
-	}
-
-	if tgtHello == nil {
-		return nil, errors.New("target hello response is nil")
-	}
-
-	sourceFCV, err := mdb.GetFCV(ctx, source, srcHello.IsMongos())
-	if err != nil {
-		return nil, errors.Wrap(err, "source FCV")
-	}
-
-	targetFCV, err := mdb.GetFCV(ctx, target, tgtHello.IsMongos())
-	if err != nil {
-		return nil, errors.Wrap(err, "target FCV")
-	}
-
-	err = mdb.CheckFCVCompat(sourceFCV, targetFCV)
-	if err != nil {
-		return nil, errors.Wrap(err, "FCV check")
-	}
-
-	lg.Infof("FCV: source %s, target %s", sourceFCV, targetFCV)
-
-	if sourceFCV.Compare(targetFCV) < 0 {
-		lg.Warnf("Source FCV %[1]s is lower than target FCV %[2]s: a migration in the other "+
-			"direction (target to source) will not be possible unless the source FCV is raised to %[2]s",
-			sourceFCV, targetFCV)
-	}
-
-	err = checkNoLegacyInstance(ctx, target)
+	source, err := connectCluster(ctx, cfg, "source", cfg.Source)
 	if err != nil {
 		return nil, err
 	}
 
-	groupName := cfg.GroupName
-	if groupName == "" {
-		groupName = config.DefaultGroup
-	}
+	defer func() {
+		if err != nil {
+			source.disconnect(ctx)
+		}
+	}()
 
-	instance, err := ha.JoinGroup(ctx, target, ha.InstanceOptions{
-		Group:       groupName,
-		LeaseTTL:    cfg.HALeaseTTL,
-		Port:        cfg.Port,
-		PCSMVersion: buildVersion(),
-	})
+	target, err := connectCluster(ctx, cfg, "target", cfg.Target)
 	if err != nil {
-		return nil, errors.Wrap(err, "join PCSM group")
+		return nil, err
 	}
 
-	lg.Infof("Config: HALeaseTTL: %s", instance.LeaseTTL())
+	defer func() {
+		if err != nil {
+			target.disconnect(ctx)
+		}
+	}()
 
-	promRegistry := prometheus.NewRegistry()
-	metrics.Init(promRegistry)
+	err = checkClustersCompat(ctx, source, target)
+	if err != nil {
+		return nil, err
+	}
 
-	// Publish HA identity and seed the role gauges so a STANDBY exports its
-	// state from the first scrape, before FirstLeaseTick settles the role.
-	metrics.SetHAInfo(instance.InstanceID(), instance.Group())
-	initialRole, initialTerm := instance.CurrentRole()
-	metrics.SetHARoleAndTerm(initialRole == ha.RoleActive, int64(initialTerm))
+	instance, err := joinGroup(ctx, cfg, target.client)
+	if err != nil {
+		return nil, err
+	}
 
 	s := &server{
 		cfg:            cfg,
-		sourceCluster:  source,
-		targetCluster:  target,
-		sourceVersion:  sourceVersion,
-		sourceIsMongos: srcHello.IsMongos(),
-		targetIsMongos: tgtHello.IsMongos(),
+		sourceCluster:  source.client,
+		targetCluster:  target.client,
+		sourceVersion:  source.version,
+		sourceIsMongos: source.isMongos,
+		targetIsMongos: target.isMongos,
 		instance:       instance,
-		promRegistry:   promRegistry,
+		promRegistry:   newMetricsRegistry(instance),
 	}
 
 	// Settle holding before the HTTP server serves any request; see
@@ -871,6 +773,144 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 	go s.instance.RunLease(ctx, s.holdingObserver(ctx))
 
 	return s, nil
+}
+
+// cluster is a connected source or target cluster and what it said about
+// itself.
+type cluster struct {
+	side     string // "source" or "target"
+	client   *mongo.Client
+	version  mdb.ServerVersion
+	isMongos bool
+}
+
+// connectCluster connects to the cluster at uri and identifies it. The caller
+// disconnects it.
+func connectCluster(ctx context.Context, cfg *config.Config, side, uri string) (*cluster, error) {
+	client, err := mdb.Connect(ctx, uri, cfg)
+	if err != nil {
+		return nil, errors.Wrapf(err, "connect to %s cluster", side)
+	}
+
+	c := &cluster{side: side, client: client}
+
+	err = c.identify(ctx)
+	if err != nil {
+		c.disconnect(ctx)
+
+		return nil, err
+	}
+
+	cs, _ := connstring.Parse(uri)
+	log.Ctx(ctx).Infof("Connected to %s cluster [%s]: %s://%s",
+		side, c.version.FullString(), cs.Scheme, strings.Join(cs.Hosts, ","))
+
+	return c, nil
+}
+
+func (c *cluster) identify(ctx context.Context) error {
+	version, err := mdb.Version(ctx, c.client)
+	if err != nil {
+		return errors.Wrapf(err, "%s version", c.side)
+	}
+
+	hello, err := mdb.SayHello(ctx, c.client)
+	if err != nil {
+		return errors.Wrapf(err, "%s hello", c.side)
+	}
+
+	if hello == nil {
+		return errors.Errorf("%s hello response is nil", c.side)
+	}
+
+	c.version = version
+	c.isMongos = hello.IsMongos()
+
+	return nil
+}
+
+func (c *cluster) disconnect(ctx context.Context) {
+	err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, c.client.Disconnect)
+	if err != nil {
+		log.Ctx(ctx).Warnf("Disconnect %s cluster: %s", c.side, err)
+	}
+}
+
+// checkClustersCompat reports why a migration from source to target is not
+// supported between their versions and FCVs.
+func checkClustersCompat(ctx context.Context, source, target *cluster) error {
+	lg := log.Ctx(ctx)
+
+	crossVersion, err := mdb.CheckVersionCompat(source.version, target.version)
+	if err != nil {
+		return errors.Wrap(err, "version check")
+	}
+
+	if crossVersion {
+		lg.Infof("Cross-version migration: source %s → target %s", source.version, target.version)
+	}
+
+	sourceFCV, err := mdb.GetFCV(ctx, source.client, source.isMongos)
+	if err != nil {
+		return errors.Wrap(err, "source FCV")
+	}
+
+	targetFCV, err := mdb.GetFCV(ctx, target.client, target.isMongos)
+	if err != nil {
+		return errors.Wrap(err, "target FCV")
+	}
+
+	err = mdb.CheckFCVCompat(sourceFCV, targetFCV)
+	if err != nil {
+		return errors.Wrap(err, "FCV check")
+	}
+
+	lg.Infof("FCV: source %s, target %s", sourceFCV, targetFCV)
+
+	if sourceFCV.Compare(targetFCV) < 0 {
+		lg.Warnf("Source FCV %[1]s is lower than target FCV %[2]s: a migration in the other "+
+			"direction (target to source) will not be possible unless the source FCV is raised to %[2]s",
+			sourceFCV, targetFCV)
+	}
+
+	return nil
+}
+
+// joinGroup registers this instance in its PCSM group on the target, unless an
+// instance of a version without groups is live there.
+func joinGroup(ctx context.Context, cfg *config.Config, target *mongo.Client) (*ha.Instance, error) {
+	err := checkNoLegacyInstance(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+
+	instance, err := ha.JoinGroup(ctx, target, ha.InstanceOptions{
+		Group:       cmp.Or(cfg.GroupName, config.DefaultGroup),
+		LeaseTTL:    cfg.HALeaseTTL,
+		Port:        cfg.Port,
+		PCSMVersion: buildVersion(),
+	})
+	if err != nil {
+		return nil, errors.Wrap(err, "join PCSM group")
+	}
+
+	log.Ctx(ctx).Infof("Config: HALeaseTTL: %s", instance.LeaseTTL())
+
+	return instance, nil
+}
+
+// newMetricsRegistry registers the metrics, publishes the HA identity and seeds
+// the role gauges so a STANDBY exports its state from the first scrape, before
+// FirstLeaseTick settles the role.
+func newMetricsRegistry(instance *ha.Instance) *prometheus.Registry {
+	registry := prometheus.NewRegistry()
+	metrics.Init(registry)
+
+	metrics.SetHAInfo(instance.InstanceID(), instance.Group())
+	role, term := instance.CurrentRole()
+	metrics.SetHARoleAndTerm(role == ha.RoleActive, int64(term))
+
+	return registry
 }
 
 // logInitialRole logs the role settled at startup. The lifecycle only logs
@@ -1098,76 +1138,72 @@ func resolveStartOptions(cfg *config.Config, params startRequest) (*pcsm.StartOp
 		options.TargetWriteConcern = *params.TargetWriteConcern
 	}
 
-	if params.CloneNumParallelCollections != nil {
-		options.Clone.Parallelism = *params.CloneNumParallelCollections
+	err = overrideCloneOptions(&options.Clone, &params)
+	if err != nil {
+		return nil, err
 	}
 
-	if params.CloneNumReadWorkers != nil {
-		options.Clone.ReadWorkers = *params.CloneNumReadWorkers
+	err = overrideReplOptions(&options.Repl, &params)
+	if err != nil {
+		return nil, err
 	}
 
-	if params.CloneNumInsertWorkers != nil {
-		options.Clone.InsertWorkers = *params.CloneNumInsertWorkers
-	}
+	return options, nil
+}
 
-	// HTTP params override config for size values (need to re-validate)
+// overrideCloneOptions sets the clone options params holds a value for. Sizes
+// are validated again: they come from the request.
+func overrideCloneOptions(options *clone.Options, params *startRequest) error {
+	override(&options.Parallelism, params.CloneNumParallelCollections)
+	override(&options.ReadWorkers, params.CloneNumReadWorkers)
+	override(&options.InsertWorkers, params.CloneNumInsertWorkers)
+	override(&options.SkipPresplit, params.CloneSkipPresplit)
+
 	if params.CloneSegmentSize != nil {
 		segmentSize, err := config.ParseAndValidateCloneSegmentSize(*params.CloneSegmentSize)
 		if err != nil {
-			return nil, errors.Wrap(err, "invalid clone segment size")
+			return errors.Wrap(err, "invalid clone segment size")
 		}
-		options.Clone.SegmentSizeBytes = segmentSize
+		options.SegmentSizeBytes = segmentSize
 	}
 
 	if params.CloneReadBatchSize != nil {
 		batchSize, err := config.ParseAndValidateCloneReadBatchSize(*params.CloneReadBatchSize)
 		if err != nil {
-			return nil, errors.Wrap(err, "invalid clone read batch size")
+			return errors.Wrap(err, "invalid clone read batch size")
 		}
-		options.Clone.ReadBatchSizeBytes = batchSize
+		options.ReadBatchSizeBytes = batchSize
 	}
 
-	if params.CloneSkipPresplit != nil {
-		options.Clone.SkipPresplit = *params.CloneSkipPresplit
-	}
+	return nil
+}
 
-	if params.ReplNumWorkers != nil {
-		options.Repl.NumWorkers = *params.ReplNumWorkers
-	}
-
-	if params.ReplChangeStreamBatchSize != nil {
-		options.Repl.ChangeStreamBatchSize = *params.ReplChangeStreamBatchSize
-	}
-
-	if params.ReplEventQueueSize != nil {
-		options.Repl.EventQueueSize = *params.ReplEventQueueSize
-	}
-
-	if params.ReplWorkerQueueSize != nil {
-		options.Repl.WorkerQueueSize = *params.ReplWorkerQueueSize
-	}
-
-	if params.ReplBulkOpsSize != nil {
-		options.Repl.BulkOpsSize = *params.ReplBulkOpsSize
-	}
+// overrideReplOptions sets the change replication options params holds a value for.
+func overrideReplOptions(options *repl.Options, params *startRequest) error {
+	override(&options.NumWorkers, params.ReplNumWorkers)
+	override(&options.ChangeStreamBatchSize, params.ReplChangeStreamBatchSize)
+	override(&options.EventQueueSize, params.ReplEventQueueSize)
+	override(&options.WorkerQueueSize, params.ReplWorkerQueueSize)
+	override(&options.BulkOpsSize, params.ReplBulkOpsSize)
+	override(&options.WorkerBulkQueueSize, params.ReplWorkerBulkQueueSize)
+	override(&options.UseCollectionBulkWrite, params.UseCollectionBulkWrite)
 
 	if params.ReplWorkerFlushInterval != nil {
-		d, err := time.ParseDuration(*params.ReplWorkerFlushInterval)
+		interval, err := time.ParseDuration(*params.ReplWorkerFlushInterval)
 		if err != nil {
-			return nil, errors.Wrapf(err, "invalid replWorkerFlushInterval value: %s", *params.ReplWorkerFlushInterval)
+			return errors.Wrapf(err, "invalid replWorkerFlushInterval value: %s", *params.ReplWorkerFlushInterval)
 		}
-		options.Repl.WorkerFlushInterval = d
+		options.WorkerFlushInterval = interval
 	}
 
-	if params.ReplWorkerBulkQueueSize != nil {
-		options.Repl.WorkerBulkQueueSize = *params.ReplWorkerBulkQueueSize
-	}
+	return nil
+}
 
-	if params.UseCollectionBulkWrite != nil {
-		options.Repl.UseCollectionBulkWrite = *params.UseCollectionBulkWrite
+// override sets *option to the value of the request, if the request holds one.
+func override[T any](option, value *T) {
+	if value != nil {
+		*option = *value
 	}
-
-	return options, nil
 }
 
 // HandleStart handles the /start endpoint.

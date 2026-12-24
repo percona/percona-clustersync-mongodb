@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -214,72 +215,60 @@ func describeState(s mdb.NamespaceState) string {
 // ddlTargetDatabases returns the source database names whose resolved target
 // databases a parsed DDL event may send a command to, and whether it may send
 // anything at all. A command's databases are checked before the event is saved,
-// so no claim save runs while the event is being applied. A source dropDatabase
-// follows its own disownment rules and gates nothing.
+// so no claim save runs while the event is being applied. The names mean nothing
+// when nothing is sent. A source dropDatabase follows its own disownment rules and
+// gates nothing.
 func (r *Repl) ddlTargetDatabases(change *ChangeEvent) ([]string, bool) {
 	db := change.Namespace.Database
 
 	switch change.OperationType { //nolint:exhaustive
 	case Create:
 		event := change.Event.(CreateEvent) //nolint:forcetypeassert
-		if event.IsTimeseries() {
-			return nil, false
-		}
 
-		known, exists := r.catalog.CollectionUUID(db, change.Namespace.Collection)
-		if exists && known != nil && change.CollectionUUID != nil {
-			// movePrimary replay or phantom create: catalog bookkeeping only.
-			return nil, false
-		}
-
-		return []string{db}, true
+		// A create leaked by a movePrimary is catalog bookkeeping only.
+		return []string{db}, !event.IsTimeseries() && !r.isMovePrimaryCreate(change)
 
 	case Drop:
-		known, _ := r.catalog.CollectionUUID(db, change.Namespace.Collection)
-		if change.CollectionUUID != nil && known != nil && !uuidEqual(known, change.CollectionUUID) {
-			return nil, false // stale phantom drop
-		}
-
-		return []string{db}, true
+		return []string{db}, !r.isMovePrimaryDrop(change)
 
 	case DropDatabase:
 		return nil, true
 
 	case CreateIndexes:
 		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert
-		for _, index := range event.OperationDescription.Indexes {
-			if index.Name != catalog.IDIndex {
-				return []string{db}, true
-			}
-		}
 
-		return nil, false
+		return []string{db}, slices.ContainsFunc(event.OperationDescription.Indexes,
+			func(index *mdb.IndexSpecification) bool { return index.Name != catalog.IDIndex })
 
 	case DropIndexes:
 		return []string{db}, true
 
 	case Modify:
 		event := change.Event.(ModifyEvent) //nolint:forcetypeassert
-		if modifySends(&event.OperationDescription) {
-			return []string{db}, true
-		}
 
-		return nil, false
+		return []string{db}, modifySends(&event.OperationDescription)
 
 	case Rename:
-		event := change.Event.(RenameEvent) //nolint:forcetypeassert
-		to := event.OperationDescription.To.Database
-		if to == db || r.leavesScope(change) {
-			return []string{db}, true
-		}
-
-		return []string{db, to}, true
+		return r.renameTargetDatabases(change), true
 
 	case ShardCollection:
 		return []string{db}, r.targetIsSharded
 	}
 
 	return nil, false
+}
+
+// renameTargetDatabases returns the database of the old name and, when the
+// rename moves the collection to another database in scope, that one.
+func (r *Repl) renameTargetDatabases(change *ChangeEvent) []string {
+	db := change.Namespace.Database
+
+	to := change.Event.(RenameEvent).OperationDescription.To.Database //nolint:forcetypeassert
+	if to == db || r.leavesScope(change) {
+		return []string{db}
+	}
+
+	return []string{db, to}
 }
 
 // modifySends reports whether doModify sends a command for opts.

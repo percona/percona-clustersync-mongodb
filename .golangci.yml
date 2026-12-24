@@ -3,7 +3,6 @@ version: "2"
 linters:
   default: all
   disable:
-    - cyclop
     - depguard
     # Both exhaustruct major versions conflict with the project's
     # selective struct literals.
@@ -17,6 +16,8 @@ linters:
     - wsl_v5
     - funcorder
   settings:
+    cyclop:
+      max-complexity: 20
     forbidigo:
       forbid:
         # Preserve forbidigo's default print restrictions.

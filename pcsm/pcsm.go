@@ -344,11 +344,7 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 	}
 	defer p.lock.Unlock()
 
-	// A finalizing pipeline whose finalizer was interrupted holds no live work
-	// and can be replaced like any other settled state.
-	if p.startPending || p.state == StateRunning || p.state == StatePausing ||
-		(p.state == StateFinalizing && p.finalizeActive) ||
-		(p.state == StatePaused && p.repl != nil && p.repl.Status().Pausing) {
+	if p.hasLiveWork() {
 		return errors.Errorf("cannot recover: invalid PCSM state %s", p.state)
 	}
 
@@ -368,9 +364,27 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 		return nil
 	}
 
-	settings, err := cp.settings()
+	restored, err := p.restoreComponents(ctx, &cp)
 	if err != nil {
 		return err
+	}
+
+	return p.adopt(parent, &cp, restored)
+}
+
+// restoredComponents is what [PCSM.Recover] builds from a checkpoint before it
+// replaces the pipeline.
+type restoredComponents struct {
+	settings migrationSettings
+	catalog  *catalog.Catalog
+	clone    *clone.Clone
+	repl     *repl.Repl
+}
+
+func (p *PCSM) restoreComponents(ctx context.Context, cp *checkpoint) (*restoredComponents, error) {
+	settings, err := cp.settings()
+	if err != nil {
+		return nil, err
 	}
 
 	cat, cln, rpl := p.newComponents(&settings)
@@ -378,80 +392,58 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 	if cp.Catalog != nil {
 		err = cat.Recover(cp.Catalog)
 		if err != nil {
-			return errors.Wrap(err, "recover catalog")
+			return nil, errors.Wrap(err, "recover catalog")
 		}
 	}
 
 	if cp.Clone != nil {
 		err = cln.Recover(cp.Clone)
 		if err != nil {
-			return errors.Wrap(err, "recover clone")
+			return nil, errors.Wrap(err, "recover clone")
 		}
 	}
 
 	if cp.Repl != nil {
 		err = rpl.Recover(ctx, cp.Repl)
 		if err != nil {
-			return errors.Wrap(err, "recover repl")
+			return nil, errors.Wrap(err, "recover repl")
 		}
 	}
 
-	// Restore a minimal finalization status when the checkpoint represents a
-	// completed finalize, so operators that restart the server between finalize
-	// and reading /status still see at least Completed=true. StartedAt,
-	// CompletedAt and UnsuccessfulIndexes are not persisted across restarts:
-	// the per-index reasons are observed at finalize time and are not recorded
-	// in the catalog.
-	var finalizeStatus *FinalizeStatus
-	if cp.State == StateFinalized {
-		finalizeStatus = &FinalizeStatus{Completed: true}
-	}
+	return &restoredComponents{settings: settings, catalog: cat, clone: cln, repl: rpl}, nil
+}
 
-	cloneStatus := cln.Status()
+// adopt replaces the pipeline with the restored one and continues a migration
+// the checkpoint shows running. parent is the tenure's context. The caller holds
+// p.lock.
+func (p *PCSM) adopt(parent context.Context, cp *checkpoint, restored *restoredComponents) error {
+	// The clone is not resumable. A checkpoint that shows it started but not
+	// finished can't be continued: the copy may even have finished without
+	// its completion being saved.
+	cloneStatus := restored.clone.Status()
 	interruptedClone := cp.State == StateRunning && cloneStatus.IsRunning()
+
 	execCtx := parent
 	var execution *execHandle
 	if cp.State == StateRunning && !interruptedClone {
+		var err error
+
 		execCtx, execution, err = p.admitExecution(parent, &p.runExec)
 		if err != nil {
 			return err
 		}
 	}
 
-	p.settings = settings
-	p.pauseOnInitialSync = cp.Options != nil && cp.Options.PauseOnInitialSync
-	p.catalog = cat
-	p.clone = cln
-	p.repl = rpl
-	p.finalizeStatus = finalizeStatus
-	p.state = cp.State
-	p.err = nil
+	p.settings = restored.settings
+	p.catalog = restored.catalog
+	p.clone = restored.clone
+	p.repl = restored.repl
+	p.restoreState(cp)
 
-	if cp.Error != "" {
-		p.err = errors.New(cp.Error)
-	}
-
-	if cp.State == StateRunning {
-		// The clone is not resumable. If the checkpoint shows it started but
-		// not finished, fail with a clear reason: the copy may even have
-		// finished without its completion being saved. Recovery is a fresh
-		// /start, which clones again.
-		if interruptedClone {
-			err := errors.New(
-				"clone interrupted before its completion was checkpointed and is not resumable; " +
-					"start a new migration to clone again; under failDbs or failColls, " +
-					"what this clone copied counts as occupied",
-			)
-			p.state = StateFailed
-			p.err = err
-
-			log.New("pcsm").Error(err, "Migration has failed")
-
-			go p.onStateChanged(StateFailed)
-
-			return nil
-		}
-
+	switch {
+	case interruptedClone:
+		p.failInterruptedClone()
+	case execution != nil:
 		// run(), not doResume: it handles both a checkpoint persisted at /start
 		// time (repl not yet started) and one persisted after. doResume would
 		// reject the not-yet-started case.
@@ -460,6 +452,55 @@ func (p *PCSM) Recover(ctx context.Context, data []byte) error {
 	}
 
 	return nil
+}
+
+// hasLiveWork reports whether the pipeline has work a recovery would replace
+// while it runs. A finalizing pipeline whose finalizer was interrupted holds no
+// live work and can be replaced like any other settled state. The caller holds
+// p.lock.
+func (p *PCSM) hasLiveWork() bool {
+	return p.startPending || p.state == StateRunning || p.state == StatePausing ||
+		(p.state == StateFinalizing && p.finalizeActive) ||
+		(p.state == StatePaused && p.repl != nil && p.repl.Status().Pausing)
+}
+
+// restoreState sets the lifecycle state the checkpoint holds. The caller holds
+// p.lock.
+func (p *PCSM) restoreState(cp *checkpoint) {
+	p.pauseOnInitialSync = cp.Options != nil && cp.Options.PauseOnInitialSync
+	p.state = cp.State
+
+	p.err = nil
+	if cp.Error != "" {
+		p.err = errors.New(cp.Error)
+	}
+
+	// Restore a minimal finalization status when the checkpoint represents a
+	// completed finalize, so operators that restart the server between finalize
+	// and reading /status still see at least Completed=true. StartedAt,
+	// CompletedAt and UnsuccessfulIndexes are not persisted across restarts:
+	// the per-index reasons are observed at finalize time and are not recorded
+	// in the catalog.
+	p.finalizeStatus = nil
+	if cp.State == StateFinalized {
+		p.finalizeStatus = &FinalizeStatus{Completed: true}
+	}
+}
+
+// failInterruptedClone fails a restored migration whose clone was interrupted,
+// with a clear reason. Recovery is a fresh /start, which clones again. The
+// caller holds p.lock.
+func (p *PCSM) failInterruptedClone() {
+	p.state = StateFailed
+	p.err = errors.New(
+		"clone interrupted before its completion was checkpointed and is not resumable; " +
+			"start a new migration to clone again; under failDbs or failColls, " +
+			"what this clone copied counts as occupied",
+	)
+
+	log.New("pcsm").Error(p.err, "Migration has failed")
+
+	go p.onStateChanged(StateFailed)
 }
 
 // SetOnStateChanged set the f function to be called on each state change.
@@ -1108,6 +1149,39 @@ func (p *PCSM) Finalize(ctx context.Context) error {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
+	err = p.checkCanFinalize()
+	if err != nil {
+		return err
+	}
+
+	err = p.pauseForFinalize(ctx)
+	if err != nil {
+		return err
+	}
+
+	err = p.joinRunForFinalize(ctx, parent)
+	if err != nil {
+		return err
+	}
+
+	err = p.checkStoppedForFinalize()
+	if err != nil {
+		return err
+	}
+
+	lg := log.New("finalize")
+	if p.state == StateFinalizing {
+		lg.Info("Resuming Finalization")
+	} else {
+		lg.Info("Starting Finalization")
+	}
+
+	return p.startFinalize(parent, lg)
+}
+
+// checkCanFinalize reports why a finalize request cannot be accepted. The
+// caller holds p.lock.
+func (p *PCSM) checkCanFinalize() error {
 	if p.startPending {
 		return errStartPending
 	}
@@ -1115,37 +1189,52 @@ func (p *PCSM) Finalize(ctx context.Context) error {
 	if p.finalizeActive {
 		return errors.New("finalization is already in progress")
 	}
+
 	if p.state == StateIdle {
 		return errors.New("clone is not completed")
 	}
 
 	// A recovered "finalizing" pipeline passed these checks in the tenure
 	// that started it; only catalog finalization is left to run again.
-	if p.state != StateFinalizing {
-		status := &Status{
-			State: p.state, Error: p.err,
-			Clone: p.clone.Status(), Repl: p.repl.Status(),
-		}
-		status.InitialSyncCompleted = status.Repl.IsStarted() &&
-			status.Repl.LastReplicatedTime.After(status.Clone.FinishTS)
-		err = checkFinalizePreconditions(status)
-		if err != nil {
+	if p.state == StateFinalizing {
+		return nil
+	}
+
+	status := &Status{
+		State: p.state, Error: p.err,
+		Clone: p.clone.Status(), Repl: p.repl.Status(),
+	}
+	status.InitialSyncCompleted = status.Repl.IsStarted() &&
+		status.Repl.LastReplicatedTime.After(status.Clone.FinishTS)
+
+	return checkFinalizePreconditions(status)
+}
+
+// pauseForFinalize asks a running change replication to stop. The caller holds
+// p.lock.
+func (p *PCSM) pauseForFinalize(ctx context.Context) error {
+	if p.state != StateRunning {
+		return nil
+	}
+
+	replStatus := p.repl.Status()
+	if !replStatus.Pausing && replStatus.Err == nil {
+		err := p.doPause(ctx)
+		// Failure can start draining between the status read and Pause.
+		// The join that follows reports its cause, which a pause rejection
+		// would hide.
+		if err != nil && p.repl.Status().Err == nil {
 			return err
 		}
 	}
 
-	if p.state == StateRunning {
-		replStatus := p.repl.Status()
-		if !replStatus.Pausing && replStatus.Err == nil {
-			err = p.doPause(ctx)
-			// Failure can start draining between the status read and Pause.
-			// Join below rather than hide its cause behind a pause rejection.
-			if err != nil && p.repl.Status().Err == nil {
-				return err
-			}
-		}
-	}
+	return nil
+}
 
+// joinRunForFinalize waits for the captured execution to end and checks that
+// the pipeline is still the one the request was accepted for. The caller holds
+// p.lock, which is released during the wait. parent is the tenure's context.
+func (p *PCSM) joinRunForFinalize(ctx, parent context.Context) error {
 	// Join the entire captured execution, never under the lifecycle lock.
 	// Recovered repl has never run here: its open Done is not ours to join.
 	done, rpl, finalizeStatus := p.runDone, p.repl, p.finalizeStatus
@@ -1166,37 +1255,41 @@ func (p *PCSM) Finalize(ctx context.Context) error {
 	if parent.Err() != nil {
 		return ErrNotActive
 	}
+
 	if ctx.Err() != nil {
 		return errors.Wrap(ctx.Err(), "wait for pause before finalization")
 	}
+
 	if p.runDone != done || p.repl != rpl {
 		return errors.New("cannot finalize: pipeline execution changed")
 	}
+
 	if p.finalizeActive || p.finalizeStatus != finalizeStatus {
 		return errors.New("finalization is already in progress or has completed")
 	}
+
+	return nil
+}
+
+// checkStoppedForFinalize reports why the joined pipeline did not settle in a
+// state that finalization can start from. The caller holds p.lock.
+func (p *PCSM) checkStoppedForFinalize() error {
 	if p.state == StateFailed {
 		return errors.Wrap(p.err, "failed state")
 	}
 
-	err = p.repl.Status().Err
+	err := p.repl.Status().Err
 	if err != nil {
 		// no need to set the PCSM failed status here.
 		// [PCSM.setFailed] is called in [PCSM.run].
 		return errors.Wrap(err, "post-pause change replication")
 	}
+
 	if p.state != StatePaused && p.state != StateFinalizing && p.state != StateFinalized {
 		return errors.Errorf("cannot finalize: invalid PCSM state %s", p.state)
 	}
 
-	lg := log.New("finalize")
-	if p.state == StateFinalizing {
-		lg.Info("Resuming Finalization")
-	} else {
-		lg.Info("Starting Finalization")
-	}
-
-	return p.startFinalize(parent, lg)
+	return nil
 }
 
 // checkFinalizePreconditions reports why the pipeline cannot start finalization.

@@ -1379,11 +1379,7 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 	if err != nil {
 		// A barrier over abandoned bulks reports an error by design (see
 		// runWriter); under cancellation that is not a failure.
-		if ctx.Err() == nil {
-			r.setFailed(err, "Worker error during barrier")
-		}
-
-		return false
+		return r.failUnlessCanceled(ctx, err, "Worker error during barrier")
 	}
 
 	// The barrier drained everything before the DDL; an execution canceled
@@ -1404,20 +1400,9 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		return false
 	}
 
-	gen := r.matchDDLGeneration(r.uuidMap, change)
-	if gen == generationUnknown {
-		adopted, adoptErr := r.adoptMovedGeneration(ctx, change)
-		if adoptErr != nil {
-			if ctx.Err() == nil {
-				r.setFailed(adoptErr, "Match source generation")
-			}
-
-			return false
-		}
-
-		if adopted {
-			gen = r.matchDDLGeneration(r.uuidMap, change)
-		}
+	gen, err := r.resolveDDLGeneration(ctx, change)
+	if err != nil {
+		return r.failUnlessCanceled(ctx, err, "Match source generation")
 	}
 
 	r.lock.Lock()
@@ -1444,10 +1429,51 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		return r.applyUnsavedDDL(ctx, change, true)
 	}
 
+	return r.applySavedDDL(ctx, change, gen, replay, dbs)
+}
+
+// failUnlessCanceled fails the migration with err, unless ctx was canceled: an
+// error met while the execution is being stopped is not a failure. It returns
+// false, the outcome of a DDL event that must stop the execution.
+func (r *Repl) failUnlessCanceled(ctx context.Context, err error, msg string) bool {
+	if ctx.Err() == nil {
+		r.setFailed(err, msg)
+	}
+
+	return false
+}
+
+// resolveDDLGeneration matches change to the source generation it belongs to,
+// adopting a new UUID that a movePrimary gave the collection.
+func (r *Repl) resolveDDLGeneration(ctx context.Context, change *ChangeEvent) (generation, error) {
+	gen := r.matchDDLGeneration(r.uuidMap, change)
+	if gen != generationUnknown {
+		return gen, nil
+	}
+
+	adopted, err := r.adoptMovedGeneration(ctx, change)
+	if err != nil || !adopted {
+		return gen, err
+	}
+
+	return r.matchDDLGeneration(r.uuidMap, change), nil
+}
+
+// applySavedDDL applies a DDL event that sends a command to the target, whose
+// target databases are those of dbs, between the two saves [Repl.applyDDL]
+// describes. replay is the pending event change redelivers, nil on a first
+// delivery.
+func (r *Repl) applySavedDDL(
+	ctx context.Context,
+	change *ChangeEvent,
+	gen generation,
+	replay *PendingDDL,
+	dbs []string,
+) bool {
 	// A namespace the target can't hold under the mapping fails the migration
 	// before any target command for it, the database check included: under
 	// dropDbs that check drops an occupied target database.
-	err = r.checkTargetNamespaces(change)
+	err := r.checkTargetNamespaces(change)
 	if err != nil {
 		r.setFailed(err, "Check target namespace")
 
@@ -1472,39 +1498,9 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 		return false
 	}
 
-	r.lock.Lock()
-	r.held = true
-	r.lock.Unlock()
-
-	// A failed attempt may have reached the target before its reply was lost:
-	// every later attempt is judged as a replay of the pending event.
-	attempt := replay
-	replayCtx := catalog.WithReplay(ctx)
-
-	err = mdb.RetryWithBackoff(ctx, func() error {
-		attemptCtx := ctx
-		if attempt != nil {
-			attemptCtx = replayCtx
-		}
-
-		applyErr := r.applyDDLChange(attemptCtx, change, attempt)
-
-		r.lock.Lock()
-		attempt = r.pending
-		r.lock.Unlock()
-
-		return applyErr
-	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
+	err = r.sendPendingDDL(ctx, change, replay)
 	if err != nil {
-		r.lock.Lock()
-		r.held = false
-		r.lock.Unlock()
-
-		if ctx.Err() == nil {
-			r.setFailed(err, "Apply change")
-		}
-
-		return false
+		return r.failUnlessCanceled(ctx, err, "Apply change")
 	}
 
 	r.syncDDLClaims(change)
@@ -1523,14 +1519,46 @@ func (r *Repl) applyDDL(ctx context.Context, change *ChangeEvent) bool {
 
 	err = r.saveCheckpoint(ctx)
 	if err != nil {
-		if ctx.Err() == nil {
-			r.setFailed(err, "Save applied DDL")
-		}
-
-		return false
+		return r.failUnlessCanceled(ctx, err, "Save applied DDL")
 	}
 
 	return true
+}
+
+// sendPendingDDL sends the pending event change to the target, retrying
+// transient errors. Checkpoints are held from the first attempt on. On success
+// the hold stays: the caller lifts it together with the pending event.
+func (r *Repl) sendPendingDDL(ctx context.Context, change *ChangeEvent, replay *PendingDDL) error {
+	r.lock.Lock()
+	r.held = true
+	r.lock.Unlock()
+
+	// A failed attempt may have reached the target before its reply was lost:
+	// every later attempt is judged as a replay of the pending event.
+	attempt := replay
+	replayCtx := catalog.WithReplay(ctx)
+
+	err := mdb.RetryWithBackoff(ctx, func() error {
+		attemptCtx := ctx
+		if attempt != nil {
+			attemptCtx = replayCtx
+		}
+
+		applyErr := r.applyDDLChange(attemptCtx, change, attempt)
+
+		r.lock.Lock()
+		attempt = r.pending
+		r.lock.Unlock()
+
+		return applyErr
+	}, isNonTransient, mdb.DefaultRetryInterval, maxWriteRetryDelay, 0)
+	if err != nil {
+		r.lock.Lock()
+		r.held = false
+		r.lock.Unlock()
+	}
+
+	return err //nolint:wrapcheck // applyDDLChange names the operation.
 }
 
 // savePendingDDL saves change as pending, after the event before it, and
@@ -2024,180 +2052,225 @@ func uuidEqual(a, b *bson.Binary) bool {
 //
 // replay is the pending event change redelivers after a restore, nil on a
 // first delivery; a replayed rename is judged against the target first.
-//
-//nolint:gocyclo // flat DDL dispatch switch
 func (r *Repl) applyDDLChange(ctx context.Context, change *ChangeEvent, replay *PendingDDL) error {
 	lg := r.loggerForEvent(change)
 	ctx = lg.WithContext(ctx)
 
-	var err error
-
-	switch change.OperationType { //nolint:exhaustive
-	case Create:
-		event := change.Event.(CreateEvent) //nolint:forcetypeassert
-		if event.IsTimeseries() {
-			lg.Warn("Timeseries is not supported. skipping")
-
-			return nil
-		}
-
-		db := change.Namespace.Database
-		coll := change.Namespace.Collection
-		currentCollUUID := change.CollectionUUID
-
-		knownCollUUID, exists := r.catalog.CollectionUUID(db, coll)
-
-		// SERVER-120349: create/drop events from a movePrimary 'leak' into the change stream.
-		// We have to make them idempotent. On top of that pre-8 mongos fires
-		// an invalidate right after movePrimary, so we earmark (arm) the expectation before returning.
-		// Regular creates fall through this guard.
-		switch {
-		case exists && uuidEqual(knownCollUUID, currentCollUUID):
-			lg.Debug("create event replay detected, namespace already at this UUID; noop")
-
-			if r.sourceIsPre8AndMongos() {
-				r.armExpectedMovePrimaryInvalidate()
-			}
-
-			return nil
-
-		case exists && knownCollUUID != nil && currentCollUUID != nil:
-			lg.Info("phantom create from movePrimary, updating UUID; preserving Sharded/ShardKey/Indexes")
-
-			if r.sourceIsPre8AndMongos() {
-				r.armExpectedMovePrimaryInvalidate()
-			}
-
-			r.catalog.SetCollectionUUID(ctx, db, coll, currentCollUUID)
-
-			return nil
-		}
-
-		// failColls never drops before a create: a name it did not create
-		// must be absent, and one it did that the target still holds is the
-		// create already reflected.
-		if !r.catalog.CollisionResolution().OwnsCollections() {
-			err = r.catalog.DropCollection(ctx, db, coll)
-			if err != nil {
-				err = errors.Wrap(err, "drop before create")
-
-				break
-			}
-		}
-
-		err = r.catalog.CreateCollection(ctx, db, coll, &event.OperationDescription)
-		if err != nil {
-			err = errors.Wrap(err, "create")
-
-			break
-		}
-
-		r.catalog.SetCollectionUUID(ctx, db, coll, currentCollUUID)
-		lg.Infof("Collection %q has been created", change.Namespace)
-
-	case Drop:
-		db := change.Namespace.Database
-		coll := change.Namespace.Collection
-		currentCollUUID := change.CollectionUUID
-		knownCollUUID, _ := r.catalog.CollectionUUID(db, coll)
-
-		// SERVER-120349: events from a movePrimary 'leak' into the change stream.
-		// The catalog has the new UUID (assigned by phantom create handler); this drop
-		// carries the old UUID.
-		// Regular drops fall through this guard.
-		if currentCollUUID != nil && knownCollUUID != nil && !uuidEqual(knownCollUUID, currentCollUUID) {
-			lg.Infof("stale phantom drop suppressed (event UUID does not match catalog)")
-
-			return nil
-		}
-
-		err = r.catalog.DropCollection(ctx, db, coll)
-		if err != nil {
-			break
-		}
-
-		lg.Infof("Collection %q has been dropped", change.Namespace)
-
-	case DropDatabase:
-		err = r.applyDropDatabase(ctx, change)
-
-	case CreateIndexes:
-		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert
-		err = r.catalog.CreateIndexes(ctx,
-			change.Namespace.Database,
-			change.Namespace.Collection,
-			event.OperationDescription.Indexes)
-
-	case DropIndexes:
-		event := change.Event.(DropIndexesEvent) //nolint:forcetypeassert
-		for _, index := range event.OperationDescription.Indexes {
-			err = r.catalog.DropIndex(ctx,
-				change.Namespace.Database,
-				change.Namespace.Collection,
-				index.Name)
-			if err != nil {
-				break
-			}
-		}
-
-	case Modify:
-		event := change.Event.(ModifyEvent) //nolint:forcetypeassert
-		err = r.doModify(ctx, change.Namespace, &event)
-
-	case Rename:
-		var done bool
-
-		done, err = r.applyRename(ctx, change, replay)
+	if change.OperationType == Rename {
+		done, err := r.applyRename(ctx, change, replay)
 		if done {
 			return err
 		}
 
+		return filterDDLError(lg, change.OperationType, err)
+	}
+
+	return filterDDLError(lg, change.OperationType, r.sendDDLChange(ctx, change))
+}
+
+// sendDDLChange applies a schema change other than a rename. The caller
+// classifies its error.
+func (r *Repl) sendDDLChange(ctx context.Context, change *ChangeEvent) error {
+	ns := change.Namespace
+
+	//nolint:wrapcheck // Classified and wrapped by applyDDLChange.
+	switch change.OperationType { //nolint:exhaustive
+	case Create:
+		return r.applyCreate(ctx, change)
+
+	case Drop:
+		return r.applyDrop(ctx, change)
+
+	case DropDatabase:
+		return r.applyDropDatabase(ctx, change)
+
+	case CreateIndexes:
+		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert
+
+		return r.catalog.CreateIndexes(ctx, ns.Database, ns.Collection, event.OperationDescription.Indexes)
+
+	case DropIndexes:
+		return r.applyDropIndexes(ctx, change)
+
+	case Modify:
+		event := change.Event.(ModifyEvent) //nolint:forcetypeassert
+
+		return r.doModify(ctx, ns, &event)
+
 	case ShardCollection:
-		if !r.targetIsSharded {
-			lg.Infof("Skipping shard collection for %q: target is not a sharded cluster", change.Namespace)
-
-			return nil
-		}
-
-		event := change.Event.(ShardCollectionEvent) //nolint:forcetypeassert
-		err = r.catalog.ShardCollection(ctx,
-			change.Namespace.Database,
-			change.Namespace.Collection,
-			event.OperationDescription.ShardKey,
-			event.OperationDescription.Unique)
-
-		lg.Infof("Collection %q has been sharded", change.Namespace)
+		return r.applyShardCollection(ctx, change)
 
 	default: // reshardCollection and refineCollectionShardKey among them
-		lg.Warn("Unsupported type: " + string(change.OperationType))
+		log.Ctx(ctx).Warn("Unsupported type: " + string(change.OperationType))
 
+		return nil
+	}
+}
+
+// filterDDLError wraps the error of a DDL event with its operation, and drops
+// one that only says the target has moved on.
+func filterDDLError(lg log.Logger, op OperationType, err error) error {
+	if err == nil {
 		return nil
 	}
 
 	if catalog.IsTargetDatabaseError(err) {
-		return errors.Wrap(err, string(change.OperationType))
+		return errors.Wrap(err, string(op))
 	}
 
-	if err != nil {
-		// During catch-up after the clone, DDL events may target
-		// collections whose state has since changed on the target (dropped,
-		// recreated as non-capped, etc.). These errors are treated as benign;
-		// the filter also applies after the clone window.
-		// IsInvalidOptions covers collMod on collections that no longer match
-		// the expected type (e.g. collMod capped on a non-capped collection).
-		// IsDatabaseDropPending covers concurrent database drops during
-		// change-stream catchup.
-		if mdb.IsNamespaceNotFound(err) ||
-			mdb.IsIndexNotFound(err) ||
-			mdb.IsInvalidOptions(err) ||
-			mdb.IsDatabaseDropPending(err) {
-			lg.Warn(err.Error())
+	// During catch-up after the clone, DDL events may target
+	// collections whose state has since changed on the target (dropped,
+	// recreated as non-capped, etc.). These errors are treated as benign;
+	// the filter also applies after the clone window.
+	// IsInvalidOptions covers collMod on collections that no longer match
+	// the expected type (e.g. collMod capped on a non-capped collection).
+	// IsDatabaseDropPending covers concurrent database drops during
+	// change-stream catchup.
+	if mdb.IsNamespaceNotFound(err) ||
+		mdb.IsIndexNotFound(err) ||
+		mdb.IsInvalidOptions(err) ||
+		mdb.IsDatabaseDropPending(err) {
+		lg.Warn(err.Error())
 
-			return nil
+		return nil
+	}
+
+	return errors.Wrap(err, string(op))
+}
+
+func (r *Repl) applyCreate(ctx context.Context, change *ChangeEvent) error {
+	lg := log.Ctx(ctx)
+	db, coll := change.Namespace.Database, change.Namespace.Collection
+
+	event := change.Event.(CreateEvent) //nolint:forcetypeassert
+	if event.IsTimeseries() {
+		lg.Warn("Timeseries is not supported. skipping")
+
+		return nil
+	}
+
+	if r.isMovePrimaryCreate(change) {
+		r.absorbMovePrimaryCreate(ctx, change)
+
+		return nil
+	}
+
+	// failColls never drops before a create: a name it did not create
+	// must be absent, and one it did that the target still holds is the
+	// create already reflected.
+	if !r.catalog.CollisionResolution().OwnsCollections() {
+		err := r.catalog.DropCollection(ctx, db, coll)
+		if err != nil {
+			return errors.Wrap(err, "drop before create")
 		}
-
-		return errors.Wrap(err, string(change.OperationType))
 	}
+
+	err := r.catalog.CreateCollection(ctx, db, coll, &event.OperationDescription)
+	if err != nil {
+		return errors.Wrap(err, "create")
+	}
+
+	r.catalog.SetCollectionUUID(ctx, db, coll, change.CollectionUUID)
+	lg.Infof("Collection %q has been created", change.Namespace)
+
+	return nil
+}
+
+// isMovePrimaryCreate reports whether a create event is of a collection the
+// catalog already holds under a UUID. SERVER-120349: create and drop events
+// from a movePrimary 'leak' into the change stream.
+func (r *Repl) isMovePrimaryCreate(change *ChangeEvent) bool {
+	known, exists := r.catalog.CollectionUUID(change.Namespace.Database, change.Namespace.Collection)
+
+	return exists && known != nil && change.CollectionUUID != nil
+}
+
+// absorbMovePrimaryCreate makes a create event that isMovePrimaryCreate
+// recognized idempotent: the catalog takes its UUID and nothing is sent. On top
+// of that pre-8 mongos fires an invalidate right after movePrimary, so the
+// expectation is armed here.
+func (r *Repl) absorbMovePrimaryCreate(ctx context.Context, change *ChangeEvent) {
+	lg := log.Ctx(ctx)
+	db, coll := change.Namespace.Database, change.Namespace.Collection
+
+	if r.sourceIsPre8AndMongos() {
+		r.armExpectedMovePrimaryInvalidate()
+	}
+
+	known, _ := r.catalog.CollectionUUID(db, coll)
+	if uuidEqual(known, change.CollectionUUID) {
+		lg.Debug("create event replay detected, namespace already at this UUID; noop")
+
+		return
+	}
+
+	lg.Info("phantom create from movePrimary, updating UUID; preserving Sharded/ShardKey/Indexes")
+	r.catalog.SetCollectionUUID(ctx, db, coll, change.CollectionUUID)
+}
+
+func (r *Repl) applyDrop(ctx context.Context, change *ChangeEvent) error {
+	lg := log.Ctx(ctx)
+
+	if r.isMovePrimaryDrop(change) {
+		lg.Infof("stale phantom drop suppressed (event UUID does not match catalog)")
+
+		return nil
+	}
+
+	err := r.catalog.DropCollection(ctx, change.Namespace.Database, change.Namespace.Collection)
+	if err != nil {
+		return err //nolint:wrapcheck // Classified and wrapped by applyDDLChange.
+	}
+
+	lg.Infof("Collection %q has been dropped", change.Namespace)
+
+	return nil
+}
+
+// isMovePrimaryDrop reports whether a drop event is of an older generation than
+// the one the catalog holds. SERVER-120349: a movePrimary 'leaks' the drop of
+// the moved collection, which carries the old UUID, while the catalog has the
+// new one from the create event leaked before it.
+func (r *Repl) isMovePrimaryDrop(change *ChangeEvent) bool {
+	known, _ := r.catalog.CollectionUUID(change.Namespace.Database, change.Namespace.Collection)
+
+	return change.CollectionUUID != nil && known != nil && !uuidEqual(known, change.CollectionUUID)
+}
+
+func (r *Repl) applyDropIndexes(ctx context.Context, change *ChangeEvent) error {
+	event := change.Event.(DropIndexesEvent) //nolint:forcetypeassert
+
+	for _, index := range event.OperationDescription.Indexes {
+		err := r.catalog.DropIndex(ctx, change.Namespace.Database, change.Namespace.Collection, index.Name)
+		if err != nil {
+			return err //nolint:wrapcheck // Classified and wrapped by applyDDLChange.
+		}
+	}
+
+	return nil
+}
+
+func (r *Repl) applyShardCollection(ctx context.Context, change *ChangeEvent) error {
+	lg := log.Ctx(ctx)
+
+	if !r.targetIsSharded {
+		lg.Infof("Skipping shard collection for %q: target is not a sharded cluster", change.Namespace)
+
+		return nil
+	}
+
+	event := change.Event.(ShardCollectionEvent) //nolint:forcetypeassert
+
+	err := r.catalog.ShardCollection(ctx,
+		change.Namespace.Database,
+		change.Namespace.Collection,
+		event.OperationDescription.ShardKey,
+		event.OperationDescription.Unique)
+	if err != nil {
+		return err //nolint:wrapcheck // Classified and wrapped by applyDDLChange.
+	}
+
+	lg.Infof("Collection %q has been sharded", change.Namespace)
 
 	return nil
 }

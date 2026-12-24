@@ -237,111 +237,138 @@ func (w *worker) run(ctx context.Context) {
 	// Start the async writer goroutine.
 	go w.runWriter(ctx)
 
-	// Stagger ticker start to spread flushes evenly across the interval.
-	// Without this, all workers flush simultaneously causing write contention.
-	if w.tickerOffset > 0 {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(w.tickerOffset):
-		}
+	if !w.awaitTickerOffset(ctx) {
+		return
 	}
 
 	ticker := time.NewTicker(w.flushInterval)
 	defer ticker.Stop()
 
-	for {
-		select {
-		case <-ctx.Done():
-			// Abandon the current and queued bulks: a canceled execution must
-			// not drain to the target. The deferred stopWriter joins the writer.
-			lg.Debug("Worker stopped (context done)")
-
-			return
-
-		case <-w.writerDone:
-			// Writer goroutine died (error already reported via reportError)
-			lg.Debug("Worker stopped (writer error)")
-
-			return
-
-		case <-w.barrierReq:
-			lg.Trace("Barrier requested")
-
-			// Drain all buffered events routed before the barrier was requested.
-			err := w.drainRoutedEvents()
-			if err != nil {
-				w.barrierDone <- err
-
-				return
-			}
-
-			// Enqueue remaining ops to the writer goroutine.
-			if !w.enqueueBulk() {
-				w.barrierDone <- errors.Wrap(w.writerErr, "writer failed during barrier enqueue")
-
-				return
-			}
-
-			// Close pendingBulkCh and wait for the writer to finish all pending bulks.
-			close(w.pendingBulkCh)
-			<-w.writerDone
-
-			if w.writerErr != nil {
-				w.barrierDone <- w.writerErr
-
-				return
-			}
-
-			w.barrierDone <- nil
-			lg.Trace("Barrier complete, waiting for resume")
-
-			// Wait for resume signal or context cancellation
-			select {
-			case <-w.resumeCh:
-				lg.Trace("Resumed")
-				w.restartWriter(ctx)
-			case <-ctx.Done():
-				lg.Debug("Worker stopped (context done while waiting for resume)")
-
-				return
-			}
-
-		case <-ticker.C:
-			if !w.currentBulkWrite.Empty() {
-				if !w.enqueueBulk() {
-					lg.Debug("Worker stopped (writer error)")
-
-					return
-				}
-			}
-
-		case event, ok := <-w.routedEventCh:
-			if !ok {
-				// Channel closed, enqueue and exit (best-effort)
-				_ = w.enqueueBulk()
-
-				lg.Debug("Worker stopped (channel closed)")
-
-				return
-			}
-
-			err := w.addToCurrentBulk(event)
-			if err != nil {
-				w.reportError(err)
-
-				return
-			}
-
-			if w.currentBulkWrite.Full() {
-				if !w.enqueueBulk() {
-					lg.Debug("Worker stopped (writer error)")
-
-					return
-				}
-			}
-		}
+	for w.step(ctx, lg, ticker.C) {
 	}
+}
+
+// awaitTickerOffset staggers the ticker start to spread flushes evenly across
+// the interval. Without this, all workers flush simultaneously causing write
+// contention. It returns false when ctx is canceled meanwhile.
+func (w *worker) awaitTickerOffset(ctx context.Context) bool {
+	if w.tickerOffset <= 0 {
+		return true
+	}
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(w.tickerOffset):
+		return true
+	}
+}
+
+// step handles whichever signal comes next and returns false when the worker
+// must stop.
+func (w *worker) step(ctx context.Context, lg log.Logger, flushTick <-chan time.Time) bool {
+	select {
+	case <-ctx.Done():
+		// Abandon the current and queued bulks: a canceled execution must
+		// not drain to the target. The deferred stopWriter joins the writer.
+		lg.Debug("Worker stopped (context done)")
+
+		return false
+
+	case <-w.writerDone:
+		// Writer goroutine died (error already reported via reportError)
+		lg.Debug("Worker stopped (writer error)")
+
+		return false
+
+	case <-w.barrierReq:
+		return w.completeBarrier(ctx, lg)
+
+	case <-flushTick:
+		return w.currentBulkWrite.Empty() || w.flush(lg)
+
+	case event, ok := <-w.routedEventCh:
+		if !ok {
+			// Channel closed, enqueue and exit (best-effort)
+			_ = w.enqueueBulk()
+
+			lg.Debug("Worker stopped (channel closed)")
+
+			return false
+		}
+
+		return w.addRoutedEvent(lg, event)
+	}
+}
+
+// completeBarrier has every event routed before the barrier written, reports
+// the outcome and waits to be resumed. It returns false when the worker must
+// stop.
+func (w *worker) completeBarrier(ctx context.Context, lg log.Logger) bool {
+	lg.Trace("Barrier requested")
+
+	err := w.drainForBarrier()
+	w.barrierDone <- err
+	if err != nil {
+		return false
+	}
+
+	lg.Trace("Barrier complete, waiting for resume")
+
+	select {
+	case <-w.resumeCh:
+		lg.Trace("Resumed")
+		w.restartWriter(ctx)
+
+		return true
+	case <-ctx.Done():
+		lg.Debug("Worker stopped (context done while waiting for resume)")
+
+		return false
+	}
+}
+
+func (w *worker) drainForBarrier() error {
+	// Drain all buffered events routed before the barrier was requested.
+	err := w.drainRoutedEvents()
+	if err != nil {
+		return err
+	}
+
+	// Enqueue remaining ops to the writer goroutine.
+	if !w.enqueueBulk() {
+		return errors.Wrap(w.writerErr, "writer failed during barrier enqueue")
+	}
+
+	// Close pendingBulkCh and wait for the writer to finish all pending bulks.
+	close(w.pendingBulkCh)
+	<-w.writerDone
+
+	return w.writerErr
+}
+
+// addRoutedEvent adds event to the current bulk and flushes a full one. It
+// returns false when the worker must stop.
+func (w *worker) addRoutedEvent(lg log.Logger, event *routedEvent) bool {
+	err := w.addToCurrentBulk(event)
+	if err != nil {
+		w.reportError(err)
+
+		return false
+	}
+
+	return !w.currentBulkWrite.Full() || w.flush(lg)
+}
+
+// flush enqueues the current bulk and returns false when the writer has died.
+func (w *worker) flush(lg log.Logger) bool {
+	if w.enqueueBulk() {
+		return true
+	}
+
+	lg.Debug("Worker stopped (writer error)")
+
+	return false
 }
 
 // addToCurrentBulk parses the deferred DML event body from raw BSON and adds
