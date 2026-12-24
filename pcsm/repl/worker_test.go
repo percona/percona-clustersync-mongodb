@@ -14,6 +14,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/config"
 	"github.com/percona/percona-clustersync-mongodb/errors"
+	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
@@ -436,21 +437,25 @@ const barrierTimeout = 3 * time.Second
 
 // TestBarrier_ParseFailureDuringDrain verifies that a barrier does not report
 // success when an event it drains cannot be parsed: the caller would apply its
-// DDL and save a resume point past the lost event.
+// DDL and save a resume point past the lost event. The worker is not started:
+// it could take the event before the barrier.
 func TestBarrier_ParseFailureDuringDrain(t *testing.T) {
 	t.Parallel()
 
-	// A worker picks at random between a waiting barrier and a waiting event,
-	// and only drains the event when it picks the barrier.
-	for range 50 {
-		pool := makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}})
-
-		event := makeInsertEvent("doc")
-		event.change.RawData = bson.Raw("not a document")
-		pool.workers[0].routedEventCh <- event
-
-		require.Error(t, pool.Barrier())
+	w := &worker{
+		currentBulkWrite: &mockBulkWriter{},
+		routedEventCh:    make(chan *routedEvent, 1),
+		barrierDone:      make(chan error, 1),
 	}
+
+	event := makeInsertEvent("doc")
+	event.change.RawData = bson.Raw("not a document")
+	w.routedEventCh <- event
+
+	require.False(t, w.completeBarrier(t.Context(), log.New("test")), "the worker must stop")
+
+	var parseErr ParsingError
+	require.ErrorAs(t, <-w.barrierDone, &parseErr)
 }
 
 // TestBarrier_WorkerDiesDuringFlush verifies that Barrier() does not deadlock
