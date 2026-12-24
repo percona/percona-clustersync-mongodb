@@ -29,7 +29,7 @@ linters:
         - pattern: '^\w+\.target\.Database$'
           msg: Catalog target database handles come from targetHandle.
     gocognit:
-      min-complexity: 40
+      min-complexity: 30
     gocritic:
       enable-all: true
       disabled-checks:

@@ -536,10 +536,25 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 func (c *Clone) cloneTask(
 	ctx context.Context, copyManager *CopyManager, abort func(error), task namespaceInfo,
 ) error {
-	ns := task
-	lg := log.Ctx(ctx).With(nsAttrs(c.resolver, ns.Namespace)...)
+	for {
+		next, renamed, err := c.cloneUnderName(ctx, copyManager, abort, task)
+		if err != nil || !renamed {
+			return err
+		}
 
-	var copied uint64
+		task = next
+	}
+}
+
+// cloneUnderName copies ns under its current name. When the source collection
+// was renamed meanwhile, it drops the copy and returns the inventory entry
+// under the new name and true: the collection is to be cloned again.
+// Otherwise the task is committed.
+func (c *Clone) cloneUnderName(
+	ctx context.Context, copyManager *CopyManager, abort func(error), ns namespaceInfo,
+) (namespaceInfo, bool, error) {
+	lg := log.Ctx(ctx).With(nsAttrs(c.resolver, ns.Namespace)...)
+	ctx = lg.WithContext(ctx)
 
 	// The attempt is aborted with the error this task returns, so a sibling's
 	// cancellation cannot stand in for it.
@@ -549,134 +564,153 @@ func (c *Clone) cloneTask(
 	// renamed onto it waits for it, then works on the migration's own copy.
 	release, err := c.holds.hold(ctx, ns.Namespace)
 	if err != nil {
-		return errors.Wrap(err, ns.String())
+		return ns, false, errors.Wrap(err, ns.String())
 	}
-	defer func() { release() }() //nolint:gocritic // release is replaced when the task moves to another name.
+	defer release()
 
 	for {
-		n, err := c.doCollectionClone(lg.WithContext(ctx), copyManager, abortTask, ns)
-		copied += n
-
-		// The copy returned with every insert batch of it: none can recreate
-		// the collection after the drop its reader met, without the catalog
-		// entry catch-up matches the source drop by. Its bytes and placement
-		// charge go with it, as a renamed collection's do. The drop can be of
-		// another collection that took the name: the task's own is still
-		// resolved by UUID below and copied again if it survives.
-		removed := errors.Is(err, errDroppedDuringCopy)
-		if removed {
-			err = c.forgetDroppedCollection(lg.WithContext(ctx), ns.Namespace, ns.UUID)
-			if err != nil {
-				return errors.Wrap(err, ns.String())
-			}
-
-			c.targetShardSizes.release(ns.String())
-			c.copiedSize.Add(^(n - 1))
-			copied -= n
-			n = 0
-		}
-
-		if err != nil && !errors.As(err, &NamespaceNotFoundError{}) {
-			return errors.Wrap(err, ns.String())
+		copied, dropped, err := c.copyOnce(ctx, copyManager, abortTask, ns)
+		if err != nil {
+			return ns, false, errors.Wrap(err, ns.String())
 		}
 
 		// Resolve the inventory's collection generation by UUID after each copy.
-
-		if ns.UUID == nil { // view cannot be renamed
-			break
-		}
-
-		name, err := mdb.GetCollectionNameByUUID(ctx, c.source, ns.Database, *ns.UUID)
+		name, found, err := c.currentSourceName(ctx, ns)
 		if err != nil {
-			if errors.Is(err, mdb.ErrNotFound) { // UUID gone; a drop or movePrimary can cause this.
-				lg.Warnf("Collection %s not found", ns.Namespace)
-
-				break
-			}
-
-			return errors.Wrapf(err, "get collection name by uuid: %s", ns)
+			return ns, false, err
 		}
 
-		if name == ns.Collection {
-			if !removed {
-				break // OK: collection has not been renamed
-			}
+		switch {
+		case !found, name == ns.Collection && !dropped:
+			c.commitTask(ctx, ns, copied)
 
+			return ns, false, nil
+
+		case name == ns.Collection:
 			lg.Infof("Collection %s survived the drop its copy met; copying it again", ns.Namespace)
 
-			continue
+		default:
+			return c.followRename(ctx, ns, name, copied)
 		}
+	}
+}
 
-		// The new name is resolved like any other: a failing resolution does
-		// not copy a collection renamed out of the migration's scope.
-		leaves := c.catalog.CollisionResolution().Fails() && !c.resolver.Scope().Selected(ns.Database, name)
+// copyOnce copies ns and returns the bytes of the copy left on the target. It
+// reports true after removing a copy whose reader met a drop.
+func (c *Clone) copyOnce(
+	ctx context.Context, copyManager *CopyManager, abort func(error), ns namespaceInfo,
+) (uint64, bool, error) {
+	copied, err := c.doCollectionClone(ctx, copyManager, abort, ns)
 
-		// The clone inventory was checked under the old name. A name the
-		// migration does not copy needs no room on the target.
-		if !leaves {
-			renamed := ns
-			renamed.Collection = name
-
-			err = c.checkTargetNamespaces(ctx, []namespaceInfo{renamed}, c.isShardedOnSource)
-			if err != nil {
-				return errors.Wrap(err, "check target namespaces")
-			}
-		}
-
-		prevNS := ns
-		ns.Collection = name
-
-		c.lock.Lock()
-		elem := c.sizeMap[prevNS.String()]
-		delete(c.sizeMap, prevNS.String())
-		c.sizeMap[ns.String()] = elem
-		c.lock.Unlock()
-
-		if leaves {
-			lg.Warnf("Collection %s was renamed to %s, outside the replicated namespaces; "+
-				"its copy is dropped and not cloned", prevNS.Namespace, ns.Namespace)
-		} else {
-			lg.Infof("Collection %s was renamed to %s. Retrying to clone the collection",
-				prevNS.Namespace, ns.Namespace)
-		}
-
-		// Only the task's own copy is dropped: a task that never created one
-		// under the previous name must not drop what another task copied
-		// there.
-		if c.ownsCopy(prevNS.Namespace, ns.UUID) {
-			err = c.catalog.DropCollection(lg.WithContext(ctx), prevNS.Database, prevNS.Collection)
-			if err != nil {
-				return errors.Wrapf(err, "drop collection %q", prevNS.Namespace)
-			}
-
-			lg.Infof("Previous collection %s was dropped", prevNS.Namespace)
-		}
-
-		// The copy under the previous name is gone from the target, and so are
-		// its bytes and its placement charge.
-		c.targetShardSizes.release(prevNS.String())
-		c.copiedSize.Add(^(n - 1))
-		copied -= n
-
-		if leaves {
-			c.commitTask(lg.WithContext(ctx), ns, copied)
-
-			return nil
-		}
-
-		release()
-
-		lg = log.Ctx(ctx).With(nsAttrs(c.resolver, ns.Namespace)...)
-
-		release, err = c.holds.hold(ctx, ns.Namespace)
+	// The copy returned with every insert batch of it: none can recreate
+	// the collection after the drop its reader met, without the catalog
+	// entry catch-up matches the source drop by. Its bytes and placement
+	// charge go with it, as a renamed collection's do. The drop can be of
+	// another collection that took the name: the caller still resolves the
+	// task's own by UUID and copies it again if it survives.
+	if errors.Is(err, errDroppedDuringCopy) {
+		err = c.forgetDroppedCollection(ctx, ns.Namespace, ns.UUID)
 		if err != nil {
-			return errors.Wrap(err, ns.String())
+			return 0, false, err
+		}
+
+		c.forgetCopied(ns, copied)
+
+		return 0, true, nil
+	}
+
+	if err != nil && !errors.As(err, &NamespaceNotFoundError{}) {
+		return 0, false, err
+	}
+
+	return copied, false, nil
+}
+
+// forgetCopied takes a copy that is gone from the target out of the placement
+// charges and the copied bytes.
+func (c *Clone) forgetCopied(ns namespaceInfo, copied uint64) {
+	c.targetShardSizes.release(ns.String())
+	c.copiedSize.Add(-copied)
+}
+
+// currentSourceName returns the name the source collection of ns has now, and
+// false when there is none to follow.
+func (c *Clone) currentSourceName(ctx context.Context, ns namespaceInfo) (string, bool, error) {
+	if ns.UUID == nil { // view cannot be renamed
+		return "", false, nil
+	}
+
+	name, err := mdb.GetCollectionNameByUUID(ctx, c.source, ns.Database, *ns.UUID)
+	if errors.Is(err, mdb.ErrNotFound) { // UUID gone; a drop or movePrimary can cause this.
+		log.Ctx(ctx).Warnf("Collection %s not found", ns.Namespace)
+
+		return "", false, nil
+	}
+
+	if err != nil {
+		return "", false, errors.Wrapf(err, "get collection name by uuid: %s", ns)
+	}
+
+	return name, true, nil
+}
+
+// followRename moves the accounting of ns to its new name and drops the copy
+// under the old one. It reports whether the collection is to be cloned under
+// the new name: one renamed out of the migration's scope is committed instead.
+func (c *Clone) followRename(
+	ctx context.Context, ns namespaceInfo, name string, copied uint64,
+) (namespaceInfo, bool, error) {
+	lg := log.Ctx(ctx)
+
+	renamed := ns
+	renamed.Collection = name
+
+	// The new name is resolved like any other: a failing resolution does
+	// not copy a collection renamed out of the migration's scope.
+	leaves := c.catalog.CollisionResolution().Fails() && !c.resolver.Scope().Selected(ns.Database, name)
+
+	// The clone inventory was checked under the old name. A name the
+	// migration does not copy needs no room on the target.
+	if !leaves {
+		err := c.checkTargetNamespaces(ctx, []namespaceInfo{renamed}, c.isShardedOnSource)
+		if err != nil {
+			return ns, false, errors.Wrap(err, "check target namespaces")
 		}
 	}
 
-	c.commitTask(lg.WithContext(ctx), ns, copied)
+	c.lock.Lock()
+	elem := c.sizeMap[ns.String()]
+	delete(c.sizeMap, ns.String())
+	c.sizeMap[renamed.String()] = elem
+	c.lock.Unlock()
 
-	return nil
+	if leaves {
+		lg.Warnf("Collection %s was renamed to %s, outside the replicated namespaces; "+
+			"its copy is dropped and not cloned", ns.Namespace, renamed.Namespace)
+	} else {
+		lg.Infof("Collection %s was renamed to %s. Retrying to clone the collection",
+			ns.Namespace, renamed.Namespace)
+	}
+
+	// Only the task's own copy is dropped: a task that never created one
+	// under the previous name must not drop what another task copied
+	// there.
+	if c.ownsCopy(ns.Namespace, ns.UUID) {
+		err := c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
+		if err != nil {
+			return ns, false, errors.Wrapf(err, "drop collection %q", ns.Namespace)
+		}
+
+		lg.Infof("Previous collection %s was dropped", ns.Namespace)
+	}
+
+	c.forgetCopied(ns, copied)
+
+	if leaves {
+		c.commitTask(ctx, renamed, 0)
+	}
+
+	return renamed, !leaves, nil
 }
 
 // commitTask settles a finished task: it corrects the estimate with the bytes
