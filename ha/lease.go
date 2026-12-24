@@ -214,32 +214,6 @@ func (m *Instance) tryInsertLease(ctx context.Context) error {
 // absent or held by another instance; the caller disambiguates. A match
 // renews the lease for the same instance ID or acquires it for a different one.
 func (m *Instance) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bool, error) {
-	ttlMS := m.leaseTTL.Milliseconds()
-
-	// isRenew is true when this instance already holds the lease in the pre-image.
-	isRenew := bson.D{{"$eq", bson.A{"$" + fieldInstanceID, m.instanceID}}}
-
-	pipeline := mongo.Pipeline{
-		{{"$set", bson.D{
-			{fieldGroup, m.group},
-			{fieldInstanceID, m.instanceID},
-			{fieldExpiresAt, bson.D{{aggAdd, bson.A{aggNow, ttlMS}}}},
-			{fieldElectionDate, bson.D{{"$cond", bson.D{
-				{"if", isRenew},
-				{"then", bson.D{{aggIfNull, bson.A{"$" + fieldElectionDate, aggNow}}}},
-				{"else", aggNow},
-			}}}},
-			{fieldTerm, bson.D{{"$cond", bson.D{
-				{"if", isRenew},
-				{"then", bson.D{{aggIfNull, bson.A{"$" + fieldTerm, int64(0)}}}},
-				{"else", bson.D{{aggAdd, bson.A{
-					bson.D{{aggIfNull, bson.A{"$" + fieldTerm, int64(0)}}},
-					int64(1),
-				}}}},
-			}}}},
-		}}},
-	}
-
 	// Filter without upsert may use $expr/$$NOW: take when we hold it or it expired.
 	filter := bson.D{{"_id", LeaseID}, {"$expr", bson.D{{"$or", bson.A{
 		bson.D{{"$eq", bson.A{"$" + fieldInstanceID, m.instanceID}}},
@@ -255,7 +229,7 @@ func (m *Instance) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bo
 	// to retry, so it is absorbed inside the closure.
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		decodeErr := m.leaseColl().FindOneAndUpdate(
-			ctx, filter, pipeline,
+			ctx, filter, m.leaseUpdate(),
 			options.FindOneAndUpdate().SetReturnDocument(options.After),
 		).Decode(&updatedLease)
 		if errors.Is(decodeErr, mongo.ErrNoDocuments) {
@@ -280,6 +254,36 @@ func (m *Instance) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bo
 	}
 
 	return leaseAttempt{Acquired: true, Term: updatedLease.Term}, true, nil
+}
+
+// leaseUpdate returns the update that takes the lease, or renews it when this
+// instance already holds it.
+func (m *Instance) leaseUpdate() mongo.Pipeline {
+	ttlMS := m.leaseTTL.Milliseconds()
+
+	// isRenew is true when this instance already holds the lease in the pre-image.
+	isRenew := bson.D{{"$eq", bson.A{"$" + fieldInstanceID, m.instanceID}}}
+
+	return mongo.Pipeline{
+		{{"$set", bson.D{
+			{fieldGroup, m.group},
+			{fieldInstanceID, m.instanceID},
+			{fieldExpiresAt, bson.D{{aggAdd, bson.A{aggNow, ttlMS}}}},
+			{fieldElectionDate, bson.D{{"$cond", bson.D{
+				{"if", isRenew},
+				{"then", bson.D{{aggIfNull, bson.A{"$" + fieldElectionDate, aggNow}}}},
+				{"else", aggNow},
+			}}}},
+			{fieldTerm, bson.D{{"$cond", bson.D{
+				{"if", isRenew},
+				{"then", bson.D{{aggIfNull, bson.A{"$" + fieldTerm, int64(0)}}}},
+				{"else", bson.D{{aggAdd, bson.A{
+					bson.D{{aggIfNull, bson.A{"$" + fieldTerm, int64(0)}}},
+					int64(1),
+				}}}},
+			}}}},
+		}}},
+	}
 }
 
 // releaseLease expires the lease (only if this instance still holds it) so a

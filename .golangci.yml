@@ -32,8 +32,8 @@ linters:
         - pattern: '^\w+\.target\.Database$'
           msg: Catalog target database handles come from targetHandle.
     funlen:
-      lines: 100
-      statements: 60
+      lines: 60
+      statements: 40
     gocognit:
       min-complexity: 30
     gocritic:

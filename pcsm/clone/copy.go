@@ -558,7 +558,6 @@ func (s *collectionCopySession) waitAndCleanup() {
 //
 //	Returns when the segment ends or yields nothing.
 func (s *collectionCopySession) readSegment(ctx context.Context, cur *mongo.Cursor) error {
-	zl := log.Ctx(ctx).Unwrap()
 	batchID := s.nextBatchID()
 	documents := make([]any, 0, config.MaxInsertBatchSize)
 	sizeBytes := 0
@@ -567,24 +566,7 @@ func (s *collectionCopySession) readSegment(ctx context.Context, cur *mongo.Curs
 	for cur.Next(ctx) {
 		if sizeBytes+len(cur.Current) > config.MaxWriteBatchSizeBytes ||
 			len(documents) == config.MaxInsertBatchSize {
-			elapsed := time.Since(lastSentAt)
-
-			zl.Trace().
-				Uint32("id", batchID).
-				Int("count", len(documents)).
-				Int("size_bytes", sizeBytes).
-				Dur("elapsed", elapsed.Round(time.Millisecond)).
-				Msgf("read batch %d", batchID)
-
-			metrics.AddCopyReadSize(uint64(sizeBytes))
-			metrics.AddCopyReadDocumentCount(len(documents))
-			metrics.SetCopyReadBatchDurationSeconds(elapsed)
-
-			s.readBatchCh <- readBatch{
-				ID:        batchID,
-				Documents: documents,
-				SizeBytes: sizeBytes,
-			}
+			s.sendReadBatch(ctx, readBatch{ID: batchID, Documents: documents, SizeBytes: sizeBytes}, lastSentAt)
 
 			batchID = s.nextBatchID()
 			documents = make([]any, 0, config.MaxInsertBatchSize)
@@ -598,7 +580,7 @@ func (s *collectionCopySession) readSegment(ctx context.Context, cur *mongo.Curs
 
 	err := cur.Err()
 	if err != nil {
-		zl.Trace().
+		log.Ctx(ctx).Unwrap().Trace().
 			Err(err).
 			Uint32("id", batchID).
 			Int("count", len(documents)).
@@ -613,26 +595,28 @@ func (s *collectionCopySession) readSegment(ctx context.Context, cur *mongo.Curs
 		return nil
 	}
 
-	elapsed := time.Since(lastSentAt)
-
-	zl.Trace().
-		Uint32("id", batchID).
-		Int("count", len(documents)).
-		Int("size_bytes", sizeBytes).
-		Dur("elapsed", elapsed.Round(time.Millisecond)).
-		Msgf("read batch %d", batchID)
-
-	metrics.AddCopyReadSize(uint64(sizeBytes))
-	metrics.AddCopyReadDocumentCount(len(documents))
-	metrics.SetCopyReadBatchDurationSeconds(elapsed)
-
-	s.readBatchCh <- readBatch{
-		ID:        batchID,
-		Documents: documents,
-		SizeBytes: sizeBytes,
-	}
+	s.sendReadBatch(ctx, readBatch{ID: batchID, Documents: documents, SizeBytes: sizeBytes}, lastSentAt)
 
 	return nil
+}
+
+// sendReadBatch records the metrics of batch, read since startedAt, and queues
+// it for insertion.
+func (s *collectionCopySession) sendReadBatch(ctx context.Context, batch readBatch, startedAt time.Time) {
+	elapsed := time.Since(startedAt)
+
+	log.Ctx(ctx).Unwrap().Trace().
+		Uint32("id", batch.ID).
+		Int("count", len(batch.Documents)).
+		Int("size_bytes", batch.SizeBytes).
+		Dur("elapsed", elapsed.Round(time.Millisecond)).
+		Msgf("read batch %d", batch.ID)
+
+	metrics.AddCopyReadSize(uint64(batch.SizeBytes)) //nolint:gosec
+	metrics.AddCopyReadDocumentCount(len(batch.Documents))
+	metrics.SetCopyReadBatchDurationSeconds(elapsed)
+
+	s.readBatchCh <- batch
 }
 
 // readBatch represents a batch of documents read from a segment.

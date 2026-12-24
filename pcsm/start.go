@@ -67,22 +67,28 @@ func (p *PCSM) Start(ctx context.Context, options *StartOptions) error {
 	p.lock.Unlock()
 
 	return save(ctx, data, func(saved bool) error {
-		p.lock.Lock()
-		defer p.lock.Unlock()
-
-		p.startPending = false
-		if !saved {
-			return nil
-		}
-		launchErr := p.launchStartLocked(parent, settings, opts.PauseOnInitialSync)
-		if launchErr != nil {
-			// The next ACTIVE tenure can restore this migration even though
-			// it cannot launch in the tenure that saved it.
-			return errStartSaved
-		}
-
-		return nil
+		return p.finishStart(parent, settings, opts.PauseOnInitialSync, saved)
 	})
+}
+
+// finishStart ends a start after the save of its checkpoint, and launches the
+// migration when it was saved.
+func (p *PCSM) finishStart(parent context.Context, settings migrationSettings, pauseOnInitialSync, saved bool) error {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	p.startPending = false
+	if !saved {
+		return nil
+	}
+	launchErr := p.launchStartLocked(parent, settings, pauseOnInitialSync)
+	if launchErr != nil {
+		// The next ACTIVE tenure can restore this migration even though
+		// it cannot launch in the tenure that saved it.
+		return errStartSaved
+	}
+
+	return nil
 }
 
 func (p *PCSM) checkStartStateLocked() error {

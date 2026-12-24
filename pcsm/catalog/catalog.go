@@ -3,12 +3,12 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"maps"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 
@@ -1501,12 +1501,8 @@ func (c *Catalog) Finalize(ctx context.Context) ([]UnsuccessfulIndex, error) {
 		lg.Errorf(errors.Join(idxErrors...), "Finalize indexes")
 	}
 
-	sort.Slice(report, func(i, j int) bool {
-		if report[i].Namespace != report[j].Namespace {
-			return report[i].Namespace < report[j].Namespace
-		}
-
-		return report[i].Name < report[j].Name
+	slices.SortStableFunc(report, func(a, b UnsuccessfulIndex) int {
+		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
 	})
 
 	return report, nil

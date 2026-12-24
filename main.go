@@ -85,52 +85,77 @@ func newRootCmd() *cobra.Command {
 		SilenceUsage: true,
 
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			err := config.Load(cmd, cfg)
-			if err != nil {
-				return errors.Wrap(err, "load config")
-			}
-
-			logLevel, err := zerolog.ParseLevel(cfg.Log.Level)
-			if err != nil {
-				logLevel = zerolog.InfoLevel
-			}
-
-			logOutput := os.Stdout
-			// subcommands log to stderr
-			if cmd.HasParent() {
-				logOutput = os.Stderr
-			}
-
-			lg := log.InitGlobals(logLevel, cfg.Log.JSON, cfg.Log.NoColor, logOutput)
-			ctx := lg.WithContext(context.Background())
-			cmd.SetContext(ctx)
-
-			config.WarnDeprecatedEnvVars(ctx)
-
-			return nil
+			return initCommand(cmd, cfg)
 		},
 
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			err := config.Validate(cfg)
-			if err != nil {
-				return errors.Wrap(err, "validate config")
-			}
-
-			if cfg.ResetState {
-				err := resetState(cmd.Context(), cfg)
-				if err != nil {
-					return err
-				}
-
-				log.New("cli").Info("State has been reset")
-			}
-
-			log.Ctx(cmd.Context()).Info("Percona ClusterSync for MongoDB " + buildVersion())
-
-			return runServer(cfg)
+			return runRoot(cmd, cfg)
 		},
 	}
 
+	addRootFlags(rootCmd)
+
+	rootCmd.AddCommand(
+		newVersionCmd(),
+		newStatusCmd(cfg),
+		newStartCmd(cfg),
+		newFinalizeCmd(cfg),
+		newPauseCmd(cfg),
+		newResumeCmd(cfg),
+		newResetCmd(cfg),
+	)
+
+	return rootCmd
+}
+
+// initCommand loads the configuration and sets up logging for cmd.
+func initCommand(cmd *cobra.Command, cfg *config.Config) error {
+	err := config.Load(cmd, cfg)
+	if err != nil {
+		return errors.Wrap(err, "load config")
+	}
+
+	logLevel, err := zerolog.ParseLevel(cfg.Log.Level)
+	if err != nil {
+		logLevel = zerolog.InfoLevel
+	}
+
+	logOutput := os.Stdout
+	// subcommands log to stderr
+	if cmd.HasParent() {
+		logOutput = os.Stderr
+	}
+
+	lg := log.InitGlobals(logLevel, cfg.Log.JSON, cfg.Log.NoColor, logOutput)
+	ctx := lg.WithContext(context.Background())
+	cmd.SetContext(ctx)
+
+	config.WarnDeprecatedEnvVars(ctx)
+
+	return nil
+}
+
+func runRoot(cmd *cobra.Command, cfg *config.Config) error {
+	err := config.Validate(cfg)
+	if err != nil {
+		return errors.Wrap(err, "validate config")
+	}
+
+	if cfg.ResetState {
+		err = resetState(cmd.Context(), cfg)
+		if err != nil {
+			return err
+		}
+
+		log.New("cli").Info("State has been reset")
+	}
+
+	log.Ctx(cmd.Context()).Info("Percona ClusterSync for MongoDB " + buildVersion())
+
+	return runServer(cfg)
+}
+
+func addRootFlags(rootCmd *cobra.Command) {
 	// Persistent flags (available to all subcommands)
 	rootCmd.PersistentFlags().String("log-level", "info", "Log level")
 	rootCmd.PersistentFlags().Bool("log-json", false, "Output log in JSON format")
@@ -172,18 +197,6 @@ func newRootCmd() *cobra.Command {
 	// Recovery checkpoint interval: hidden, mainly for tests. 0 means default.
 	rootCmd.Flags().Duration("recovery-checkpoint-interval", 0, "")
 	rootCmd.Flags().MarkHidden("recovery-checkpoint-interval") //nolint:errcheck
-
-	rootCmd.AddCommand(
-		newVersionCmd(),
-		newStatusCmd(cfg),
-		newStartCmd(cfg),
-		newFinalizeCmd(cfg),
-		newPauseCmd(cfg),
-		newResumeCmd(cfg),
-		newResetCmd(cfg),
-	)
-
-	return rootCmd
 }
 
 func newVersionCmd() *cobra.Command {
