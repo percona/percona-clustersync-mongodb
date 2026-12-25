@@ -2336,13 +2336,10 @@ func (r *Repl) applyShardCollection(ctx context.Context, change *ChangeEvent) er
 		change.Namespace.Collection,
 		event.OperationDescription.ShardKey,
 		event.OperationDescription.Unique)
-	if err != nil {
-		return err //nolint:wrapcheck // Classified and wrapped by applyDDLChange.
-	}
 
 	lg.Infof("Collection %q has been sharded", change.Namespace)
 
-	return nil
+	return err //nolint:wrapcheck // Classified and wrapped by applyDDLChange.
 }
 
 // applyDropDatabase replays a source dropDatabase. It reaches here when the
