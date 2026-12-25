@@ -17,7 +17,6 @@ linters:
     - varnamelen
     - wsl
     - wsl_v5
-    - funcorder
   settings:
     cyclop:
       max-complexity: 10
@@ -31,6 +30,10 @@ linters:
         # built from a bare name can address the wrong database.
         - pattern: '^\w+\.target\.Database$'
           msg: Catalog target database handles come from targetHandle.
+    funcorder:
+      # Exported and unexported methods may alternate: a helper belongs next to
+      # its caller.
+      struct-method: false
     funlen:
       lines: 60
       statements: 40

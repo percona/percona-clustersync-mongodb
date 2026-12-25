@@ -50,24 +50,10 @@ type Resolver struct {
 	mapping map[string]string
 }
 
-// allowAll is the scope of a resolver built without namespace lists.
-//
-//nolint:gochecknoglobals // Read-only: a scope is immutable once built.
-var allowAll = AllowAll()
-
 // Unmapped returns the resolver of a migration with the given scope and no
 // namespace mapping.
 func Unmapped(scope *Scope) Resolver {
 	return Resolver{scope: scope}
-}
-
-// Scope returns the migration's scope: which source namespaces are eligible for replication.
-func (r Resolver) Scope() *Scope {
-	if r.scope == nil {
-		return allowAll
-	}
-
-	return r.scope
 }
 
 // mappingRules is the set of checks a constructor applies to a mapping.
@@ -129,6 +115,20 @@ func RestoreResolver(include, exclude []string, mapping map[string]string, opts 
 	}
 
 	return r, nil
+}
+
+// allowAll is the scope of a resolver built without namespace lists.
+//
+//nolint:gochecknoglobals // Read-only: a scope is immutable once built.
+var allowAll = AllowAll()
+
+// Scope returns the migration's scope: which source namespaces are eligible for replication.
+func (r Resolver) Scope() *Scope {
+	if r.scope == nil {
+		return allowAll
+	}
+
+	return r.scope
 }
 
 // Selected reports whether source namespace db.coll is in scope (see
