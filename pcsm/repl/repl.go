@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"sync"
@@ -871,9 +872,12 @@ func (r *Repl) watchChangeEvents(
 	changeCh chan<- *ChangeEvent,
 	pos *readPosition,
 ) error {
+	//nolint:gosec // Capped to fit, and applyDefaults left it above zero.
+	batchSize := int32(min(r.options.ChangeStreamBatchSize, math.MaxInt32))
+
 	cur, err := r.source.Watch(ctx, mongo.Pipeline{},
 		streamOptions.SetShowExpandedEvents(true).
-			SetBatchSize(int32(r.options.ChangeStreamBatchSize)). //nolint:gosec // Not checked: a value above MaxInt32 wraps.
+			SetBatchSize(batchSize).
 			SetMaxAwaitTime(config.ChangeStreamAwaitTime))
 	if err != nil {
 		return errors.Wrap(err, "open")
