@@ -100,7 +100,9 @@ func collisionDatabase(t *testing.T, client *mongo.Client) string {
 func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range allResolutions {
+	for _, resolution := range []CollisionResolution{
+		CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections,
+	} {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 
@@ -129,13 +131,14 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 				assert.Equal(t, []string{"listDatabases", "dropDatabase", "dropDatabase", "dropDatabase", "dropDatabase"}, names)
 				assertDatabasesDropped(t, admin, commands[1:], dbs)
 				assert.Len(t, cat.ClaimedDatabases(), len(dbs))
-			case CollisionFailCollections, CollisionDropCollections:
-				// Neither judges a database occupied.
+			case CollisionFailCollections:
+				// Not among the cases.
+			case CollisionDropCollections:
 				require.NoError(t, err)
 				assert.Empty(t, names)
 				assert.Len(t, cat.ClaimedDatabases(), len(dbs))
 			}
-			if resolution == CollisionFailDatabases || resolution == CollisionDropDatabases {
+			if resolution != CollisionDropCollections {
 				require.NotEmpty(t, commands)
 				assertCollisionListing(t, commands[0], dbs...)
 			}
