@@ -550,7 +550,7 @@ func parseDMLEvent(data bson.Raw, opType OperationType) (any, error) {
 		err   error
 	)
 
-	switch opType { //nolint:exhaustive
+	switch opType { //nolint:exhaustive // The callers pass only DML types.
 	case Insert:
 		event, err = decodeEvent[InsertEvent](data)
 	case Update:
@@ -607,7 +607,7 @@ func parseDDLBody(data bson.Raw, opType OperationType) (any, error) {
 		err   error
 	)
 
-	switch opType { //nolint:exhaustive
+	switch opType { //nolint:exhaustive // parseChangeEvent passes only these types.
 	case Create:
 		event, err = decodeEvent[CreateEvent](data)
 	case CreateIndexes:

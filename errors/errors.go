@@ -25,7 +25,7 @@ func (w *wrappedError) Unwrap() error {
 //
 //go:inline
 func New(text string) error {
-	return errors.New(text) //nolint:err113
+	return errors.New(text) //nolint:err113 // The caller names the error; this only forwards.
 }
 
 // Errorf formats an error according to a format specifier.
@@ -34,7 +34,7 @@ func New(text string) error {
 //
 //go:inline
 func Errorf(format string, vals ...any) error {
-	return fmt.Errorf(format, vals...) //nolint:err113
+	return fmt.Errorf(format, vals...) //nolint:err113 // The caller names the error; this only forwards.
 }
 
 // Wrap adds a message to an existing error.

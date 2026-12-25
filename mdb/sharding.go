@@ -28,7 +28,7 @@ func DatabasePlacementTime(ctx context.Context, m *mongo.Client, db string) (bso
 			FindOne(ctx, bson.D{{"_id", db}}).
 			Decode(&entry)
 
-		return entry.Version.Timestamp, err //nolint:wrapcheck
+		return entry.Version.Timestamp, err //nolint:wrapcheck // ErrNoDocuments is checked below, the rest wrapped.
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
@@ -58,7 +58,7 @@ func ListShards(ctx context.Context, m *mongo.Client) ([]string, error) {
 			RunCommand(ctx, bson.D{{Key: "listShards", Value: 1}}).
 			Decode(out)
 
-		return out, err //nolint:wrapcheck
+		return out, err //nolint:wrapcheck // Wrapped below, after the retries.
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		return nil, errors.Wrap(err, "listShards")
@@ -90,7 +90,7 @@ func SplitChunkAt(ctx context.Context, m *mongo.Client, ns string, middle bson.D
 			return nil
 		}
 
-		return cmdErr //nolint:wrapcheck
+		return cmdErr //nolint:wrapcheck // Wrapped below, after the retries.
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		return errors.Wrapf(err, "split %s", ns)
@@ -146,7 +146,7 @@ func EstimateChunkSize(
 			{Key: "estimate", Value: true},
 		}).Decode(out)
 
-		return out, err //nolint:wrapcheck
+		return out, err //nolint:wrapcheck // Wrapped below, after the retries.
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		return 0, errors.Wrapf(err, "dataSize %s", ns)

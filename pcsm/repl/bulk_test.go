@@ -1,4 +1,4 @@
-package repl //nolint:testpackage
+package repl //nolint:testpackage // Drives the unexported bulk writers.
 
 import (
 	"strconv"

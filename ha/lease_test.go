@@ -1,4 +1,4 @@
-package ha //nolint:testpackage
+package ha //nolint:testpackage // Drives the unexported leaseTick.
 
 import (
 	"context"

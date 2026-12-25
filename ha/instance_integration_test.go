@@ -1,7 +1,7 @@
 //go:build integration
 
 //nolint:paralleltest // The HA integration suite shares one instances collection.
-package ha //nolint:testpackage
+package ha //nolint:testpackage // Shares TestMain with the lease tests.
 
 import (
 	"context"

@@ -17,7 +17,7 @@ type filterCase struct {
 
 // filterCases returns the namespace filter matrix. [sel.MakeFilter] and
 // [sel.Resolver.Selected] must both give these verdicts.
-func filterCases() []filterCase { //nolint:maintidx
+func filterCases() []filterCase { //nolint:maintidx // One flat case table, without logic to split.
 	return []filterCase{
 		// Core filter modes
 		{

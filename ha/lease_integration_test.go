@@ -1,7 +1,7 @@
 //go:build integration
 
 //nolint:paralleltest // The HA integration suite shares one lease document.
-package ha //nolint:testpackage
+package ha //nolint:testpackage // Calls the unexported tryAcquireOrRenew.
 
 import (
 	"context"

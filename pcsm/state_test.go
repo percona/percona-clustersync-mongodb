@@ -1,4 +1,4 @@
-package pcsm //nolint:testpackage
+package pcsm //nolint:testpackage // Sets the unexported state of the pipeline.
 
 import (
 	"context"

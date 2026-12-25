@@ -334,7 +334,7 @@ func (p *PCSM) checkpointLocked(state State) ([]byte, error) {
 		cp.State = StatePaused
 	}
 
-	return bson.Marshal(cp) //nolint:wrapcheck
+	return bson.Marshal(cp) //nolint:wrapcheck // The callers name it a checkpoint error.
 }
 
 func (p *PCSM) Recover(ctx context.Context, data []byte) error {

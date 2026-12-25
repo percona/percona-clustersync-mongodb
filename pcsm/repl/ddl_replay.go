@@ -233,9 +233,9 @@ func describeState(s mdb.NamespaceState) string {
 func (r *Repl) ddlTargetDatabases(change *ChangeEvent) ([]string, bool) {
 	db := change.Namespace.Database
 
-	switch change.OperationType { //nolint:exhaustive
+	switch change.OperationType { //nolint:exhaustive // The other events send nothing to the target.
 	case Create:
-		event := change.Event.(CreateEvent) //nolint:forcetypeassert
+		event := change.Event.(CreateEvent) //nolint:forcetypeassert // DDL parsing supplied the create body.
 
 		// A create leaked by a movePrimary is catalog bookkeeping only.
 		return []string{db}, !event.IsTimeseries() && !r.isMovePrimaryCreate(change)
@@ -247,7 +247,7 @@ func (r *Repl) ddlTargetDatabases(change *ChangeEvent) ([]string, bool) {
 		return nil, true
 
 	case CreateIndexes:
-		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert
+		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert // DDL parsing supplied the createIndexes body.
 
 		return []string{db}, slices.ContainsFunc(event.OperationDescription.Indexes,
 			func(index *mdb.IndexSpecification) bool { return index.Name != catalog.IDIndex })
@@ -256,7 +256,7 @@ func (r *Repl) ddlTargetDatabases(change *ChangeEvent) ([]string, bool) {
 		return []string{db}, true
 
 	case Modify:
-		event := change.Event.(ModifyEvent) //nolint:forcetypeassert
+		event := change.Event.(ModifyEvent) //nolint:forcetypeassert // DDL parsing supplied the modify body.
 
 		return []string{db}, modifySends(&event.OperationDescription)
 
@@ -275,7 +275,8 @@ func (r *Repl) ddlTargetDatabases(change *ChangeEvent) ([]string, bool) {
 func (r *Repl) renameTargetDatabases(change *ChangeEvent) []string {
 	db := change.Namespace.Database
 
-	to := change.Event.(RenameEvent).OperationDescription.To.Database //nolint:forcetypeassert
+	//nolint:forcetypeassert // DDL parsing supplied the rename body.
+	to := change.Event.(RenameEvent).OperationDescription.To.Database
 	if to == db || r.leavesScope(change) {
 		return []string{db}
 	}

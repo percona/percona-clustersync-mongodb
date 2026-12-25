@@ -64,7 +64,7 @@ func Connect(ctx context.Context, uri string, cfg *config.Config) (*mongo.Client
 
 	conn, err := mongo.Connect(opts)
 	if err != nil {
-		return nil, err //nolint:wrapcheck
+		return nil, err //nolint:wrapcheck // The callers wrap it as a connect error.
 	}
 
 	err = util.CtxWithTimeout(ctx, config.PingTimeout, func(ctx context.Context) error {
@@ -185,7 +185,7 @@ func sanitizeMongoURI(uri string) (string, error) {
 	return ret, nil
 }
 
-//nolint:gochecknoglobals
+//nolint:gochecknoglobals // Read-only; a slice can't be a constant.
 var allowedConnStringOptions = []string{
 	"appname",
 	"replicaset",

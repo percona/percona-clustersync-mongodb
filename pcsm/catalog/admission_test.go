@@ -166,7 +166,8 @@ func (t *memoryTarget) createCollection(_ context.Context, ns targetNamespace, o
 			pipeline, _ := bson.Marshal(bson.D{})
 			t.putAt(ns, mdb.NamespaceState{
 				Exists: true, View: true,
-				Definition: &mdb.ViewDefinition{ViewOn: opt.Value.(string), Pipeline: pipeline}, //nolint:forcetypeassert
+				//nolint:forcetypeassert // The catalog passes viewOn as a string.
+				Definition: &mdb.ViewDefinition{ViewOn: opt.Value.(string), Pipeline: pipeline},
 			})
 
 			return nil

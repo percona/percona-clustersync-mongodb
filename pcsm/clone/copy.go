@@ -157,10 +157,10 @@ func NewCopyManager(
 		lg.Info("Config: SegmentSizeBytes: auto (per collection)")
 	} else {
 		lg.Infof("Config: SegmentSizeBytes: %d (%s)", opts.SegmentSizeBytes,
-			humanize.Bytes(uint64(opts.SegmentSizeBytes))) //nolint:gosec
+			humanize.Bytes(uint64(opts.SegmentSizeBytes))) //nolint:gosec // applyDefaults left it above zero here.
 	}
 	lg.Infof("Config: ReadBatchSizeBytes: %d (%s)", opts.ReadBatchSizeBytes,
-		humanize.Bytes(uint64(opts.ReadBatchSizeBytes))) //nolint:gosec
+		humanize.Bytes(uint64(opts.ReadBatchSizeBytes))) //nolint:gosec // applyDefaults raised it to the minimum.
 
 	insertCtx, cancelInsert := context.WithCancel(ctx)
 
@@ -369,7 +369,7 @@ func (cm *CopyManager) copyCollection(
 
 	var nextSegment nextSegmentFunc
 
-	if isCapped { //nolint:nestif
+	if isCapped { //nolint:nestif // Each branch creates its segmenter; both stop at an empty collection.
 		segmenter, err := NewCappedSegmenter(ctx,
 			cm.source, namespace, cm.options.ReadBatchSizeBytes)
 		if err != nil {
@@ -475,12 +475,12 @@ func (cm *CopyManager) insertBatch(ctx context.Context, task insertTask) {
 		Dur("elapsed", elapsed.Round(time.Millisecond)).
 		Msgf("inserted batch %d", task.ID)
 
-	metrics.AddCopyInsertSize(uint64(task.SizeBytes)) //nolint:gosec
+	metrics.AddCopyInsertSize(uint64(task.SizeBytes)) //nolint:gosec // A sum of lengths is not negative.
 	metrics.AddCopyInsertDocumentCount(len(task.Documents))
 	metrics.SetCopyInsertBatchDurationSeconds(elapsed)
 
 	task.OnDone(CopyProgressUpdate{
-		SizeBytes: uint64(task.SizeBytes), //nolint:gosec
+		SizeBytes: uint64(task.SizeBytes), //nolint:gosec // A sum of lengths is not negative.
 		Count:     count,
 	})
 }
@@ -612,7 +612,7 @@ func (s *collectionCopySession) sendReadBatch(ctx context.Context, batch readBat
 		Dur("elapsed", elapsed.Round(time.Millisecond)).
 		Msgf("read batch %d", batch.ID)
 
-	metrics.AddCopyReadSize(uint64(batch.SizeBytes)) //nolint:gosec
+	metrics.AddCopyReadSize(uint64(batch.SizeBytes)) //nolint:gosec // A sum of lengths is not negative.
 	metrics.AddCopyReadDocumentCount(len(batch.Documents))
 	metrics.SetCopyReadBatchDurationSeconds(elapsed)
 
@@ -636,7 +636,7 @@ type insertTask struct {
 	OnDone func(CopyProgressUpdate)
 }
 
-//nolint:gochecknoglobals
+//nolint:gochecknoglobals // Read-only; the driver takes options as a pointer.
 var insertOptions = options.InsertMany().SetOrdered(false).SetBypassDocumentValidation(true)
 
 // Segmenter splits a MongoDB collection into logical segments based on _id ranges.
@@ -664,7 +664,7 @@ func (k *keyRange) IsZero() bool {
 
 type segmentKey = bson.RawValue
 
-var nilSegmentID segmentKey //nolint:gochecknoglobals
+var nilSegmentID segmentKey //nolint:gochecknoglobals // The zero key; never written.
 
 // SegmentOptions configures how a MongoDB collection is segmented during cloning.
 // It defines the logical segment size in bytes, the read batch size, and the desired
@@ -774,14 +774,14 @@ func segmentSizes(
 	log.Ctx(ctx).Infof(
 		"Segmenter for %s.%s: %s (%d docs), segmentation: %s, segment size: %d docs, segments: ~%d",
 		ns.Database, ns.Collection,
-		humanize.Bytes(uint64(stats.Size)), //nolint:gosec
+		humanize.Bytes(uint64(stats.Size)), //nolint:gosec // A collection size is not negative.
 		docCount,
 		segmentMode,
 		segmentSize,
 		expectedSegments,
 	)
 
-	//nolint:gosec
+	//nolint:gosec // At most BatchSizeBytes, an int32.
 	batchSize := int32(min(int64(opts.BatchSizeBytes)/stats.AvgObjSize, math.MaxInt32))
 
 	return segmentSize, batchSize
@@ -854,7 +854,7 @@ func (seg *Segmenter) doNext(ctx context.Context) (*mongo.Cursor, error) {
 			bson.D{{"_id", bson.D{{"$gte", seg.currIDRange.Min}, {"$lte", maxKey}}}},
 			options.Find().SetSort(bson.D{{"_id", 1}}).SetBatchSize(seg.batchSize))
 
-		return inner //nolint:wrapcheck
+		return inner //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return nil, errors.Wrap(err, "query")
@@ -891,14 +891,14 @@ func (seg *Segmenter) findSegmentMaxKey(
 				SetProjection(bson.D{{"_id", 1}}),
 		).Raw()
 
-		return inner //nolint:wrapcheck
+		return inner //nolint:wrapcheck // ErrNoDocuments is checked below; doNext wraps the rest.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
 			return maxKey, nil
 		}
 
-		return nilSegmentID, err //nolint:wrapcheck
+		return nilSegmentID, err //nolint:wrapcheck // doNext wraps it.
 	}
 
 	return raw.Lookup("_id"), nil
@@ -1008,7 +1008,7 @@ func getMultiTypeIDKeyRanges(ctx context.Context, mcoll *mongo.Collection) ([]ke
 				}}},
 			})
 		if err != nil {
-			return err //nolint:wrapcheck
+			return err //nolint:wrapcheck // Wrapped below, after the retries.
 		}
 
 		return cur.All(ctx, &keyRanges)
@@ -1065,11 +1065,12 @@ func NewCappedSegmenter(
 	log.Ctx(ctx).Infof(
 		"Capped segmenter for %s.%s: %s (%d docs), copy sequentially, single segment covering entire collection",
 		ns.Database, ns.Collection,
-		humanize.Bytes(uint64(stats.Size)), //nolint:gosec
+		humanize.Bytes(uint64(stats.Size)), //nolint:gosec // A collection size is not negative.
 		docCount,
 	)
 
-	batchSize := int32(min(int64(batchSizeBytes)/stats.AvgObjSize, math.MaxInt32)) //nolint:gosec
+	//nolint:gosec // At most batchSizeBytes, an int32.
+	batchSize := int32(min(int64(batchSizeBytes)/stats.AvgObjSize, math.MaxInt32))
 	mcoll := m.Database(ns.Database).Collection(ns.Collection)
 
 	cs := &CappedSegmenter{
@@ -1095,7 +1096,7 @@ func (cs *CappedSegmenter) Next(ctx context.Context) (*mongo.Cursor, error) {
 		cur, inner = cs.mcoll.Find(ctx, bson.D{},
 			options.Find().SetHint(bson.D{{"$natural", 1}}).SetBatchSize(cs.batchSize))
 
-		return inner //nolint:wrapcheck
+		return inner //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return nil, errors.Wrap(err, "query")

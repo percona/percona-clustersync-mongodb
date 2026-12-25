@@ -289,7 +289,7 @@ func (cp *Checkpoint) UnmarshalBSONValue(typ byte, data []byte) error {
 
 	err = bson.Unmarshal(data, &stored)
 	if err != nil {
-		return err //nolint:wrapcheck
+		return err //nolint:wrapcheck // The driver's error has the path of the field.
 	}
 
 	records, err := mdb.DecodeStringMap(stored.TargetDatabases)

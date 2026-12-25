@@ -1,4 +1,4 @@
-package ha //nolint:testpackage
+package ha //nolint:testpackage // Builds an Instance from its unexported fields.
 
 import (
 	"context"

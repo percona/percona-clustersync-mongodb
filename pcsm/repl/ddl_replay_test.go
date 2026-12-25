@@ -376,7 +376,7 @@ func TestWorkerPool_ForgetDrainedUnpinsIdleWorkers(t *testing.T) {
 		w := hashDocumentKey(bson.Raw(raw).Lookup("documentKey").Value, 2)
 		if _, ok := keys[w]; !ok {
 			keys[w] = key
-			route(bson.Timestamp{T: 10 + uint32(w)}, key) //nolint:gosec
+			route(bson.Timestamp{T: 10 + uint32(w)}, key) //nolint:gosec // A worker index, 0 or 1.
 		}
 	}
 	require.NoError(t, pool.Barrier())

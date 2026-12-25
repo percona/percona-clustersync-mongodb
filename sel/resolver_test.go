@@ -69,7 +69,7 @@ func notSelected(source string) string {
 
 // admissionCases returns the rows [sel.NewResolver] must accept or refuse.
 // [sel.RestoreResolver] must accept every row accepted here.
-func admissionCases() []resolverCase { //nolint:maintidx
+func admissionCases() []resolverCase { //nolint:maintidx // One flat case table, without logic to split.
 	target63 := longName(63)
 	target64 := longName(64)
 	target32Runes := strings.Repeat("é", 32)

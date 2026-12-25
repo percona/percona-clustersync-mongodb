@@ -1,4 +1,4 @@
-package mdb //nolint:testpackage
+package mdb //nolint:testpackage // Tests the unexported parseServerVersion.
 
 import (
 	"testing"

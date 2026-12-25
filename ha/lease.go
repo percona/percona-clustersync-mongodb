@@ -203,7 +203,7 @@ func (m *Instance) tryInsertLease(ctx context.Context) error {
 			{fieldExpiresAt, now.Add(m.leaseTTL)},
 		})
 
-		return err //nolint:wrapcheck
+		return err //nolint:wrapcheck // The caller checks for a duplicate key, then wraps.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
 	return err //nolint:wrapcheck // caller inspects for duplicate-key
@@ -238,7 +238,7 @@ func (m *Instance) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bo
 			return nil
 		}
 		if decodeErr != nil {
-			return decodeErr //nolint:wrapcheck
+			return decodeErr //nolint:wrapcheck // Wrapped below, after the retries.
 		}
 
 		matched = true
@@ -301,7 +301,7 @@ func (m *Instance) releaseLease(ctx context.Context) error {
 			},
 		)
 
-		return err //nolint:wrapcheck
+		return err //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
 	return errors.Wrap(err, "release lease")
@@ -361,7 +361,7 @@ func DeleteLease(ctx context.Context, target *mongo.Client) error {
 			Collection(config.LeaseCollection).
 			DeleteMany(ctx, bson.D{})
 
-		return err //nolint:wrapcheck
+		return err //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
 	return errors.Wrap(err, "delete lease")

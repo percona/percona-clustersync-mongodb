@@ -1288,7 +1288,7 @@ func (c *Clone) collectCollectionSize(
 
 	collected.add(ns, sizeMapElem{
 		UUID:  spec.UUID,
-		Size:  uint64(stats.Size), //nolint:gosec
+		Size:  uint64(stats.Size), //nolint:gosec // A collection size is not negative.
 		Count: stats.Count,
 	})
 

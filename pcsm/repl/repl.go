@@ -798,7 +798,7 @@ func (r *Repl) watchWithRetry(
 ) error {
 	pos := &readPosition{start: start, invalidated: start.token != nil && start.invalidated}
 
-	return mdb.RetryWithBackoff( //nolint:wrapcheck
+	return mdb.RetryWithBackoff( //nolint:wrapcheck // The caller classifies it and names the watch.
 		ctx, func() error {
 			err := r.watchChangeEvents(ctx, pos.options(), changeCh, pos)
 			if err == nil {
@@ -873,7 +873,7 @@ func (r *Repl) watchChangeEvents(
 ) error {
 	cur, err := r.source.Watch(ctx, mongo.Pipeline{},
 		streamOptions.SetShowExpandedEvents(true).
-			SetBatchSize(int32(r.options.ChangeStreamBatchSize)). //nolint:gosec
+			SetBatchSize(int32(r.options.ChangeStreamBatchSize)). //nolint:gosec // Not checked: a value above MaxInt32 wraps.
 			SetMaxAwaitTime(config.ChangeStreamAwaitTime))
 	if err != nil {
 		return errors.Wrap(err, "open")
@@ -1221,7 +1221,7 @@ func (r *Repl) dispatch(ctx context.Context, change *ChangeEvent, lastRoutedTS *
 		return true
 	}
 
-	switch change.OperationType { //nolint:exhaustive
+	switch change.OperationType { //nolint:exhaustive // The default case takes every schema change.
 	case Insert, Update, Delete, Replace:
 		return r.dispatchDML(ctx, change, lastRoutedTS)
 
@@ -2148,7 +2148,7 @@ func (r *Repl) sendDDLChange(ctx context.Context, change *ChangeEvent) error {
 	ns := change.Namespace
 
 	//nolint:wrapcheck // Classified and wrapped by applyDDLChange.
-	switch change.OperationType { //nolint:exhaustive
+	switch change.OperationType { //nolint:exhaustive // The default case logs the types it does not apply.
 	case Create:
 		return r.applyCreate(ctx, change)
 
@@ -2159,7 +2159,7 @@ func (r *Repl) sendDDLChange(ctx context.Context, change *ChangeEvent) error {
 		return r.applyDropDatabase(ctx, change)
 
 	case CreateIndexes:
-		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert
+		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert // DDL parsing supplied the createIndexes body.
 
 		return r.catalog.CreateIndexes(ctx, ns.Database, ns.Collection, event.OperationDescription.Indexes)
 
@@ -2167,7 +2167,7 @@ func (r *Repl) sendDDLChange(ctx context.Context, change *ChangeEvent) error {
 		return r.applyDropIndexes(ctx, change)
 
 	case Modify:
-		event := change.Event.(ModifyEvent) //nolint:forcetypeassert
+		event := change.Event.(ModifyEvent) //nolint:forcetypeassert // DDL parsing supplied the modify body.
 
 		return r.doModify(ctx, ns, &event)
 
@@ -2216,7 +2216,7 @@ func (r *Repl) applyCreate(ctx context.Context, change *ChangeEvent) error {
 	lg := log.Ctx(ctx)
 	db, coll := change.Namespace.Database, change.Namespace.Collection
 
-	event := change.Event.(CreateEvent) //nolint:forcetypeassert
+	event := change.Event.(CreateEvent) //nolint:forcetypeassert // DDL parsing supplied the create body.
 	if event.IsTimeseries() {
 		lg.Warn("Timeseries is not supported. skipping")
 
@@ -2312,7 +2312,7 @@ func (r *Repl) isMovePrimaryDrop(change *ChangeEvent) bool {
 }
 
 func (r *Repl) applyDropIndexes(ctx context.Context, change *ChangeEvent) error {
-	event := change.Event.(DropIndexesEvent) //nolint:forcetypeassert
+	event := change.Event.(DropIndexesEvent) //nolint:forcetypeassert // DDL parsing supplied the dropIndexes body.
 
 	for _, index := range event.OperationDescription.Indexes {
 		err := r.catalog.DropIndex(ctx, change.Namespace.Database, change.Namespace.Collection, index.Name)
@@ -2333,7 +2333,7 @@ func (r *Repl) applyShardCollection(ctx context.Context, change *ChangeEvent) er
 		return nil
 	}
 
-	event := change.Event.(ShardCollectionEvent) //nolint:forcetypeassert
+	event := change.Event.(ShardCollectionEvent) //nolint:forcetypeassert // DDL parsing supplied the shardCollection body.
 
 	err := r.catalog.ShardCollection(ctx,
 		change.Namespace.Database,

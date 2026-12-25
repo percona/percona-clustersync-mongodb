@@ -282,7 +282,7 @@ func ListIndexes(
 	err := RunWithRetry(ctx, func(ctx context.Context) error {
 		cur, err := m.Database(db).Collection(coll).Indexes().List(ctx)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return err //nolint:wrapcheck // Wrapped below, after the retries.
 		}
 
 		return cur.All(ctx, &indexes)
@@ -331,7 +331,7 @@ func ListInProgressIndexBuilds(
 			{{"$project", bson.D{{"name", 1}}}},
 		})
 		if err != nil {
-			return err //nolint:wrapcheck
+			return err //nolint:wrapcheck // Wrapped below with the stage.
 		}
 		indexBuildsStage = cursorAllStage
 
@@ -445,7 +445,7 @@ func listIndexStats(ctx context.Context, m *mongo.Client, db, coll string) ([]in
 			{{indexStatsOpenStage, bson.D{}}},
 		})
 		if err != nil {
-			return err //nolint:wrapcheck
+			return err //nolint:wrapcheck // Wrapped below with the stage.
 		}
 		indexStatsStage = cursorAllStage
 
@@ -500,7 +500,7 @@ func GetCollectionShardingInfo(
 			FindOne(ctx, bson.M{"_id": collNS, "dropped": bson.M{"$ne": true}}).
 			Decode(info)
 
-		return info, err //nolint:wrapcheck
+		return info, err //nolint:wrapcheck // ErrNoDocuments is checked below, the rest wrapped.
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
@@ -550,14 +550,14 @@ func GetChunks(ctx context.Context, m *mongo.Client, uuid *bson.Binary) ([]Chunk
 			options.Find().SetSort(bson.D{{Key: "min", Value: 1}}),
 		)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return err //nolint:wrapcheck // Wrapped below with the stage.
 		}
 		defer cur.Close(ctx)
 
 		chunksStage = chunksErrorStage
 		cerr := cur.Err()
 		if cerr != nil {
-			return cerr //nolint:wrapcheck
+			return cerr //nolint:wrapcheck // Wrapped below with the stage.
 		}
 
 		chunksStage = chunksReadStage

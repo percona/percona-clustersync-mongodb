@@ -22,13 +22,13 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-//nolint:gochecknoglobals
+//nolint:gochecknoglobals // Upsert takes a pointer; sharing one saves an allocation per write.
 var yes = true // for ref
 
-//nolint:gochecknoglobals
+//nolint:gochecknoglobals // Read-only; the driver takes a collation as a pointer.
 var simpleCollation = &options.Collation{Locale: "simple"}
 
-//nolint:gochecknoglobals
+//nolint:gochecknoglobals // Read-only; the driver takes options as a pointer.
 var collectionBulkOptions = options.BulkWrite().
 	SetOrdered(true).
 	SetBypassDocumentValidation(false)
@@ -484,7 +484,7 @@ func (cbw *collectionBulkWrite) Do(ctx context.Context, m *mongo.Client) (int, e
 
 	err := grp.Wait()
 	if err != nil {
-		return 0, err //nolint:wrapcheck
+		return 0, err //nolint:wrapcheck // doWithRetry already names the failed write.
 	}
 
 	clear(cbw.writes)
@@ -771,7 +771,7 @@ func replaceWithDeleteInsert(
 	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, inner := coll.DeleteOne(ctx, bson.D{{Key: "_id", Value: docID}}, deleteOpts)
 
-		return inner //nolint:wrapcheck
+		return inner //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
 		return errors.Wrap(err, "delete before insert")
@@ -780,7 +780,7 @@ func replaceWithDeleteInsert(
 	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, inner := coll.InsertOne(ctx, replacement)
 
-		return inner //nolint:wrapcheck
+		return inner //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return errors.Wrap(err, "insert after delete")
@@ -847,7 +847,7 @@ func handleRecoverableUpdateError(
 	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, inner := targetColl.ReplaceOne(ctx, filter, doc, replaceOpts)
 
-		return inner //nolint:wrapcheck
+		return inner //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return errors.Wrap(err, "replace target with source doc")
@@ -878,7 +878,7 @@ func deleteTargetAfterSourceMissing(
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, inner := targetColl.DeleteOne(ctx, filter, deleteOpts)
 
-		return inner //nolint:wrapcheck
+		return inner //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
 		return errors.Wrap(err, "delete target after source missing")

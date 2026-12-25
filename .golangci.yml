@@ -41,8 +41,7 @@ linters:
       disabled-checks:
         # Contradicts nonamedreturns.
         - unnamedResult
-        # nolintlint's require-explanation is the same rule; it is not
-        # enabled yet.
+        # nolintlint's require-explanation enforces the same rule.
         - whyNoLint
         # Option, event and error structs are passed by value on purpose:
         # they are at most a few hundred bytes, and a copy can't be changed
@@ -67,6 +66,8 @@ linters:
     nolintlint:
       # A bare nolint silences every linter, later ones included.
       require-specific: true
+      # The reason must say why the code is right there, not repeat the finding.
+      require-explanation: true
     revive:
       rules:
         - name: var-naming

@@ -76,7 +76,7 @@ func getReadBatchSize() int {
 
 	size = max(size, 1)
 
-	return int(size) //nolint:gosec
+	return int(size) //nolint:gosec // Set by the developer; a useful size fits an int.
 }
 
 func getInsertBatchSize() int {
@@ -87,7 +87,7 @@ func getInsertBatchSize() int {
 
 	size = max(size, 1)
 
-	return int(size) //nolint:gosec
+	return int(size) //nolint:gosec // Set by the developer; a useful size fits an int.
 }
 
 func BenchmarkRead(b *testing.B) {
@@ -98,10 +98,10 @@ func BenchmarkRead(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer mc.Disconnect(ctx) //nolint:errcheck
+	defer mc.Disconnect(ctx) //nolint:errcheck // The benchmark is done; nothing depends on it.
 
 	stats, _ := mdb.GetCollStats(ctx, mc, ns.Database, ns.Collection)
-	b.Logf("read size %s\n", humanize.Bytes(uint64(stats.Size))) //nolint:gosec
+	b.Logf("read size %s\n", humanize.Bytes(uint64(stats.Size))) //nolint:gosec // A collection size is not negative.
 
 	if stats.AvgObjSize == 0 {
 		b.Fatal("zero AvgObjSize")
@@ -114,7 +114,7 @@ func BenchmarkRead(b *testing.B) {
 	defer file.Close()
 
 	mcoll := mc.Database(ns.Database).Collection(ns.Collection)
-	//nolint:gosec
+	//nolint:gosec // Set by the developer; a useful size fits an int32.
 	cur, err := mcoll.Find(ctx, bson.D{}, options.Find().SetBatchSize(int32(getReadBatchSize())))
 	if err != nil {
 		b.Fatal(err)
@@ -152,7 +152,7 @@ func BenchmarkInsert(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer mc.Disconnect(ctx) //nolint:errcheck
+	defer mc.Disconnect(ctx) //nolint:errcheck // The benchmark is done; nothing depends on it.
 
 	file, err := os.Open(ns.String() + ".bson")
 	if err != nil {
@@ -161,10 +161,10 @@ func BenchmarkInsert(b *testing.B) {
 	defer file.Close()
 
 	stats, _ := file.Stat()
-	b.Logf("insert size %s\n", humanize.Bytes(uint64(stats.Size()))) //nolint:gosec
+	b.Logf("insert size %s\n", humanize.Bytes(uint64(stats.Size()))) //nolint:gosec // A file size is not negative.
 
 	mcoll := mc.Database(ns.Database).Collection(ns.Collection)
-	mcoll.Drop(ctx) //nolint:errcheck
+	mcoll.Drop(ctx) //nolint:errcheck // insertBatches accepts the duplicates a failed drop leaves.
 
 	insertOptions := options.InsertMany().SetBypassDocumentValidation(true).SetOrdered(false)
 
@@ -189,7 +189,7 @@ func BenchmarkInsert(b *testing.B) {
 
 	var next *list.Element
 	for el := all.Front(); el != nil; el = next {
-		docCh <- el.Value.([]any) //nolint:forcetypeassert
+		docCh <- el.Value.([]any) //nolint:forcetypeassert // readInsertBatches stores only []any.
 		next = el.Next()
 		all.Remove(el)
 	}

@@ -122,7 +122,7 @@ func (t mongoTarget) listCollections(
 ) (map[string]mdb.NamespaceState, error) {
 	states, err := mdb.GetNamespaceStates(ctx, t.client, db, colls...)
 	if err != nil {
-		return nil, err //nolint:wrapcheck
+		return nil, err //nolint:wrapcheck // GetNamespaceStates names the database.
 	}
 
 	mongos, err := t.isMongos(ctx)

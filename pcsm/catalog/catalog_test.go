@@ -49,13 +49,13 @@ func runWithContainers(m *testing.M) (int, error) {
 	if err != nil {
 		return 0, errors.Wrap(err, "start source mongod")
 	}
-	defer source.Terminate(ctx) //nolint:errcheck
+	defer source.Terminate(ctx) //nolint:errcheck // The testcontainers reaper removes what is left.
 
 	target, err := startMongod(ctx)
 	if err != nil {
 		return 0, errors.Wrap(err, "start target mongod")
 	}
-	defer target.Terminate(ctx) //nolint:errcheck
+	defer target.Terminate(ctx) //nolint:errcheck // The testcontainers reaper removes what is left.
 
 	exitCode, _, err := source.Exec(ctx, []string{
 		"mongosh", "--quiet", "--eval",

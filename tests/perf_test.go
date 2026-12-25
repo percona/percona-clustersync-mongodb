@@ -18,7 +18,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
-var seed = time.Now().Unix() //nolint:gochecknoglobals
+var seed = time.Now().Unix() //nolint:gochecknoglobals // One seed per run, shared by the benchmarks.
 
 // BenchmarkInsertOne repeatedly inserts the same _id, accepting duplicate-key errors.
 func BenchmarkInsertOne(b *testing.B) {
@@ -31,13 +31,13 @@ func BenchmarkInsertOne(b *testing.B) {
 	if err != nil {
 		b.Fatalf("Failed to connect to MongoDB: %v", err)
 	}
-	defer client.Disconnect(b.Context()) //nolint:errcheck
+	defer client.Disconnect(b.Context()) //nolint:errcheck // The benchmark is done; nothing depends on it.
 
 	collection := client.Database("db_0").Collection("coll_0")
-	collection.Drop(b.Context()) //nolint:errcheck
+	collection.Drop(b.Context()) //nolint:errcheck // The benchmark accepts a document that is already there.
 
 	payload := make([]byte, humanize.KiByte)
-	rnd := rand.New(rand.NewSource(seed)) //nolint:gosec
+	rnd := rand.New(rand.NewSource(seed)) //nolint:gosec // Filler data needs no secure source.
 	rnd.Read(payload)
 
 	id := bson.NewObjectID()
@@ -68,13 +68,13 @@ func BenchmarkReplaceOne(b *testing.B) {
 	if err != nil {
 		b.Fatalf("Failed to connect to MongoDB: %v", err)
 	}
-	defer client.Disconnect(b.Context()) //nolint:errcheck
+	defer client.Disconnect(b.Context()) //nolint:errcheck // The benchmark is done; nothing depends on it.
 
 	collection := client.Database("db_0").Collection("coll_0")
-	collection.Drop(b.Context()) //nolint:errcheck
+	collection.Drop(b.Context()) //nolint:errcheck // The benchmark replaces a document that is already there.
 
 	payload := make([]byte, humanize.KiByte)
-	rnd := rand.New(rand.NewSource(seed)) //nolint:gosec
+	rnd := rand.New(rand.NewSource(seed)) //nolint:gosec // Filler data needs no secure source.
 	rnd.Read(payload)
 
 	id := bson.NewObjectID()
@@ -131,10 +131,10 @@ func performIndexTest(b *testing.B, opts performIndexTestOptions) {
 	ctx := b.Context()
 
 	source := connect(b, "TEST_SOURCE_URI")
-	defer source.Disconnect(ctx) //nolint:errcheck
+	defer source.Disconnect(ctx) //nolint:errcheck // The benchmark is done; nothing depends on it.
 
 	target := connect(b, "TEST_TARGET_URI")
-	defer target.Disconnect(ctx) //nolint:errcheck
+	defer target.Disconnect(ctx) //nolint:errcheck // The benchmark is done; nothing depends on it.
 
 	b.ResetTimer()
 
@@ -242,7 +242,8 @@ func copyDocuments(b *testing.B, source, target *mongo.Client, db, coll string) 
 	}()
 
 	cur, err := source.Database(db).Collection(coll).
-		Find(ctx, bson.D{}, options.Find().SetBatchSize(int32(maxReadCount))) //nolint:gosec
+		//nolint:gosec // At most MaxWriteBatchSizeBytes, which fits an int32.
+		Find(ctx, bson.D{}, options.Find().SetBatchSize(int32(maxReadCount)))
 	if err != nil {
 		return 0, errors.Wrap(err, "open cursor")
 	}

@@ -54,12 +54,13 @@ const (
 
 const mongoDBOperationTimeoutHelp = "Timeout for MongoDB operations (e.g., 30s, 5m)"
 
+//nolint:gochecknoglobals // The build sets these with -ldflags -X, which needs variables.
 var (
-	Version   = "v1.2.0" //nolint:gochecknoglobals
-	Platform  = ""       //nolint:gochecknoglobals
-	GitCommit = ""       //nolint:gochecknoglobals
-	GitBranch = ""       //nolint:gochecknoglobals
-	BuildTime = ""       //nolint:gochecknoglobals
+	Version   = "v1.2.0"
+	Platform  = ""
+	GitCommit = ""
+	GitBranch = ""
+	BuildTime = ""
 )
 
 func buildVersion() string {
@@ -162,7 +163,8 @@ func addRootFlags(rootCmd *cobra.Command) {
 	rootCmd.PersistentFlags().Bool("log-no-color", false, "Disable log color")
 
 	rootCmd.PersistentFlags().Bool("no-color", false, "")
-	rootCmd.PersistentFlags().MarkDeprecated("no-color", "use --log-no-color instead") //nolint:errcheck
+	//nolint:errcheck // Fails only for an unregistered flag.
+	rootCmd.PersistentFlags().MarkDeprecated("no-color", "use --log-no-color instead")
 
 	rootCmd.PersistentFlags().Int("port", config.DefaultServerPort, "Port number")
 
@@ -189,14 +191,14 @@ func addRootFlags(rootCmd *cobra.Command) {
 			strings.Join(config.DefaultClientCompressors(), ",")))
 
 	rootCmd.Flags().Bool("reset-state", false, "")
-	rootCmd.Flags().MarkHidden("reset-state") //nolint:errcheck
+	rootCmd.Flags().MarkHidden("reset-state") //nolint:errcheck // Fails only for an unregistered flag.
 
 	rootCmd.Flags().Bool("pause-on-initial-sync", false, "")
-	rootCmd.Flags().MarkHidden("pause-on-initial-sync") //nolint:errcheck
+	rootCmd.Flags().MarkHidden("pause-on-initial-sync") //nolint:errcheck // Fails only for an unregistered flag.
 
 	// Recovery checkpoint interval: hidden, mainly for tests. 0 means default.
 	rootCmd.Flags().Duration("recovery-checkpoint-interval", 0, "")
-	rootCmd.Flags().MarkHidden("recovery-checkpoint-interval") //nolint:errcheck
+	rootCmd.Flags().MarkHidden("recovery-checkpoint-interval") //nolint:errcheck // Fails only for an unregistered flag.
 }
 
 func newVersionCmd() *cobra.Command {
@@ -263,7 +265,7 @@ func addStartFlags(cmd *cobra.Command, namespaceMappingArgs *[]string) {
 	cmd.Flags().Bool("pause-on-initial-sync", false, "")
 	cmd.Flags().String("target-write-concern", "majority",
 		"Write concern for clone and change replication data writes (majority or a positive integer)")
-	cmd.Flags().MarkHidden("pause-on-initial-sync") //nolint:errcheck
+	cmd.Flags().MarkHidden("pause-on-initial-sync") //nolint:errcheck // Fails only for an unregistered flag.
 
 	cmd.Flags().StringSlice("include-namespaces", nil,
 		"Namespaces to include in the migration (e.g. db1.collection1,db2.collection2)")
@@ -293,7 +295,7 @@ func addCloneTuningFlags(cmd *cobra.Command) {
 		"Segment size for clone operations (e.g. \"500MB\", \"1GiB\"). Empty = auto.")
 
 	cmd.Flags().String("clone-read-batch-size", "", "")
-	cmd.Flags().MarkHidden("clone-read-batch-size") //nolint:errcheck
+	cmd.Flags().MarkHidden("clone-read-batch-size") //nolint:errcheck // Fails only for an unregistered flag.
 	cmd.Flags().Bool("clone-skip-presplit", false,
 		"Skip chunk pre-splitting of sharded collections on the target (keeps the native chunk layout)")
 }
@@ -689,7 +691,7 @@ func runServer(cfg *config.Config) error {
 
 	log.Ctx(ctx).Info("Starting HTTP server at http://" + addr)
 
-	return httpServer.ListenAndServe() //nolint:wrapcheck
+	return httpServer.ListenAndServe() //nolint:wrapcheck // The error names the address; main logs it.
 }
 
 type server struct {
@@ -2251,7 +2253,7 @@ func printJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 
-	return enc.Encode(v) //nolint:wrapcheck
+	return enc.Encode(v) //nolint:wrapcheck // The callers wrap it as a print error or ignore it.
 }
 
 func doStatusRequest(ctx context.Context, port int) error {
