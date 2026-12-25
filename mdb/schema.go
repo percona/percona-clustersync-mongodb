@@ -90,15 +90,6 @@ func DatabaseExists(ctx context.Context, m *mongo.Client, name string) (bool, er
 	return slices.Contains(names, name), nil
 }
 
-func listAllDatabaseNames(ctx context.Context, m *mongo.Client, filter bson.D) ([]string, error) {
-	names, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]string, error) {
-		return m.ListDatabaseNames(ctx, filter,
-			options.ListDatabases().SetAuthorizedDatabases(false))
-	}, DefaultRetryInterval, DefaultMaxRetries)
-
-	return names, err
-}
-
 // ListCollectionNames returns a list of non-system collection names in the specified database.
 func ListCollectionNames(ctx context.Context, m *mongo.Client, dbName string) ([]string, error) {
 	names, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]string, error) {
@@ -180,27 +171,6 @@ func (d *ViewDefinition) Equal(other *ViewDefinition) bool {
 		string(d.Collation) == string(other.Collation)
 }
 
-func viewDefinition(spec *CollectionSpecification) *ViewDefinition {
-	def := &ViewDefinition{}
-	if spec.Options == nil {
-		return def
-	}
-
-	def.ViewOn, _ = spec.Options.Lookup("viewOn").StringValueOK()
-
-	pipeline := spec.Options.Lookup("pipeline")
-	if pipeline.Type != 0 {
-		def.Pipeline = bson.Raw(pipeline.Value)
-	}
-
-	collation := spec.Options.Lookup("collation")
-	if collation.Type != 0 {
-		def.Collation = bson.Raw(collation.Value)
-	}
-
-	return def
-}
-
 // SameAs reports whether s and other describe the same occupant: both absent,
 // the same collection UUID, or both views.
 func (s NamespaceState) SameAs(other NamespaceState) bool {
@@ -247,6 +217,27 @@ func GetNamespaceStates(
 	}
 
 	return states, nil
+}
+
+func viewDefinition(spec *CollectionSpecification) *ViewDefinition {
+	def := &ViewDefinition{}
+	if spec.Options == nil {
+		return def
+	}
+
+	def.ViewOn, _ = spec.Options.Lookup("viewOn").StringValueOK()
+
+	pipeline := spec.Options.Lookup("pipeline")
+	if pipeline.Type != 0 {
+		def.Pipeline = bson.Raw(pipeline.Value)
+	}
+
+	collation := spec.Options.Lookup("collation")
+	if collation.Type != 0 {
+		def.Collation = bson.Raw(collation.Value)
+	}
+
+	return def
 }
 
 // GetCollectionNameByUUID retrieves the collection name by its UUID.
@@ -576,4 +567,13 @@ func GetChunks(ctx context.Context, m *mongo.Client, uuid *bson.Binary) ([]Chunk
 	}
 
 	return chunks, nil
+}
+
+func listAllDatabaseNames(ctx context.Context, m *mongo.Client, filter bson.D) ([]string, error) {
+	names, err := RunWithRetryVal(ctx, func(ctx context.Context) ([]string, error) {
+		return m.ListDatabaseNames(ctx, filter,
+			options.ListDatabases().SetAuthorizedDatabases(false))
+	}, DefaultRetryInterval, DefaultMaxRetries)
+
+	return names, err
 }

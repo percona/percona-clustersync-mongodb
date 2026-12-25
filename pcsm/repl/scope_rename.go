@@ -25,15 +25,6 @@ func (e RenameIntoScopeError) Error() string {
 		"its earlier documents were never copied: start a new migration"
 }
 
-// renameKind classifies a parsed rename by the source names it carries.
-func (r *Repl) renameKind(change *ChangeEvent) sel.RenameKind {
-	event := change.Event.(RenameEvent) //nolint:forcetypeassert // DDL parsing supplied the rename body.
-	from := change.eventNamespace()
-	to := event.OperationDescription.To
-
-	return r.resolver.Scope().Rename(from.Database, from.Collection, to.Database, to.Collection)
-}
-
 // leavesScope reports a rename that, under a failing resolution, only drops
 // the migration's own collection under the old name: its destination is
 // outside the scope and the migration writes nothing there.
@@ -159,4 +150,13 @@ func (r *Repl) renameSourceMissing(ctx context.Context, change *ChangeEvent) err
 		event.OperationDescription.To)
 
 	return nil
+}
+
+// renameKind classifies a parsed rename by the source names it carries.
+func (r *Repl) renameKind(change *ChangeEvent) sel.RenameKind {
+	event := change.Event.(RenameEvent) //nolint:forcetypeassert // DDL parsing supplied the rename body.
+	from := change.eventNamespace()
+	to := event.OperationDescription.To
+
+	return r.resolver.Scope().Rename(from.Database, from.Collection, to.Database, to.Collection)
 }

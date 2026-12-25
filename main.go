@@ -63,10 +63,6 @@ var (
 	BuildTime = ""
 )
 
-func buildVersion() string {
-	return Version + " " + GitCommit + " " + BuildTime
-}
-
 func main() {
 	rootCmd := newRootCmd()
 
@@ -154,6 +150,246 @@ func runRoot(cmd *cobra.Command, cfg *config.Config) error {
 	log.Ctx(cmd.Context()).Info("Percona ClusterSync for MongoDB " + buildVersion())
 
 	return runServer(cfg)
+}
+
+// runServer starts the HTTP server with the provided configuration.
+func runServer(cfg *config.Config) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv, err := createServer(ctx, cfg)
+	if err != nil {
+		return errors.Wrap(err, "new server")
+	}
+
+	go func() {
+		<-ctx.Done()
+
+		err := util.CtxWithTimeout(context.WithoutCancel(ctx), config.DisconnectTimeout, srv.Close)
+		if err != nil {
+			log.New("server").Error(err, "Close server")
+		}
+
+		os.Exit(0)
+	}()
+
+	port := cfg.Port
+	if port == 0 {
+		port = config.DefaultServerPort
+	}
+
+	host := cfg.ListenHost
+	if host == "" {
+		host = "localhost"
+	}
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	httpServer := http.Server{
+		Addr:    addr,
+		Handler: srv.Handler(),
+
+		ReadTimeout:       ServerReadTimeout,
+		ReadHeaderTimeout: ServerReadHeaderTimeout,
+	}
+
+	log.Ctx(ctx).Info("Starting HTTP server at http://" + addr)
+
+	return httpServer.ListenAndServe() //nolint:wrapcheck // The error names the address; main logs it.
+}
+
+// createServer creates a new server with the given options.
+//
+// Source and target connections are established eagerly, before the HA role is
+// known, so an unreachable source or incompatible version fails at boot rather
+// than on the PCSM failover path, and becoming ACTIVE stays low-latency. A STANDBY's idle
+// source connection carries only driver monitoring traffic.
+func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
+	source, err := connectCluster(ctx, cfg, "source", cfg.Source)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		if err != nil {
+			source.disconnect(ctx)
+		}
+	}()
+
+	target, err := connectCluster(ctx, cfg, "target", cfg.Target)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		if err != nil {
+			target.disconnect(ctx)
+		}
+	}()
+
+	err = checkClustersCompat(ctx, source, target)
+	if err != nil {
+		return nil, err
+	}
+
+	instance, err := joinGroup(ctx, cfg, target.client)
+	if err != nil {
+		return nil, err
+	}
+
+	s := &server{
+		cfg:            cfg,
+		sourceCluster:  source.client,
+		targetCluster:  target.client,
+		sourceVersion:  source.version,
+		sourceIsMongos: source.isMongos,
+		targetIsMongos: target.isMongos,
+		instance:       instance,
+		promRegistry:   newMetricsRegistry(instance),
+	}
+
+	// Settle holding before the HTTP server serves any request; see
+	// FirstLeaseTick. A won lease opens the first tenure.
+	s.instance.FirstLeaseTick(ctx, s.holdingObserver(ctx))
+
+	s.logInitialRole()
+
+	go s.instance.RunLease(ctx, s.holdingObserver(ctx))
+
+	return s, nil
+}
+
+// connectCluster connects to the cluster at uri and identifies it. The caller
+// disconnects it.
+func connectCluster(ctx context.Context, cfg *config.Config, side, uri string) (*cluster, error) {
+	client, err := mdb.Connect(ctx, uri, cfg)
+	if err != nil {
+		return nil, errors.Wrapf(err, "connect to %s cluster", side)
+	}
+
+	c := &cluster{side: side, client: client}
+
+	err = c.identify(ctx)
+	if err != nil {
+		c.disconnect(ctx)
+
+		return nil, err
+	}
+
+	cs, _ := connstring.Parse(uri)
+	log.Ctx(ctx).Infof("Connected to %s cluster [%s]: %s://%s",
+		side, c.version.FullString(), cs.Scheme, strings.Join(cs.Hosts, ","))
+
+	return c, nil
+}
+
+// checkClustersCompat reports why a migration from source to target is not
+// supported between their versions and FCVs.
+func checkClustersCompat(ctx context.Context, source, target *cluster) error {
+	lg := log.Ctx(ctx)
+
+	crossVersion, err := mdb.CheckVersionCompat(source.version, target.version)
+	if err != nil {
+		return errors.Wrap(err, "version check")
+	}
+
+	if crossVersion {
+		lg.Infof("Cross-version migration: source %s → target %s", source.version, target.version)
+	}
+
+	sourceFCV, err := mdb.GetFCV(ctx, source.client, source.isMongos)
+	if err != nil {
+		return errors.Wrap(err, "source FCV")
+	}
+
+	targetFCV, err := mdb.GetFCV(ctx, target.client, target.isMongos)
+	if err != nil {
+		return errors.Wrap(err, "target FCV")
+	}
+
+	err = mdb.CheckFCVCompat(sourceFCV, targetFCV)
+	if err != nil {
+		return errors.Wrap(err, "FCV check")
+	}
+
+	lg.Infof("FCV: source %s, target %s", sourceFCV, targetFCV)
+
+	if sourceFCV.Compare(targetFCV) < 0 {
+		lg.Warnf("Source FCV %[1]s is lower than target FCV %[2]s: a migration in the other "+
+			"direction (target to source) will not be possible unless the source FCV is raised to %[2]s",
+			sourceFCV, targetFCV)
+	}
+
+	return nil
+}
+
+// joinGroup registers this instance in its PCSM group on the target, unless an
+// instance of a version without groups is live there.
+func joinGroup(ctx context.Context, cfg *config.Config, target *mongo.Client) (*ha.Instance, error) {
+	err := checkNoLegacyInstance(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+
+	instance, err := ha.JoinGroup(ctx, target, ha.InstanceOptions{
+		Group:       cmp.Or(cfg.GroupName, config.DefaultGroup),
+		LeaseTTL:    cfg.HALeaseTTL,
+		Port:        cfg.Port,
+		PCSMVersion: buildVersion(),
+	})
+	if err != nil {
+		return nil, errors.Wrap(err, "join PCSM group")
+	}
+
+	log.Ctx(ctx).Infof("Config: HALeaseTTL: %s", instance.LeaseTTL())
+
+	return instance, nil
+}
+
+var errLegacyInstance = errors.New(
+	"live pre-0.10.0 PCSM instance detected on target cluster; " +
+		"stop it and run 'pcsm reset' before upgrading",
+)
+
+// checkNoLegacyInstance detects a live pre-0.10.0 PCSM instance on the target.
+// Pre-0.10 writers do not enforce the checkpoint fence.
+func checkNoLegacyInstance(ctx context.Context, target *mongo.Client) error {
+	var doc struct {
+		Time int64 `bson:"time"`
+	}
+
+	err := target.Database(config.PCSMDatabase).
+		Collection(config.LegacyHeartbeatCollection).
+		FindOne(ctx, bson.D{{"_id", "pcsm"}}).
+		Decode(&doc)
+
+	switch {
+	case err == nil:
+		if time.Since(time.Unix(doc.Time, 0)) < config.StaleHeartbeatDuration {
+			return errLegacyInstance
+		}
+
+		return nil
+
+	case errors.Is(err, mongo.ErrNoDocuments):
+		return nil
+
+	default:
+		return errors.Wrap(err, "check legacy heartbeat")
+	}
+}
+
+// newMetricsRegistry registers the metrics, publishes the HA identity and seeds
+// the role gauges so a STANDBY exports its state from the first scrape, before
+// FirstLeaseTick settles the role.
+func newMetricsRegistry(instance *ha.Instance) *prometheus.Registry {
+	registry := prometheus.NewRegistry()
+	metrics.Init(registry)
+
+	metrics.SetHAInfo(instance.InstanceID(), instance.Group())
+	role, term := instance.CurrentRole()
+	metrics.SetHARoleAndTerm(role == ha.RoleActive, int64(term))
+
+	return registry
 }
 
 func addRootFlags(rootCmd *cobra.Command) {
@@ -261,6 +497,79 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 	return cmd
 }
 
+// startRequestFromFlags builds the /start body from the command's flags and
+// cfg. Values the server would refuse are refused before the request is sent.
+func startRequestFromFlags(
+	cmd *cobra.Command,
+	cfg *config.Config,
+	namespaceMappingArgs []string,
+) (startRequest, error) {
+	var req startRequest
+
+	req.PauseOnInitialSync, _ = cmd.Flags().GetBool("pause-on-initial-sync")
+	req.IncludeNamespaces, _ = cmd.Flags().GetStringSlice("include-namespaces")
+	req.ExcludeNamespaces, _ = cmd.Flags().GetStringSlice("exclude-namespaces")
+
+	if cmd.Flags().Changed("ns-collision-resolution") {
+		req.NSCollisionResolution, _ = cmd.Flags().GetString("ns-collision-resolution")
+
+		_, err := catalog.ParseCollisionResolution(req.NSCollisionResolution)
+		if err != nil {
+			return startRequest{}, errors.Wrap(err, "ns-collision-resolution")
+		}
+	}
+
+	mapping, err := parseNamespaceMappingArgs(namespaceMappingArgs)
+	if err != nil {
+		return startRequest{}, err
+	}
+	req.NamespaceMapping = mapping
+
+	if cmd.Flags().Changed("target-write-concern") || cfg.TargetWriteConcern != "majority" {
+		_, err = config.ParseTargetWriteConcern(cfg.TargetWriteConcern)
+		if err != nil {
+			return startRequest{}, errors.Wrap(err, "invalid target write concern")
+		}
+		req.TargetWriteConcern = &cfg.TargetWriteConcern
+	}
+
+	err = req.setCloneTuning(&cfg.Clone, cmd.Flags().Changed("clone-skip-presplit"))
+	if err != nil {
+		return startRequest{}, err
+	}
+
+	req.setReplTuning(&cfg.Repl)
+	req.UseCollectionBulkWrite = nonZero(cfg.UseCollectionBulkWrite)
+
+	return req, nil
+}
+
+// parseNamespaceMappingArgs builds the mapping from the --namespace-mapping
+// occurrences. Each occurrence is a comma-separated list of src=dst entries;
+// a repeated source keeps its last target. An empty occurrence or entry is an
+// error, never "no mapping". So is an entry that is not valid UTF-8: the
+// request body would carry U+FFFD in place of its bytes, another name.
+func parseNamespaceMappingArgs(args []string) (namespaceMapping, error) {
+	var mapping namespaceMapping
+
+	for _, arg := range args {
+		for entry := range strings.SplitSeq(arg, ",") {
+			src, dst, _ := strings.Cut(entry, "=")
+			if src == "" || dst == "" || strings.Contains(dst, "=") || !utf8.ValidString(entry) {
+				return nil, errors.Errorf("invalid --namespace-mapping entry %q: expected src=dst", entry)
+			}
+
+			if mapping == nil {
+				mapping = make(namespaceMapping)
+			}
+
+			mapping[src] = dst
+		}
+	}
+
+	return mapping, nil
+}
+
 func addStartFlags(cmd *cobra.Command, namespaceMappingArgs *[]string) {
 	cmd.Flags().Bool("pause-on-initial-sync", false, "")
 	cmd.Flags().String("target-write-concern", "majority",
@@ -324,64 +633,6 @@ func addReplTuningFlags(cmd *cobra.Command) {
 
 	cmd.Flags().Bool("use-collection-bulk-write", false,
 		"Use collection-level bulk write instead of client bulk write")
-}
-
-// startRequestFromFlags builds the /start body from the command's flags and
-// cfg. Values the server would refuse are refused before the request is sent.
-func startRequestFromFlags(
-	cmd *cobra.Command,
-	cfg *config.Config,
-	namespaceMappingArgs []string,
-) (startRequest, error) {
-	var req startRequest
-
-	req.PauseOnInitialSync, _ = cmd.Flags().GetBool("pause-on-initial-sync")
-	req.IncludeNamespaces, _ = cmd.Flags().GetStringSlice("include-namespaces")
-	req.ExcludeNamespaces, _ = cmd.Flags().GetStringSlice("exclude-namespaces")
-
-	if cmd.Flags().Changed("ns-collision-resolution") {
-		req.NSCollisionResolution, _ = cmd.Flags().GetString("ns-collision-resolution")
-
-		_, err := catalog.ParseCollisionResolution(req.NSCollisionResolution)
-		if err != nil {
-			return startRequest{}, errors.Wrap(err, "ns-collision-resolution")
-		}
-	}
-
-	mapping, err := parseNamespaceMappingArgs(namespaceMappingArgs)
-	if err != nil {
-		return startRequest{}, err
-	}
-	req.NamespaceMapping = mapping
-
-	if cmd.Flags().Changed("target-write-concern") || cfg.TargetWriteConcern != "majority" {
-		_, err = config.ParseTargetWriteConcern(cfg.TargetWriteConcern)
-		if err != nil {
-			return startRequest{}, errors.Wrap(err, "invalid target write concern")
-		}
-		req.TargetWriteConcern = &cfg.TargetWriteConcern
-	}
-
-	err = req.setCloneTuning(&cfg.Clone, cmd.Flags().Changed("clone-skip-presplit"))
-	if err != nil {
-		return startRequest{}, err
-	}
-
-	req.setReplTuning(&cfg.Repl)
-	req.UseCollectionBulkWrite = nonZero(cfg.UseCollectionBulkWrite)
-
-	return req, nil
-}
-
-// nonZero returns a pointer to v, or nil when v is its zero value: the request
-// omits what the user left unset.
-func nonZero[T comparable](v T) *T {
-	var zero T
-	if v == zero {
-		return nil
-	}
-
-	return &v
 }
 
 func newFinalizeCmd(cfg *config.Config) *cobra.Command {
@@ -471,38 +722,6 @@ func newResetCmd(cfg *config.Config) *cobra.Command {
 	return cmd
 }
 
-func newResetLeaseCmd(cfg *config.Config) *cobra.Command {
-	return &cobra.Command{
-		Use:    "lease",
-		Hidden: true,
-		Args:   cobra.NoArgs,
-		Short:  "Reset HA lease state",
-		Long: "Delete the HA lease document only. Lease terms restart at 1, below the lease term of a " +
-			"surviving checkpoint, so the next instance opens one fenced tenure per lease term until it " +
-			"reaches the checkpoint's. Use 'pcsm reset' to reset the lease and checkpoint " +
-			"together. Stop every instance before running either.",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			ctx := cmd.Context()
-
-			target, err := mdb.Connect(ctx, cfg.Target, cfg)
-			if err != nil {
-				return errors.Wrap(err, "connect")
-			}
-
-			defer disconnectTarget(ctx, target)
-
-			err = ha.DeleteLease(ctx, target)
-			if err != nil {
-				return errors.Wrap(err, "delete lease")
-			}
-
-			log.New("cli").Info("OK: reset lease")
-
-			return nil
-		},
-	}
-}
-
 func newResetRecoveryCmd(cfg *config.Config) *cobra.Command {
 	return &cobra.Command{
 		Use:    "recovery",
@@ -562,136 +781,36 @@ func newResetInstancesCmd(cfg *config.Config) *cobra.Command {
 	}
 }
 
-// disconnectTarget closes the target connection of a reset. The reset already
-// has its result, so a failed disconnect is only logged.
-func disconnectTarget(ctx context.Context, target *mongo.Client) {
-	err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
-	if err != nil {
-		log.Ctx(ctx).Warn("Disconnect: " + err.Error())
+func newResetLeaseCmd(cfg *config.Config) *cobra.Command {
+	return &cobra.Command{
+		Use:    "lease",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+		Short:  "Reset HA lease state",
+		Long: "Delete the HA lease document only. Lease terms restart at 1, below the lease term of a " +
+			"surviving checkpoint, so the next instance opens one fenced tenure per lease term until it " +
+			"reaches the checkpoint's. Use 'pcsm reset' to reset the lease and checkpoint " +
+			"together. Stop every instance before running either.",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+
+			target, err := mdb.Connect(ctx, cfg.Target, cfg)
+			if err != nil {
+				return errors.Wrap(err, "connect")
+			}
+
+			defer disconnectTarget(ctx, target)
+
+			err = ha.DeleteLease(ctx, target)
+			if err != nil {
+				return errors.Wrap(err, "delete lease")
+			}
+
+			log.New("cli").Info("OK: reset lease")
+
+			return nil
+		},
 	}
-}
-
-func resetState(ctx context.Context, cfg *config.Config) error {
-	target, err := mdb.Connect(ctx, cfg.Target, cfg)
-	if err != nil {
-		return errors.Wrap(err, "connect")
-	}
-
-	defer disconnectTarget(ctx, target)
-
-	// Liveness and legacy cleanup run before the lease goes: a failure between
-	// deleting the lease and deleting the checkpoint would restart lease terms
-	// below the surviving checkpoint's.
-	err = ha.DeleteInstances(ctx, target)
-	if err != nil {
-		return errors.Wrap(err, "delete instances")
-	}
-
-	// Part of the 0.9.0 -> 0.10.0 version change; startup separately refuses to run
-	// against a live 0.9 instance via checkNoLegacyInstance.
-	err = dropLegacyHeartbeat(ctx, target)
-	if err != nil {
-		return errors.Wrap(err, "drop legacy heartbeat")
-	}
-
-	err = ha.DeleteLease(ctx, target)
-	if err != nil {
-		return errors.Wrap(err, "delete lease")
-	}
-
-	err = DeleteCheckpoint(ctx, target)
-	if err != nil {
-		return errors.Wrap(err, "delete checkpoint")
-	}
-
-	return nil
-}
-
-var errLegacyInstance = errors.New(
-	"live pre-0.10.0 PCSM instance detected on target cluster; " +
-		"stop it and run 'pcsm reset' before upgrading",
-)
-
-// checkNoLegacyInstance detects a live pre-0.10.0 PCSM instance on the target.
-// Pre-0.10 writers do not enforce the checkpoint fence.
-func checkNoLegacyInstance(ctx context.Context, target *mongo.Client) error {
-	var doc struct {
-		Time int64 `bson:"time"`
-	}
-
-	err := target.Database(config.PCSMDatabase).
-		Collection(config.LegacyHeartbeatCollection).
-		FindOne(ctx, bson.D{{"_id", "pcsm"}}).
-		Decode(&doc)
-
-	switch {
-	case err == nil:
-		if time.Since(time.Unix(doc.Time, 0)) < config.StaleHeartbeatDuration {
-			return errLegacyInstance
-		}
-
-		return nil
-
-	case errors.Is(err, mongo.ErrNoDocuments):
-		return nil
-
-	default:
-		return errors.Wrap(err, "check legacy heartbeat")
-	}
-}
-
-// dropLegacyHeartbeat removes the pre-0.10.0 heartbeat collection.
-func dropLegacyHeartbeat(ctx context.Context, target *mongo.Client) error {
-	err := target.Database(config.PCSMDatabase).
-		Collection(config.LegacyHeartbeatCollection).
-		Drop(ctx)
-
-	return errors.Wrap(err, "drop legacy heartbeat collection")
-}
-
-// runServer starts the HTTP server with the provided configuration.
-func runServer(cfg *config.Config) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	srv, err := createServer(ctx, cfg)
-	if err != nil {
-		return errors.Wrap(err, "new server")
-	}
-
-	go func() {
-		<-ctx.Done()
-
-		err := util.CtxWithTimeout(context.WithoutCancel(ctx), config.DisconnectTimeout, srv.Close)
-		if err != nil {
-			log.New("server").Error(err, "Close server")
-		}
-
-		os.Exit(0)
-	}()
-
-	port := cfg.Port
-	if port == 0 {
-		port = config.DefaultServerPort
-	}
-
-	host := cfg.ListenHost
-	if host == "" {
-		host = "localhost"
-	}
-
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	httpServer := http.Server{
-		Addr:    addr,
-		Handler: srv.Handler(),
-
-		ReadTimeout:       ServerReadTimeout,
-		ReadHeaderTimeout: ServerReadHeaderTimeout,
-	}
-
-	log.Ctx(ctx).Info("Starting HTTP server at http://" + addr)
-
-	return httpServer.ListenAndServe() //nolint:wrapcheck // The error names the address; main logs it.
 }
 
 type server struct {
@@ -729,67 +848,6 @@ type server struct {
 	minTerm ha.LeaseTerm
 }
 
-// createServer creates a new server with the given options.
-//
-// Source and target connections are established eagerly, before the HA role is
-// known, so an unreachable source or incompatible version fails at boot rather
-// than on the PCSM failover path, and becoming ACTIVE stays low-latency. A STANDBY's idle
-// source connection carries only driver monitoring traffic.
-func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
-	source, err := connectCluster(ctx, cfg, "source", cfg.Source)
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() {
-		if err != nil {
-			source.disconnect(ctx)
-		}
-	}()
-
-	target, err := connectCluster(ctx, cfg, "target", cfg.Target)
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() {
-		if err != nil {
-			target.disconnect(ctx)
-		}
-	}()
-
-	err = checkClustersCompat(ctx, source, target)
-	if err != nil {
-		return nil, err
-	}
-
-	instance, err := joinGroup(ctx, cfg, target.client)
-	if err != nil {
-		return nil, err
-	}
-
-	s := &server{
-		cfg:            cfg,
-		sourceCluster:  source.client,
-		targetCluster:  target.client,
-		sourceVersion:  source.version,
-		sourceIsMongos: source.isMongos,
-		targetIsMongos: target.isMongos,
-		instance:       instance,
-		promRegistry:   newMetricsRegistry(instance),
-	}
-
-	// Settle holding before the HTTP server serves any request; see
-	// FirstLeaseTick. A won lease opens the first tenure.
-	s.instance.FirstLeaseTick(ctx, s.holdingObserver(ctx))
-
-	s.logInitialRole()
-
-	go s.instance.RunLease(ctx, s.holdingObserver(ctx))
-
-	return s, nil
-}
-
 // cluster is a connected source or target cluster and what it said about
 // itself.
 type cluster struct {
@@ -797,30 +855,6 @@ type cluster struct {
 	client   *mongo.Client
 	version  mdb.ServerVersion
 	isMongos bool
-}
-
-// connectCluster connects to the cluster at uri and identifies it. The caller
-// disconnects it.
-func connectCluster(ctx context.Context, cfg *config.Config, side, uri string) (*cluster, error) {
-	client, err := mdb.Connect(ctx, uri, cfg)
-	if err != nil {
-		return nil, errors.Wrapf(err, "connect to %s cluster", side)
-	}
-
-	c := &cluster{side: side, client: client}
-
-	err = c.identify(ctx)
-	if err != nil {
-		c.disconnect(ctx)
-
-		return nil, err
-	}
-
-	cs, _ := connstring.Parse(uri)
-	log.Ctx(ctx).Infof("Connected to %s cluster [%s]: %s://%s",
-		side, c.version.FullString(), cs.Scheme, strings.Join(cs.Hosts, ","))
-
-	return c, nil
 }
 
 func (c *cluster) identify(ctx context.Context) error {
@@ -849,83 +883,6 @@ func (c *cluster) disconnect(ctx context.Context) {
 	if err != nil {
 		log.Ctx(ctx).Warnf("Disconnect %s cluster: %s", c.side, err)
 	}
-}
-
-// checkClustersCompat reports why a migration from source to target is not
-// supported between their versions and FCVs.
-func checkClustersCompat(ctx context.Context, source, target *cluster) error {
-	lg := log.Ctx(ctx)
-
-	crossVersion, err := mdb.CheckVersionCompat(source.version, target.version)
-	if err != nil {
-		return errors.Wrap(err, "version check")
-	}
-
-	if crossVersion {
-		lg.Infof("Cross-version migration: source %s → target %s", source.version, target.version)
-	}
-
-	sourceFCV, err := mdb.GetFCV(ctx, source.client, source.isMongos)
-	if err != nil {
-		return errors.Wrap(err, "source FCV")
-	}
-
-	targetFCV, err := mdb.GetFCV(ctx, target.client, target.isMongos)
-	if err != nil {
-		return errors.Wrap(err, "target FCV")
-	}
-
-	err = mdb.CheckFCVCompat(sourceFCV, targetFCV)
-	if err != nil {
-		return errors.Wrap(err, "FCV check")
-	}
-
-	lg.Infof("FCV: source %s, target %s", sourceFCV, targetFCV)
-
-	if sourceFCV.Compare(targetFCV) < 0 {
-		lg.Warnf("Source FCV %[1]s is lower than target FCV %[2]s: a migration in the other "+
-			"direction (target to source) will not be possible unless the source FCV is raised to %[2]s",
-			sourceFCV, targetFCV)
-	}
-
-	return nil
-}
-
-// joinGroup registers this instance in its PCSM group on the target, unless an
-// instance of a version without groups is live there.
-func joinGroup(ctx context.Context, cfg *config.Config, target *mongo.Client) (*ha.Instance, error) {
-	err := checkNoLegacyInstance(ctx, target)
-	if err != nil {
-		return nil, err
-	}
-
-	instance, err := ha.JoinGroup(ctx, target, ha.InstanceOptions{
-		Group:       cmp.Or(cfg.GroupName, config.DefaultGroup),
-		LeaseTTL:    cfg.HALeaseTTL,
-		Port:        cfg.Port,
-		PCSMVersion: buildVersion(),
-	})
-	if err != nil {
-		return nil, errors.Wrap(err, "join PCSM group")
-	}
-
-	log.Ctx(ctx).Infof("Config: HALeaseTTL: %s", instance.LeaseTTL())
-
-	return instance, nil
-}
-
-// newMetricsRegistry registers the metrics, publishes the HA identity and seeds
-// the role gauges so a STANDBY exports its state from the first scrape, before
-// FirstLeaseTick settles the role.
-func newMetricsRegistry(instance *ha.Instance) *prometheus.Registry {
-	registry := prometheus.NewRegistry()
-	metrics.Init(registry)
-
-	metrics.SetHAInfo(instance.InstanceID(), instance.Group())
-	role, term := instance.CurrentRole()
-	metrics.SetHARoleAndTerm(role == ha.RoleActive, int64(term))
-
-	return registry
 }
 
 // logInitialRole logs the role settled at startup. The lifecycle only logs
@@ -1067,6 +1024,94 @@ func makeLastReplicatedTime(ts bson.Timestamp) *lastReplicatedTime {
 	}
 }
 
+// makeFinalizationResponse translates a [pcsm.FinalizeStatus] into the wire format.
+// Returns nil when fs is nil (no finalize has been triggered yet).
+func makeFinalizationResponse(fs *pcsm.FinalizeStatus) *statusFinalizationResponse {
+	if fs == nil {
+		return nil
+	}
+
+	out := &statusFinalizationResponse{
+		Completed: fs.Completed,
+	}
+
+	if !fs.StartedAt.IsZero() {
+		t := fs.StartedAt
+		out.StartedAt = &t
+	}
+
+	if !fs.CompletedAt.IsZero() {
+		t := fs.CompletedAt
+		out.CompletedAt = &t
+	}
+
+	if len(fs.UnsuccessfulIndexes) > 0 {
+		out.UnsuccessfulIndexes = make([]unsuccessfulIndexResponse, 0, len(fs.UnsuccessfulIndexes))
+
+		for _, idx := range fs.UnsuccessfulIndexes {
+			out.UnsuccessfulIndexes = append(out.UnsuccessfulIndexes, unsuccessfulIndexResponse{
+				Namespace:       idx.Namespace,
+				TargetNamespace: idx.TargetNamespace,
+				IndexName:       idx.Name,
+				Type:            string(idx.Type),
+				Keys:            indexKeysToJSON(idx.Keys),
+				Reason:          idx.Reason,
+			})
+		}
+	}
+
+	return out
+}
+
+// indexKeysToJSON converts a bson.Raw index keys document into a JSON object,
+// preserving field order for compound indexes.
+//
+// On any decoding or marshaling error the function returns nil so the field is
+// omitted from the response via omitempty. A malformed key spec is not worth
+// failing the entire /status response over: operators still get the namespace,
+// index name and type, which are enough to identify the offending index.
+func indexKeysToJSON(raw bson.Raw) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+
+	var doc bson.D
+
+	err := bson.Unmarshal(raw, &doc)
+	if err != nil {
+		return nil
+	}
+
+	var buf bytes.Buffer
+
+	buf.WriteByte('{')
+
+	for i, e := range doc {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+
+		k, err := json.Marshal(e.Key)
+		if err != nil {
+			return nil
+		}
+
+		buf.Write(k)
+		buf.WriteByte(':')
+
+		v, err := json.Marshal(e.Value)
+		if err != nil {
+			return nil
+		}
+
+		buf.Write(v)
+	}
+
+	buf.WriteByte('}')
+
+	return buf.Bytes()
+}
+
 // statusInfo describes what the pipeline is doing, for the /status response.
 func statusInfo(status *pcsm.Status) string {
 	switch {
@@ -1087,143 +1132,6 @@ func statusInfo(status *pcsm.Status) string {
 	}
 
 	return ""
-}
-
-// buildStartOptions builds StartOptions from config, validating clone size options.
-func buildStartOptions(cfg *config.Config) (*pcsm.StartOptions, error) {
-	startOpts := &pcsm.StartOptions{
-		PauseOnInitialSync: cfg.PauseOnInitialSync,
-		Repl: repl.Options{
-			UseCollectionBulkWrite: cfg.UseCollectionBulkWrite,
-			NumWorkers:             cfg.Repl.NumWorkers,
-			ChangeStreamBatchSize:  cfg.Repl.ChangeStreamBatchSize,
-			EventQueueSize:         cfg.Repl.EventQueueSize,
-			WorkerQueueSize:        cfg.Repl.WorkerQueueSize,
-			BulkOpsSize:            cfg.Repl.BulkOpsSize,
-			WorkerFlushInterval:    cfg.Repl.WorkerFlushInterval,
-			WorkerBulkQueueSize:    cfg.Repl.WorkerBulkQueueSize,
-		},
-		Clone: clone.Options{
-			Parallelism:   cfg.Clone.NumParallelCollections,
-			ReadWorkers:   cfg.Clone.NumReadWorkers,
-			InsertWorkers: cfg.Clone.NumInsertWorkers,
-			SkipPresplit:  cfg.Clone.SkipPresplit,
-		},
-	}
-
-	if cfg.Clone.SegmentSize != "" {
-		segmentSize, err := config.ParseAndValidateCloneSegmentSize(cfg.Clone.SegmentSize)
-		if err != nil {
-			return nil, errors.Wrap(err, "invalid clone segment size")
-		}
-		startOpts.Clone.SegmentSizeBytes = segmentSize
-	}
-
-	if cfg.Clone.ReadBatchSize != "" {
-		batchSize, err := config.ParseAndValidateCloneReadBatchSize(cfg.Clone.ReadBatchSize)
-		if err != nil {
-			return nil, errors.Wrap(err, "invalid clone read batch size")
-		}
-		startOpts.Clone.ReadBatchSizeBytes = batchSize
-	}
-
-	return startOpts, nil
-}
-
-// resolveStartOptions resolves the start options from the HTTP request and config.
-// Clone tuning options use config (env var) as defaults, CLI/HTTP params override.
-func resolveStartOptions(cfg *config.Config, params startRequest) (*pcsm.StartOptions, error) {
-	// Start with config-based options
-	options, err := buildStartOptions(cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	// HTTP params override config values
-	options.PauseOnInitialSync = params.PauseOnInitialSync
-	options.IncludeNamespaces = params.IncludeNamespaces
-	options.ExcludeNamespaces = params.ExcludeNamespaces
-	options.NamespaceMapping = params.NamespaceMapping
-
-	options.NSCollisionResolution, err = catalog.ParseCollisionResolution(params.NSCollisionResolution)
-	if err != nil {
-		return nil, errors.Wrap(err, "nsCollisionResolution")
-	}
-
-	if params.TargetWriteConcern != nil {
-		_, err = config.ParseTargetWriteConcern(*params.TargetWriteConcern)
-		if err != nil {
-			return nil, errors.Wrap(err, "invalid target write concern")
-		}
-		options.TargetWriteConcern = *params.TargetWriteConcern
-	}
-
-	err = overrideCloneOptions(&options.Clone, &params)
-	if err != nil {
-		return nil, err
-	}
-
-	err = overrideReplOptions(&options.Repl, &params)
-	if err != nil {
-		return nil, err
-	}
-
-	return options, nil
-}
-
-// overrideCloneOptions sets the clone options params holds a value for. Sizes
-// are validated again: they come from the request.
-func overrideCloneOptions(options *clone.Options, params *startRequest) error {
-	override(&options.Parallelism, params.CloneNumParallelCollections)
-	override(&options.ReadWorkers, params.CloneNumReadWorkers)
-	override(&options.InsertWorkers, params.CloneNumInsertWorkers)
-	override(&options.SkipPresplit, params.CloneSkipPresplit)
-
-	if params.CloneSegmentSize != nil {
-		segmentSize, err := config.ParseAndValidateCloneSegmentSize(*params.CloneSegmentSize)
-		if err != nil {
-			return errors.Wrap(err, "invalid clone segment size")
-		}
-		options.SegmentSizeBytes = segmentSize
-	}
-
-	if params.CloneReadBatchSize != nil {
-		batchSize, err := config.ParseAndValidateCloneReadBatchSize(*params.CloneReadBatchSize)
-		if err != nil {
-			return errors.Wrap(err, "invalid clone read batch size")
-		}
-		options.ReadBatchSizeBytes = batchSize
-	}
-
-	return nil
-}
-
-// overrideReplOptions sets the change replication options params holds a value for.
-func overrideReplOptions(options *repl.Options, params *startRequest) error {
-	override(&options.NumWorkers, params.ReplNumWorkers)
-	override(&options.ChangeStreamBatchSize, params.ReplChangeStreamBatchSize)
-	override(&options.EventQueueSize, params.ReplEventQueueSize)
-	override(&options.WorkerQueueSize, params.ReplWorkerQueueSize)
-	override(&options.BulkOpsSize, params.ReplBulkOpsSize)
-	override(&options.WorkerBulkQueueSize, params.ReplWorkerBulkQueueSize)
-	override(&options.UseCollectionBulkWrite, params.UseCollectionBulkWrite)
-
-	if params.ReplWorkerFlushInterval != nil {
-		interval, err := time.ParseDuration(*params.ReplWorkerFlushInterval)
-		if err != nil {
-			return errors.Wrapf(err, "invalid replWorkerFlushInterval value: %s", *params.ReplWorkerFlushInterval)
-		}
-		options.WorkerFlushInterval = interval
-	}
-
-	return nil
-}
-
-// override sets *option to the value of the request, if the request holds one.
-func override[T any](option, value *T) {
-	if value != nil {
-		*option = *value
-	}
 }
 
 // HandleStart handles the /start endpoint.
@@ -1289,6 +1197,136 @@ func (s *server) HandleStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeResponse(w, startResponse{ResponseEnvelope: s.buildEnvelope(ctx), Ok: true})
+}
+
+// resolveStartOptions resolves the start options from the HTTP request and config.
+// Clone tuning options use config (env var) as defaults, CLI/HTTP params override.
+func resolveStartOptions(cfg *config.Config, params startRequest) (*pcsm.StartOptions, error) {
+	// Start with config-based options
+	options, err := buildStartOptions(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	// HTTP params override config values
+	options.PauseOnInitialSync = params.PauseOnInitialSync
+	options.IncludeNamespaces = params.IncludeNamespaces
+	options.ExcludeNamespaces = params.ExcludeNamespaces
+	options.NamespaceMapping = params.NamespaceMapping
+
+	options.NSCollisionResolution, err = catalog.ParseCollisionResolution(params.NSCollisionResolution)
+	if err != nil {
+		return nil, errors.Wrap(err, "nsCollisionResolution")
+	}
+
+	if params.TargetWriteConcern != nil {
+		_, err = config.ParseTargetWriteConcern(*params.TargetWriteConcern)
+		if err != nil {
+			return nil, errors.Wrap(err, "invalid target write concern")
+		}
+		options.TargetWriteConcern = *params.TargetWriteConcern
+	}
+
+	err = overrideCloneOptions(&options.Clone, &params)
+	if err != nil {
+		return nil, err
+	}
+
+	err = overrideReplOptions(&options.Repl, &params)
+	if err != nil {
+		return nil, err
+	}
+
+	return options, nil
+}
+
+// buildStartOptions builds StartOptions from config, validating clone size options.
+func buildStartOptions(cfg *config.Config) (*pcsm.StartOptions, error) {
+	startOpts := &pcsm.StartOptions{
+		PauseOnInitialSync: cfg.PauseOnInitialSync,
+		Repl: repl.Options{
+			UseCollectionBulkWrite: cfg.UseCollectionBulkWrite,
+			NumWorkers:             cfg.Repl.NumWorkers,
+			ChangeStreamBatchSize:  cfg.Repl.ChangeStreamBatchSize,
+			EventQueueSize:         cfg.Repl.EventQueueSize,
+			WorkerQueueSize:        cfg.Repl.WorkerQueueSize,
+			BulkOpsSize:            cfg.Repl.BulkOpsSize,
+			WorkerFlushInterval:    cfg.Repl.WorkerFlushInterval,
+			WorkerBulkQueueSize:    cfg.Repl.WorkerBulkQueueSize,
+		},
+		Clone: clone.Options{
+			Parallelism:   cfg.Clone.NumParallelCollections,
+			ReadWorkers:   cfg.Clone.NumReadWorkers,
+			InsertWorkers: cfg.Clone.NumInsertWorkers,
+			SkipPresplit:  cfg.Clone.SkipPresplit,
+		},
+	}
+
+	if cfg.Clone.SegmentSize != "" {
+		segmentSize, err := config.ParseAndValidateCloneSegmentSize(cfg.Clone.SegmentSize)
+		if err != nil {
+			return nil, errors.Wrap(err, "invalid clone segment size")
+		}
+		startOpts.Clone.SegmentSizeBytes = segmentSize
+	}
+
+	if cfg.Clone.ReadBatchSize != "" {
+		batchSize, err := config.ParseAndValidateCloneReadBatchSize(cfg.Clone.ReadBatchSize)
+		if err != nil {
+			return nil, errors.Wrap(err, "invalid clone read batch size")
+		}
+		startOpts.Clone.ReadBatchSizeBytes = batchSize
+	}
+
+	return startOpts, nil
+}
+
+// overrideCloneOptions sets the clone options params holds a value for. Sizes
+// are validated again: they come from the request.
+func overrideCloneOptions(options *clone.Options, params *startRequest) error {
+	override(&options.Parallelism, params.CloneNumParallelCollections)
+	override(&options.ReadWorkers, params.CloneNumReadWorkers)
+	override(&options.InsertWorkers, params.CloneNumInsertWorkers)
+	override(&options.SkipPresplit, params.CloneSkipPresplit)
+
+	if params.CloneSegmentSize != nil {
+		segmentSize, err := config.ParseAndValidateCloneSegmentSize(*params.CloneSegmentSize)
+		if err != nil {
+			return errors.Wrap(err, "invalid clone segment size")
+		}
+		options.SegmentSizeBytes = segmentSize
+	}
+
+	if params.CloneReadBatchSize != nil {
+		batchSize, err := config.ParseAndValidateCloneReadBatchSize(*params.CloneReadBatchSize)
+		if err != nil {
+			return errors.Wrap(err, "invalid clone read batch size")
+		}
+		options.ReadBatchSizeBytes = batchSize
+	}
+
+	return nil
+}
+
+// overrideReplOptions sets the change replication options params holds a value for.
+func overrideReplOptions(options *repl.Options, params *startRequest) error {
+	override(&options.NumWorkers, params.ReplNumWorkers)
+	override(&options.ChangeStreamBatchSize, params.ReplChangeStreamBatchSize)
+	override(&options.EventQueueSize, params.ReplEventQueueSize)
+	override(&options.WorkerQueueSize, params.ReplWorkerQueueSize)
+	override(&options.BulkOpsSize, params.ReplBulkOpsSize)
+	override(&options.WorkerBulkQueueSize, params.ReplWorkerBulkQueueSize)
+	override(&options.UseCollectionBulkWrite, params.UseCollectionBulkWrite)
+
+	if params.ReplWorkerFlushInterval != nil {
+		interval, err := time.ParseDuration(*params.ReplWorkerFlushInterval)
+		if err != nil {
+			return errors.Wrapf(err, "invalid replWorkerFlushInterval value: %s", *params.ReplWorkerFlushInterval)
+		}
+		options.WorkerFlushInterval = interval
+	}
+
+	return nil
 }
 
 // HandleFinalize handles the /finalize endpoint.
@@ -1421,49 +1459,36 @@ func (s *server) HandleMetrics() http.Handler {
 	return promhttp.HandlerFor(s.promRegistry, promhttp.HandlerOpts{})
 }
 
-// writeErrorStatus replies with an HTTP error whose body is the text of its status code.
-func writeErrorStatus(w http.ResponseWriter, code int) {
-	http.Error(w, http.StatusText(code), code)
-}
+// admit binds a request to the current ACTIVE tenure and hands out its
+// pipeline: work the request launches ends with the tenure and is refused
+// once the tenure has ended. A tenure still restoring its pipeline admits the
+// request once the restore is done, within the request's context, so a client
+// that reached an instance that just became ACTIVE is served rather than bounced. With
+// no tenure open for requests (STANDBY, or a tenure that has ended) it
+// answers 409 not_active and reports false.
+func (s *server) admit(ctx context.Context, w http.ResponseWriter) (context.Context, *pcsm.PCSM, bool) {
+	s.mu.Lock()
+	t := s.tenure
+	s.mu.Unlock()
 
-// writeResponse writes the response as JSON to the ResponseWriter.
-func writeResponse[T any](w http.ResponseWriter, resp T) {
-	err := json.NewEncoder(w).Encode(resp)
-	if err != nil {
-		writeErrorStatus(w, http.StatusInternalServerError)
+	if t != nil {
+		select {
+		case <-t.ready:
+		case <-t.ctx.Done():
+		case <-ctx.Done():
+		}
 	}
-}
 
-// meInfo identifies the instance that produced a response.
-type meInfo struct {
-	InstanceID string `json:"instanceId"`
-}
+	// A request that expired while waiting is refused even if the tenure is
+	// ready by now: nothing may launch for a caller that has gone away.
+	if t == nil || t.ctx.Err() != nil || !t.isReady() || ctx.Err() != nil {
+		role, _ := s.instance.CurrentRole()
+		s.writeNotActive(ctx, w, role)
 
-// groupInstance describes one live PCSM instance in the group.members response field.
-type groupInstance struct {
-	InstanceID string  `json:"instanceId"`
-	Host       string  `json:"host,omitempty"`
-	Port       int     `json:"port,omitempty"`
-	Role       ha.Role `json:"role"`
-}
+		return ctx, nil, false
+	}
 
-// groupInfo is the responding instance's view of its PCSM group.
-type groupInfo struct {
-	Name      string          `json:"name,omitempty"`
-	Term      ha.LeaseTerm    `json:"term"`
-	Instances []groupInstance `json:"members"`
-}
-
-// ResponseEnvelope advertises the responding instance's identity and role,
-// plus its view of the PCSM group.
-//
-// Embedded as a pointer so a single-instance deployment (nil envelope) omits
-// the fields entirely. Must stay exported: encoding/json cannot decode into an
-// embedded pointer to an unexported struct, which the CLI client relies on.
-type ResponseEnvelope struct {
-	Me    meInfo    `json:"me"`
-	Role  ha.Role   `json:"role"`
-	Group groupInfo `json:"group"`
+	return pcsm.WithTenure(ctx, t.ctx), t.pipeline, true
 }
 
 // buildEnvelope assembles the response envelope from instance state and the
@@ -1508,65 +1533,6 @@ func (s *server) buildEnvelope(ctx context.Context) *ResponseEnvelope {
 	return env
 }
 
-// activeInstanceAddr returns the ACTIVE instance's "host:port", or "" when the
-// envelope is nil or no ACTIVE is known.
-func activeInstanceAddr(env *ResponseEnvelope) string {
-	if env == nil {
-		return ""
-	}
-
-	for _, mem := range env.Group.Instances {
-		if mem.Role == ha.RoleActive {
-			return fmt.Sprintf("%s:%d", mem.Host, mem.Port)
-		}
-	}
-
-	return ""
-}
-
-// notActiveResponse is the HTTP 409 body for a request without a ready ACTIVE
-// tenure. The optional envelope can identify the advertised ACTIVE instance.
-type notActiveResponse struct {
-	Ok      bool   `json:"ok"`
-	Err     string `json:"error"`
-	Message string `json:"message"`
-
-	//nolint:embeddedstructfieldcheck // intentional: envelope must be last in JSON
-	*ResponseEnvelope
-}
-
-// admit binds a request to the current ACTIVE tenure and hands out its
-// pipeline: work the request launches ends with the tenure and is refused
-// once the tenure has ended. A tenure still restoring its pipeline admits the
-// request once the restore is done, within the request's context, so a client
-// that reached an instance that just became ACTIVE is served rather than bounced. With
-// no tenure open for requests (STANDBY, or a tenure that has ended) it
-// answers 409 not_active and reports false.
-func (s *server) admit(ctx context.Context, w http.ResponseWriter) (context.Context, *pcsm.PCSM, bool) {
-	s.mu.Lock()
-	t := s.tenure
-	s.mu.Unlock()
-
-	if t != nil {
-		select {
-		case <-t.ready:
-		case <-t.ctx.Done():
-		case <-ctx.Done():
-		}
-	}
-
-	// A request that expired while waiting is refused even if the tenure is
-	// ready by now: nothing may launch for a caller that has gone away.
-	if t == nil || t.ctx.Err() != nil || !t.isReady() || ctx.Err() != nil {
-		role, _ := s.instance.CurrentRole()
-		s.writeNotActive(ctx, w, role)
-
-		return ctx, nil, false
-	}
-
-	return pcsm.WithTenure(ctx, t.ctx), t.pipeline, true
-}
-
 // refusedNotActive answers 409 not_active when the pipeline refused a launch
 // because the request's tenure had ended, and reports whether it did.
 func (s *server) refusedNotActive(ctx context.Context, w http.ResponseWriter, err error) bool {
@@ -1605,6 +1571,65 @@ func (s *server) writeNotActive(ctx context.Context, w http.ResponseWriter, role
 	if err != nil {
 		writeErrorStatus(w, http.StatusInternalServerError)
 	}
+}
+
+// activeInstanceAddr returns the ACTIVE instance's "host:port", or "" when the
+// envelope is nil or no ACTIVE is known.
+func activeInstanceAddr(env *ResponseEnvelope) string {
+	if env == nil {
+		return ""
+	}
+
+	for _, mem := range env.Group.Instances {
+		if mem.Role == ha.RoleActive {
+			return fmt.Sprintf("%s:%d", mem.Host, mem.Port)
+		}
+	}
+
+	return ""
+}
+
+// meInfo identifies the instance that produced a response.
+type meInfo struct {
+	InstanceID string `json:"instanceId"`
+}
+
+// groupInstance describes one live PCSM instance in the group.members response field.
+type groupInstance struct {
+	InstanceID string  `json:"instanceId"`
+	Host       string  `json:"host,omitempty"`
+	Port       int     `json:"port,omitempty"`
+	Role       ha.Role `json:"role"`
+}
+
+// groupInfo is the responding instance's view of its PCSM group.
+type groupInfo struct {
+	Name      string          `json:"name,omitempty"`
+	Term      ha.LeaseTerm    `json:"term"`
+	Instances []groupInstance `json:"members"`
+}
+
+// ResponseEnvelope advertises the responding instance's identity and role,
+// plus its view of the PCSM group.
+//
+// Embedded as a pointer so a single-instance deployment (nil envelope) omits
+// the fields entirely. Must stay exported: encoding/json cannot decode into an
+// embedded pointer to an unexported struct, which the CLI client relies on.
+type ResponseEnvelope struct {
+	Me    meInfo    `json:"me"`
+	Role  ha.Role   `json:"role"`
+	Group groupInfo `json:"group"`
+}
+
+// notActiveResponse is the HTTP 409 body for a request without a ready ACTIVE
+// tenure. The optional envelope can identify the advertised ACTIVE instance.
+type notActiveResponse struct {
+	Ok      bool   `json:"ok"`
+	Err     string `json:"error"`
+	Message string `json:"message"`
+
+	//nolint:embeddedstructfieldcheck // intentional: envelope must be last in JSON
+	*ResponseEnvelope
 }
 
 // startRequest represents the request body for the /start endpoint.
@@ -1866,32 +1891,6 @@ func escapedUTF16(data []byte) (rune, bool) {
 	return rune(unit), err == nil
 }
 
-// parseNamespaceMappingArgs builds the mapping from the --namespace-mapping
-// occurrences. Each occurrence is a comma-separated list of src=dst entries;
-// a repeated source keeps its last target. An empty occurrence or entry is an
-// error, never "no mapping". So is an entry that is not valid UTF-8: the
-// request body would carry U+FFFD in place of its bytes, another name.
-func parseNamespaceMappingArgs(args []string) (namespaceMapping, error) {
-	var mapping namespaceMapping
-
-	for _, arg := range args {
-		for entry := range strings.SplitSeq(arg, ",") {
-			src, dst, _ := strings.Cut(entry, "=")
-			if src == "" || dst == "" || strings.Contains(dst, "=") || !utf8.ValidString(entry) {
-				return nil, errors.Errorf("invalid --namespace-mapping entry %q: expected src=dst", entry)
-			}
-
-			if mapping == nil {
-				mapping = make(namespaceMapping)
-			}
-
-			mapping[src] = dst
-		}
-	}
-
-	return mapping, nil
-}
-
 // clientResponse is implemented by all API response types to allow
 // doClientRequest to extract errors uniformly.
 type clientResponse interface {
@@ -2026,94 +2025,6 @@ type unsuccessfulIndexResponse struct {
 	Reason string `json:"reason"`
 }
 
-// makeFinalizationResponse translates a [pcsm.FinalizeStatus] into the wire format.
-// Returns nil when fs is nil (no finalize has been triggered yet).
-func makeFinalizationResponse(fs *pcsm.FinalizeStatus) *statusFinalizationResponse {
-	if fs == nil {
-		return nil
-	}
-
-	out := &statusFinalizationResponse{
-		Completed: fs.Completed,
-	}
-
-	if !fs.StartedAt.IsZero() {
-		t := fs.StartedAt
-		out.StartedAt = &t
-	}
-
-	if !fs.CompletedAt.IsZero() {
-		t := fs.CompletedAt
-		out.CompletedAt = &t
-	}
-
-	if len(fs.UnsuccessfulIndexes) > 0 {
-		out.UnsuccessfulIndexes = make([]unsuccessfulIndexResponse, 0, len(fs.UnsuccessfulIndexes))
-
-		for _, idx := range fs.UnsuccessfulIndexes {
-			out.UnsuccessfulIndexes = append(out.UnsuccessfulIndexes, unsuccessfulIndexResponse{
-				Namespace:       idx.Namespace,
-				TargetNamespace: idx.TargetNamespace,
-				IndexName:       idx.Name,
-				Type:            string(idx.Type),
-				Keys:            indexKeysToJSON(idx.Keys),
-				Reason:          idx.Reason,
-			})
-		}
-	}
-
-	return out
-}
-
-// indexKeysToJSON converts a bson.Raw index keys document into a JSON object,
-// preserving field order for compound indexes.
-//
-// On any decoding or marshaling error the function returns nil so the field is
-// omitted from the response via omitempty. A malformed key spec is not worth
-// failing the entire /status response over: operators still get the namespace,
-// index name and type, which are enough to identify the offending index.
-func indexKeysToJSON(raw bson.Raw) json.RawMessage {
-	if len(raw) == 0 {
-		return nil
-	}
-
-	var doc bson.D
-
-	err := bson.Unmarshal(raw, &doc)
-	if err != nil {
-		return nil
-	}
-
-	var buf bytes.Buffer
-
-	buf.WriteByte('{')
-
-	for i, e := range doc {
-		if i > 0 {
-			buf.WriteByte(',')
-		}
-
-		k, err := json.Marshal(e.Key)
-		if err != nil {
-			return nil
-		}
-
-		buf.Write(k)
-		buf.WriteByte(':')
-
-		v, err := json.Marshal(e.Value)
-		if err != nil {
-			return nil
-		}
-
-		buf.Write(v)
-	}
-
-	buf.WriteByte('}')
-
-	return buf.Bytes()
-}
-
 // pauseResponse represents the response body for the /pause endpoint.
 type pauseResponse struct {
 	// Ok indicates if the operation was successful.
@@ -2163,6 +2074,57 @@ func (c PCSMClient) Status(ctx context.Context) error {
 	return doStatusRequest(ctx, c.port)
 }
 
+func doStatusRequest(ctx context.Context, port int) error {
+	url := fmt.Sprintf("http://localhost:%d/status", port)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return errors.Wrap(err, "build request")
+	}
+
+	log.Ctx(ctx).Debugf("GET /status")
+
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return errors.Wrap(err, "request")
+	}
+	defer res.Body.Close()
+
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		return errors.Wrap(err, "read response")
+	}
+
+	// A STANDBY rejects /status with 409 and a not_active envelope. Print it,
+	// then return the message as the error.
+	if res.StatusCode == http.StatusConflict {
+		var na notActiveResponse
+		if json.Unmarshal(data, &na) == nil && na.Message != "" {
+			_ = printJSON(na) // best-effort; the message error below is authoritative
+
+			return errors.New(na.Message)
+		}
+	}
+
+	var resp statusResponse
+
+	err = json.Unmarshal(data, &resp)
+	if err != nil {
+		return errors.Wrap(err, "decode response")
+	}
+
+	err = printJSON(resp)
+	if err != nil {
+		return errors.Wrap(err, "print response")
+	}
+
+	if !resp.IsOk() {
+		return errors.New(resp.GetError())
+	}
+
+	return nil
+}
+
 // Start sends a request to start a migration.
 func (c PCSMClient) Start(ctx context.Context, req startRequest) error {
 	return doClientRequest[startResponse](ctx, c.port, http.MethodPost, "start", req)
@@ -2181,6 +2143,103 @@ func (c PCSMClient) Pause(ctx context.Context) error {
 // Resume sends a request to resume change replication.
 func (c PCSMClient) Resume(ctx context.Context, req resumeRequest) error {
 	return doClientRequest[resumeResponse](ctx, c.port, http.MethodPost, "resume", req)
+}
+
+func resetState(ctx context.Context, cfg *config.Config) error {
+	target, err := mdb.Connect(ctx, cfg.Target, cfg)
+	if err != nil {
+		return errors.Wrap(err, "connect")
+	}
+
+	defer disconnectTarget(ctx, target)
+
+	// Liveness and legacy cleanup run before the lease goes: a failure between
+	// deleting the lease and deleting the checkpoint would restart lease terms
+	// below the surviving checkpoint's.
+	err = ha.DeleteInstances(ctx, target)
+	if err != nil {
+		return errors.Wrap(err, "delete instances")
+	}
+
+	// Part of the 0.9.0 -> 0.10.0 version change; startup separately refuses to run
+	// against a live 0.9 instance via checkNoLegacyInstance.
+	err = dropLegacyHeartbeat(ctx, target)
+	if err != nil {
+		return errors.Wrap(err, "drop legacy heartbeat")
+	}
+
+	err = ha.DeleteLease(ctx, target)
+	if err != nil {
+		return errors.Wrap(err, "delete lease")
+	}
+
+	err = DeleteCheckpoint(ctx, target)
+	if err != nil {
+		return errors.Wrap(err, "delete checkpoint")
+	}
+
+	return nil
+}
+
+// dropLegacyHeartbeat removes the pre-0.10.0 heartbeat collection.
+func dropLegacyHeartbeat(ctx context.Context, target *mongo.Client) error {
+	err := target.Database(config.PCSMDatabase).
+		Collection(config.LegacyHeartbeatCollection).
+		Drop(ctx)
+
+	return errors.Wrap(err, "drop legacy heartbeat collection")
+}
+
+func buildVersion() string {
+	return Version + " " + GitCommit + " " + BuildTime
+}
+
+// nonZero returns a pointer to v, or nil when v is its zero value: the request
+// omits what the user left unset.
+func nonZero[T comparable](v T) *T {
+	var zero T
+	if v == zero {
+		return nil
+	}
+
+	return &v
+}
+
+// disconnectTarget closes the target connection of a reset. The reset already
+// has its result, so a failed disconnect is only logged.
+func disconnectTarget(ctx context.Context, target *mongo.Client) {
+	err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
+	if err != nil {
+		log.Ctx(ctx).Warn("Disconnect: " + err.Error())
+	}
+}
+
+// writeErrorStatus replies with an HTTP error whose body is the text of its status code.
+func writeErrorStatus(w http.ResponseWriter, code int) {
+	http.Error(w, http.StatusText(code), code)
+}
+
+// writeResponse writes the response as JSON to the ResponseWriter.
+func writeResponse[T any](w http.ResponseWriter, resp T) {
+	err := json.NewEncoder(w).Encode(resp)
+	if err != nil {
+		writeErrorStatus(w, http.StatusInternalServerError)
+	}
+}
+
+// override sets *option to the value of the request, if the request holds one.
+func override[T any](option, value *T) {
+	if value != nil {
+		*option = *value
+	}
+}
+
+// printJSON writes v to stdout as indented JSON.
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+
+	return enc.Encode(v) //nolint:wrapcheck // The callers wrap it as a print error or ignore it.
 }
 
 func doClientRequest[T clientResponse](ctx context.Context, port int, method, path string, body any) error {
@@ -2248,63 +2307,4 @@ func printNotActive(data []byte) (string, bool) {
 	_ = printJSON(na) // best-effort; the message is authoritative
 
 	return na.Message, true
-}
-
-// printJSON writes v to stdout as indented JSON.
-func printJSON(v any) error {
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-
-	return enc.Encode(v) //nolint:wrapcheck // The callers wrap it as a print error or ignore it.
-}
-
-func doStatusRequest(ctx context.Context, port int) error {
-	url := fmt.Sprintf("http://localhost:%d/status", port)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
-	if err != nil {
-		return errors.Wrap(err, "build request")
-	}
-
-	log.Ctx(ctx).Debugf("GET /status")
-
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return errors.Wrap(err, "request")
-	}
-	defer res.Body.Close()
-
-	data, err := io.ReadAll(res.Body)
-	if err != nil {
-		return errors.Wrap(err, "read response")
-	}
-
-	// A STANDBY rejects /status with 409 and a not_active envelope. Print it,
-	// then return the message as the error.
-	if res.StatusCode == http.StatusConflict {
-		var na notActiveResponse
-		if json.Unmarshal(data, &na) == nil && na.Message != "" {
-			_ = printJSON(na) // best-effort; the message error below is authoritative
-
-			return errors.New(na.Message)
-		}
-	}
-
-	var resp statusResponse
-
-	err = json.Unmarshal(data, &resp)
-	if err != nil {
-		return errors.Wrap(err, "decode response")
-	}
-
-	err = printJSON(resp)
-	if err != nil {
-		return errors.Wrap(err, "print response")
-	}
-
-	if !resp.IsOk() {
-		return errors.New(resp.GetError())
-	}
-
-	return nil
 }

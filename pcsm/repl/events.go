@@ -541,41 +541,6 @@ func parseEventHeader(data bson.Raw, header *EventHeader) error {
 	return nil
 }
 
-// parseDMLEvent unmarshals the typed DML event body from raw BSON.
-// Called by workers after routing to parallelize the expensive
-// deserialization of fullDocument and updateDescription fields.
-func parseDMLEvent(data bson.Raw, opType OperationType) (any, error) {
-	var (
-		event any
-		err   error
-	)
-
-	switch opType { //nolint:exhaustive // The callers pass only DML types.
-	case Insert:
-		event, err = decodeEvent[InsertEvent](data)
-	case Update:
-		event, err = decodeEvent[UpdateEvent](data)
-	case Delete:
-		event, err = decodeEvent[DeleteEvent](data)
-	case Replace:
-		event, err = decodeEvent[ReplaceEvent](data)
-	}
-
-	return event, err
-}
-
-// decodeEvent unmarshals an event body of type E.
-func decodeEvent[E any](data bson.Raw) (any, error) {
-	var event E
-
-	err := bson.Unmarshal(data, &event)
-	if err != nil {
-		return nil, ParsingError{cause: err}
-	}
-
-	return event, nil
-}
-
 // parseChangeEvent fully parses a change event from raw BSON, including both
 // the header and the typed event body. Used for DDL events (cold path) where
 // the dispatcher needs the typed Event before calling applyDDLChange.
@@ -625,4 +590,39 @@ func parseDDLBody(data bson.Raw, opType OperationType) (any, error) {
 	}
 
 	return event, err
+}
+
+// parseDMLEvent unmarshals the typed DML event body from raw BSON.
+// Called by workers after routing to parallelize the expensive
+// deserialization of fullDocument and updateDescription fields.
+func parseDMLEvent(data bson.Raw, opType OperationType) (any, error) {
+	var (
+		event any
+		err   error
+	)
+
+	switch opType { //nolint:exhaustive // The callers pass only DML types.
+	case Insert:
+		event, err = decodeEvent[InsertEvent](data)
+	case Update:
+		event, err = decodeEvent[UpdateEvent](data)
+	case Delete:
+		event, err = decodeEvent[DeleteEvent](data)
+	case Replace:
+		event, err = decodeEvent[ReplaceEvent](data)
+	}
+
+	return event, err
+}
+
+// decodeEvent unmarshals an event body of type E.
+func decodeEvent[E any](data bson.Raw) (any, error) {
+	var event E
+
+	err := bson.Unmarshal(data, &event)
+	if err != nil {
+		return nil, ParsingError{cause: err}
+	}
+
+	return event, nil
 }

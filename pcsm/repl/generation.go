@@ -41,25 +41,6 @@ const (
 	generationUnknown
 )
 
-// lookupGeneration resolves the source UUID of change in uuidMap. A catalog
-// entry without a UUID is never in the map: it is no evidence of a
-// generation.
-func lookupGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) (catalog.Namespace, bool) {
-	if change.CollectionUUID == nil {
-		return catalog.Namespace{}, false
-	}
-
-	ns, ok := uuidMap[hex.EncodeToString(change.CollectionUUID.Data)]
-
-	return ns, ok
-}
-
-// inCloneWindow reports whether change happened at or before the clone finished:
-// it can be older than what the clone copied.
-func (r *Repl) inCloneWindow(change *ChangeEvent) bool {
-	return !change.ClusterTime.After(r.cloneFinishTS)
-}
-
 // matchDDLGeneration matches a parsed DDL event to the generation the target
 // holds (ADR 0003). An event without a source UUID (a view, dropDatabase) is
 // replayed by name. Inside the clone window:
@@ -111,6 +92,22 @@ func (r *Repl) matchCreate(change *ChangeEvent, known, inside bool) generation {
 	return generationActs
 }
 
+// createSuperseded reports a clone-window create of a name the catalog holds
+// under another source UUID, copied by the clone after the create: a later
+// generation took the name before the copy, so this create, and every event
+// of its generation, is history the copy already passed. It is never a
+// movePrimary phantom of the copied collection.
+func (r *Repl) createSuperseded(change *ChangeEvent) bool {
+	occupant, ok := r.catalog.CollectionUUID(change.Namespace.Database, change.Namespace.Collection)
+	if !ok || occupant == nil || change.CollectionUUID == nil || uuidEqual(occupant, change.CollectionUUID) {
+		return false
+	}
+
+	return !change.ClusterTime.After(
+		r.catalog.CollectionAddedAt(change.Namespace.Database, change.Namespace.Collection),
+	)
+}
+
 // matchCopiedGeneration matches an event inside the clone window to the
 // collection the catalog holds as current, which has the event's source UUID.
 func (r *Repl) matchCopiedGeneration(change *ChangeEvent, current catalog.Namespace) generation {
@@ -129,39 +126,6 @@ func (r *Repl) matchCopiedGeneration(change *ChangeEvent, current catalog.Namesp
 	}
 
 	return generationActs
-}
-
-// matchUnknownGeneration judges an event after the clone window, other than a
-// create, whose source UUID the catalog does not hold.
-func (r *Repl) matchUnknownGeneration(change *ChangeEvent) generation {
-	if !r.catalog.CollisionResolution().Fails() {
-		return generationActs
-	}
-
-	if change.OperationType == Drop {
-		known, ok := r.catalog.CollectionUUID(change.Namespace.Database, change.Namespace.Collection)
-		if ok && known != nil {
-			return generationActs // a stale phantom drop, suppressed by the drop handler
-		}
-	}
-
-	return generationUnknown
-}
-
-// createSuperseded reports a clone-window create of a name the catalog holds
-// under another source UUID, copied by the clone after the create: a later
-// generation took the name before the copy, so this create, and every event
-// of its generation, is history the copy already passed. It is never a
-// movePrimary phantom of the copied collection.
-func (r *Repl) createSuperseded(change *ChangeEvent) bool {
-	occupant, ok := r.catalog.CollectionUUID(change.Namespace.Database, change.Namespace.Collection)
-	if !ok || occupant == nil || change.CollectionUUID == nil || uuidEqual(occupant, change.CollectionUUID) {
-		return false
-	}
-
-	return !change.ClusterTime.After(
-		r.catalog.CollectionAddedAt(change.Namespace.Database, change.Namespace.Collection),
-	)
 }
 
 // renameSuperseded reports a clone-window rename the target must not apply:
@@ -183,50 +147,21 @@ func (r *Repl) renameSuperseded(change *ChangeEvent, current catalog.Namespace) 
 	return !change.ClusterTime.After(r.catalog.CollectionAddedAt(to.Database, to.Collection))
 }
 
-// adoptMovedGeneration takes the source UUID of a generationUnknown event as
-// the new UUID of the collection the catalog holds under the event's name, and
-// reports whether it did. movePrimary gives each untracked collection it moves
-// a new UUID. MongoDB 8.3 emits no event for it, so the first event of a moved
-// collection carries the new UUID; earlier versions leak a create of it, which
-// applyDDLChange adopts. The UUID is taken only on a sharded source that
-// placed the event's database after the clone window: every drop, rename and
-// create of the name since then was seen, while a move inside the window can
-// hide those the window skipped. A drop never reaches here for a name the
-// catalog holds under a UUID: matchDDLGeneration acts on it.
-//
-// The caller holds a worker barrier: every event before this one is applied.
-// The resume point moves to this event before the catalog takes its UUID, so
-// a checkpoint holding the new UUID replays no earlier event of the previous one.
-func (r *Repl) adoptMovedGeneration(ctx context.Context, change *ChangeEvent) (bool, error) {
-	db, coll := change.Namespace.Database, change.Namespace.Collection
-
-	known, ok := r.catalog.CollectionUUID(db, coll)
-	if !r.sourceIsSharded || !ok || known == nil {
-		return false, nil
+// matchUnknownGeneration judges an event after the clone window, other than a
+// create, whose source UUID the catalog does not hold.
+func (r *Repl) matchUnknownGeneration(change *ChangeEvent) generation {
+	if !r.catalog.CollisionResolution().Fails() {
+		return generationActs
 	}
 
-	placed, err := r.placementTime(ctx, db)
-	if errors.Is(err, mdb.ErrNotFound) {
-		return false, nil
+	if change.OperationType == Drop {
+		known, ok := r.catalog.CollectionUUID(change.Namespace.Database, change.Namespace.Collection)
+		if ok && known != nil {
+			return generationActs // a stale phantom drop, suppressed by the drop handler
+		}
 	}
 
-	if err != nil {
-		return false, errors.Wrap(err, "read database placement")
-	}
-
-	if !placed.After(r.cloneFinishTS) {
-		return false, nil
-	}
-
-	r.lock.Lock()
-	r.advanceCheckpoint(change.ClusterTime)
-	r.lock.Unlock()
-
-	r.loggerForEvent(change).Info("Collection moved by movePrimary under a new UUID; updating UUID")
-	r.catalog.SetCollectionUUID(ctx, db, coll, change.CollectionUUID)
-	r.uuidMap = r.catalog.UUIDMap()
-
-	return true, nil
+	return generationUnknown
 }
 
 // adoptMovedDMLGeneration runs adoptMovedGeneration for a DML event behind a
@@ -285,4 +220,69 @@ func (r *Repl) matchDMLGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) 
 		// before generations were matched.
 		return change.Namespace, generationActs
 	}
+}
+
+// lookupGeneration resolves the source UUID of change in uuidMap. A catalog
+// entry without a UUID is never in the map: it is no evidence of a
+// generation.
+func lookupGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) (catalog.Namespace, bool) {
+	if change.CollectionUUID == nil {
+		return catalog.Namespace{}, false
+	}
+
+	ns, ok := uuidMap[hex.EncodeToString(change.CollectionUUID.Data)]
+
+	return ns, ok
+}
+
+// inCloneWindow reports whether change happened at or before the clone finished:
+// it can be older than what the clone copied.
+func (r *Repl) inCloneWindow(change *ChangeEvent) bool {
+	return !change.ClusterTime.After(r.cloneFinishTS)
+}
+
+// adoptMovedGeneration takes the source UUID of a generationUnknown event as
+// the new UUID of the collection the catalog holds under the event's name, and
+// reports whether it did. movePrimary gives each untracked collection it moves
+// a new UUID. MongoDB 8.3 emits no event for it, so the first event of a moved
+// collection carries the new UUID; earlier versions leak a create of it, which
+// applyDDLChange adopts. The UUID is taken only on a sharded source that
+// placed the event's database after the clone window: every drop, rename and
+// create of the name since then was seen, while a move inside the window can
+// hide those the window skipped. A drop never reaches here for a name the
+// catalog holds under a UUID: matchDDLGeneration acts on it.
+//
+// The caller holds a worker barrier: every event before this one is applied.
+// The resume point moves to this event before the catalog takes its UUID, so
+// a checkpoint holding the new UUID replays no earlier event of the previous one.
+func (r *Repl) adoptMovedGeneration(ctx context.Context, change *ChangeEvent) (bool, error) {
+	db, coll := change.Namespace.Database, change.Namespace.Collection
+
+	known, ok := r.catalog.CollectionUUID(db, coll)
+	if !r.sourceIsSharded || !ok || known == nil {
+		return false, nil
+	}
+
+	placed, err := r.placementTime(ctx, db)
+	if errors.Is(err, mdb.ErrNotFound) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, errors.Wrap(err, "read database placement")
+	}
+
+	if !placed.After(r.cloneFinishTS) {
+		return false, nil
+	}
+
+	r.lock.Lock()
+	r.advanceCheckpoint(change.ClusterTime)
+	r.lock.Unlock()
+
+	r.loggerForEvent(change).Info("Collection moved by movePrimary under a new UUID; updating UUID")
+	r.catalog.SetCollectionUUID(ctx, db, coll, change.CollectionUUID)
+	r.uuidMap = r.catalog.UUIDMap()
+
+	return true, nil
 }

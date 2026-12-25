@@ -85,60 +85,6 @@ type leaseAttempt struct {
 	Term     LeaseTerm
 }
 
-// leaseTick performs one acquire/renew attempt and reports the holding it
-// established. A failed attempt while the lease is held and the local deadline
-// has not passed reports nothing: holding is unchanged until the deadline.
-func (m *Instance) leaseTick(ctx context.Context, lg log.Logger, observe Observer) {
-	if m.held {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, m.leaseDeadline)
-		defer cancel()
-	}
-
-	// Starting before the RPC makes this bound no later than server expiry,
-	// without comparing the local wall clock to the server clock.
-	sentAt := time.Now()
-	att, err := m.acquire(ctx)
-	if err == nil {
-		err = ctx.Err()
-	}
-	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return
-		}
-
-		if m.held && time.Now().Before(m.leaseDeadline) {
-			lg.With(log.String("error", err.Error()),
-				log.String("leaseDeadline", m.leaseDeadline.Format(time.RFC3339Nano))).
-				Warn("acquire or renew lease; retaining the lease within its deadline")
-
-			return
-		}
-
-		lg.Error(err, "acquire or renew lease")
-		m.report(Holding{}, observe)
-
-		return
-	}
-
-	if att.Acquired {
-		m.leaseDeadline = sentAt.Add(m.leaseTTL)
-		m.report(Holding{Held: true, Term: att.Term}, observe)
-
-		return
-	}
-
-	m.report(Holding{}, observe)
-}
-
-// report records the holding the lease loop established and hands it to
-// the observer. Only the lease loop (and FirstLeaseTick before it starts)
-// calls it.
-func (m *Instance) report(o Holding, observe Observer) {
-	m.held = o.Held
-	observe(o)
-}
-
 // tryAcquireOrRenew acquires or renews the lease. Losing to another instance's
 // unexpired lease is a non-acquired attempt with a nil error.
 //
@@ -183,30 +129,6 @@ func (m *Instance) tryAcquireOrRenew(ctx context.Context) (leaseAttempt, error) 
 	}
 
 	return att, nil
-}
-
-// tryInsertLease creates the lease document at lease term 1. A duplicate-key error
-// (returned unwrapped) means the lease document already exists: a loss. The
-// client-clock timestamps are provisional; the caller re-renews immediately to
-// re-stamp them with the server clock.
-func (m *Instance) tryInsertLease(ctx context.Context) error {
-	now := time.Now().UTC()
-
-	// A duplicate-key error is not transient: returned immediately, unwrapped.
-	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		_, err := m.leaseColl().InsertOne(ctx, bson.D{
-			{"_id", LeaseID},
-			{fieldGroup, m.group},
-			{fieldInstanceID, m.instanceID},
-			{fieldTerm, int64(1)},
-			{fieldElectionDate, now},
-			{fieldExpiresAt, now.Add(m.leaseTTL)},
-		})
-
-		return err //nolint:wrapcheck // The caller checks for a duplicate key, then wraps.
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-
-	return err //nolint:wrapcheck // caller inspects for duplicate-key
 }
 
 // tryTakeOrRenewExisting updates an existing lease when this instance holds it
@@ -286,6 +208,30 @@ func (m *Instance) leaseUpdate() mongo.Pipeline {
 	}
 }
 
+// tryInsertLease creates the lease document at lease term 1. A duplicate-key error
+// (returned unwrapped) means the lease document already exists: a loss. The
+// client-clock timestamps are provisional; the caller re-renews immediately to
+// re-stamp them with the server clock.
+func (m *Instance) tryInsertLease(ctx context.Context) error {
+	now := time.Now().UTC()
+
+	// A duplicate-key error is not transient: returned immediately, unwrapped.
+	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
+		_, err := m.leaseColl().InsertOne(ctx, bson.D{
+			{"_id", LeaseID},
+			{fieldGroup, m.group},
+			{fieldInstanceID, m.instanceID},
+			{fieldTerm, int64(1)},
+			{fieldElectionDate, now},
+			{fieldExpiresAt, now.Add(m.leaseTTL)},
+		})
+
+		return err //nolint:wrapcheck // The caller checks for a duplicate key, then wraps.
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+
+	return err //nolint:wrapcheck // caller inspects for duplicate-key
+}
+
 // releaseLease expires the lease (only if this instance still holds it) so a
 // STANDBY can become ACTIVE without waiting for the TTL.
 func (m *Instance) releaseLease(ctx context.Context) error {
@@ -350,10 +296,6 @@ func (m *Instance) AdvanceTerm(ctx context.Context, to LeaseTerm) (bool, error) 
 	return lease.InstanceID == m.instanceID && lease.Term >= to, nil
 }
 
-func (m *Instance) leaseColl() *mongo.Collection {
-	return m.target.Database(config.PCSMDatabase).Collection(config.LeaseCollection)
-}
-
 // DeleteLease clears the lease collection. Used by reset.
 func DeleteLease(ctx context.Context, target *mongo.Client) error {
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
@@ -365,4 +307,62 @@ func DeleteLease(ctx context.Context, target *mongo.Client) error {
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
 	return errors.Wrap(err, "delete lease")
+}
+
+// leaseTick performs one acquire/renew attempt and reports the holding it
+// established. A failed attempt while the lease is held and the local deadline
+// has not passed reports nothing: holding is unchanged until the deadline.
+func (m *Instance) leaseTick(ctx context.Context, lg log.Logger, observe Observer) {
+	if m.held {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, m.leaseDeadline)
+		defer cancel()
+	}
+
+	// Starting before the RPC makes this bound no later than server expiry,
+	// without comparing the local wall clock to the server clock.
+	sentAt := time.Now()
+	att, err := m.acquire(ctx)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+
+		if m.held && time.Now().Before(m.leaseDeadline) {
+			lg.With(log.String("error", err.Error()),
+				log.String("leaseDeadline", m.leaseDeadline.Format(time.RFC3339Nano))).
+				Warn("acquire or renew lease; retaining the lease within its deadline")
+
+			return
+		}
+
+		lg.Error(err, "acquire or renew lease")
+		m.report(Holding{}, observe)
+
+		return
+	}
+
+	if att.Acquired {
+		m.leaseDeadline = sentAt.Add(m.leaseTTL)
+		m.report(Holding{Held: true, Term: att.Term}, observe)
+
+		return
+	}
+
+	m.report(Holding{}, observe)
+}
+
+// report records the holding the lease loop established and hands it to
+// the observer. Only the lease loop (and FirstLeaseTick before it starts)
+// calls it.
+func (m *Instance) report(o Holding, observe Observer) {
+	m.held = o.Held
+	observe(o)
+}
+
+func (m *Instance) leaseColl() *mongo.Collection {
+	return m.target.Database(config.PCSMDatabase).Collection(config.LeaseCollection)
 }

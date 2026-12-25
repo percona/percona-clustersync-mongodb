@@ -168,26 +168,6 @@ func (e InvalidFCVError) Error() string {
 	return "invalid featureCompatibilityVersion: " + e.value
 }
 
-// parseFCV parses a featureCompatibilityVersion string. Acceptable pattern: MAJOR.MINOR.
-func parseFCV(s string) (FCV, error) {
-	majorStr, minorStr, ok := strings.Cut(s, ".")
-	if !ok {
-		return FCV{}, InvalidFCVError{s}
-	}
-
-	major, err := strconv.Atoi(majorStr)
-	if err != nil || major < 0 {
-		return FCV{}, InvalidFCVError{s}
-	}
-
-	minor, err := strconv.Atoi(minorStr)
-	if err != nil || minor < 0 {
-		return FCV{}, InvalidFCVError{s}
-	}
-
-	return FCV{Major: major, Minor: minor}, nil
-}
-
 // FCVTransitionError is returned when the deployment is in the middle of an FCV
 // upgrade or downgrade, so its effective FCV is not settled.
 type FCVTransitionError struct {
@@ -268,6 +248,36 @@ func fcvFromRaw(raw bson.Raw) (FCV, error) {
 	return fcvFromDoc(doc)
 }
 
+// FCVDowngradeError is returned when the source FCV is higher than the target FCV.
+type FCVDowngradeError struct {
+	Source FCV
+	Target FCV
+}
+
+func (e FCVDowngradeError) Error() string {
+	return fmt.Sprintf("source FCV %s is higher than target FCV %s; a migration between them is not supported",
+		e.Source, e.Target)
+}
+
+// CheckFCVCompat validates source and target featureCompatibilityVersion.
+// Returns FCVDowngradeError if source FCV > target FCV.
+func CheckFCVCompat(source, target FCV) error {
+	if source.Compare(target) > 0 {
+		return FCVDowngradeError{Source: source, Target: target}
+	}
+
+	return nil
+}
+
+// clientBulkWriteMajor is the first major version with the bulkWrite command.
+const clientBulkWriteMajor = 8
+
+type Support ServerVersion
+
+func (s Support) ClientBulkWrite() bool {
+	return ServerVersion(s).Major() >= clientBulkWriteMajor
+}
+
 // fcvFromDoc extracts the FCV from a {version, targetVersion?, previousVersion?}
 // document, rejecting one that describes a transition in progress.
 func fcvFromDoc(doc bson.Raw) (FCV, error) {
@@ -310,32 +320,22 @@ func optionalFCVField(doc bson.Raw, key string) (string, error) {
 	return s, nil
 }
 
-// FCVDowngradeError is returned when the source FCV is higher than the target FCV.
-type FCVDowngradeError struct {
-	Source FCV
-	Target FCV
-}
-
-func (e FCVDowngradeError) Error() string {
-	return fmt.Sprintf("source FCV %s is higher than target FCV %s; a migration between them is not supported",
-		e.Source, e.Target)
-}
-
-// CheckFCVCompat validates source and target featureCompatibilityVersion.
-// Returns FCVDowngradeError if source FCV > target FCV.
-func CheckFCVCompat(source, target FCV) error {
-	if source.Compare(target) > 0 {
-		return FCVDowngradeError{Source: source, Target: target}
+// parseFCV parses a featureCompatibilityVersion string. Acceptable pattern: MAJOR.MINOR.
+func parseFCV(s string) (FCV, error) {
+	majorStr, minorStr, ok := strings.Cut(s, ".")
+	if !ok {
+		return FCV{}, InvalidFCVError{s}
 	}
 
-	return nil
-}
+	major, err := strconv.Atoi(majorStr)
+	if err != nil || major < 0 {
+		return FCV{}, InvalidFCVError{s}
+	}
 
-// clientBulkWriteMajor is the first major version with the bulkWrite command.
-const clientBulkWriteMajor = 8
+	minor, err := strconv.Atoi(minorStr)
+	if err != nil || minor < 0 {
+		return FCV{}, InvalidFCVError{s}
+	}
 
-type Support ServerVersion
-
-func (s Support) ClientBulkWrite() bool {
-	return ServerVersion(s).Major() >= clientBulkWriteMajor
+	return FCV{Major: major, Minor: minor}, nil
 }

@@ -119,15 +119,6 @@ func IsCollisionError(err error) bool {
 	return errors.As(err, &namespace)
 }
 
-func isProtectedDatabase(db string) bool {
-	switch db {
-	case "admin", "config", "local", config.PCSMDatabase:
-		return true
-	}
-
-	return false
-}
-
 // CollisionResolution returns the migration's collision resolution.
 func (c *Catalog) CollisionResolution() CollisionResolution {
 	return c.resolution
@@ -255,6 +246,15 @@ func (c *Catalog) dropOccupiedDatabase(ctx context.Context, p databasePair) erro
 	return nil
 }
 
+func isProtectedDatabase(db string) bool {
+	switch db {
+	case "admin", "config", "local", config.PCSMDatabase:
+		return true
+	}
+
+	return false
+}
+
 // disownDatabase disowns the target database of p after its
 // source database was dropped: it drops the target database, then removes the
 // source database's collection entries and the claim together. On error both
@@ -360,12 +360,6 @@ func (c *Catalog) pair(sourceDB string) databasePair {
 	return databasePair{source: sourceDB, target: c.targetDatabase(sourceDB)}
 }
 
-// pairs returns one pair per position of sourceDBs, in their order, each
-// source database resolved once (see [pairsOf]).
-func (c *Catalog) pairs(sourceDBs []string) []databasePair {
-	return pairsOf(sourceDBs, c.pair)
-}
-
 // targetNS returns the target namespace of source namespace ns: its
 // collection in the target database its database resolves to. Target
 // commands, listings and the claims on target collections take it; catalog
@@ -398,4 +392,10 @@ func (c *Catalog) claimPairs(pairs ...databasePair) error {
 	}
 
 	return nil
+}
+
+// pairs returns one pair per position of sourceDBs, in their order, each
+// source database resolved once (see [pairsOf]).
+func (c *Catalog) pairs(sourceDBs []string) []databasePair {
+	return pairsOf(sourceDBs, c.pair)
 }

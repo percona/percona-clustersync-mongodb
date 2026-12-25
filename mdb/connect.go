@@ -132,29 +132,6 @@ func clientOptions(ctx context.Context, uri string, cfg *config.Config) (*option
 	return opts, nil
 }
 
-func clientCompressors(uri string, cfg *config.Config) []string {
-	if uri == cfg.Target && len(cfg.MongoDB.TargetCompressors) > 0 {
-		return cfg.MongoDB.TargetCompressors
-	}
-
-	if uri == cfg.Source && len(cfg.MongoDB.SourceCompressors) > 0 {
-		return cfg.MongoDB.SourceCompressors
-	}
-
-	return config.DefaultClientCompressors()
-}
-
-func logMaxPoolSize(role string, size *uint64) {
-	switch {
-	case size == nil:
-		log.New("connect").Infof("Config: %s client maxPoolSize: %d (driver default)", role, DriverDefaultMaxPoolSize)
-	case *size == 0:
-		log.New("connect").Infof("Config: %s client maxPoolSize: 0 (unlimited)", role)
-	default:
-		log.New("connect").Infof("Config: %s client maxPoolSize: %d", role, *size)
-	}
-}
-
 func sanitizeMongoURI(uri string) (string, error) {
 	idx := strings.IndexRune(uri, '?')
 	if idx == -1 {
@@ -183,6 +160,29 @@ func sanitizeMongoURI(uri string) (string, error) {
 	ret := uri[:idx] + "?" + strings.Join(allowed, "&")
 
 	return ret, nil
+}
+
+func clientCompressors(uri string, cfg *config.Config) []string {
+	if uri == cfg.Target && len(cfg.MongoDB.TargetCompressors) > 0 {
+		return cfg.MongoDB.TargetCompressors
+	}
+
+	if uri == cfg.Source && len(cfg.MongoDB.SourceCompressors) > 0 {
+		return cfg.MongoDB.SourceCompressors
+	}
+
+	return config.DefaultClientCompressors()
+}
+
+func logMaxPoolSize(role string, size *uint64) {
+	switch {
+	case size == nil:
+		log.New("connect").Infof("Config: %s client maxPoolSize: %d (driver default)", role, DriverDefaultMaxPoolSize)
+	case *size == 0:
+		log.New("connect").Infof("Config: %s client maxPoolSize: 0 (unlimited)", role)
+	default:
+		log.New("connect").Infof("Config: %s client maxPoolSize: %d", role, *size)
+	}
 }
 
 //nolint:gochecknoglobals // Read-only; a slice can't be a constant.

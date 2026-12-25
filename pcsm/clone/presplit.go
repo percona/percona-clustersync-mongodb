@@ -81,20 +81,6 @@ func (s *shardSizes) release(ns string) {
 	}
 }
 
-// hasHashedField reports whether any field of the shard key is hashed.
-// MongoDB forbids splitting a hashed shard key with `middle` (the mechanism
-// this presplit uses), so a hashed component anywhere disqualifies the whole
-// key from ranged presplitting.
-func hasHashedField(shardKey bson.D) bool {
-	for _, e := range shardKey {
-		if v, ok := e.Value.(string); ok && v == hashedKeyType {
-			return true
-		}
-	}
-
-	return false
-}
-
 // presplit recreates a balanced chunk layout on the empty target collection so
 // that clone writes spread across all shards instead of piling onto one. It runs
 // after ShardCollection has succeeded, which implies the target is a mongos.
@@ -139,6 +125,20 @@ func presplit(
 	}
 }
 
+// hasHashedField reports whether any field of the shard key is hashed.
+// MongoDB forbids splitting a hashed shard key with `middle` (the mechanism
+// this presplit uses), so a hashed component anywhere disqualifies the whole
+// key from ranged presplitting.
+func hasHashedField(shardKey bson.D) bool {
+	for _, e := range shardKey {
+		if v, ok := e.Value.(string); ok && v == hashedKeyType {
+			return true
+		}
+	}
+
+	return false
+}
+
 // presplitRangedEven mirrors the source's ranged layout when source and target
 // have the same number of shards: replay the source boundaries and move each
 // chunk to the target shard paired with its source owner (both shard lists
@@ -179,6 +179,22 @@ func presplitRangedEven(
 	return nil
 }
 
+// pairShards maps each source shard to a target shard by pairing the two
+// sorted lists index to index. The caller guarantees equal lengths.
+func pairShards(srcShards, tgtShards []string) map[string]string {
+	src := slices.Clone(srcShards)
+	tgt := slices.Clone(tgtShards)
+	slices.Sort(src)
+	slices.Sort(tgt)
+
+	pairing := make(map[string]string, len(src))
+	for i, s := range src {
+		pairing[s] = tgt[i]
+	}
+
+	return pairing
+}
+
 // presplitRangedUneven handles unequal shard counts by placing positive-size
 // chunks on the lightest target shard and zero-size chunks on the least-used
 // target shard. Cumulative byte sizes and chunk counts carry across collections.
@@ -217,69 +233,6 @@ func presplitRangedUneven(
 	)
 
 	return nil
-}
-
-// replayAndPlace splits the target at every source boundary, then moves each
-// resulting chunk to its assigned shard (assignment is index-aligned with
-// shInfo.Chunks). It returns the last known owners in chunk order and the
-// number of successful moves. Placement is nil if splitting or reading and
-// validating the target layout fails.
-//
-// ns is the source namespace. Every command names the target collection: the
-// same collection in the target database that resolver gives for ns.Database.
-func replayAndPlace(
-	ctx context.Context,
-	target *mongo.Client,
-	resolver sel.Resolver,
-	ns catalog.Namespace,
-	shInfo *mdb.ShardingInfo,
-	assignment []string,
-) ([]string, int, error) {
-	targetDB := resolver.Target(ns.Database)
-	targetNS := targetDB + "." + ns.Collection
-
-	// The first chunk's lower bound is the collection minimum, not a split point.
-	for _, chunk := range shInfo.Chunks[1:] {
-		err := mdb.SplitChunkAt(ctx, target, targetNS, chunk.Min)
-		if err != nil {
-			return nil, 0, errors.Wrap(err, "split chunk")
-		}
-	}
-
-	tgtInfo, err := mdb.GetCollectionShardingInfo(ctx, target, targetDB, ns.Collection)
-	if err != nil {
-		return nil, 0, errors.Wrap(err, "get target sharding info")
-	}
-
-	if len(tgtInfo.Chunks) != len(shInfo.Chunks) {
-		return nil, 0, errors.Errorf(
-			"target has %d chunks after split, expected %d",
-			len(tgtInfo.Chunks), len(shInfo.Chunks),
-		)
-	}
-
-	placed := make([]string, len(tgtInfo.Chunks))
-	for i, tgtChunk := range tgtInfo.Chunks {
-		placed[i] = tgtChunk.Shard
-	}
-
-	moves := 0
-	for i, tgtChunk := range tgtInfo.Chunks {
-		dstShard := assignment[i]
-		if tgtChunk.Shard == dstShard {
-			continue
-		}
-
-		err = mdb.MoveChunk(ctx, target, targetNS, tgtChunk.Min, tgtChunk.Max, dstShard)
-		if err != nil {
-			return placed, moves, errors.Wrap(err, "move chunk")
-		}
-
-		placed[i] = dstShard
-		moves++
-	}
-
-	return placed, moves, nil
 }
 
 // estimateChunkSizes returns the estimated byte size of each source chunk, in
@@ -392,18 +345,65 @@ func (s *shardSizes) reconcile(chunkSizes []int64, assignment, actual []string) 
 	}
 }
 
-// pairShards maps each source shard to a target shard by pairing the two
-// sorted lists index to index. The caller guarantees equal lengths.
-func pairShards(srcShards, tgtShards []string) map[string]string {
-	src := slices.Clone(srcShards)
-	tgt := slices.Clone(tgtShards)
-	slices.Sort(src)
-	slices.Sort(tgt)
+// replayAndPlace splits the target at every source boundary, then moves each
+// resulting chunk to its assigned shard (assignment is index-aligned with
+// shInfo.Chunks). It returns the last known owners in chunk order and the
+// number of successful moves. Placement is nil if splitting or reading and
+// validating the target layout fails.
+//
+// ns is the source namespace. Every command names the target collection: the
+// same collection in the target database that resolver gives for ns.Database.
+func replayAndPlace(
+	ctx context.Context,
+	target *mongo.Client,
+	resolver sel.Resolver,
+	ns catalog.Namespace,
+	shInfo *mdb.ShardingInfo,
+	assignment []string,
+) ([]string, int, error) {
+	targetDB := resolver.Target(ns.Database)
+	targetNS := targetDB + "." + ns.Collection
 
-	pairing := make(map[string]string, len(src))
-	for i, s := range src {
-		pairing[s] = tgt[i]
+	// The first chunk's lower bound is the collection minimum, not a split point.
+	for _, chunk := range shInfo.Chunks[1:] {
+		err := mdb.SplitChunkAt(ctx, target, targetNS, chunk.Min)
+		if err != nil {
+			return nil, 0, errors.Wrap(err, "split chunk")
+		}
 	}
 
-	return pairing
+	tgtInfo, err := mdb.GetCollectionShardingInfo(ctx, target, targetDB, ns.Collection)
+	if err != nil {
+		return nil, 0, errors.Wrap(err, "get target sharding info")
+	}
+
+	if len(tgtInfo.Chunks) != len(shInfo.Chunks) {
+		return nil, 0, errors.Errorf(
+			"target has %d chunks after split, expected %d",
+			len(tgtInfo.Chunks), len(shInfo.Chunks),
+		)
+	}
+
+	placed := make([]string, len(tgtInfo.Chunks))
+	for i, tgtChunk := range tgtInfo.Chunks {
+		placed[i] = tgtChunk.Shard
+	}
+
+	moves := 0
+	for i, tgtChunk := range tgtInfo.Chunks {
+		dstShard := assignment[i]
+		if tgtChunk.Shard == dstShard {
+			continue
+		}
+
+		err = mdb.MoveChunk(ctx, target, targetNS, tgtChunk.Min, tgtChunk.Max, dstShard)
+		if err != nil {
+			return placed, moves, errors.Wrap(err, "move chunk")
+		}
+
+		placed[i] = dstShard
+		moves++
+	}
+
+	return placed, moves, nil
 }

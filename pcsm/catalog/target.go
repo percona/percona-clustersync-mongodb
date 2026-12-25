@@ -69,26 +69,6 @@ func newMongoTarget(client *mongo.Client) mongoTarget {
 	return mongoTarget{client: client, mongos: &mongosProbe{}}
 }
 
-// isMongos reports whether the target is a sharded cluster. A failed probe is
-// retried on the next listing.
-func (t mongoTarget) isMongos(ctx context.Context) (bool, error) {
-	t.mongos.mu.Lock()
-	defer t.mongos.mu.Unlock()
-
-	if t.mongos.known {
-		return t.mongos.is, nil
-	}
-
-	hello, err := mdb.SayHello(ctx, t.client)
-	if err != nil {
-		return false, errors.Wrap(err, "hello")
-	}
-
-	t.mongos.known, t.mongos.is = true, hello.IsMongos()
-
-	return t.mongos.is, nil
-}
-
 func (t mongoTarget) listDatabases(ctx context.Context, names []string) (map[string]bool, error) {
 	in := make(bson.A, 0, len(names))
 	for _, name := range names {
@@ -162,6 +142,26 @@ func (t mongoTarget) listCollections(
 	}
 
 	return states, nil
+}
+
+// isMongos reports whether the target is a sharded cluster. A failed probe is
+// retried on the next listing.
+func (t mongoTarget) isMongos(ctx context.Context) (bool, error) {
+	t.mongos.mu.Lock()
+	defer t.mongos.mu.Unlock()
+
+	if t.mongos.known {
+		return t.mongos.is, nil
+	}
+
+	hello, err := mdb.SayHello(ctx, t.client)
+	if err != nil {
+		return false, errors.Wrap(err, "hello")
+	}
+
+	t.mongos.known, t.mongos.is = true, hello.IsMongos()
+
+	return t.mongos.is, nil
 }
 
 // dropDatabase sends dropDatabase as a command, so the server's error is

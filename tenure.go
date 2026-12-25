@@ -118,22 +118,6 @@ func (s *server) advanceTerm(ctx context.Context, lg log.Logger) {
 	}
 }
 
-// publishRole advertises the role the lifecycle derived, ACTIVE while a
-// tenure is open, with the last lease term held, when either differs from what is
-// advertised. The caller holds mu.
-func (s *server) publishRole() {
-	role := ha.RoleStandby
-	if s.tenure != nil {
-		role = ha.RoleActive
-	}
-
-	if current, term := s.instance.CurrentRole(); current == role && term == s.term {
-		return
-	}
-
-	s.instance.SetRole(role, s.term)
-}
-
 // openTenure opens a tenure at the given lease term with a new pipeline and
 // launches its work. The caller holds mu.
 func (s *server) openTenure(ctx context.Context, term ha.LeaseTerm, lg log.Logger) {
@@ -226,37 +210,6 @@ func (s *server) runTenure(ctx context.Context, t *tenure) {
 	close(t.ready)
 }
 
-// endTenure ends the current tenure, if any: it cancels the tenure context, advertises
-// STANDBY, then joins the goroutine that opened the tenure and the pipeline's
-// executions, and drops the pipeline. Cancellation contains the writes of
-// an instance whose tenure ended; a command already on the wire may still apply. The
-// caller holds mu, also while joining: nothing of the tenure may be reused,
-// so no replacement opens before the join. Cancellation makes the join short
-// except where a component finishes its own cleanup on a bounded context of
-// its own; a join cut short by ctx is logged, and the tenure is over either
-// way, since every execution derives from the canceled tenure context.
-func (s *server) endTenure(ctx context.Context, lg log.Logger) {
-	t := s.tenure
-	if t == nil {
-		return
-	}
-
-	s.tenure = nil
-	t.cancel()
-	s.publishRole()
-
-	select {
-	case <-t.done:
-	case <-ctx.Done():
-		lg.Warn("Ending the tenure without waiting for its opener to return")
-	}
-
-	err := t.pipeline.Stop(ctx)
-	if err != nil {
-		lg.Error(err, "stop the pipeline of the ended tenure")
-	}
-}
-
 // onCheckpointLost handles the end of tenure t's fence or checkpoint writer:
 // a write of t's lease term was fenced by a newer lease term, or returned an
 // error that the writer treats as unsettled. Either way no further write of
@@ -302,4 +255,51 @@ func (s *server) relinquish(ctx context.Context, t *tenure) {
 	if err != nil {
 		lg.Error(err, "relinquish lease")
 	}
+}
+
+// endTenure ends the current tenure, if any: it cancels the tenure context, advertises
+// STANDBY, then joins the goroutine that opened the tenure and the pipeline's
+// executions, and drops the pipeline. Cancellation contains the writes of
+// an instance whose tenure ended; a command already on the wire may still apply. The
+// caller holds mu, also while joining: nothing of the tenure may be reused,
+// so no replacement opens before the join. Cancellation makes the join short
+// except where a component finishes its own cleanup on a bounded context of
+// its own; a join cut short by ctx is logged, and the tenure is over either
+// way, since every execution derives from the canceled tenure context.
+func (s *server) endTenure(ctx context.Context, lg log.Logger) {
+	t := s.tenure
+	if t == nil {
+		return
+	}
+
+	s.tenure = nil
+	t.cancel()
+	s.publishRole()
+
+	select {
+	case <-t.done:
+	case <-ctx.Done():
+		lg.Warn("Ending the tenure without waiting for its opener to return")
+	}
+
+	err := t.pipeline.Stop(ctx)
+	if err != nil {
+		lg.Error(err, "stop the pipeline of the ended tenure")
+	}
+}
+
+// publishRole advertises the role the lifecycle derived, ACTIVE while a
+// tenure is open, with the last lease term held, when either differs from what is
+// advertised. The caller holds mu.
+func (s *server) publishRole() {
+	role := ha.RoleStandby
+	if s.tenure != nil {
+		role = ha.RoleActive
+	}
+
+	if current, term := s.instance.CurrentRole(); current == role && term == s.term {
+		return
+	}
+
+	s.instance.SetRole(role, s.term)
 }

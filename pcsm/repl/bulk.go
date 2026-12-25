@@ -67,13 +67,6 @@ const (
 	errCodeShardKeyNotFound = 61
 )
 
-// isRecoverableUpdateError reports whether code identifies a delta-update
-// failure that is recoverable by refetching the document from source and
-// applying it as an upserting replaceOne on target.
-func isRecoverableUpdateError(code int) bool {
-	return code == errCodePathNotViable || code == errCodeNonExistentPath
-}
-
 // updateOps holds the result of building update operations from a change stream event.
 // When a change event combines an array truncation with conflicting indexed-write updates
 // or removed sub-paths, the conflicting updates are split into follow-up $set/$unset
@@ -140,17 +133,6 @@ func newClientBulkWriter(
 		source:             source,
 		resolver:           resolver,
 	}
-}
-
-// add appends one model for source namespace ns: the model addresses the
-// resolved target database, and ns is kept at the model's index.
-func (cbw *clientBulkWrite) add(ns catalog.Namespace, model mongo.ClientWriteModel) {
-	cbw.writes = append(cbw.writes, mongo.ClientBulkWrite{
-		Database:   cbw.resolver.Target(ns.Database),
-		Collection: ns.Collection,
-		Model:      model,
-	})
-	cbw.sources = append(cbw.sources, ns)
 }
 
 func (cbw *clientBulkWrite) Full() bool {
@@ -413,6 +395,17 @@ func (cbw *clientBulkWrite) Delete(ns catalog.Namespace, event *DeleteEvent) {
 
 	cbw.add(ns, m)
 	cbw.bytes += estimateBytes(event.DocumentKey, nil)
+}
+
+// add appends one model for source namespace ns: the model addresses the
+// resolved target database, and ns is kept at the model's index.
+func (cbw *clientBulkWrite) add(ns catalog.Namespace, model mongo.ClientWriteModel) {
+	cbw.writes = append(cbw.writes, mongo.ClientBulkWrite{
+		Database:   cbw.resolver.Target(ns.Database),
+		Collection: ns.Collection,
+		Model:      model,
+	})
+	cbw.sources = append(cbw.sources, ns)
 }
 
 type collectionBulkWrite struct {
@@ -722,6 +715,33 @@ func (cbw *collectionBulkWrite) Delete(ns catalog.Namespace, event *DeleteEvent)
 	cbw.bytes += estimateBytes(event.DocumentKey, nil)
 }
 
+// estimateEventBytes returns the approximate BSON byte size that an event will contribute
+// to a bulk write. Used by the worker to preflight WouldOverflow before adding to the
+// current bulk. An empty bulk may accept one event larger than the byte budget.
+func estimateEventBytes(parsed any) int {
+	switch e := parsed.(type) {
+	case InsertEvent:
+		return estimateBytes(e.DocumentKey, e.FullDocument)
+	case ReplaceEvent:
+		return estimateBytes(e.DocumentKey, e.FullDocument)
+	case DeleteEvent:
+		return estimateBytes(e.DocumentKey, nil)
+	case UpdateEvent:
+		ops := collectUpdateOps(&e)
+
+		filterLen := marshalLen(e.DocumentKey)
+		total := filterLen + marshalLen(ops.primary)
+
+		for _, fu := range ops.followUp {
+			total += filterLen + marshalLen(fu)
+		}
+
+		return total
+	default:
+		return 0
+	}
+}
+
 // replaceWithDeleteInsert reapplies a replacement by deleting its current _id
 // match before inserting the historical document, regardless of its shard key.
 // coll is the target collection; ns is the source namespace of the operation
@@ -887,18 +907,11 @@ func deleteTargetAfterSourceMissing(
 	return nil
 }
 
-// targetWriteAttrs returns the log attributes of a write that applies an
-// operation of source namespace ns to targetColl: ns, and targetNs when the
-// collection written has another name than the source namespace.
-func targetWriteAttrs(ns catalog.Namespace, targetColl *mongo.Collection) []log.AttrFn {
-	attrs := []log.AttrFn{log.NS(ns.Database, ns.Collection)}
-
-	targetDB := targetColl.Database().Name()
-	if targetDB != ns.Database || targetColl.Name() != ns.Collection {
-		attrs = append(attrs, log.TargetNS(targetDB, targetColl.Name()))
-	}
-
-	return attrs
+// isRecoverableUpdateError reports whether code identifies a delta-update
+// failure that is recoverable by refetching the document from source and
+// applying it as an upserting replaceOne on target.
+func isRecoverableUpdateError(code int) bool {
+	return code == errCodePathNotViable || code == errCodeNonExistentPath
 }
 
 // estimateBytes approximates the wire size contribution of a bulk write operation by
@@ -908,52 +921,6 @@ func targetWriteAttrs(ns catalog.Namespace, targetColl *mongo.Collection) []log.
 // fine because the count-based Full() condition still applies.
 func estimateBytes(filter, payload any) int {
 	return marshalLen(filter) + marshalLen(payload)
-}
-
-// marshalLen returns the marshaled BSON length of v, or 0 if v is nil or marshaling fails.
-// Special-cases bson.Raw (already a complete BSON document) to avoid a redundant marshal.
-func marshalLen(v any) int {
-	if v == nil {
-		return 0
-	}
-
-	if r, ok := v.(bson.Raw); ok {
-		return len(r)
-	}
-
-	b, err := bson.Marshal(v)
-	if err != nil {
-		return 0
-	}
-
-	return len(b)
-}
-
-// estimateEventBytes returns the approximate BSON byte size that an event will contribute
-// to a bulk write. Used by the worker to preflight WouldOverflow before adding to the
-// current bulk. An empty bulk may accept one event larger than the byte budget.
-func estimateEventBytes(parsed any) int {
-	switch e := parsed.(type) {
-	case InsertEvent:
-		return estimateBytes(e.DocumentKey, e.FullDocument)
-	case ReplaceEvent:
-		return estimateBytes(e.DocumentKey, e.FullDocument)
-	case DeleteEvent:
-		return estimateBytes(e.DocumentKey, nil)
-	case UpdateEvent:
-		ops := collectUpdateOps(&e)
-
-		filterLen := marshalLen(e.DocumentKey)
-		total := filterLen + marshalLen(ops.primary)
-
-		for _, fu := range ops.followUp {
-			total += filterLen + marshalLen(fu)
-		}
-
-		return total
-	default:
-		return 0
-	}
 }
 
 // collectUpdateOps builds the update operations for a change stream UpdateEvent. When no
@@ -996,6 +963,27 @@ func collectUpdateOps(event *UpdateEvent) updateOps {
 	}
 
 	return updateOps{primary: ops}
+}
+
+// truncatedPrefixes extracts the list of truncated array paths from an UpdateEvent so they
+// can be reused by both the dispatch check and the partitioning logic.
+func truncatedPrefixes(event *UpdateEvent) []string {
+	prefixes := make([]string, 0, len(event.UpdateDescription.TruncatedArrays))
+	for _, ta := range event.UpdateDescription.TruncatedArrays {
+		prefixes = append(prefixes, ta.Field)
+	}
+
+	return prefixes
+}
+
+// hasTruncationConflict reports whether event sets or removes a field in conflict
+// with one of the truncated-array paths in prefixes.
+func hasTruncationConflict(event *UpdateEvent, prefixes []string) bool {
+	return slices.ContainsFunc(event.UpdateDescription.UpdatedFields, func(field bson.E) bool {
+		return conflictsWithTruncation(field.Key, prefixes)
+	}) || slices.ContainsFunc(event.UpdateDescription.RemovedFields, func(field string) bool {
+		return conflictsWithTruncation(field, prefixes)
+	})
 }
 
 // collectUpdateOpsWithConflicts builds update operations for change events where one or
@@ -1074,17 +1062,6 @@ func collectUpdateOpsWithConflicts(event *UpdateEvent, prefixes []string) update
 	return updateOps{primary: primary, followUp: followUp}
 }
 
-// truncatedPrefixes extracts the list of truncated array paths from an UpdateEvent so they
-// can be reused by both the dispatch check and the partitioning logic.
-func truncatedPrefixes(event *UpdateEvent) []string {
-	prefixes := make([]string, 0, len(event.UpdateDescription.TruncatedArrays))
-	for _, ta := range event.UpdateDescription.TruncatedArrays {
-		prefixes = append(prefixes, ta.Field)
-	}
-
-	return prefixes
-}
-
 // appendFieldChunks splits fields into bounded follow-up update documents, each carrying a
 // single op operator (e.g. "$set" or "$unset"). Chunks are bounded by maxBytesPerSetOp and
 // maxFieldsPerSetOp. Returns followUp with the new chunks appended.
@@ -1113,14 +1090,37 @@ func appendFieldChunks(followUp []bson.D, op string, fields bson.D) []bson.D {
 	return followUp
 }
 
-// hasTruncationConflict reports whether event sets or removes a field in conflict
-// with one of the truncated-array paths in prefixes.
-func hasTruncationConflict(event *UpdateEvent, prefixes []string) bool {
-	return slices.ContainsFunc(event.UpdateDescription.UpdatedFields, func(field bson.E) bool {
-		return conflictsWithTruncation(field.Key, prefixes)
-	}) || slices.ContainsFunc(event.UpdateDescription.RemovedFields, func(field string) bool {
-		return conflictsWithTruncation(field, prefixes)
-	})
+// marshalLen returns the marshaled BSON length of v, or 0 if v is nil or marshaling fails.
+// Special-cases bson.Raw (already a complete BSON document) to avoid a redundant marshal.
+func marshalLen(v any) int {
+	if v == nil {
+		return 0
+	}
+
+	if r, ok := v.(bson.Raw); ok {
+		return len(r)
+	}
+
+	b, err := bson.Marshal(v)
+	if err != nil {
+		return 0
+	}
+
+	return len(b)
+}
+
+// targetWriteAttrs returns the log attributes of a write that applies an
+// operation of source namespace ns to targetColl: ns, and targetNs when the
+// collection written has another name than the source namespace.
+func targetWriteAttrs(ns catalog.Namespace, targetColl *mongo.Collection) []log.AttrFn {
+	attrs := []log.AttrFn{log.NS(ns.Database, ns.Collection)}
+
+	targetDB := targetColl.Database().Name()
+	if targetDB != ns.Database || targetColl.Name() != ns.Collection {
+		attrs = append(attrs, log.TargetNS(targetDB, targetColl.Name()))
+	}
+
+	return attrs
 }
 
 // conflictsWithTruncation reports whether key is the same as, or a sub-path of, any

@@ -77,18 +77,6 @@ type checkpoint struct {
 	InstanceID string `bson:"instanceId,omitempty"`
 }
 
-func recoveryCollection(m *mongo.Client) *mongo.Collection {
-	return m.Database(config.PCSMDatabase).Collection(config.RecoveryCollection)
-}
-
-// fencedAtOrBelow matches a checkpoint fenced no higher than the given lease term.
-// A missing lease term is treated as 0.
-func fencedAtOrBelow(term int64) bson.D {
-	return bson.D{{"_id", recoveryID}, {"$expr", bson.D{
-		{"$lte", bson.A{bson.D{{"$ifNull", bson.A{"$" + fieldTerm, int64(0)}}}, term}},
-	}}}
-}
-
 // Restore fences the checkpoint for a tenure at the given lease term and recovers
 // rec from the saved migration state it holds. The fence stamps the document with term, creating it
 // when absent, before anything is restored: from then on every write of an
@@ -253,23 +241,6 @@ func DoCheckpoint(ctx context.Context, m *mongo.Client, rec Recoverable, term in
 	return err
 }
 
-func logCheckpointResult(lg log.Logger, err error) {
-	switch {
-	case err == nil:
-		lg.Debug("Checkpoint saved")
-
-	case errors.Is(err, errCheckpointFenced):
-		// Expected for a tenure fenced by a newer lease term.
-		lg.Debug("Checkpoint fenced by a newer lease term")
-
-	case errors.Is(err, errNoCheckpointCaptured), errors.Is(err, context.Canceled):
-		// Nothing to persist yet, or shutting down.
-
-	default:
-		lg.Error(err, "Failed to save a checkpoint")
-	}
-}
-
 func doCheckpoint(ctx context.Context, m *mongo.Client, rec Recoverable, term int64, instanceID string) error {
 	data, err := rec.Checkpoint(ctx)
 	if err != nil {
@@ -280,6 +251,24 @@ func doCheckpoint(ctx context.Context, m *mongo.Client, rec Recoverable, term in
 	}
 
 	return saveCheckpoint(ctx, m, term, instanceID, data)
+}
+
+func DeleteCheckpoint(ctx context.Context, m *mongo.Client) error {
+	_, err := recoveryCollection(m).DeleteOne(ctx, bson.D{{"_id", recoveryID}})
+
+	return err //nolint:wrapcheck // resetState wraps it; 'reset recovery' reports it as it is.
+}
+
+func recoveryCollection(m *mongo.Client) *mongo.Collection {
+	return m.Database(config.PCSMDatabase).Collection(config.RecoveryCollection)
+}
+
+// fencedAtOrBelow matches a checkpoint fenced no higher than the given lease term.
+// A missing lease term is treated as 0.
+func fencedAtOrBelow(term int64) bson.D {
+	return bson.D{{"_id", recoveryID}, {"$expr", bson.D{
+		{"$lte", bson.A{bson.D{{"$ifNull", bson.A{"$" + fieldTerm, int64(0)}}}, term}},
+	}}}
 }
 
 func saveCheckpoint(ctx context.Context, m *mongo.Client, term int64, instanceID string, data []byte) error {
@@ -304,8 +293,19 @@ func saveCheckpoint(ctx context.Context, m *mongo.Client, term int64, instanceID
 	return errors.Wrap(err, "save checkpoint")
 }
 
-func DeleteCheckpoint(ctx context.Context, m *mongo.Client) error {
-	_, err := recoveryCollection(m).DeleteOne(ctx, bson.D{{"_id", recoveryID}})
+func logCheckpointResult(lg log.Logger, err error) {
+	switch {
+	case err == nil:
+		lg.Debug("Checkpoint saved")
 
-	return err //nolint:wrapcheck // resetState wraps it; 'reset recovery' reports it as it is.
+	case errors.Is(err, errCheckpointFenced):
+		// Expected for a tenure fenced by a newer lease term.
+		lg.Debug("Checkpoint fenced by a newer lease term")
+
+	case errors.Is(err, errNoCheckpointCaptured), errors.Is(err, context.Canceled):
+		// Nothing to persist yet, or shutting down.
+
+	default:
+		lg.Error(err, "Failed to save a checkpoint")
+	}
 }

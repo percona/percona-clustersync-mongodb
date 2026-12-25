@@ -107,15 +107,6 @@ func IsSplitPointAlreadyChunkBoundary(err error) bool {
 	return false
 }
 
-func isMongoCommandError(err error, name string) bool {
-	var cmdErr mongo.CommandError
-	if errors.As(err, &cmdErr) {
-		return cmdErr.Name == name
-	}
-
-	return false
-}
-
 // IsTransient reports whether an error is expected to clear on retry.
 // Context cancellation is never transient — it signals intentional shutdown.
 func IsTransient(err error) bool {
@@ -154,26 +145,6 @@ func isRetryable(err error) bool {
 	var re interface{ Retryable() bool }
 
 	return errors.As(err, &re) && re.Retryable()
-}
-
-func isTransientCode(code int) bool {
-	codes := []int{
-		// KeyNotFound (no cluster time signing key is available yet). The driver
-		// converts the error of a failed authentication to a CommandError too.
-		// It is matched by code: a message can name a database KeyNotFound.
-		211,
-		11602, // InterruptedDueToReplStateChange
-		91,    // ShutdownInProgress
-		189,   // PrimarySteppedDown
-		117,   // ConflictingOperationInProgress (concurrent chunk migration/DDL)
-		91331, // RetriableRemoteCommandFailure (config server remote moveRange)
-		24,    // LockTimeout (donor migration lock)
-		262,   // ExceededTimeLimit (chunk migration in flight)
-		10107, // NotWritablePrimary
-		13435, // NotPrimaryNoSecondaryOk
-	}
-
-	return slices.Contains(codes, code)
 }
 
 // hasTransientCode reports whether err holds a server error code that is
@@ -217,6 +188,26 @@ func hasTransientCode(err error) bool {
 	return false
 }
 
+func isTransientCode(code int) bool {
+	codes := []int{
+		// KeyNotFound (no cluster time signing key is available yet). The driver
+		// converts the error of a failed authentication to a CommandError too.
+		// It is matched by code: a message can name a database KeyNotFound.
+		211,
+		11602, // InterruptedDueToReplStateChange
+		91,    // ShutdownInProgress
+		189,   // PrimarySteppedDown
+		117,   // ConflictingOperationInProgress (concurrent chunk migration/DDL)
+		91331, // RetriableRemoteCommandFailure (config server remote moveRange)
+		24,    // LockTimeout (donor migration lock)
+		262,   // ExceededTimeLimit (chunk migration in flight)
+		10107, // NotWritablePrimary
+		13435, // NotPrimaryNoSecondaryOk
+	}
+
+	return slices.Contains(codes, code)
+}
+
 // IsChunkMigrationTransient extends IsTransient with Interrupted (11601), which
 // MigrationSourceManager returns for a move torn down before completion. It is
 // scoped to moveChunk retries only: globally, Interrupted is also what killOp
@@ -230,4 +221,13 @@ func IsChunkMigrationTransient(err error) bool {
 	}
 
 	return isMongoCommandError(err, "Interrupted")
+}
+
+func isMongoCommandError(err error, name string) bool {
+	var cmdErr mongo.CommandError
+	if errors.As(err, &cmdErr) {
+		return cmdErr.Name == name
+	}
+
+	return false
 }
