@@ -15,7 +15,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 
-	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
@@ -39,7 +38,7 @@ func TestWatchChangeEvents_EmitsMonotonicTimestampsWhenWritesCommitAroundAppendO
 		)
 		require.NoError(t, err)
 		t.Cleanup(func() {
-			disconnectReplTestClient(t, writeClient)
+			disconnectReplTestClient(setupCtx, t, writeClient)
 		})
 		require.NoError(t, writeClient.Ping(setupCtx, nil))
 
@@ -96,7 +95,7 @@ func TestWatchChangeEvents_EmitsMonotonicTimestampsWhenWritesCommitAroundAppendO
 		)
 		require.NoError(t, err)
 		t.Cleanup(func() {
-			disconnectReplTestClient(t, sourceClient)
+			disconnectReplTestClient(setupCtx, t, sourceClient)
 		})
 		require.NoError(t, sourceClient.Ping(setupCtx, nil))
 
@@ -105,81 +104,21 @@ func TestWatchChangeEvents_EmitsMonotonicTimestampsWhenWritesCommitAroundAppendO
 		r := &Repl{source: sourceClient, options: replOptions}
 
 		require.NoError(t, util.CtxWithTimeout(setupCtx, 20*time.Second, func(watchCtx context.Context) error {
-			changeEvents := make(chan *ChangeEvent)
-			watchErr := make(chan error, 1)
-			go func() {
-				watchErr <- r.watchChangeEvents(
-					watchCtx,
-					options.ChangeStream().SetStartAtOperationTime(&startAt),
-					changeEvents,
-					nil,
-				)
-			}()
-			t.Cleanup(func() {
-				require.NoError(t, util.CtxWithTimeout(context.Background(), 10*time.Second,
-					func(cleanupCtx context.Context) error {
-						for {
-							select {
-							case <-changeEvents:
-							case watchError := <-watchErr:
-								if watchError == nil || errors.Is(watchError, context.Canceled) {
-									return nil
-								}
-
-								return errors.Wrap(watchError, "watchChangeEvents stopped")
-							case <-cleanupCtx.Done():
-								return errors.Wrap(cleanupCtx.Err(),
-									"watchChangeEvents did not stop after cancellation")
-							}
-						}
-					},
-				))
-			})
+			changeEvents := startTestWatch(watchCtx, t, r, startAt)
 
 			// When
-			var events []*ChangeEvent
-			var sawDelete, sawInsert, tickAfterDelete, tickAfterInsert bool
-			for !tickAfterDelete || !tickAfterInsert {
-				select {
-				case change := <-changeEvents:
-					events = append(events, change)
-					switch change.OperationType { //nolint:exhaustive // only the choreographed DML and ticks matter
-					case Delete:
-						sawDelete = true
-					case Insert:
-						require.True(t, sawDelete, "Delete must precede Insert")
-						sawInsert = true
-					case advanceTimePseudoEvent:
-						tickAfterDelete = sawDelete
-						tickAfterInsert = sawInsert
-					}
-
-				case <-watchCtx.Done():
-					require.FailNow(t, "watchChangeEvents did not emit the expected event sequence",
-						watchCtx.Err().Error())
-				}
-			}
+			events := awaitTicksAfterWrites(watchCtx, t, changeEvents)
 
 			// Then
-			var deleteOutcome monitoredWriteOutcome[*mongo.DeleteResult]
-			select {
-			case deleteOutcome = <-deleteDone:
-			case <-watchCtx.Done():
-				require.FailNow(t, "first appendOplogNote callback did not delete the seeded document",
-					watchCtx.Err().Error())
-			}
+			deleteOutcome := awaitSignal(watchCtx, t, deleteDone,
+				"first appendOplogNote callback did not delete the seeded document")
 			require.NoError(t, deleteOutcome.err)
 			require.NotNil(t, deleteOutcome.result)
 			require.True(t, deleteOutcome.result.Acknowledged)
 			require.EqualValues(t, 1, deleteOutcome.result.DeletedCount)
 
-			var insertOutcome monitoredWriteOutcome[*mongo.InsertOneResult]
-			select {
-			case insertOutcome = <-insertDone:
-			case <-watchCtx.Done():
-				require.FailNow(t, "second appendOplogNote callback did not insert the overtaking document",
-					watchCtx.Err().Error())
-			}
+			insertOutcome := awaitSignal(watchCtx, t, insertDone,
+				"second appendOplogNote callback did not insert the overtaking document")
 			require.NoError(t, insertOutcome.err)
 			require.NotNil(t, insertOutcome.result)
 			require.True(t, insertOutcome.result.Acknowledged)
@@ -201,4 +140,31 @@ func TestWatchChangeEvents_EmitsMonotonicTimestampsWhenWritesCommitAroundAppendO
 			return nil
 		}))
 	})
+}
+
+// awaitTicksAfterWrites returns the events up to the first tick that follows a
+// delete and then an insert.
+func awaitTicksAfterWrites(ctx context.Context, t *testing.T, changeEvents <-chan *ChangeEvent) []*ChangeEvent {
+	t.Helper()
+
+	var events []*ChangeEvent
+	var sawDelete, sawInsert, tickAfterDelete, tickAfterInsert bool
+	for !tickAfterDelete || !tickAfterInsert {
+		change := awaitSignal(ctx, t, changeEvents,
+			"watchChangeEvents did not emit the expected event sequence")
+		events = append(events, change)
+
+		switch change.OperationType { //nolint:exhaustive // only the choreographed DML and ticks matter
+		case Delete:
+			sawDelete = true
+		case Insert:
+			require.True(t, sawDelete, "Delete must precede Insert")
+			sawInsert = true
+		case advanceTimePseudoEvent:
+			tickAfterDelete = sawDelete
+			tickAfterInsert = sawInsert
+		}
+	}
+
+	return events
 }

@@ -5,6 +5,7 @@ package clone_test
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
@@ -40,20 +42,17 @@ func TestMain(m *testing.M) {
 
 	// Source: single-node replica set with test commands enabled so the
 	// sleepBetweenInsertOpTimeGenerationAndLogOp failpoint is available.
-	source, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        image,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd: []string{
-				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-				"--wiredTigerCacheSizeGB", "0.5",
-				"--replSet", "rs0", "--port", "27017",
-				"--setParameter", "enableTestCommands=1",
-			},
-			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
-		},
-		Started: true,
-	})
+	source, err := testcontainers.Run(ctx, image,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
+			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+			"--wiredTigerCacheSizeGB", "0.5",
+			"--replSet", "rs0", "--port", "27017",
+			"--setParameter", "enableTestCommands=1",
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(60*time.Second),
+		))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "start source mongod container: %v\n", err)
 		os.Exit(1)
@@ -62,19 +61,16 @@ func TestMain(m *testing.M) {
 	// Target: standalone mongod. The clone copies into the same namespace as the
 	// source, so the target must be a separate deployment. Test commands enable
 	// the failCommand failpoint for insert errors.
-	target, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        image,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd: []string{
-				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-				"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
-				"--setParameter", "enableTestCommands=1",
-			},
-			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
-		},
-		Started: true,
-	})
+	target, err := testcontainers.Run(ctx, image,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
+			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+			"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
+			"--setParameter", "enableTestCommands=1",
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(60*time.Second),
+		))
 	if err != nil {
 		_ = source.Terminate(ctx)
 		fmt.Fprintf(os.Stderr, "start target mongod container: %v\n", err)
@@ -100,7 +96,8 @@ func TestMain(m *testing.M) {
 		fail("init replica set: err=%v exit=%d", err, exitCode)
 	}
 
-	if err := waitForPrimary(ctx, source); err != nil {
+	err = waitForPrimary(ctx, source)
+	if err != nil {
 		fail("wait for primary: %v", err)
 	}
 
@@ -121,14 +118,15 @@ func TestMain(m *testing.M) {
 func containerURI(ctx context.Context, container testcontainers.Container) (string, error) {
 	host, err := container.Host(ctx)
 	if err != nil {
-		return "", err
-	}
-	port, err := container.MappedPort(ctx, "27017/tcp")
-	if err != nil {
-		return "", err
+		return "", errors.Wrap(err, "container host")
 	}
 
-	return fmt.Sprintf("mongodb://%s:%s/?directConnection=true", host, port.Port()), nil
+	port, err := container.MappedPort(ctx, "27017/tcp")
+	if err != nil {
+		return "", errors.Wrap(err, "container mapped port")
+	}
+
+	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
 }
 
 func waitForPrimary(ctx context.Context, container testcontainers.Container) error {
@@ -139,7 +137,7 @@ func waitForPrimary(ctx context.Context, container testcontainers.Container) err
 	for {
 		select {
 		case <-timeout:
-			return fmt.Errorf("timeout waiting for primary")
+			return errors.New("timeout waiting for primary")
 		case <-ticker.C:
 			exitCode, _, err := container.Exec(ctx, []string{
 				"mongosh", "--quiet",
@@ -152,10 +150,10 @@ func waitForPrimary(ctx context.Context, container testcontainers.Container) err
 	}
 }
 
-func connect(t *testing.T, uri string) *mongo.Client {
+func connect(ctx context.Context, t *testing.T, uri string) *mongo.Client {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetServerSelectionTimeout(5 * time.Second))
@@ -218,10 +216,10 @@ func setFailpoint(t *testing.T, client *mongo.Client, name, mode string, data bs
 func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 	ctx := t.Context()
 
-	source := connect(t, sourceURI)
+	source := connect(ctx, t, sourceURI)
 	defer func() { _ = source.Disconnect(ctx) }()
 
-	target := connect(t, targetURI)
+	target := connect(ctx, t, targetURI)
 	defer func() { _ = target.Disconnect(ctx) }()
 
 	dbName := "pcsm241_" + bson.NewObjectID().Hex()
@@ -248,7 +246,7 @@ func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 
 		done := make(chan error, 1)
 		go func() {
-			_, insErr := coll.InsertOne(context.Background(), bson.D{{"_id", id}})
+			_, insErr := coll.InsertOne(context.WithoutCancel(ctx), bson.D{{"_id", id}})
 			done <- insErr
 		}()
 

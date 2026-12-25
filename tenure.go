@@ -86,17 +86,7 @@ func (s *server) observeHolding(ctx context.Context, o ha.Holding) {
 	}
 
 	if o.Term < s.minTerm {
-		advanced, err := s.instance.AdvanceTerm(ctx, s.minTerm)
-		switch {
-		case err != nil:
-			lg.Error(err, "advance the lease term for a new tenure")
-		case advanced:
-			lg.With(log.Int64("minTerm", int64(s.minTerm))).
-				Info("Lease term advanced for a new tenure; the next renewal opens it")
-		default:
-			lg.Debug("Lease no longer held; nothing to advance")
-		}
-
+		s.advanceTerm(ctx, lg)
 		s.publishRole()
 
 		return
@@ -111,6 +101,21 @@ func (s *server) observeHolding(ctx context.Context, o ha.Holding) {
 	}
 
 	s.openTenure(ctx, o.Term, lg)
+}
+
+// advanceTerm raises the lease term to the one the next tenure needs. The caller
+// holds s.mu.
+func (s *server) advanceTerm(ctx context.Context, lg log.Logger) {
+	advanced, err := s.instance.AdvanceTerm(ctx, s.minTerm)
+	switch {
+	case err != nil:
+		lg.Error(err, "advance the lease term for a new tenure")
+	case advanced:
+		lg.With(log.Int64("minTerm", int64(s.minTerm))).
+			Info("Lease term advanced for a new tenure; the next renewal opens it")
+	default:
+		lg.Debug("Lease no longer held; nothing to advance")
+	}
 }
 
 // publishRole advertises the role the lifecycle derived, ACTIVE while a

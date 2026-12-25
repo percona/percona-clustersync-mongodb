@@ -1,6 +1,6 @@
 //go:build integration
 
-package catalog
+package catalog //nolint:testpackage // Seeds unexported catalog entries.
 
 import (
 	"context"
@@ -122,12 +122,10 @@ func TestFinalizeUnsuccessfulIndexes_RecreatesCurrentSourceSpec(t *testing.T) {
 				Version:                 2,
 				PartialFilterExpression: bson.D{{"legacy", true}},
 			}
-			entry := indexCatalogEntry{IndexSpecification: stored}
-			switch tt.originalType {
-			case IndexIncomplete:
-				entry.Incomplete = true
-			case IndexInconsistent:
-				entry.Inconsistent = true
+			entry := indexCatalogEntry{
+				IndexSpecification: stored,
+				Incomplete:         tt.originalType == IndexIncomplete,
+				Inconsistent:       tt.originalType == IndexInconsistent,
 			}
 			cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
 			seedUnsuccessfulIndex(cat, db, coll, entry)
@@ -187,6 +185,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsMissingSourceIndex(t *testing.T) {
 	require.Nil(t, listedIndexByName(t, ctx, target, db, coll, indexName))
 }
 
+//nolint:paralleltest // failCommand is shared by every client of the source process.
 func TestFinalizeUnsuccessfulIndexes_ReportsDroppedSourceCollection(t *testing.T) {
 	tests := []struct {
 		name           string
@@ -280,6 +279,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsDroppedSourceCollection(t *testing.T
 	}
 }
 
+//nolint:paralleltest // failCommand is shared by every client of the source process.
 func TestFinalizeUnsuccessfulIndexes_ContinuesAfterSourceProbeFailure(t *testing.T) {
 	ctx := t.Context()
 	source := connectToMongoDB(t)
@@ -348,7 +348,7 @@ func TestFinalizeUnsuccessfulIndexes_ContinuesAfterSourceProbeFailure(t *testing
 //
 // Checkpoint callers hold the catalog read lock while marshaling the live
 // catalog map. Successful finalize mutations use the catalog write lock, so
-// this test reproduces concurrent readers and a writer under `go test -race`:
+// this test reproduces concurrent readers and a writer under `go test -race`.
 func TestFinalizeUnsuccessfulIndexes_CheckpointRace(t *testing.T) {
 	t.Parallel()
 
@@ -386,11 +386,7 @@ func TestFinalizeUnsuccessfulIndexes_CheckpointRace(t *testing.T) {
 
 	const numReaders = 4
 	for range numReaders {
-		wg.Add(1)
-
-		go func() {
-			defer wg.Done()
-
+		wg.Go(func() {
 			for {
 				select {
 				case <-stop:
@@ -403,7 +399,7 @@ func TestFinalizeUnsuccessfulIndexes_CheckpointRace(t *testing.T) {
 				_, _ = bson.Marshal(cp)
 				cat.UnlockWrite()
 			}
-		}()
+		})
 	}
 
 	// Writer: recreate the failed indexes on the target. Each successful
@@ -437,6 +433,8 @@ func TestFinalizeUnsuccessfulIndexes_CheckpointRace(t *testing.T) {
 }
 
 func TestFinalizeUnsuccessfulIndexes_ReportsAttemptedSourceKeysOnRecreateFailure(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	source := connectToMongoDB(t)
 	defer func() { _ = source.Disconnect(ctx) }()
@@ -481,6 +479,7 @@ func TestFinalizeUnsuccessfulIndexes_ReportsAttemptedSourceKeysOnRecreateFailure
 	require.Equal(t, mustMarshal(t, bson.D{{"current", 1}}), report[0].Keys)
 }
 
+//nolint:paralleltest // failCommand is shared by every client of the source process.
 func TestFinalizeUnsuccessfulIndexes_FailedIndexRetriesStoredSpecWithoutSourceProbe(t *testing.T) {
 	ctx := t.Context()
 	source := connectToMongoDB(t)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -53,12 +54,13 @@ const (
 
 const mongoDBOperationTimeoutHelp = "Timeout for MongoDB operations (e.g., 30s, 5m)"
 
+//nolint:gochecknoglobals // The build sets these with -ldflags -X, which needs variables.
 var (
-	Version   = "v1.2.0" //nolint:gochecknoglobals
-	Platform  = ""       //nolint:gochecknoglobals
-	GitCommit = ""       //nolint:gochecknoglobals
-	GitBranch = ""       //nolint:gochecknoglobals
-	BuildTime = ""       //nolint:gochecknoglobals
+	Version   = "v1.2.0"
+	Platform  = ""
+	GitCommit = ""
+	GitBranch = ""
+	BuildTime = ""
 )
 
 func buildVersion() string {
@@ -84,59 +86,85 @@ func newRootCmd() *cobra.Command {
 		SilenceUsage: true,
 
 		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
-			err := config.Load(cmd, cfg)
-			if err != nil {
-				return errors.Wrap(err, "load config")
-			}
-
-			logLevel, err := zerolog.ParseLevel(cfg.Log.Level)
-			if err != nil {
-				logLevel = zerolog.InfoLevel
-			}
-
-			logOutput := os.Stdout
-			// subcommands log to stderr
-			if cmd.HasParent() {
-				logOutput = os.Stderr
-			}
-
-			lg := log.InitGlobals(logLevel, cfg.Log.JSON, cfg.Log.NoColor, logOutput)
-			ctx := lg.WithContext(context.Background())
-			cmd.SetContext(ctx)
-
-			config.WarnDeprecatedEnvVars(ctx)
-
-			return nil
+			return initCommand(cmd, cfg)
 		},
 
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			err := config.Validate(cfg)
-			if err != nil {
-				return errors.Wrap(err, "validate config")
-			}
-
-			if cfg.ResetState {
-				err := resetState(cmd.Context(), cfg)
-				if err != nil {
-					return err
-				}
-
-				log.New("cli").Info("State has been reset")
-			}
-
-			log.Ctx(cmd.Context()).Info("Percona ClusterSync for MongoDB " + buildVersion())
-
-			return runServer(cfg)
+			return runRoot(cmd, cfg)
 		},
 	}
 
+	addRootFlags(rootCmd)
+
+	rootCmd.AddCommand(
+		newVersionCmd(),
+		newStatusCmd(cfg),
+		newStartCmd(cfg),
+		newFinalizeCmd(cfg),
+		newPauseCmd(cfg),
+		newResumeCmd(cfg),
+		newResetCmd(cfg),
+	)
+
+	return rootCmd
+}
+
+// initCommand loads the configuration and sets up logging for cmd.
+func initCommand(cmd *cobra.Command, cfg *config.Config) error {
+	err := config.Load(cmd, cfg)
+	if err != nil {
+		return errors.Wrap(err, "load config")
+	}
+
+	logLevel, err := zerolog.ParseLevel(cfg.Log.Level)
+	if err != nil {
+		logLevel = zerolog.InfoLevel
+	}
+
+	logOutput := os.Stdout
+	// subcommands log to stderr
+	if cmd.HasParent() {
+		logOutput = os.Stderr
+	}
+
+	lg := log.InitGlobals(logLevel, cfg.Log.JSON, cfg.Log.NoColor, logOutput)
+	ctx := lg.WithContext(context.Background())
+	cmd.SetContext(ctx)
+
+	config.WarnDeprecatedEnvVars(ctx)
+
+	return nil
+}
+
+func runRoot(cmd *cobra.Command, cfg *config.Config) error {
+	err := config.Validate(cfg)
+	if err != nil {
+		return errors.Wrap(err, "validate config")
+	}
+
+	if cfg.ResetState {
+		err = resetState(cmd.Context(), cfg)
+		if err != nil {
+			return err
+		}
+
+		log.New("cli").Info("State has been reset")
+	}
+
+	log.Ctx(cmd.Context()).Info("Percona ClusterSync for MongoDB " + buildVersion())
+
+	return runServer(cfg)
+}
+
+func addRootFlags(rootCmd *cobra.Command) {
 	// Persistent flags (available to all subcommands)
 	rootCmd.PersistentFlags().String("log-level", "info", "Log level")
 	rootCmd.PersistentFlags().Bool("log-json", false, "Output log in JSON format")
 	rootCmd.PersistentFlags().Bool("log-no-color", false, "Disable log color")
 
 	rootCmd.PersistentFlags().Bool("no-color", false, "")
-	rootCmd.PersistentFlags().MarkDeprecated("no-color", "use --log-no-color instead") //nolint:errcheck
+	//nolint:errcheck // Fails only for an unregistered flag.
+	rootCmd.PersistentFlags().MarkDeprecated("no-color", "use --log-no-color instead")
 
 	rootCmd.PersistentFlags().Int("port", config.DefaultServerPort, "Port number")
 
@@ -163,26 +191,14 @@ func newRootCmd() *cobra.Command {
 			strings.Join(config.DefaultClientCompressors(), ",")))
 
 	rootCmd.Flags().Bool("reset-state", false, "")
-	rootCmd.Flags().MarkHidden("reset-state") //nolint:errcheck
+	rootCmd.Flags().MarkHidden("reset-state") //nolint:errcheck // Fails only for an unregistered flag.
 
 	rootCmd.Flags().Bool("pause-on-initial-sync", false, "")
-	rootCmd.Flags().MarkHidden("pause-on-initial-sync") //nolint:errcheck
+	rootCmd.Flags().MarkHidden("pause-on-initial-sync") //nolint:errcheck // Fails only for an unregistered flag.
 
 	// Recovery checkpoint interval: hidden, mainly for tests. 0 means default.
 	rootCmd.Flags().Duration("recovery-checkpoint-interval", 0, "")
-	rootCmd.Flags().MarkHidden("recovery-checkpoint-interval") //nolint:errcheck
-
-	rootCmd.AddCommand(
-		newVersionCmd(),
-		newStatusCmd(cfg),
-		newStartCmd(cfg),
-		newFinalizeCmd(cfg),
-		newPauseCmd(cfg),
-		newResumeCmd(cfg),
-		newResetCmd(cfg),
-	)
-
-	return rootCmd
+	rootCmd.Flags().MarkHidden("recovery-checkpoint-interval") //nolint:errcheck // Fails only for an unregistered flag.
 }
 
 func newVersionCmd() *cobra.Command {
@@ -229,115 +245,27 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 		// "--namespace-mapping a=b c=d" would start a migration that maps a only.
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			pauseOnInitialSync, _ := cmd.Flags().GetBool("pause-on-initial-sync")
-			includeNamespaces, _ := cmd.Flags().GetStringSlice("include-namespaces")
-			excludeNamespaces, _ := cmd.Flags().GetStringSlice("exclude-namespaces")
-
-			startOptions := startRequest{
-				PauseOnInitialSync: pauseOnInitialSync,
-				IncludeNamespaces:  includeNamespaces,
-				ExcludeNamespaces:  excludeNamespaces,
-			}
-
-			if cmd.Flags().Changed("ns-collision-resolution") {
-				v, _ := cmd.Flags().GetString("ns-collision-resolution")
-				_, err := catalog.ParseCollisionResolution(v)
-				if err != nil {
-					return errors.Wrap(err, "ns-collision-resolution")
-				}
-				startOptions.NSCollisionResolution = v
-			}
-
-			mapping, err := parseNamespaceMappingArgs(namespaceMappingArgs)
+			req, err := startRequestFromFlags(cmd, cfg, namespaceMappingArgs)
 			if err != nil {
 				return err
 			}
-			startOptions.NamespaceMapping = mapping
 
-			if cmd.Flags().Changed("target-write-concern") || cfg.TargetWriteConcern != "majority" {
-				_, err := config.ParseTargetWriteConcern(cfg.TargetWriteConcern)
-				if err != nil {
-					return errors.Wrap(err, "invalid target write concern")
-				}
-				v := cfg.TargetWriteConcern
-				startOptions.TargetWriteConcern = &v
-			}
-
-			if cfg.Clone.NumParallelCollections != 0 {
-				v := cfg.Clone.NumParallelCollections
-				startOptions.CloneNumParallelCollections = &v
-			}
-			if cfg.Clone.NumReadWorkers != 0 {
-				v := cfg.Clone.NumReadWorkers
-				startOptions.CloneNumReadWorkers = &v
-			}
-			if cfg.Clone.NumInsertWorkers != 0 {
-				v := cfg.Clone.NumInsertWorkers
-				startOptions.CloneNumInsertWorkers = &v
-			}
-			if cfg.Clone.SegmentSize != "" {
-				_, err := config.ParseAndValidateCloneSegmentSize(cfg.Clone.SegmentSize)
-				if err != nil {
-					return errors.Wrap(err, "invalid clone segment size")
-				}
-				v := cfg.Clone.SegmentSize
-				startOptions.CloneSegmentSize = &v
-			}
-			if cfg.Clone.ReadBatchSize != "" {
-				_, err := config.ParseAndValidateCloneReadBatchSize(cfg.Clone.ReadBatchSize)
-				if err != nil {
-					return errors.Wrap(err, "invalid clone read batch size")
-				}
-				v := cfg.Clone.ReadBatchSize
-				startOptions.CloneReadBatchSize = &v
-			}
-			if cmd.Flags().Changed("clone-skip-presplit") || cfg.Clone.SkipPresplit {
-				v := cfg.Clone.SkipPresplit
-				startOptions.CloneSkipPresplit = &v
-			}
-
-			if cfg.Repl.NumWorkers != 0 {
-				v := cfg.Repl.NumWorkers
-				startOptions.ReplNumWorkers = &v
-			}
-			if cfg.Repl.ChangeStreamBatchSize != 0 {
-				v := cfg.Repl.ChangeStreamBatchSize
-				startOptions.ReplChangeStreamBatchSize = &v
-			}
-			if cfg.Repl.EventQueueSize != 0 {
-				v := cfg.Repl.EventQueueSize
-				startOptions.ReplEventQueueSize = &v
-			}
-			if cfg.Repl.WorkerQueueSize != 0 {
-				v := cfg.Repl.WorkerQueueSize
-				startOptions.ReplWorkerQueueSize = &v
-			}
-			if cfg.Repl.BulkOpsSize != 0 {
-				v := cfg.Repl.BulkOpsSize
-				startOptions.ReplBulkOpsSize = &v
-			}
-			if cfg.Repl.WorkerFlushInterval != 0 {
-				v := cfg.Repl.WorkerFlushInterval.String()
-				startOptions.ReplWorkerFlushInterval = &v
-			}
-			if cfg.Repl.WorkerBulkQueueSize != 0 {
-				v := cfg.Repl.WorkerBulkQueueSize
-				startOptions.ReplWorkerBulkQueueSize = &v
-			}
-
-			if cfg.UseCollectionBulkWrite {
-				v := cfg.UseCollectionBulkWrite
-				startOptions.UseCollectionBulkWrite = &v
-			}
-
-			return NewClient(cfg.Port).Start(cmd.Context(), startOptions)
+			return NewClient(cfg.Port).Start(cmd.Context(), req)
 		},
 	}
 
+	addStartFlags(cmd, &namespaceMappingArgs)
+	addCloneTuningFlags(cmd)
+	addReplTuningFlags(cmd)
+
+	return cmd
+}
+
+func addStartFlags(cmd *cobra.Command, namespaceMappingArgs *[]string) {
 	cmd.Flags().Bool("pause-on-initial-sync", false, "")
 	cmd.Flags().String("target-write-concern", "majority",
 		"Write concern for clone and change replication data writes (majority or a positive integer)")
-	cmd.Flags().MarkHidden("pause-on-initial-sync") //nolint:errcheck
+	cmd.Flags().MarkHidden("pause-on-initial-sync") //nolint:errcheck // Fails only for an unregistered flag.
 
 	cmd.Flags().StringSlice("include-namespaces", nil,
 		"Namespaces to include in the migration (e.g. db1.collection1,db2.collection2)")
@@ -349,12 +277,14 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 			"dropDbs (drop the database) or dropColls (drop each collection before creating it)")
 	// StringArray, not StringSlice: StringSlice turns an empty occurrence into
 	// zero entries, which would start a migration without the mapping.
-	cmd.Flags().StringArrayVar(&namespaceMappingArgs, "namespace-mapping", nil,
+	cmd.Flags().StringArrayVar(namespaceMappingArgs, "namespace-mapping", nil,
 		"Source databases to write into another target database, as src=dst "+
 			"(e.g. db1=db1_copy,db2=db2_copy). Unlisted databases keep their name; "+
 			"the namespace filters match source names. A name holding ',' or '=' "+
 			"can only be mapped in the namespaceMapping field of the /start body")
+}
 
+func addCloneTuningFlags(cmd *cobra.Command) {
 	cmd.Flags().Int("clone-num-parallel-collections", 0,
 		"Number of collections to clone in parallel (0 = auto)")
 	cmd.Flags().Int("clone-num-read-workers", 0,
@@ -365,10 +295,12 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 		"Segment size for clone operations (e.g. \"500MB\", \"1GiB\"). Empty = auto.")
 
 	cmd.Flags().String("clone-read-batch-size", "", "")
-	cmd.Flags().MarkHidden("clone-read-batch-size") //nolint:errcheck
+	cmd.Flags().MarkHidden("clone-read-batch-size") //nolint:errcheck // Fails only for an unregistered flag.
 	cmd.Flags().Bool("clone-skip-presplit", false,
 		"Skip chunk pre-splitting of sharded collections on the target (keeps the native chunk layout)")
+}
 
+func addReplTuningFlags(cmd *cobra.Command) {
 	cmd.Flags().Int("repl-num-workers", 0,
 		"Number of change replication workers (0 = auto)")
 	cmd.Flags().Int("repl-change-stream-batch-size", 0,
@@ -392,8 +324,64 @@ func newStartCmd(cfg *config.Config) *cobra.Command {
 
 	cmd.Flags().Bool("use-collection-bulk-write", false,
 		"Use collection-level bulk write instead of client bulk write")
+}
 
-	return cmd
+// startRequestFromFlags builds the /start body from the command's flags and
+// cfg. Values the server would refuse are refused before the request is sent.
+func startRequestFromFlags(
+	cmd *cobra.Command,
+	cfg *config.Config,
+	namespaceMappingArgs []string,
+) (startRequest, error) {
+	var req startRequest
+
+	req.PauseOnInitialSync, _ = cmd.Flags().GetBool("pause-on-initial-sync")
+	req.IncludeNamespaces, _ = cmd.Flags().GetStringSlice("include-namespaces")
+	req.ExcludeNamespaces, _ = cmd.Flags().GetStringSlice("exclude-namespaces")
+
+	if cmd.Flags().Changed("ns-collision-resolution") {
+		req.NSCollisionResolution, _ = cmd.Flags().GetString("ns-collision-resolution")
+
+		_, err := catalog.ParseCollisionResolution(req.NSCollisionResolution)
+		if err != nil {
+			return startRequest{}, errors.Wrap(err, "ns-collision-resolution")
+		}
+	}
+
+	mapping, err := parseNamespaceMappingArgs(namespaceMappingArgs)
+	if err != nil {
+		return startRequest{}, err
+	}
+	req.NamespaceMapping = mapping
+
+	if cmd.Flags().Changed("target-write-concern") || cfg.TargetWriteConcern != "majority" {
+		_, err = config.ParseTargetWriteConcern(cfg.TargetWriteConcern)
+		if err != nil {
+			return startRequest{}, errors.Wrap(err, "invalid target write concern")
+		}
+		req.TargetWriteConcern = &cfg.TargetWriteConcern
+	}
+
+	err = req.setCloneTuning(&cfg.Clone, cmd.Flags().Changed("clone-skip-presplit"))
+	if err != nil {
+		return startRequest{}, err
+	}
+
+	req.setReplTuning(&cfg.Repl)
+	req.UseCollectionBulkWrite = nonZero(cfg.UseCollectionBulkWrite)
+
+	return req, nil
+}
+
+// nonZero returns a pointer to v, or nil when v is its zero value: the request
+// omits what the user left unset.
+func nonZero[T comparable](v T) *T {
+	var zero T
+	if v == zero {
+		return nil
+	}
+
+	return &v
 }
 
 func newFinalizeCmd(cfg *config.Config) *cobra.Command {
@@ -501,12 +489,7 @@ func newResetLeaseCmd(cfg *config.Config) *cobra.Command {
 				return errors.Wrap(err, "connect")
 			}
 
-			defer func() {
-				err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
-				if err != nil {
-					log.Ctx(ctx).Warn("Disconnect: " + err.Error())
-				}
-			}()
+			defer disconnectTarget(ctx, target)
 
 			err = ha.DeleteLease(ctx, target)
 			if err != nil {
@@ -534,12 +517,7 @@ func newResetRecoveryCmd(cfg *config.Config) *cobra.Command {
 				return errors.Wrap(err, "connect")
 			}
 
-			defer func() {
-				err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
-				if err != nil {
-					log.Ctx(ctx).Warn("Disconnect: " + err.Error())
-				}
-			}()
+			defer disconnectTarget(ctx, target)
 
 			err = DeleteCheckpoint(ctx, target)
 			if err != nil {
@@ -570,12 +548,7 @@ func newResetInstancesCmd(cfg *config.Config) *cobra.Command {
 				return errors.Wrap(err, "connect")
 			}
 
-			defer func() {
-				err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
-				if err != nil {
-					log.Ctx(ctx).Warn("Disconnect: " + err.Error())
-				}
-			}()
+			defer disconnectTarget(ctx, target)
 
 			err = ha.DeleteInstances(ctx, target)
 			if err != nil {
@@ -589,18 +562,22 @@ func newResetInstancesCmd(cfg *config.Config) *cobra.Command {
 	}
 }
 
+// disconnectTarget closes the target connection of a reset. The reset already
+// has its result, so a failed disconnect is only logged.
+func disconnectTarget(ctx context.Context, target *mongo.Client) {
+	err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
+	if err != nil {
+		log.Ctx(ctx).Warn("Disconnect: " + err.Error())
+	}
+}
+
 func resetState(ctx context.Context, cfg *config.Config) error {
 	target, err := mdb.Connect(ctx, cfg.Target, cfg)
 	if err != nil {
 		return errors.Wrap(err, "connect")
 	}
 
-	defer func() {
-		err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
-		if err != nil {
-			log.Ctx(ctx).Warn("Disconnect: " + err.Error())
-		}
-	}()
+	defer disconnectTarget(ctx, target)
 
 	// Liveness and legacy cleanup run before the lease goes: a failure between
 	// deleting the lease and deleting the checkpoint would restart lease terms
@@ -714,7 +691,7 @@ func runServer(cfg *config.Config) error {
 
 	log.Ctx(ctx).Info("Starting HTTP server at http://" + addr)
 
-	return httpServer.ListenAndServe() //nolint:wrapcheck
+	return httpServer.ListenAndServe() //nolint:wrapcheck // The error names the address; main logs it.
 }
 
 type server struct {
@@ -759,146 +736,47 @@ type server struct {
 // than on the PCSM failover path, and becoming ACTIVE stays low-latency. A STANDBY's idle
 // source connection carries only driver monitoring traffic.
 func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
-	lg := log.Ctx(ctx)
-
-	source, err := mdb.Connect(ctx, cfg.Source, cfg)
-	if err != nil {
-		return nil, errors.Wrap(err, "connect to source cluster")
-	}
-
-	defer func() {
-		if err == nil {
-			return
-		}
-
-		err1 := util.CtxWithTimeout(ctx, config.DisconnectTimeout, source.Disconnect)
-		if err1 != nil {
-			log.Ctx(ctx).Warn("Disconnect Source Cluster: " + err1.Error())
-		}
-	}()
-
-	sourceVersion, err := mdb.Version(ctx, source)
-	if err != nil {
-		return nil, errors.Wrap(err, "source version")
-	}
-	srcHello, err := mdb.SayHello(ctx, source)
-	if err != nil {
-		return nil, errors.Wrap(err, "source hello")
-	}
-
-	cs, _ := connstring.Parse(cfg.Source)
-	lg.Infof("Connected to source cluster [%s]: %s://%s",
-		sourceVersion.FullString(), cs.Scheme, strings.Join(cs.Hosts, ","))
-
-	target, err := mdb.Connect(ctx, cfg.Target, cfg)
-	if err != nil {
-		return nil, errors.Wrap(err, "connect to target cluster")
-	}
-
-	defer func() {
-		if err == nil {
-			return
-		}
-
-		err1 := util.CtxWithTimeout(ctx, config.DisconnectTimeout, target.Disconnect)
-		if err1 != nil {
-			log.Ctx(ctx).Warn("Disconnect Target Cluster: " + err1.Error())
-		}
-	}()
-
-	targetVersion, err := mdb.Version(ctx, target)
-	if err != nil {
-		return nil, errors.Wrap(err, "target version")
-	}
-	tgtHello, err := mdb.SayHello(ctx, target)
-	if err != nil {
-		return nil, errors.Wrap(err, "target hello")
-	}
-
-	cs, _ = connstring.Parse(cfg.Target)
-	lg.Infof("Connected to target cluster [%s]: %s://%s",
-		targetVersion.FullString(), cs.Scheme, strings.Join(cs.Hosts, ","))
-
-	crossVersion, err := mdb.CheckVersionCompat(sourceVersion, targetVersion)
-	if err != nil {
-		return nil, errors.Wrap(err, "version check")
-	}
-
-	if crossVersion {
-		lg.Infof("Cross-version migration: source %s → target %s", sourceVersion, targetVersion)
-	}
-
-	if srcHello == nil {
-		return nil, errors.New("source hello response is nil")
-	}
-
-	if tgtHello == nil {
-		return nil, errors.New("target hello response is nil")
-	}
-
-	sourceFCV, err := mdb.GetFCV(ctx, source, srcHello.IsMongos())
-	if err != nil {
-		return nil, errors.Wrap(err, "source FCV")
-	}
-
-	targetFCV, err := mdb.GetFCV(ctx, target, tgtHello.IsMongos())
-	if err != nil {
-		return nil, errors.Wrap(err, "target FCV")
-	}
-
-	err = mdb.CheckFCVCompat(sourceFCV, targetFCV)
-	if err != nil {
-		return nil, errors.Wrap(err, "FCV check")
-	}
-
-	lg.Infof("FCV: source %s, target %s", sourceFCV, targetFCV)
-
-	if sourceFCV.Compare(targetFCV) < 0 {
-		lg.Warnf("Source FCV %[1]s is lower than target FCV %[2]s: a migration in the other "+
-			"direction (target to source) will not be possible unless the source FCV is raised to %[2]s",
-			sourceFCV, targetFCV)
-	}
-
-	err = checkNoLegacyInstance(ctx, target)
+	source, err := connectCluster(ctx, cfg, "source", cfg.Source)
 	if err != nil {
 		return nil, err
 	}
 
-	groupName := cfg.GroupName
-	if groupName == "" {
-		groupName = config.DefaultGroup
-	}
+	defer func() {
+		if err != nil {
+			source.disconnect(ctx)
+		}
+	}()
 
-	instance, err := ha.JoinGroup(ctx, target, ha.InstanceOptions{
-		Group:       groupName,
-		LeaseTTL:    cfg.HALeaseTTL,
-		Port:        cfg.Port,
-		PCSMVersion: buildVersion(),
-	})
+	target, err := connectCluster(ctx, cfg, "target", cfg.Target)
 	if err != nil {
-		return nil, errors.Wrap(err, "join PCSM group")
+		return nil, err
 	}
 
-	lg.Infof("Config: HALeaseTTL: %s", instance.LeaseTTL())
+	defer func() {
+		if err != nil {
+			target.disconnect(ctx)
+		}
+	}()
 
-	promRegistry := prometheus.NewRegistry()
-	metrics.Init(promRegistry)
+	err = checkClustersCompat(ctx, source, target)
+	if err != nil {
+		return nil, err
+	}
 
-	// Publish HA identity and seed the role gauges so a STANDBY exports its
-	// state from the first scrape, before FirstLeaseTick settles the role.
-	metrics.SetHAInfo(instance.InstanceID(), instance.Group())
-	initialRole, initialTerm := instance.CurrentRole()
-	metrics.SetHARoleAndTerm(initialRole == ha.RoleActive, int64(initialTerm))
+	instance, err := joinGroup(ctx, cfg, target.client)
+	if err != nil {
+		return nil, err
+	}
 
 	s := &server{
 		cfg:            cfg,
-		sourceCluster:  source,
-		targetCluster:  target,
-		sourceVersion:  sourceVersion,
-		sourceIsMongos: srcHello.IsMongos(),
-		targetIsMongos: tgtHello.IsMongos(),
+		sourceCluster:  source.client,
+		targetCluster:  target.client,
+		sourceVersion:  source.version,
+		sourceIsMongos: source.isMongos,
+		targetIsMongos: target.isMongos,
 		instance:       instance,
-		promRegistry:   promRegistry,
+		promRegistry:   newMetricsRegistry(instance),
 	}
 
 	// Settle holding before the HTTP server serves any request; see
@@ -910,6 +788,144 @@ func createServer(ctx context.Context, cfg *config.Config) (*server, error) {
 	go s.instance.RunLease(ctx, s.holdingObserver(ctx))
 
 	return s, nil
+}
+
+// cluster is a connected source or target cluster and what it said about
+// itself.
+type cluster struct {
+	side     string // "source" or "target"
+	client   *mongo.Client
+	version  mdb.ServerVersion
+	isMongos bool
+}
+
+// connectCluster connects to the cluster at uri and identifies it. The caller
+// disconnects it.
+func connectCluster(ctx context.Context, cfg *config.Config, side, uri string) (*cluster, error) {
+	client, err := mdb.Connect(ctx, uri, cfg)
+	if err != nil {
+		return nil, errors.Wrapf(err, "connect to %s cluster", side)
+	}
+
+	c := &cluster{side: side, client: client}
+
+	err = c.identify(ctx)
+	if err != nil {
+		c.disconnect(ctx)
+
+		return nil, err
+	}
+
+	cs, _ := connstring.Parse(uri)
+	log.Ctx(ctx).Infof("Connected to %s cluster [%s]: %s://%s",
+		side, c.version.FullString(), cs.Scheme, strings.Join(cs.Hosts, ","))
+
+	return c, nil
+}
+
+func (c *cluster) identify(ctx context.Context) error {
+	version, err := mdb.Version(ctx, c.client)
+	if err != nil {
+		return errors.Wrapf(err, "%s version", c.side)
+	}
+
+	hello, err := mdb.SayHello(ctx, c.client)
+	if err != nil {
+		return errors.Wrapf(err, "%s hello", c.side)
+	}
+
+	if hello == nil {
+		return errors.Errorf("%s hello response is nil", c.side)
+	}
+
+	c.version = version
+	c.isMongos = hello.IsMongos()
+
+	return nil
+}
+
+func (c *cluster) disconnect(ctx context.Context) {
+	err := util.CtxWithTimeout(ctx, config.DisconnectTimeout, c.client.Disconnect)
+	if err != nil {
+		log.Ctx(ctx).Warnf("Disconnect %s cluster: %s", c.side, err)
+	}
+}
+
+// checkClustersCompat reports why a migration from source to target is not
+// supported between their versions and FCVs.
+func checkClustersCompat(ctx context.Context, source, target *cluster) error {
+	lg := log.Ctx(ctx)
+
+	crossVersion, err := mdb.CheckVersionCompat(source.version, target.version)
+	if err != nil {
+		return errors.Wrap(err, "version check")
+	}
+
+	if crossVersion {
+		lg.Infof("Cross-version migration: source %s → target %s", source.version, target.version)
+	}
+
+	sourceFCV, err := mdb.GetFCV(ctx, source.client, source.isMongos)
+	if err != nil {
+		return errors.Wrap(err, "source FCV")
+	}
+
+	targetFCV, err := mdb.GetFCV(ctx, target.client, target.isMongos)
+	if err != nil {
+		return errors.Wrap(err, "target FCV")
+	}
+
+	err = mdb.CheckFCVCompat(sourceFCV, targetFCV)
+	if err != nil {
+		return errors.Wrap(err, "FCV check")
+	}
+
+	lg.Infof("FCV: source %s, target %s", sourceFCV, targetFCV)
+
+	if sourceFCV.Compare(targetFCV) < 0 {
+		lg.Warnf("Source FCV %[1]s is lower than target FCV %[2]s: a migration in the other "+
+			"direction (target to source) will not be possible unless the source FCV is raised to %[2]s",
+			sourceFCV, targetFCV)
+	}
+
+	return nil
+}
+
+// joinGroup registers this instance in its PCSM group on the target, unless an
+// instance of a version without groups is live there.
+func joinGroup(ctx context.Context, cfg *config.Config, target *mongo.Client) (*ha.Instance, error) {
+	err := checkNoLegacyInstance(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+
+	instance, err := ha.JoinGroup(ctx, target, ha.InstanceOptions{
+		Group:       cmp.Or(cfg.GroupName, config.DefaultGroup),
+		LeaseTTL:    cfg.HALeaseTTL,
+		Port:        cfg.Port,
+		PCSMVersion: buildVersion(),
+	})
+	if err != nil {
+		return nil, errors.Wrap(err, "join PCSM group")
+	}
+
+	log.Ctx(ctx).Infof("Config: HALeaseTTL: %s", instance.LeaseTTL())
+
+	return instance, nil
+}
+
+// newMetricsRegistry registers the metrics, publishes the HA identity and seeds
+// the role gauges so a STANDBY exports its state from the first scrape, before
+// FirstLeaseTick settles the role.
+func newMetricsRegistry(instance *ha.Instance) *prometheus.Registry {
+	registry := prometheus.NewRegistry()
+	metrics.Init(registry)
+
+	metrics.SetHAInfo(instance.InstanceID(), instance.Group())
+	role, term := instance.CurrentRole()
+	metrics.SetHARoleAndTerm(role == ha.RoleActive, int64(term))
+
+	return registry
 }
 
 // logInitialRole logs the role settled at startup. The lifecycle only logs
@@ -979,17 +995,13 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if r.Method != http.MethodGet {
-		http.Error(w,
-			http.StatusText(http.StatusMethodNotAllowed),
-			http.StatusMethodNotAllowed)
+		writeErrorStatus(w, http.StatusMethodNotAllowed)
 
 		return
 	}
 
 	if r.ContentLength > MaxRequestSize {
-		http.Error(w,
-			http.StatusText(http.StatusRequestEntityTooLarge),
-			http.StatusRequestEntityTooLarge)
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge)
 
 		return
 	}
@@ -1003,21 +1015,22 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 
 	status := pipeline.Status(ctx)
 
+	writeResponse(w, makeStatusResponse(s.buildEnvelope(ctx), status))
+}
+
+func makeStatusResponse(envelope *ResponseEnvelope, status *pcsm.Status) statusResponse {
 	res := statusResponse{
-		ResponseEnvelope: s.buildEnvelope(ctx),
+		ResponseEnvelope: envelope,
 		Ok:               status.Error == nil,
 		State:            status.State,
 	}
 
-	err := status.Error
-	if err != nil {
-		res.Err = err.Error()
+	if status.Error != nil {
+		res.Err = status.Error.Error()
 	}
 
 	if status.State == pcsm.StateIdle {
-		writeResponse(w, res)
-
-		return
+		return res
 	}
 
 	res.PauseOnInitialSync = status.PauseOnInitialSync
@@ -1026,20 +1039,7 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	res.EventsRead = status.Repl.EventsRead
 	res.EventsApplied = status.Repl.EventsApplied
 	res.LagTimeSeconds = status.TotalLagTimeSeconds
-
-	if !status.Repl.LastReplicatedTime.IsZero() {
-		ts := fmt.Sprintf("%d.%d",
-			status.Repl.LastReplicatedTime.T,
-			status.Repl.LastReplicatedTime.I)
-
-		isoDate := time.Unix(int64(status.Repl.LastReplicatedTime.T),
-			int64(status.Repl.LastReplicatedTime.I)).UTC()
-
-		res.LastReplicatedTime = &lastReplicatedTime{
-			TS:      ts,
-			ISODate: isoDate.Format(time.RFC3339),
-		}
-	}
+	res.LastReplicatedTime = makeLastReplicatedTime(status.Repl.LastReplicatedTime)
 
 	res.InitialSync = &statusInitialSyncResponse{
 		Completed:      status.InitialSyncCompleted,
@@ -1051,25 +1051,42 @@ func (s *server) HandleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	res.Finalization = makeFinalizationResponse(status.FinalizeStatus)
+	res.Info = statusInfo(status)
 
-	switch {
-	case status.State == pcsm.StateRunning && !status.Clone.IsFinished():
-		res.Info = "Initial Sync: Cloning Data"
-	case status.State == pcsm.StateRunning && !status.InitialSyncCompleted:
-		res.Info = "Initial Sync: Replicating Changes"
-	case status.State == pcsm.StateRunning:
-		res.Info = "Replicating Changes"
-	case status.State == pcsm.StatePausing:
-		res.Info = "Pausing Change Replication"
-	case status.State == pcsm.StateFinalizing:
-		res.Info = "Finalizing"
-	case status.State == pcsm.StateFinalized:
-		res.Info = "Finalized"
-	case status.State == pcsm.StateFailed:
-		res.Info = "Failed"
+	return res
+}
+
+func makeLastReplicatedTime(ts bson.Timestamp) *lastReplicatedTime {
+	if ts.IsZero() {
+		return nil
 	}
 
-	writeResponse(w, res)
+	return &lastReplicatedTime{
+		TS:      fmt.Sprintf("%d.%d", ts.T, ts.I),
+		ISODate: time.Unix(int64(ts.T), int64(ts.I)).UTC().Format(time.RFC3339),
+	}
+}
+
+// statusInfo describes what the pipeline is doing, for the /status response.
+func statusInfo(status *pcsm.Status) string {
+	switch {
+	case status.State == pcsm.StateRunning && !status.Clone.IsFinished():
+		return "Initial Sync: Cloning Data"
+	case status.State == pcsm.StateRunning && !status.InitialSyncCompleted:
+		return "Initial Sync: Replicating Changes"
+	case status.State == pcsm.StateRunning:
+		return "Replicating Changes"
+	case status.State == pcsm.StatePausing:
+		return "Pausing Change Replication"
+	case status.State == pcsm.StateFinalizing:
+		return "Finalizing"
+	case status.State == pcsm.StateFinalized:
+		return "Finalized"
+	case status.State == pcsm.StateFailed:
+		return "Failed"
+	}
+
+	return ""
 }
 
 // buildStartOptions builds StartOptions from config, validating clone size options.
@@ -1141,76 +1158,72 @@ func resolveStartOptions(cfg *config.Config, params startRequest) (*pcsm.StartOp
 		options.TargetWriteConcern = *params.TargetWriteConcern
 	}
 
-	if params.CloneNumParallelCollections != nil {
-		options.Clone.Parallelism = *params.CloneNumParallelCollections
+	err = overrideCloneOptions(&options.Clone, &params)
+	if err != nil {
+		return nil, err
 	}
 
-	if params.CloneNumReadWorkers != nil {
-		options.Clone.ReadWorkers = *params.CloneNumReadWorkers
+	err = overrideReplOptions(&options.Repl, &params)
+	if err != nil {
+		return nil, err
 	}
 
-	if params.CloneNumInsertWorkers != nil {
-		options.Clone.InsertWorkers = *params.CloneNumInsertWorkers
-	}
+	return options, nil
+}
 
-	// HTTP params override config for size values (need to re-validate)
+// overrideCloneOptions sets the clone options params holds a value for. Sizes
+// are validated again: they come from the request.
+func overrideCloneOptions(options *clone.Options, params *startRequest) error {
+	override(&options.Parallelism, params.CloneNumParallelCollections)
+	override(&options.ReadWorkers, params.CloneNumReadWorkers)
+	override(&options.InsertWorkers, params.CloneNumInsertWorkers)
+	override(&options.SkipPresplit, params.CloneSkipPresplit)
+
 	if params.CloneSegmentSize != nil {
 		segmentSize, err := config.ParseAndValidateCloneSegmentSize(*params.CloneSegmentSize)
 		if err != nil {
-			return nil, errors.Wrap(err, "invalid clone segment size")
+			return errors.Wrap(err, "invalid clone segment size")
 		}
-		options.Clone.SegmentSizeBytes = segmentSize
+		options.SegmentSizeBytes = segmentSize
 	}
 
 	if params.CloneReadBatchSize != nil {
 		batchSize, err := config.ParseAndValidateCloneReadBatchSize(*params.CloneReadBatchSize)
 		if err != nil {
-			return nil, errors.Wrap(err, "invalid clone read batch size")
+			return errors.Wrap(err, "invalid clone read batch size")
 		}
-		options.Clone.ReadBatchSizeBytes = batchSize
+		options.ReadBatchSizeBytes = batchSize
 	}
 
-	if params.CloneSkipPresplit != nil {
-		options.Clone.SkipPresplit = *params.CloneSkipPresplit
-	}
+	return nil
+}
 
-	if params.ReplNumWorkers != nil {
-		options.Repl.NumWorkers = *params.ReplNumWorkers
-	}
-
-	if params.ReplChangeStreamBatchSize != nil {
-		options.Repl.ChangeStreamBatchSize = *params.ReplChangeStreamBatchSize
-	}
-
-	if params.ReplEventQueueSize != nil {
-		options.Repl.EventQueueSize = *params.ReplEventQueueSize
-	}
-
-	if params.ReplWorkerQueueSize != nil {
-		options.Repl.WorkerQueueSize = *params.ReplWorkerQueueSize
-	}
-
-	if params.ReplBulkOpsSize != nil {
-		options.Repl.BulkOpsSize = *params.ReplBulkOpsSize
-	}
+// overrideReplOptions sets the change replication options params holds a value for.
+func overrideReplOptions(options *repl.Options, params *startRequest) error {
+	override(&options.NumWorkers, params.ReplNumWorkers)
+	override(&options.ChangeStreamBatchSize, params.ReplChangeStreamBatchSize)
+	override(&options.EventQueueSize, params.ReplEventQueueSize)
+	override(&options.WorkerQueueSize, params.ReplWorkerQueueSize)
+	override(&options.BulkOpsSize, params.ReplBulkOpsSize)
+	override(&options.WorkerBulkQueueSize, params.ReplWorkerBulkQueueSize)
+	override(&options.UseCollectionBulkWrite, params.UseCollectionBulkWrite)
 
 	if params.ReplWorkerFlushInterval != nil {
-		d, err := time.ParseDuration(*params.ReplWorkerFlushInterval)
+		interval, err := time.ParseDuration(*params.ReplWorkerFlushInterval)
 		if err != nil {
-			return nil, errors.Wrapf(err, "invalid replWorkerFlushInterval value: %s", *params.ReplWorkerFlushInterval)
+			return errors.Wrapf(err, "invalid replWorkerFlushInterval value: %s", *params.ReplWorkerFlushInterval)
 		}
-		options.Repl.WorkerFlushInterval = d
+		options.WorkerFlushInterval = interval
 	}
 
-	if params.ReplWorkerBulkQueueSize != nil {
-		options.Repl.WorkerBulkQueueSize = *params.ReplWorkerBulkQueueSize
-	}
+	return nil
+}
 
-	if params.UseCollectionBulkWrite != nil {
-		options.Repl.UseCollectionBulkWrite = *params.UseCollectionBulkWrite
+// override sets *option to the value of the request, if the request holds one.
+func override[T any](option, value *T) {
+	if value != nil {
+		*option = *value
 	}
-
-	return options, nil
 }
 
 // HandleStart handles the /start endpoint.
@@ -1219,17 +1232,13 @@ func (s *server) HandleStart(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if r.Method != http.MethodPost {
-		http.Error(w,
-			http.StatusText(http.StatusMethodNotAllowed),
-			http.StatusMethodNotAllowed)
+		writeErrorStatus(w, http.StatusMethodNotAllowed)
 
 		return
 	}
 
 	if r.ContentLength > MaxRequestSize {
-		http.Error(w,
-			http.StatusText(http.StatusRequestEntityTooLarge),
-			http.StatusRequestEntityTooLarge)
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge)
 
 		return
 	}
@@ -1244,9 +1253,7 @@ func (s *server) HandleStart(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 {
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
-			http.Error(w,
-				http.StatusText(http.StatusInternalServerError),
-				http.StatusInternalServerError)
+			writeErrorStatus(w, http.StatusInternalServerError)
 
 			return
 		}
@@ -1290,17 +1297,13 @@ func (s *server) HandleFinalize(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if r.Method != http.MethodPost {
-		http.Error(w,
-			http.StatusText(http.StatusMethodNotAllowed),
-			http.StatusMethodNotAllowed)
+		writeErrorStatus(w, http.StatusMethodNotAllowed)
 
 		return
 	}
 
 	if r.ContentLength > MaxRequestSize {
-		http.Error(w,
-			http.StatusText(http.StatusRequestEntityTooLarge),
-			http.StatusRequestEntityTooLarge)
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge)
 
 		return
 	}
@@ -1330,17 +1333,13 @@ func (s *server) HandlePause(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if r.Method != http.MethodPost {
-		http.Error(w,
-			http.StatusText(http.StatusMethodNotAllowed),
-			http.StatusMethodNotAllowed)
+		writeErrorStatus(w, http.StatusMethodNotAllowed)
 
 		return
 	}
 
 	if r.ContentLength > MaxRequestSize {
-		http.Error(w,
-			http.StatusText(http.StatusRequestEntityTooLarge),
-			http.StatusRequestEntityTooLarge)
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge)
 
 		return
 	}
@@ -1366,17 +1365,13 @@ func (s *server) HandleResume(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	if r.Method != http.MethodPost {
-		http.Error(w,
-			http.StatusText(http.StatusMethodNotAllowed),
-			http.StatusMethodNotAllowed)
+		writeErrorStatus(w, http.StatusMethodNotAllowed)
 
 		return
 	}
 
 	if r.ContentLength > MaxRequestSize {
-		http.Error(w,
-			http.StatusText(http.StatusRequestEntityTooLarge),
-			http.StatusRequestEntityTooLarge)
+		writeErrorStatus(w, http.StatusRequestEntityTooLarge)
 
 		return
 	}
@@ -1391,18 +1386,14 @@ func (s *server) HandleResume(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 {
 		data, err := io.ReadAll(r.Body)
 		if err != nil {
-			http.Error(w,
-				http.StatusText(http.StatusInternalServerError),
-				http.StatusInternalServerError)
+			writeErrorStatus(w, http.StatusInternalServerError)
 
 			return
 		}
 
 		err = json.Unmarshal(data, &params)
 		if err != nil {
-			http.Error(w,
-				http.StatusText(http.StatusBadRequest),
-				http.StatusBadRequest)
+			writeErrorStatus(w, http.StatusBadRequest)
 
 			return
 		}
@@ -1430,13 +1421,16 @@ func (s *server) HandleMetrics() http.Handler {
 	return promhttp.HandlerFor(s.promRegistry, promhttp.HandlerOpts{})
 }
 
+// writeErrorStatus replies with an HTTP error whose body is the text of its status code.
+func writeErrorStatus(w http.ResponseWriter, code int) {
+	http.Error(w, http.StatusText(code), code)
+}
+
 // writeResponse writes the response as JSON to the ResponseWriter.
 func writeResponse[T any](w http.ResponseWriter, resp T) {
 	err := json.NewEncoder(w).Encode(resp)
 	if err != nil {
-		http.Error(w,
-			http.StatusText(http.StatusInternalServerError),
-			http.StatusInternalServerError)
+		writeErrorStatus(w, http.StatusInternalServerError)
 	}
 }
 
@@ -1609,9 +1603,7 @@ func (s *server) writeNotActive(ctx context.Context, w http.ResponseWriter, role
 		Message:          msg,
 	})
 	if err != nil {
-		http.Error(w,
-			http.StatusText(http.StatusInternalServerError),
-			http.StatusInternalServerError)
+		writeErrorStatus(w, http.StatusInternalServerError)
 	}
 }
 
@@ -1667,6 +1659,50 @@ type startRequest struct {
 	// UseCollectionBulkWrite indicates whether to use collection-level bulk write
 	// instead of client bulk write.
 	UseCollectionBulkWrite *bool `json:"useCollectionBulkWrite,omitempty"`
+}
+
+// setCloneTuning sets the clone options cfg holds a value for. skipPresplitSet
+// sends the pre-split option even when it is false.
+func (r *startRequest) setCloneTuning(cfg *config.CloneConfig, skipPresplitSet bool) error {
+	r.CloneNumParallelCollections = nonZero(cfg.NumParallelCollections)
+	r.CloneNumReadWorkers = nonZero(cfg.NumReadWorkers)
+	r.CloneNumInsertWorkers = nonZero(cfg.NumInsertWorkers)
+
+	if cfg.SegmentSize != "" {
+		_, err := config.ParseAndValidateCloneSegmentSize(cfg.SegmentSize)
+		if err != nil {
+			return errors.Wrap(err, "invalid clone segment size")
+		}
+		r.CloneSegmentSize = &cfg.SegmentSize
+	}
+
+	if cfg.ReadBatchSize != "" {
+		_, err := config.ParseAndValidateCloneReadBatchSize(cfg.ReadBatchSize)
+		if err != nil {
+			return errors.Wrap(err, "invalid clone read batch size")
+		}
+		r.CloneReadBatchSize = &cfg.ReadBatchSize
+	}
+
+	if skipPresplitSet || cfg.SkipPresplit {
+		r.CloneSkipPresplit = &cfg.SkipPresplit
+	}
+
+	return nil
+}
+
+// setReplTuning sets the change replication options cfg holds a value for.
+func (r *startRequest) setReplTuning(cfg *config.ReplConfig) {
+	r.ReplNumWorkers = nonZero(cfg.NumWorkers)
+	r.ReplChangeStreamBatchSize = nonZero(cfg.ChangeStreamBatchSize)
+	r.ReplEventQueueSize = nonZero(cfg.EventQueueSize)
+	r.ReplWorkerQueueSize = nonZero(cfg.WorkerQueueSize)
+	r.ReplBulkOpsSize = nonZero(cfg.BulkOpsSize)
+	r.ReplWorkerBulkQueueSize = nonZero(cfg.WorkerBulkQueueSize)
+
+	if cfg.WorkerFlushInterval != 0 {
+		r.ReplWorkerFlushInterval = new(cfg.WorkerFlushInterval.String())
+	}
 }
 
 // namespaceMappingField is the key of [startRequest.NamespaceMapping].
@@ -2177,15 +2213,10 @@ func doClientRequest[T clientResponse](ctx context.Context, port int, method, pa
 		return errors.Wrap(err, "read response")
 	}
 
-	// A STANDBY rejects commands with 409 and a not_active envelope. Print the
-	// envelope so the operator can locate the ACTIVE, then return the message
-	// as the error for a non-zero exit.
 	if res.StatusCode == http.StatusConflict {
-		var na notActiveResponse
-		if json.Unmarshal(data, &na) == nil && na.Message != "" {
-			_ = printJSON(na) // best-effort; the message error below is authoritative
-
-			return errors.New(na.Message)
+		message, ok := printNotActive(data)
+		if ok {
+			return errors.New(message)
 		}
 	}
 
@@ -2200,7 +2231,23 @@ func doClientRequest[T clientResponse](ctx context.Context, port int, method, pa
 		return errors.New(resp.GetError())
 	}
 
-	return errors.Wrap(printJSON(resp), "print response")
+	err = printJSON(resp)
+
+	return errors.Wrap(err, "print response")
+}
+
+// printNotActive prints a not_active envelope and returns its message, or false
+// when data is not one. A STANDBY rejects commands with 409 and the envelope,
+// which lets the operator locate the ACTIVE.
+func printNotActive(data []byte) (string, bool) {
+	var na notActiveResponse
+	if json.Unmarshal(data, &na) != nil || na.Message == "" {
+		return "", false
+	}
+
+	_ = printJSON(na) // best-effort; the message is authoritative
+
+	return na.Message, true
 }
 
 // printJSON writes v to stdout as indented JSON.
@@ -2208,7 +2255,7 @@ func printJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 
-	return enc.Encode(v) //nolint:wrapcheck
+	return enc.Encode(v) //nolint:wrapcheck // The callers wrap it as a print error or ignore it.
 }
 
 func doStatusRequest(ctx context.Context, port int) error {

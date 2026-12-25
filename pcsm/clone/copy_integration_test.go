@@ -50,9 +50,9 @@ func TestCopyCountsProcessedDocuments(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 
-			source := connect(t, sourceURI)
+			source := connect(ctx, t, sourceURI)
 			defer func() { require.NoError(t, source.Disconnect(ctx)) }()
-			admin := connect(t, targetURI)
+			admin := connect(ctx, t, targetURI)
 			defer func() { require.NoError(t, admin.Disconnect(ctx)) }()
 
 			// The copy's target client counts insert attempts. The failpoint

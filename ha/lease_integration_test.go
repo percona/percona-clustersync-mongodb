@@ -1,6 +1,7 @@
 //go:build integration
 
-package ha //nolint:testpackage
+//nolint:paralleltest // The HA integration suite shares one lease document.
+package ha //nolint:testpackage // Calls the unexported tryAcquireOrRenew.
 
 import (
 	"context"
@@ -113,7 +114,6 @@ func TestLeaseRenewKeepsTerm(t *testing.T) {
 	assert.False(t, latest.ExpiresAt.Before(first.ExpiresAt), "expiresAt should advance on renewal")
 }
 
-//nolint:paralleltest // The HA integration suite shares one lease document.
 func TestLeaseConfiguredTTLExpiry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -145,7 +145,6 @@ func TestLeaseConfiguredTTLExpiry(t *testing.T) {
 	require.InDelta(t, int64(60000), remaining.Milliseconds, 3000)
 }
 
-//nolint:paralleltest // Both cases exercise the suite's shared lease document.
 func TestLeaseMixedTTLStoredExpiry(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

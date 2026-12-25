@@ -153,9 +153,9 @@ func TestCloneStart_OccupiedTargetDatabaseFailsBeforeAnyWrite(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	source := connect(t, sourceURI)
+	source := connect(ctx, t, sourceURI)
 	var commands commandLog
-	target := connectWithMonitor(t, targetURI, commands.monitor())
+	target := connectWithMonitor(ctx, t, targetURI, commands.monitor())
 	db := uniqueDB("pcsm232_occupied")
 	dropAfter(t, []*mongo.Client{source, target}, db)
 
@@ -223,9 +223,9 @@ func TestCloneStart_SavesStartedCloneBeforeFirstWrite(t *testing.T) {
 			t.Parallel()
 
 			ctx := t.Context()
-			source := connect(t, sourceURI)
+			source := connect(ctx, t, sourceURI)
 			var commands commandLog
-			target := connectWithMonitor(t, targetURI, commands.monitor())
+			target := connectWithMonitor(ctx, t, targetURI, commands.monitor())
 			db := uniqueDB("pcsm232_started")
 			dropAfter(t, []*mongo.Client{source, target}, db)
 
@@ -284,8 +284,8 @@ func TestCloneStart_ChecksOnlyInventoryDatabases(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	source := connect(t, sourceURI)
-	target := connect(t, targetURI)
+	source := connect(ctx, t, sourceURI)
+	target := connect(ctx, t, targetURI)
 	selected := uniqueDB("pcsm232_selected")
 	excluded := uniqueDB("pcsm232_excluded")
 	dropAfter(t, []*mongo.Client{source, target}, selected, excluded)
@@ -318,8 +318,8 @@ func TestCloneStart_RestoredRecordsFollowTheNewInventory(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	source := connect(t, sourceURI)
-	target := connect(t, targetURI)
+	source := connect(ctx, t, sourceURI)
+	target := connect(ctx, t, targetURI)
 	kept := uniqueDB("pcsm232_kept")
 	gone := uniqueDB("pcsm232_gone")
 	dropAfter(t, []*mongo.Client{source, target}, kept)
@@ -350,9 +350,9 @@ func TestCloneStart_FailCollsChecksOnlyInventoryNames(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	source := connect(t, sourceURI)
+	source := connect(ctx, t, sourceURI)
 	var commands commandLog
-	target := connectWithMonitor(t, targetURI, commands.monitor())
+	target := connectWithMonitor(ctx, t, targetURI, commands.monitor())
 	db := uniqueDB("pcsm232_colls")
 	dropAfter(t, []*mongo.Client{source, target}, db)
 

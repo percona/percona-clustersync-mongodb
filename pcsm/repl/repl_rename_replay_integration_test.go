@@ -66,6 +66,15 @@ func renameReplayCollections(ctx context.Context, t *testing.T, client *mongo.Cl
 	return names
 }
 
+type renameReplayShape struct {
+	name               string
+	history            string
+	insertBeforeRename bool
+	// first makes the rename the first event of the stream: its pending save
+	// has no token before it and resumes at the resume point.
+	first bool
+}
+
 // TestRepl_ReplayRenameAfterRestore_KeepsDestinationData crashes a migration
 // after it applied a source insert into db.a and a rename of db.a to db.b,
 // and restores it from a checkpoint the migration actually saved. Before the
@@ -86,15 +95,7 @@ func TestRepl_ReplayRenameAfterRestore_KeepsDestinationData(t *testing.T) {
 		ver, err := mdb.Version(ctx, source)
 		require.NoError(t, err)
 
-		shapes := []struct {
-			name               string
-			history            string
-			insertBeforeRename bool
-			// first makes the rename the first event of the stream: its
-			// pending save has no token before it and resumes at the resume
-			// point.
-			first bool
-		}{
+		shapes := []renameReplayShape{
 			{name: "insert_then_rename", history: renameReplayCloned, insertBeforeRename: true},
 			{name: "insert_then_rename_replicated", history: renameReplayReplicated, insertBeforeRename: true},
 			{name: "rename_only", history: renameReplayCloned},
@@ -109,109 +110,128 @@ func TestRepl_ReplayRenameAfterRestore_KeepsDestinationData(t *testing.T) {
 			for _, shape := range shapes {
 				for _, crash := range []string{renameReplayPending, renameReplayLatest} {
 					t.Run(fmt.Sprintf("%s/%s/%s", resolution, shape.name, crash), func(t *testing.T) {
-						// Given: db.a on the target with N documents.
 						sequence++
 						db := fmt.Sprintf("rename_replay_%d", sequence)
 						commands := &collisionCommands{}
 						target := connectReplTestClient(ctx, t, targetURI, commands.monitor())
-						f := &collisionFixture{
+						testRenameReplay(ctx, t, &collisionFixture{
 							t: t, source: source, target: target,
 							cat: catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{}), ver: ver,
 							db: db, control: db + "_control", commands: commands,
 							snapshots: &snapshotLog{},
-						}
-						f.record(ctx)
-						f.copyMarker(ctx)
-
-						start := f.anchor(ctx)
-						want := make([]string, 0, renameReplayPreDocs+1)
-						for i := range renameReplayPreDocs {
-							id := fmt.Sprintf("pre_%d", i)
-							f.insert(ctx, f.source, f.db, "a", id)
-							want = append(want, id)
-						}
-						afterPre := f.anchor(ctx)
-						if shape.history == renameReplayCloned {
-							require.NoError(t, f.cat.CreateCollection(ctx, f.db, "a", &catalog.CreateCollectionOptions{}))
-							spec, err := mdb.GetCollectionSpec(ctx, f.source, f.db, "a")
-							require.NoError(t, err)
-							f.cat.SetCollectionUUID(ctx, f.db, "a", spec.UUID)
-							for _, id := range want {
-								f.insert(ctx, f.target, f.db, "a", id)
-							}
-							start = afterPre
-						}
-						f.start(ctx, start, bson.Timestamp{}, f.db+".*")
-						if shape.history == renameReplayReplicated {
-							// A DDL applies behind a barrier and moves the resume
-							// point to its own time; idle workers no longer pin it.
-							require.NoError(t, f.source.Database(f.db).CreateCollection(ctx, "other"))
-						}
-						if !shape.first {
-							f.marker(ctx, "baseline")
-						}
-
-						// The live migration applies the insert (optional) and the rename.
-						if shape.insertBeforeRename {
-							f.insert(ctx, f.source, f.db, "a", "post")
-							want = append(want, "post")
-							slices.Sort(want)
-						}
-						f.rename(ctx, f.db, "a", f.db, "b")
-						f.marker(ctx, "applied")
-						f.pause(ctx)
-						require.Equal(t, want, renameReplayIDs(ctx, t, f.source, f.db, "b"))
-						require.Equal(t, want, renameReplayIDs(ctx, t, f.target, f.db, "b"),
-							"pre-crash target db.b must match source")
-						require.NotContains(t, renameReplayCollections(ctx, t, f.target, f.db), "a",
-							"pre-crash target must not hold db.a")
-
-						isRename := func(s savedRun) bool {
-							p := s.repl.PendingDDL
-
-							return p != nil && p.Op == Rename && p.DB == f.db && p.Coll == "a"
-						}
-						saved, ok := f.snapshots.last(isRename)
-						require.True(t, ok, "the rename was never saved as pending")
-						require.Len(t, saved.repl.PendingDDL.Pre, 2)
-						require.True(t, saved.repl.PendingDDL.Pre[0].State.Exists, "pre-state holds db.a")
-						require.False(t, saved.repl.PendingDDL.Pre[1].State.Exists, "pre-state has no db.b")
-						if crash == renameReplayLatest {
-							saved, ok = f.snapshots.last(func(savedRun) bool { return true })
-							require.True(t, ok)
-							require.Nil(t, saved.repl.PendingDDL, "the rename's own save follows its pending one")
-						}
-						if shape.first && crash == renameReplayPending {
-							require.Nil(t, saved.repl.ResumeToken, "no event precedes the rename")
-							require.Equal(t, start, saved.repl.ResumePoint,
-								"the resume point reopens the stream at the rename")
-						} else {
-							require.NotNil(t, saved.repl.ResumeToken, "a save around a DDL holds a resume token")
-						}
-
-						// When: the process crashes and a fresh catalog and repl
-						// restore from the acknowledged checkpoint.
-						f.restore(ctx, saved.cat, saved.repl, f.db+".*")
-						f.marker(ctx, "restored")
-						f.pause(ctx)
-
-						// Then
-						assert.Equal(t, want, renameReplayIDs(ctx, t, f.target, f.db, "b"),
-							"target db.b after restore (replay sent %d renameCollection, %d insert)",
-							commands.count("admin", "renameCollection"), commands.count(f.db, "insert"))
-						assert.NotContains(t, renameReplayCollections(ctx, t, f.target, f.db), "a",
-							"target db.a after restore")
-						assert.Zero(t, commands.count("admin", "renameCollection"),
-							"the replayed rename is already reflected and sends nothing")
-						assert.Zero(t, commands.count(f.db, "insert"), "nothing before the rename is replayed")
-						require.NoError(t, f.r.Status().Err)
-						uuid, ok := f.cat.CollectionUUID(f.db, "b")
-						require.True(t, ok, "the catalog follows the rename")
-						require.NotNil(t, uuid)
-						assert.False(t, f.cat.CollectionExists(f.db, "a"))
+						}, shape, crash)
 					})
 				}
 			}
 		}
 	})
+}
+
+func testRenameReplay(
+	ctx context.Context, t *testing.T, f *collisionFixture, shape renameReplayShape, crash string,
+) {
+	t.Helper()
+
+	// Given: db.a on the target with N documents.
+	f.record(ctx)
+	f.copyMarker(ctx)
+
+	start := f.anchor(ctx)
+	want := make([]string, 0, renameReplayPreDocs+1)
+	for i := range renameReplayPreDocs {
+		id := fmt.Sprintf("pre_%d", i)
+		f.insert(ctx, f.source, f.db, "a", id)
+		want = append(want, id)
+	}
+	afterPre := f.anchor(ctx)
+	if shape.history == renameReplayCloned {
+		require.NoError(t, f.cat.CreateCollection(ctx, f.db, "a", &catalog.CreateCollectionOptions{}))
+		spec, err := mdb.GetCollectionSpec(ctx, f.source, f.db, "a")
+		require.NoError(t, err)
+		f.cat.SetCollectionUUID(ctx, f.db, "a", spec.UUID)
+		for _, id := range want {
+			f.insert(ctx, f.target, f.db, "a", id)
+		}
+		start = afterPre
+	}
+	f.start(ctx, start, bson.Timestamp{}, f.db+".*")
+	if shape.history == renameReplayReplicated {
+		// A DDL applies behind a barrier and moves the resume
+		// point to its own time; idle workers no longer pin it.
+		require.NoError(t, f.source.Database(f.db).CreateCollection(ctx, "other"))
+	}
+	if !shape.first {
+		f.marker(ctx, "baseline")
+	}
+
+	// The live migration applies the insert (optional) and the rename.
+	if shape.insertBeforeRename {
+		f.insert(ctx, f.source, f.db, "a", "post")
+		want = append(want, "post")
+		slices.Sort(want)
+	}
+	f.rename(ctx, f.db, "a", f.db, "b")
+	f.marker(ctx, "applied")
+	f.pause(ctx)
+	require.Equal(t, want, renameReplayIDs(ctx, t, f.source, f.db, "b"))
+	require.Equal(t, want, renameReplayIDs(ctx, t, f.target, f.db, "b"),
+		"pre-crash target db.b must match source")
+	require.NotContains(t, renameReplayCollections(ctx, t, f.target, f.db), "a",
+		"pre-crash target must not hold db.a")
+
+	saved := renameReplaySave(t, f, shape, crash, start)
+
+	// When: the process crashes and a fresh catalog and repl
+	// restore from the acknowledged checkpoint.
+	f.restore(ctx, saved.cat, saved.repl, f.db+".*")
+	f.marker(ctx, "restored")
+	f.pause(ctx)
+
+	// Then
+	assert.Equal(t, want, renameReplayIDs(ctx, t, f.target, f.db, "b"),
+		"target db.b after restore (replay sent %d renameCollection, %d insert)",
+		f.commands.count("admin", "renameCollection"), f.commands.count(f.db, "insert"))
+	assert.NotContains(t, renameReplayCollections(ctx, t, f.target, f.db), "a",
+		"target db.a after restore")
+	assert.Zero(t, f.commands.count("admin", "renameCollection"),
+		"the replayed rename is already reflected and sends nothing")
+	assert.Zero(t, f.commands.count(f.db, "insert"), "nothing before the rename is replayed")
+	require.NoError(t, f.r.Status().Err)
+	uuid, ok := f.cat.CollectionUUID(f.db, "b")
+	require.True(t, ok, "the catalog follows the rename")
+	require.NotNil(t, uuid)
+	assert.False(t, f.cat.CollectionExists(f.db, "a"))
+}
+
+// renameReplaySave returns the checkpoint the migration restores after crash.
+// start is where its change replication began.
+func renameReplaySave(
+	t *testing.T, f *collisionFixture, shape renameReplayShape, crash string, start bson.Timestamp,
+) savedRun {
+	t.Helper()
+
+	isRename := func(s savedRun) bool {
+		p := s.repl.PendingDDL
+
+		return p != nil && p.Op == Rename && p.DB == f.db && p.Coll == "a"
+	}
+	saved, ok := f.snapshots.last(isRename)
+	require.True(t, ok, "the rename was never saved as pending")
+	require.Len(t, saved.repl.PendingDDL.Pre, 2)
+	require.True(t, saved.repl.PendingDDL.Pre[0].State.Exists, "pre-state holds db.a")
+	require.False(t, saved.repl.PendingDDL.Pre[1].State.Exists, "pre-state has no db.b")
+	if crash == renameReplayLatest {
+		saved, ok = f.snapshots.last(func(savedRun) bool { return true })
+		require.True(t, ok)
+		require.Nil(t, saved.repl.PendingDDL, "the rename's own save follows its pending one")
+	}
+	if shape.first && crash == renameReplayPending {
+		require.Nil(t, saved.repl.ResumeToken, "no event precedes the rename")
+		require.Equal(t, start, saved.repl.ResumePoint,
+			"the resume point reopens the stream at the rename")
+	} else {
+		require.NotNil(t, saved.repl.ResumeToken, "a save around a DDL holds a resume token")
+	}
+
+	return saved
 }

@@ -1,23 +1,25 @@
 ---
 version: "2"
+run:
+  # Without the tag, integration tests are not linted at all.
+  build-tags:
+    - integration
 linters:
   default: all
   disable:
-    - cyclop
     - depguard
     # Both exhaustruct major versions conflict with the project's
     # selective struct literals.
     - exhaustruct
     - exhaustruct_v5
-    - funlen
-    - gocognit
     # gomodguard is deprecated; gomodguard_v2 remains enabled by default.
     - gomodguard
     - varnamelen
     - wsl
     - wsl_v5
-    - funcorder
   settings:
+    cyclop:
+      max-complexity: 10
     forbidigo:
       forbid:
         # Preserve forbidigo's default print restrictions.
@@ -28,11 +30,47 @@ linters:
         # built from a bare name can address the wrong database.
         - pattern: '^\w+\.target\.Database$'
           msg: Catalog target database handles come from targetHandle.
+    funcorder:
+      # Exported and unexported methods may alternate: a helper belongs next to
+      # its caller.
+      struct-method: false
+    funlen:
+      lines: 60
+      statements: 40
+    gocognit:
+      min-complexity: 30
+    gocritic:
+      enable-all: true
+      disabled-checks:
+        # Contradicts nonamedreturns.
+        - unnamedResult
+        # nolintlint's require-explanation enforces the same rule.
+        - whyNoLint
+        # Option, event and error structs are passed by value on purpose:
+        # they are at most a few hundred bytes, and a copy can't be changed
+        # by the callee.
+        - hugeParam
+        - rangeValCopy
     govet:
+      enable:
+        - shadow
       disable:
         - composites
+    ireturn:
+      allow:
+        # The defaults, and type parameters: the caller picks the type.
+        - anon
+        - error
+        - empty
+        - stdlib
+        - generic
     misspell:
       locale: US
+    nolintlint:
+      # A bare nolint silences every linter, later ones included.
+      require-specific: true
+      # The reason must say why the code is right there, not repeat the finding.
+      require-explanation: true
     revive:
       rules:
         - name: var-naming
@@ -58,6 +96,9 @@ linters:
       - path: _test\.go
         linters:
           - goconst
+          # Case tables make long functions that are easy to read.
+          # gocognit and cyclop still cover tests.
+          - funlen
       - linters:
           - goconst
         text: "string `(_id|name|size|count|avgObjSize|\

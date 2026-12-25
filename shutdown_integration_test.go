@@ -140,16 +140,15 @@ func startShutdownMongo(t *testing.T) string {
 
 	ctx := t.Context()
 
-	mongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image:        "percona/percona-server-mongodb:" + version,
-		ExposedPorts: []string{"27017/tcp"},
-		Cmd: []string{
+	mongod, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+version,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
 			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
 			"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
-		},
-		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(time.Minute),
-		Started:    true,
-	})
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(time.Minute),
+		))
 	testcontainers.CleanupContainer(t, mongod)
 	require.NoError(t, err)
 
@@ -183,7 +182,7 @@ func waitForMetrics(t *testing.T, ctx context.Context, port int, done <-chan str
 	deadline := time.After(30 * time.Second)
 
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 		require.NoError(t, err)
 
 		resp, err := http.DefaultClient.Do(req)

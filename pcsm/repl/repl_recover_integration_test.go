@@ -32,7 +32,7 @@ func TestRepl_Recover_keepsReportedFrontierForInterruptedRun(t *testing.T) {
 		)
 		require.NoError(t, err)
 		t.Cleanup(func() {
-			disconnectReplTestClient(t, client)
+			disconnectReplTestClient(setupCtx, t, client)
 		})
 		require.NoError(t, client.Ping(setupCtx, nil))
 

@@ -1,4 +1,4 @@
-package mdb //nolint:testpackage
+package mdb //nolint:testpackage // Tests the unexported sanitizeMongoURI.
 
 import (
 	"fmt"
@@ -123,15 +123,16 @@ func TestSanitizeConnString(t *testing.T) {
 		var allowed []string
 
 		all := make([]string, 20)
+		//nolint:gosec // Random test input needs no secure source.
 		for i := range all {
-			if rand.IntN(2) == 0 { //nolint:gosec
-				s := allowedConnStringOptions[rand.IntN(len(allowedConnStringOptions))] //nolint:gosec
+			if rand.IntN(2) == 0 {
+				s := allowedConnStringOptions[rand.IntN(len(allowedConnStringOptions))]
 				s = fmt.Sprintf("%s=%d", s, i)
 				all[i] = s
 
 				allowed = append(allowed, s)
 			} else {
-				s := realOptions[rand.IntN(len(realOptions))] //nolint:gosec
+				s := realOptions[rand.IntN(len(realOptions))]
 				all[i] = fmt.Sprintf("%s=%d", s, i)
 			}
 		}

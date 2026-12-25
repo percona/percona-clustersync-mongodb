@@ -54,7 +54,7 @@ func TestRepl_Start_exposesStartAtImmediately(t *testing.T) {
 		)
 		require.NoError(t, err)
 		t.Cleanup(func() {
-			disconnectReplTestClient(t, client)
+			disconnectReplTestClient(setupCtx, t, client)
 		})
 		require.NoError(t, client.Ping(setupCtx, nil))
 
@@ -73,13 +73,13 @@ func TestRepl_Start_exposesStartAtImmediately(t *testing.T) {
 			false,
 			false,
 		)
-		replCtx, cancelRepl := context.WithCancel(t.Context())
+		replCtx, cancelRepl := context.WithCancel(setupCtx)
 		var stopReplOnce sync.Once
 		stopRepl := func() {
 			stopReplOnce.Do(func() {
 				cancelRepl()
 				release()
-				require.NoError(t, util.CtxWithTimeout(context.Background(), 10*time.Second,
+				require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(setupCtx), 10*time.Second,
 					func(stopCtx context.Context) error {
 						select {
 						case <-r.Done():

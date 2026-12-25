@@ -27,8 +27,8 @@ func TestNameClaims_OneTaskPerTargetName(t *testing.T) {
 
 	got := make(chan struct{})
 	go func() {
-		second, err := holds.hold(t.Context(), orders)
-		assert.NoError(t, err)
+		second, holdErr := holds.hold(t.Context(), orders)
+		assert.NoError(t, holdErr)
 		close(got)
 		second()
 	}()

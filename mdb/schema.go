@@ -1,6 +1,7 @@
 package mdb
 
 import (
+	"bytes"
 	"context"
 	"slices"
 
@@ -211,7 +212,7 @@ func (s NamespaceState) SameAs(other NamespaceState) bool {
 		return s.UUID == nil && other.UUID == nil
 	}
 
-	return s.UUID.Subtype == other.UUID.Subtype && string(s.UUID.Data) == string(other.UUID.Data)
+	return s.UUID.Subtype == other.UUID.Subtype && bytes.Equal(s.UUID.Data, other.UUID.Data)
 }
 
 // GetNamespaceStates returns what the cluster lists under the names colls of
@@ -281,7 +282,7 @@ func ListIndexes(
 	err := RunWithRetry(ctx, func(ctx context.Context) error {
 		cur, err := m.Database(db).Collection(coll).Indexes().List(ctx)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return err //nolint:wrapcheck // Wrapped below, after the retries.
 		}
 
 		return cur.All(ctx, &indexes)
@@ -330,7 +331,7 @@ func ListInProgressIndexBuilds(
 			{{"$project", bson.D{{"name", 1}}}},
 		})
 		if err != nil {
-			return err //nolint:wrapcheck
+			return err //nolint:wrapcheck // Wrapped below with the stage.
 		}
 		indexBuildsStage = cursorAllStage
 
@@ -376,40 +377,9 @@ func ListInconsistentIndexes(
 	db string,
 	coll string,
 ) ([]*IndexSpecification, error) {
-	var indexStats []struct {
-		Name string              `bson:"name"`
-		Spec *IndexSpecification `bson:"spec"`
-	}
-
-	const (
-		indexStatsOpenStage = "$indexStats"
-		cursorAllStage      = "cursor: all"
-	)
-
-	indexStatsStage := indexStatsOpenStage
-	err := RunWithRetry(ctx, func(ctx context.Context) error {
-		indexStatsStage = indexStatsOpenStage
-
-		cur, err := m.Database(db).Collection(coll).Aggregate(ctx, mongo.Pipeline{
-			{{indexStatsOpenStage, bson.D{}}},
-		})
-		if err != nil {
-			return err //nolint:wrapcheck
-		}
-		indexStatsStage = cursorAllStage
-
-		return cur.All(ctx, &indexStats)
-	}, DefaultRetryInterval, DefaultMaxRetries)
+	indexStats, err := listIndexStats(ctx, m, db, coll)
 	if err != nil {
-		if IsIndexNotFound(err) {
-			return nil, nil
-		}
-
-		return nil, errors.Wrap(err, indexStatsStage)
-	}
-
-	if len(indexStats) == 0 {
-		return nil, nil
+		return nil, err
 	}
 
 	// Count occurrences of each index name (each shard reports separately)
@@ -451,6 +421,41 @@ func ListInconsistentIndexes(
 	}
 
 	return inconsistent, nil
+}
+
+// indexStat is one $indexStats document: a shard reports each of its indexes.
+type indexStat struct {
+	Name string              `bson:"name"`
+	Spec *IndexSpecification `bson:"spec"`
+}
+
+func listIndexStats(ctx context.Context, m *mongo.Client, db, coll string) ([]indexStat, error) {
+	var indexStats []indexStat
+
+	const (
+		indexStatsOpenStage = "$indexStats"
+		cursorAllStage      = "cursor: all"
+	)
+
+	indexStatsStage := indexStatsOpenStage
+	err := RunWithRetry(ctx, func(ctx context.Context) error {
+		indexStatsStage = indexStatsOpenStage
+
+		cur, err := m.Database(db).Collection(coll).Aggregate(ctx, mongo.Pipeline{
+			{{indexStatsOpenStage, bson.D{}}},
+		})
+		if err != nil {
+			return err //nolint:wrapcheck // Wrapped below with the stage.
+		}
+		indexStatsStage = cursorAllStage
+
+		return cur.All(ctx, &indexStats)
+	}, DefaultRetryInterval, DefaultMaxRetries)
+	if IsIndexNotFound(err) {
+		return nil, nil
+	}
+
+	return indexStats, errors.Wrap(err, indexStatsStage)
 }
 
 type ChunkInfo struct {
@@ -495,7 +500,7 @@ func GetCollectionShardingInfo(
 			FindOne(ctx, bson.M{"_id": collNS, "dropped": bson.M{"$ne": true}}).
 			Decode(info)
 
-		return info, err //nolint:wrapcheck
+		return info, err //nolint:wrapcheck // ErrNoDocuments is checked below, the rest wrapped.
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
@@ -545,14 +550,14 @@ func GetChunks(ctx context.Context, m *mongo.Client, uuid *bson.Binary) ([]Chunk
 			options.Find().SetSort(bson.D{{Key: "min", Value: 1}}),
 		)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return err //nolint:wrapcheck // Wrapped below with the stage.
 		}
 		defer cur.Close(ctx)
 
 		chunksStage = chunksErrorStage
 		cerr := cur.Err()
 		if cerr != nil {
-			return cerr //nolint:wrapcheck
+			return cerr //nolint:wrapcheck // Wrapped below with the stage.
 		}
 
 		chunksStage = chunksReadStage

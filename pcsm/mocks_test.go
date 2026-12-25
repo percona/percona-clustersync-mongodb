@@ -1,4 +1,4 @@
-package pcsm //nolint:testpackage
+package pcsm //nolint:testpackage // The tests that set these mocks are in the package.
 
 import (
 	"context"

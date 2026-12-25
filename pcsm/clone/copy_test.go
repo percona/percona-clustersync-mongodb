@@ -2,6 +2,7 @@ package clone_test
 
 import (
 	"container/list"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -75,7 +76,7 @@ func getReadBatchSize() int {
 
 	size = max(size, 1)
 
-	return int(size) //nolint:gosec
+	return int(size) //nolint:gosec // Set by the developer; a useful size fits an int.
 }
 
 func getInsertBatchSize() int {
@@ -86,7 +87,7 @@ func getInsertBatchSize() int {
 
 	size = max(size, 1)
 
-	return int(size) //nolint:gosec
+	return int(size) //nolint:gosec // Set by the developer; a useful size fits an int.
 }
 
 func BenchmarkRead(b *testing.B) {
@@ -97,10 +98,10 @@ func BenchmarkRead(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer mc.Disconnect(ctx) //nolint:errcheck
+	defer mc.Disconnect(ctx) //nolint:errcheck // The benchmark is done; nothing depends on it.
 
 	stats, _ := mdb.GetCollStats(ctx, mc, ns.Database, ns.Collection)
-	b.Logf("read size %s\n", humanize.Bytes(uint64(stats.Size))) //nolint:gosec
+	b.Logf("read size %s\n", humanize.Bytes(uint64(stats.Size))) //nolint:gosec // A collection size is not negative.
 
 	if stats.AvgObjSize == 0 {
 		b.Fatal("zero AvgObjSize")
@@ -113,7 +114,7 @@ func BenchmarkRead(b *testing.B) {
 	defer file.Close()
 
 	mcoll := mc.Database(ns.Database).Collection(ns.Collection)
-	//nolint:gosec
+	//nolint:gosec // Set by the developer; a useful size fits an int32.
 	cur, err := mcoll.Find(ctx, bson.D{}, options.Find().SetBatchSize(int32(getReadBatchSize())))
 	if err != nil {
 		b.Fatal(err)
@@ -123,9 +124,9 @@ func BenchmarkRead(b *testing.B) {
 	b.ResetTimer()
 
 	for cur.Next(ctx) {
-		n, err := file.Write(cur.Current)
-		if err != nil {
-			b.Fatal(err)
+		n, writeErr := file.Write(cur.Current)
+		if writeErr != nil {
+			b.Fatal(writeErr)
 		}
 		if n != len(cur.Current) {
 			b.Fatal(io.ErrShortWrite)
@@ -151,7 +152,7 @@ func BenchmarkInsert(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer mc.Disconnect(ctx) //nolint:errcheck
+	defer mc.Disconnect(ctx) //nolint:errcheck // The benchmark is done; nothing depends on it.
 
 	file, err := os.Open(ns.String() + ".bson")
 	if err != nil {
@@ -160,69 +161,27 @@ func BenchmarkInsert(b *testing.B) {
 	defer file.Close()
 
 	stats, _ := file.Stat()
-	b.Logf("insert size %s\n", humanize.Bytes(uint64(stats.Size()))) //nolint:gosec
+	b.Logf("insert size %s\n", humanize.Bytes(uint64(stats.Size()))) //nolint:gosec // A file size is not negative.
 
 	mcoll := mc.Database(ns.Database).Collection(ns.Collection)
-	mcoll.Drop(ctx) //nolint:errcheck
+	mcoll.Drop(ctx) //nolint:errcheck // insertBatches accepts the duplicates a failed drop leaves.
 
 	insertOptions := options.InsertMany().SetBypassDocumentValidation(true).SetOrdered(false)
 
-	type task struct {
-		docs []any
-		size int
-	}
-
-	batchSize := getInsertBatchSize()
-
-	all := list.New()
-	totalSize := 0
-	size := 0
-	docs := make([]any, 0, batchSize)
-
-	for {
-		raw, err := bson.ReadDocument(file)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-
-			b.Fatal(err)
-		}
-
-		if size+len(raw) > config.MaxWriteBatchSizeBytes || len(docs) >= batchSize {
-			all.PushBack(task{docs, size})
-			totalSize += size
-
-			docs = make([]any, 0, batchSize)
-			size = 0
-		}
-
-		docs = append(docs, raw)
-		size += len(raw)
+	all, err := readInsertBatches(file, getInsertBatchSize())
+	if err != nil {
+		b.Fatal(err)
 	}
 
 	file.Close()
 
 	concurrency := getNumInsertWorker()
-	docCh := make(chan task, concurrency)
+	docCh := make(chan []any, concurrency)
 	grp, grpCtx := errgroup.WithContext(ctx)
 
 	for range concurrency {
 		grp.Go(func() error {
-			mcoll := mc.Database(ns.Database).Collection(ns.Collection)
-
-			for t := range docCh {
-				_, err = mcoll.InsertMany(grpCtx, t.docs, insertOptions)
-				if err != nil {
-					if mongo.IsDuplicateKeyError(err) {
-						continue
-					}
-
-					return err //nolint:wrapcheck
-				}
-			}
-
-			return nil
+			return insertBatches(grpCtx, mcoll, docCh, insertOptions)
 		})
 	}
 
@@ -230,7 +189,7 @@ func BenchmarkInsert(b *testing.B) {
 
 	var next *list.Element
 	for el := all.Front(); el != nil; el = next {
-		docCh <- el.Value.(task) //nolint:forcetypeassert
+		docCh <- el.Value.([]any) //nolint:forcetypeassert // readInsertBatches stores only []any.
 		next = el.Next()
 		all.Remove(el)
 	}
@@ -240,4 +199,49 @@ func BenchmarkInsert(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+}
+
+// readInsertBatches splits the BSON documents of r into batches within the
+// server's write limits. Documents after the last full batch are left out.
+func readInsertBatches(r io.Reader, batchSize int) (*list.List, error) {
+	batches := list.New()
+	size := 0
+	docs := make([]any, 0, batchSize)
+
+	for {
+		raw, err := bson.ReadDocument(r)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			return nil, errors.Wrap(err, "read document")
+		}
+
+		if size+len(raw) > config.MaxWriteBatchSizeBytes || len(docs) >= batchSize {
+			batches.PushBack(docs)
+
+			docs = make([]any, 0, batchSize)
+			size = 0
+		}
+
+		docs = append(docs, raw)
+		size += len(raw)
+	}
+
+	return batches, nil
+}
+
+func insertBatches(
+	ctx context.Context, mcoll *mongo.Collection, batches <-chan []any,
+	opts *options.InsertManyOptionsBuilder,
+) error {
+	for docs := range batches {
+		_, err := mcoll.InsertMany(ctx, docs, opts)
+		if err != nil && !mongo.IsDuplicateKeyError(err) {
+			return errors.Wrap(err, "insert batch")
+		}
+	}
+
+	return nil
 }

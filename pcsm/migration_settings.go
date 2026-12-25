@@ -198,7 +198,9 @@ func unmarshalCheckpoint(data []byte, cp *checkpoint) error {
 		return errors.Errorf("recover: field %q is repeated", repeated)
 	}
 
-	return errors.Wrap(bson.Unmarshal(data, cp), "unmarshal")
+	err = bson.Unmarshal(data, cp)
+
+	return errors.Wrap(err, "unmarshal")
 }
 
 // decodeNSMapping reads the checkpoint value of a namespace mapping, as it

@@ -291,7 +291,27 @@ func (c *Clone) Start(ctx context.Context) error {
 		return err
 	}
 
-	err = c.checkTargetNamespaces(ctx, namespaces, c.isShardedOnSource)
+	err = c.checkTarget(ctx, namespaces)
+	if err != nil {
+		return err
+	}
+
+	err = c.saveStarted(ctx, namespaces)
+	if err != nil {
+		return err
+	}
+
+	log.New("clone").Info("Starting clone")
+
+	go c.runToCompletion(ctx)
+
+	return nil
+}
+
+// checkTarget checks that the target can take the clone inventory, and prepares
+// its databases.
+func (c *Clone) checkTarget(ctx context.Context, namespaces []namespaceInfo) error {
+	err := c.checkTargetNamespaces(ctx, namespaces, c.isShardedOnSource)
 	if err != nil {
 		return errors.Wrap(err, "check target namespaces")
 	}
@@ -314,10 +334,13 @@ func (c *Clone) Start(ctx context.Context) error {
 	}
 
 	err = c.catalog.CheckCollections(ctx, nss)
-	if err != nil {
-		return errors.Wrap(err, "check target collections")
-	}
 
+	return errors.Wrap(err, "check target collections")
+}
+
+// saveStarted marks the clone as started and saves its checkpoint. It undoes the
+// mark when the save fails.
+func (c *Clone) saveStarted(ctx context.Context, namespaces []namespaceInfo) error {
 	c.lock.Lock()
 	c.namespaces = namespaces
 	c.startTime = time.Now()
@@ -325,21 +348,19 @@ func (c *Clone) Start(ctx context.Context) error {
 	c.lock.Unlock()
 
 	// The save captures the clone's checkpoint, which takes c.lock.
-	if save != nil {
-		err = save(ctx)
-		if err != nil {
-			c.lock.Lock()
-			c.namespaces = nil
-			c.startTime = time.Time{}
-			c.lock.Unlock()
-
-			return errors.Wrap(err, "save started clone")
-		}
+	if save == nil {
+		return nil
 	}
 
-	log.New("clone").Info("Starting clone")
+	err := save(ctx)
+	if err != nil {
+		c.lock.Lock()
+		c.namespaces = nil
+		c.startTime = time.Time{}
+		c.lock.Unlock()
 
-	go c.runToCompletion(ctx)
+		return errors.Wrap(err, "save started clone")
+	}
 
 	return nil
 }
@@ -536,10 +557,25 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 func (c *Clone) cloneTask(
 	ctx context.Context, copyManager *CopyManager, abort func(error), task namespaceInfo,
 ) error {
-	ns := task
-	lg := log.Ctx(ctx).With(nsAttrs(c.resolver, ns.Namespace)...)
+	for {
+		next, renamed, err := c.cloneUnderName(ctx, copyManager, abort, task)
+		if err != nil || !renamed {
+			return err
+		}
 
-	var copied uint64
+		task = next
+	}
+}
+
+// cloneUnderName copies ns under its current name. When the source collection
+// was renamed meanwhile, it drops the copy and returns the inventory entry
+// under the new name and true: the collection is to be cloned again.
+// Otherwise the task is committed.
+func (c *Clone) cloneUnderName(
+	ctx context.Context, copyManager *CopyManager, abort func(error), ns namespaceInfo,
+) (namespaceInfo, bool, error) {
+	lg := log.Ctx(ctx).With(nsAttrs(c.resolver, ns.Namespace)...)
+	ctx = lg.WithContext(ctx)
 
 	// The attempt is aborted with the error this task returns, so a sibling's
 	// cancellation cannot stand in for it.
@@ -549,134 +585,153 @@ func (c *Clone) cloneTask(
 	// renamed onto it waits for it, then works on the migration's own copy.
 	release, err := c.holds.hold(ctx, ns.Namespace)
 	if err != nil {
-		return errors.Wrap(err, ns.String())
+		return ns, false, errors.Wrap(err, ns.String())
 	}
-	defer func() { release() }()
+	defer release()
 
 	for {
-		n, err := c.doCollectionClone(lg.WithContext(ctx), copyManager, abortTask, ns)
-		copied += n
-
-		// The copy returned with every insert batch of it: none can recreate
-		// the collection after the drop its reader met, without the catalog
-		// entry catch-up matches the source drop by. Its bytes and placement
-		// charge go with it, as a renamed collection's do. The drop can be of
-		// another collection that took the name: the task's own is still
-		// resolved by UUID below and copied again if it survives.
-		removed := errors.Is(err, errDroppedDuringCopy)
-		if removed {
-			err = c.forgetDroppedCollection(lg.WithContext(ctx), ns.Namespace, ns.UUID)
-			if err != nil {
-				return errors.Wrap(err, ns.String())
-			}
-
-			c.targetShardSizes.release(ns.String())
-			c.copiedSize.Add(^(n - 1))
-			copied -= n
-			n = 0
-		}
-
-		if err != nil && !errors.As(err, &NamespaceNotFoundError{}) {
-			return errors.Wrap(err, ns.String())
+		copied, dropped, err := c.copyOnce(ctx, copyManager, abortTask, ns)
+		if err != nil {
+			return ns, false, errors.Wrap(err, ns.String())
 		}
 
 		// Resolve the inventory's collection generation by UUID after each copy.
-
-		if ns.UUID == nil { // view cannot be renamed
-			break
-		}
-
-		name, err := mdb.GetCollectionNameByUUID(ctx, c.source, ns.Database, *ns.UUID)
+		name, found, err := c.currentSourceName(ctx, ns)
 		if err != nil {
-			if errors.Is(err, mdb.ErrNotFound) { // UUID gone; a drop or movePrimary can cause this.
-				lg.Warnf("Collection %s not found", ns.Namespace)
-
-				break
-			}
-
-			return errors.Wrapf(err, "get collection name by uuid: %s", ns)
+			return ns, false, err
 		}
 
-		if name == ns.Collection {
-			if !removed {
-				break // OK: collection has not been renamed
-			}
+		switch {
+		case !found, name == ns.Collection && !dropped:
+			c.commitTask(ctx, ns, copied)
 
+			return ns, false, nil
+
+		case name == ns.Collection:
 			lg.Infof("Collection %s survived the drop its copy met; copying it again", ns.Namespace)
 
-			continue
+		default:
+			return c.followRename(ctx, ns, name, copied)
 		}
+	}
+}
 
-		// The new name is resolved like any other: a failing resolution does
-		// not copy a collection renamed out of the migration's scope.
-		leaves := c.catalog.CollisionResolution().Fails() && !c.resolver.Scope().Selected(ns.Database, name)
+// copyOnce copies ns and returns the bytes of the copy left on the target. It
+// reports true after removing a copy whose reader met a drop.
+func (c *Clone) copyOnce(
+	ctx context.Context, copyManager *CopyManager, abort func(error), ns namespaceInfo,
+) (uint64, bool, error) {
+	copied, err := c.doCollectionClone(ctx, copyManager, abort, ns)
 
-		// The clone inventory was checked under the old name. A name the
-		// migration does not copy needs no room on the target.
-		if !leaves {
-			renamed := ns
-			renamed.Collection = name
-
-			err = c.checkTargetNamespaces(ctx, []namespaceInfo{renamed}, c.isShardedOnSource)
-			if err != nil {
-				return errors.Wrap(err, "check target namespaces")
-			}
-		}
-
-		prevNS := ns
-		ns.Collection = name
-
-		c.lock.Lock()
-		elem := c.sizeMap[prevNS.String()]
-		delete(c.sizeMap, prevNS.String())
-		c.sizeMap[ns.String()] = elem
-		c.lock.Unlock()
-
-		if leaves {
-			lg.Warnf("Collection %s was renamed to %s, outside the replicated namespaces; "+
-				"its copy is dropped and not cloned", prevNS.Namespace, ns.Namespace)
-		} else {
-			lg.Infof("Collection %s was renamed to %s. Retrying to clone the collection",
-				prevNS.Namespace, ns.Namespace)
-		}
-
-		// Only the task's own copy is dropped: a task that never created one
-		// under the previous name must not drop what another task copied
-		// there.
-		if c.ownsCopy(prevNS.Namespace, ns.UUID) {
-			err = c.catalog.DropCollection(lg.WithContext(ctx), prevNS.Database, prevNS.Collection)
-			if err != nil {
-				return errors.Wrapf(err, "drop collection %q", prevNS.Namespace)
-			}
-
-			lg.Infof("Previous collection %s was dropped", prevNS.Namespace)
-		}
-
-		// The copy under the previous name is gone from the target, and so are
-		// its bytes and its placement charge.
-		c.targetShardSizes.release(prevNS.String())
-		c.copiedSize.Add(^(n - 1))
-		copied -= n
-
-		if leaves {
-			c.commitTask(lg.WithContext(ctx), ns, copied)
-
-			return nil
-		}
-
-		release()
-
-		lg = log.Ctx(ctx).With(nsAttrs(c.resolver, ns.Namespace)...)
-
-		release, err = c.holds.hold(ctx, ns.Namespace)
+	// The copy returned with every insert batch of it: none can recreate
+	// the collection after the drop its reader met, without the catalog
+	// entry catch-up matches the source drop by. Its bytes and placement
+	// charge go with it, as a renamed collection's do. The drop can be of
+	// another collection that took the name: the caller still resolves the
+	// task's own by UUID and copies it again if it survives.
+	if errors.Is(err, errDroppedDuringCopy) {
+		err = c.forgetDroppedCollection(ctx, ns.Namespace, ns.UUID)
 		if err != nil {
-			return errors.Wrap(err, ns.String())
+			return 0, false, err
+		}
+
+		c.forgetCopied(ns, copied)
+
+		return 0, true, nil
+	}
+
+	if err != nil && !errors.As(err, &NamespaceNotFoundError{}) {
+		return 0, false, err
+	}
+
+	return copied, false, nil
+}
+
+// forgetCopied takes a copy that is gone from the target out of the placement
+// charges and the copied bytes.
+func (c *Clone) forgetCopied(ns namespaceInfo, copied uint64) {
+	c.targetShardSizes.release(ns.String())
+	c.copiedSize.Add(-copied)
+}
+
+// currentSourceName returns the name the source collection of ns has now, and
+// false when there is none to follow.
+func (c *Clone) currentSourceName(ctx context.Context, ns namespaceInfo) (string, bool, error) {
+	if ns.UUID == nil { // view cannot be renamed
+		return "", false, nil
+	}
+
+	name, err := mdb.GetCollectionNameByUUID(ctx, c.source, ns.Database, *ns.UUID)
+	if errors.Is(err, mdb.ErrNotFound) { // UUID gone; a drop or movePrimary can cause this.
+		log.Ctx(ctx).Warnf("Collection %s not found", ns.Namespace)
+
+		return "", false, nil
+	}
+
+	if err != nil {
+		return "", false, errors.Wrapf(err, "get collection name by uuid: %s", ns)
+	}
+
+	return name, true, nil
+}
+
+// followRename moves the accounting of ns to its new name and drops the copy
+// under the old one. It reports whether the collection is to be cloned under
+// the new name: one renamed out of the migration's scope is committed instead.
+func (c *Clone) followRename(
+	ctx context.Context, ns namespaceInfo, name string, copied uint64,
+) (namespaceInfo, bool, error) {
+	lg := log.Ctx(ctx)
+
+	renamed := ns
+	renamed.Collection = name
+
+	// The new name is resolved like any other: a failing resolution does
+	// not copy a collection renamed out of the migration's scope.
+	leaves := c.catalog.CollisionResolution().Fails() && !c.resolver.Scope().Selected(ns.Database, name)
+
+	// The clone inventory was checked under the old name. A name the
+	// migration does not copy needs no room on the target.
+	if !leaves {
+		err := c.checkTargetNamespaces(ctx, []namespaceInfo{renamed}, c.isShardedOnSource)
+		if err != nil {
+			return ns, false, errors.Wrap(err, "check target namespaces")
 		}
 	}
 
-	c.commitTask(lg.WithContext(ctx), ns, copied)
+	c.lock.Lock()
+	elem := c.sizeMap[ns.String()]
+	delete(c.sizeMap, ns.String())
+	c.sizeMap[renamed.String()] = elem
+	c.lock.Unlock()
 
-	return nil
+	if leaves {
+		lg.Warnf("Collection %s was renamed to %s, outside the replicated namespaces; "+
+			"its copy is dropped and not cloned", ns.Namespace, renamed.Namespace)
+	} else {
+		lg.Infof("Collection %s was renamed to %s. Retrying to clone the collection",
+			ns.Namespace, renamed.Namespace)
+	}
+
+	// Only the task's own copy is dropped: a task that never created one
+	// under the previous name must not drop what another task copied
+	// there.
+	if c.ownsCopy(ns.Namespace, ns.UUID) {
+		err := c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
+		if err != nil {
+			return ns, false, errors.Wrapf(err, "drop collection %q", ns.Namespace)
+		}
+
+		lg.Infof("Previous collection %s was dropped", ns.Namespace)
+	}
+
+	c.forgetCopied(ns, copied)
+
+	if leaves {
+		c.commitTask(ctx, renamed, 0)
+	}
+
+	return renamed, !leaves, nil
 }
 
 // commitTask settles a finished task: it corrects the estimate with the bytes
@@ -812,14 +867,6 @@ func (c *Clone) doCollectionClone(
 	lg := log.Ctx(ctx) // the task's, which names ns
 	ns := task.Namespace
 
-	var startedAt time.Time
-	var totalCopiedCount int64
-	var totalCopiedSizeBytes uint64
-
-	var lastLogAt time.Time
-	var copiedCountSinceLastLog int64
-	var copiedSizeBytesSinceLastLog uint64
-
 	c.lock.Lock()
 	nsSize := c.sizeMap[ns.String()]
 	c.lock.Unlock()
@@ -828,57 +875,21 @@ func (c *Clone) doCollectionClone(
 		Debugf("Starting %q collection clone: %d documents (%s)", // QA matches this line
 			ns, nsSize.Count, humanize.Bytes(nsSize.Size))
 
-	startedAt = time.Now()
+	startedAt := time.Now()
 
 	capturedAt, err := mdb.ClusterTime(ctx, c.source)
 	if err != nil {
 		return 0, errors.Wrap(err, "get source cluster time")
 	}
 
-	spec, err := mdb.GetCollectionSpec(ctx, c.source, ns.Database, ns.Collection)
+	spec, err := c.taskCollectionSpec(ctx, task)
 	if err != nil {
-		if errors.Is(err, mdb.ErrNotFound) {
-			return 0, NamespaceNotFoundError{ns.Database, ns.Collection}
-		}
-
-		return 0, errors.Wrap(err, "$collStats")
+		return 0, err
 	}
 
-	// The task tracks a collection generation by its source UUID. A different
-	// UUID under this name belongs to another generation. Leave the task's
-	// collection to the caller's UUID lookup; catch-up handles the replacement's
-	// own events. A missing UUID alone does not prove a drop (movePrimary).
-	if task.UUID != nil && spec.UUID != nil && !bytes.Equal(spec.UUID.Data, task.UUID.Data) {
-		return 0, NamespaceNotFoundError{ns.Database, ns.Collection}
-	}
-
-	if spec.Type == mdb.TypeTimeseries {
-		return 0, catalog.ErrTimeseriesUnsupported
-	}
-
-	err = c.createCollection(ctx, ns, spec)
+	err = c.createOnTarget(ctx, ns, spec)
 	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			lg.Errorf(err, "Failed to create %q collection", ns.String())
-		}
-
-		return 0, errors.Wrap(err, "createCollection")
-	}
-
-	if spec.Type == mdb.TypeCollection {
-		err = c.createIndexes(ctx, ns)
-		if err != nil {
-			return 0, errors.Wrap(err, "create indexes")
-		}
-	}
-
-	lg.Infof("Collection %q created", ns.String())
-
-	if c.targetIsSharded {
-		err = c.shardCollection(ctx, ns)
-		if err != nil {
-			return 0, err
-		}
+		return 0, err
 	}
 
 	c.catalog.SetCollectionTimestamp(ctx, ns.Database, ns.Collection, capturedAt)
@@ -887,113 +898,209 @@ func (c *Clone) doCollectionClone(
 		c.catalog.SetCollectionUUID(ctx, ns.Database, ns.Collection, spec.UUID)
 	}
 
-	lastLogAt = time.Now() // init
+	progress := &copyProgress{lg: lg, ns: ns, abort: abort, loggedAt: time.Now()}
 
-	progressUpdateCh := copyManager.Start(ctx, ns, spec)
+	for update := range copyManager.Start(ctx, ns, spec) {
+		if progress.add(update) {
+			c.copiedSize.Add(update.SizeBytes)
+		}
+	}
+
+	progress.logPending()
+
+	err = progress.err()
+	if err != nil {
+		return progress.size, err
+	}
+
+	progress.logCloned(time.Since(startedAt))
+
+	return progress.size, nil
+}
+
+// taskCollectionSpec reads the source collection task copies. It returns
+// [NamespaceNotFoundError] when another generation holds the name.
+func (c *Clone) taskCollectionSpec(ctx context.Context, task namespaceInfo) (*mdb.CollectionSpecification, error) {
+	ns := task.Namespace
+
+	spec, err := mdb.GetCollectionSpec(ctx, c.source, ns.Database, ns.Collection)
+	if err != nil {
+		if errors.Is(err, mdb.ErrNotFound) {
+			return nil, NamespaceNotFoundError{ns.Database, ns.Collection}
+		}
+
+		return nil, errors.Wrap(err, "$collStats")
+	}
+
+	// The task tracks a collection generation by its source UUID. A different
+	// UUID under this name belongs to another generation. Leave the task's
+	// collection to the caller's UUID lookup; catch-up handles the replacement's
+	// own events. A missing UUID alone does not prove a drop (movePrimary).
+	if task.UUID != nil && spec.UUID != nil && !bytes.Equal(spec.UUID.Data, task.UUID.Data) {
+		return nil, NamespaceNotFoundError{ns.Database, ns.Collection}
+	}
+
+	if spec.Type == mdb.TypeTimeseries {
+		return nil, catalog.ErrTimeseriesUnsupported
+	}
+
+	return spec, nil
+}
+
+// createOnTarget creates collection ns with its indexes on the target, sharded
+// when the source is.
+func (c *Clone) createOnTarget(ctx context.Context, ns catalog.Namespace, spec *mdb.CollectionSpecification) error {
+	lg := log.Ctx(ctx)
+
+	err := c.createCollection(ctx, ns, spec)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			lg.Errorf(err, "Failed to create %q collection", ns.String())
+		}
+
+		return errors.Wrap(err, "createCollection")
+	}
+
+	if spec.Type == mdb.TypeCollection {
+		err = c.createIndexes(ctx, ns)
+		if err != nil {
+			return errors.Wrap(err, "create indexes")
+		}
+	}
+
+	lg.Infof("Collection %q created", ns.String())
+
+	if c.targetIsSharded {
+		return c.shardCollection(ctx, ns)
+	}
+
+	return nil
+}
+
+// copyProgress adds up the progress updates of one collection's copy and
+// settles its outcome.
+type copyProgress struct {
+	lg    log.Logger
+	ns    catalog.Namespace
+	abort func(error)
+
+	count int64
+	size  uint64
+
+	// Bytes since the last log line.
+	pendingSize uint64
+	loggedAt    time.Time
 
 	// After the first fatal error the attempt is aborted and the channel is
 	// drained to closure: a producer parked on a send would otherwise pin the
 	// manager's collectionsWg and Close would never return. Later errors are
 	// the abort's own fallout; later byte counts are inserts that landed and
 	// are rolled back by the caller.
-	var fatal error
+	fatal error
 
 	// A collection that vanished under this name before its copy began
 	// (renamed or dropped), or was dropped during it, is the task's own
 	// outcome, not the attempt's: the caller resolves it while the other
 	// collections keep copying.
-	var notFound error
+	notFound error
+}
 
-	for progressUpdate := range progressUpdateCh {
-		err := progressUpdate.Err
-		if err != nil && fatal != nil {
-			continue
+// add reports whether it counted update. An error after the fatal one is not.
+func (p *copyProgress) add(update CopyProgressUpdate) bool {
+	if update.Err != nil {
+		if p.fatal != nil {
+			return false
 		}
 
-		if err != nil {
-			switch {
-			case mdb.IsCollectionDropped(err):
-				lg.Warnf("Collection %q has been dropped during clone: %s", ns, err)
+		p.settle(update)
+	}
 
-				notFound = errors.Wrap(errDroppedDuringCopy, ns.Collection)
+	p.count += int64(update.Count)
+	p.size += update.SizeBytes
+	p.pendingSize += update.SizeBytes
 
-			case mdb.IsCollectionRenamed(err):
-				lg.Warnf("Collection %q has been renamed during clone: %s", ns, err)
+	if p.pendingSize >= humanize.GByte {
+		p.logPending()
+	}
 
-			case errors.Is(err, catalog.ErrTimeseriesUnsupported):
-				lg.Warnf("Timeseries is not supported (%q)", ns)
+	return true
+}
 
-			case errors.As(err, &NamespaceNotFoundError{}):
-				lg.Warnf("Collection %q not found before its copy began: %s", ns, err)
+// settle records the outcome the error of update means for the copy, and aborts
+// the attempt on a fatal one.
+func (p *copyProgress) settle(update CopyProgressUpdate) {
+	lg, ns, err := p.lg, p.ns, update.Err
 
-				notFound = errors.Wrap(err, ns.Collection)
+	switch {
+	case mdb.IsCollectionDropped(err):
+		lg.Warnf("Collection %q has been dropped during clone: %s", ns, err)
 
-			default:
-				updateLog := lg.With(
-					log.Size(progressUpdate.SizeBytes),
-					log.Count(int64(progressUpdate.Count)),
-					log.Elapsed(time.Since(lastLogAt)),
-				)
+		p.notFound = errors.Wrap(errDroppedDuringCopy, ns.Collection)
 
-				if errors.Is(err, context.Canceled) {
-					updateLog.Warnf("Copy documents for collection %q is canceled: %s", ns, err)
-				} else {
-					updateLog.Errorf(err, "Failed to copy documents for collection %q", ns)
-				}
+	case mdb.IsCollectionRenamed(err):
+		lg.Warnf("Collection %q has been renamed during clone: %s", ns, err)
 
-				fatal = errors.Wrap(err, ns.Collection)
-				abort(fatal)
-			}
+	case errors.Is(err, catalog.ErrTimeseriesUnsupported):
+		lg.Warnf("Timeseries is not supported (%q)", ns)
+
+	case errors.As(err, &NamespaceNotFoundError{}):
+		lg.Warnf("Collection %q not found before its copy began: %s", ns, err)
+
+		p.notFound = errors.Wrap(err, ns.Collection)
+
+	default:
+		updateLog := lg.With(
+			log.Size(update.SizeBytes),
+			log.Count(int64(update.Count)),
+			log.Elapsed(time.Since(p.loggedAt)),
+		)
+
+		if errors.Is(err, context.Canceled) {
+			updateLog.Warnf("Copy documents for collection %q is canceled: %s", ns, err)
+		} else {
+			updateLog.Errorf(err, "Failed to copy documents for collection %q", ns)
 		}
 
-		totalCopiedCount += int64(progressUpdate.Count)
-		totalCopiedSizeBytes += progressUpdate.SizeBytes
-		c.copiedSize.Add(progressUpdate.SizeBytes)
+		p.fatal = errors.Wrap(err, ns.Collection)
+		p.abort(p.fatal)
+	}
+}
 
-		copiedCountSinceLastLog += int64(progressUpdate.Count)
-		copiedSizeBytesSinceLastLog += progressUpdate.SizeBytes
-
-		if copiedSizeBytesSinceLastLog >= humanize.GByte {
-			now := time.Now()
-			lg.With(
-				log.Size(copiedSizeBytesSinceLastLog),
-				log.Count(copiedCountSinceLastLog),
-				log.Elapsed(now.Sub(lastLogAt)),
-			).Debugf("copied %s (%d documents processed) for %q",
-				humanize.Bytes(copiedSizeBytesSinceLastLog), copiedCountSinceLastLog, ns)
-
-			copiedSizeBytesSinceLastLog = 0
-			lastLogAt = now
-		}
+// logPending logs the bytes copied since the last log line, if there are any,
+// and the documents copied so far.
+func (p *copyProgress) logPending() {
+	if p.pendingSize == 0 {
+		return
 	}
 
-	if copiedSizeBytesSinceLastLog > 0 {
-		lg.With(
-			log.Size(copiedSizeBytesSinceLastLog),
-			log.Count(copiedCountSinceLastLog),
-			log.Elapsed(time.Since(lastLogAt)),
-		).Debugf("copied %s (%d documents processed) for %q",
-			humanize.Bytes(copiedSizeBytesSinceLastLog), copiedCountSinceLastLog, ns)
-	}
+	now := time.Now()
+	p.lg.With(
+		log.Size(p.pendingSize),
+		log.Count(p.count),
+		log.Elapsed(now.Sub(p.loggedAt)),
+	).Debugf("copied %s (%d documents processed) for %q",
+		humanize.Bytes(p.pendingSize), p.count, p.ns)
 
-	if fatal != nil {
-		return totalCopiedSizeBytes, fatal
-	}
+	p.pendingSize = 0
+	p.loggedAt = now
+}
 
-	if notFound != nil {
-		return totalCopiedSizeBytes, notFound
-	}
-
-	elapsed := time.Since(startedAt)
-	lg.With(
-		log.Size(totalCopiedSizeBytes),
-		log.Count(totalCopiedCount),
+func (p *copyProgress) logCloned(elapsed time.Duration) {
+	p.lg.With(
+		log.Size(p.size),
+		log.Count(p.count),
 		log.Elapsed(elapsed),
 	).Infof("Collection %q cloned: %s in %s (%d documents processed)",
-		ns, humanize.Bytes(totalCopiedSizeBytes),
-		elapsed.Round(time.Second), totalCopiedCount)
+		p.ns, humanize.Bytes(p.size),
+		elapsed.Round(time.Second), p.count)
+}
 
-	return totalCopiedSizeBytes, nil
+func (p *copyProgress) err() error {
+	if p.fatal != nil {
+		return p.fatal
+	}
+
+	return p.notFound
 }
 
 // errDroppedDuringCopy is a copy whose reader met a drop under its name. The
@@ -1058,20 +1165,36 @@ type sizeMapElem struct {
 	Count int64
 }
 
-func (c *Clone) collectSizeMap(ctx context.Context) error {
-	lg := log.Ctx(ctx)
+// sizeCollector gathers the inventory of the source collections from
+// concurrent readers.
+type sizeCollector struct {
+	mu    sync.Mutex
+	sizes sizeMap
+	total uint64
+}
 
+func (s *sizeCollector) add(ns string, elem sizeMapElem) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.sizes[ns] = elem
+	s.total += elem.Size
+}
+
+// sizeReadersPerCPU sets how many databases, and how many collections of each,
+// are read for their sizes at a time.
+const sizeReadersPerCPU = 2
+
+func (c *Clone) collectSizeMap(ctx context.Context) error {
 	databases, err := mdb.ListDatabaseNames(ctx, c.source)
 	if err != nil {
 		return errors.Wrap(err, "list database names")
 	}
 
 	dbGrp, dbGrpCtx := errgroup.WithContext(ctx)
-	dbGrp.SetLimit(runtime.NumCPU() * 2) //nolint:mnd
+	dbGrp.SetLimit(runtime.NumCPU() * sizeReadersPerCPU)
 
-	mu := &sync.Mutex{}
-	sm := make(sizeMap)
-	total := uint64(0)
+	collected := &sizeCollector{sizes: make(sizeMap)}
 
 	for _, db := range databases {
 		if db == config.PCSMDatabase {
@@ -1079,69 +1202,7 @@ func (c *Clone) collectSizeMap(ctx context.Context) error {
 		}
 
 		dbGrp.Go(func() error {
-			collSpecs, err := mdb.ListCollectionSpecs(dbGrpCtx, c.source, db)
-			if err != nil {
-				return errors.Wrap(err, "listCollections")
-			}
-
-			collGrp, collGrpCtx := errgroup.WithContext(dbGrpCtx)
-			collGrp.SetLimit(runtime.NumCPU() * 2) //nolint:mnd
-
-			for _, spec := range collSpecs {
-				if spec.Type == mdb.TypeTimeseries {
-					lg.With(log.NS(db, spec.Name)).
-						Warnf("Timeseries is not supported: %q. skipping", db+"."+spec.Name)
-
-					continue
-				}
-
-				if !c.resolver.Scope().Selected(db, spec.Name) {
-					lg.With(log.NS(db, spec.Name)).Infof("Namespace %q excluded", db+"."+spec.Name)
-
-					continue
-				}
-
-				lg.With(nsAttrs(c.resolver, catalog.Namespace{Database: db, Collection: spec.Name})...).
-					Infof("Namespace %q included", db+"."+spec.Name)
-
-				collGrp.Go(func() error {
-					ns := db + "." + spec.Name
-					if spec.Type == mdb.TypeView {
-						mu.Lock()
-						sm[ns] = sizeMapElem{}
-						mu.Unlock()
-
-						return nil
-					}
-
-					stats, err := mdb.GetCollStats(collGrpCtx, c.source, db, spec.Name)
-					if err != nil {
-						if errors.Is(err, mdb.ErrNotFound) {
-							return nil
-						}
-
-						return errors.Wrapf(err, "get collection stats for %q", ns)
-					}
-
-					mu.Lock()
-					sm[ns] = sizeMapElem{
-						UUID:  spec.UUID,
-						Size:  uint64(stats.Size), //nolint:gosec
-						Count: stats.Count,
-					}
-					total += uint64(stats.Size) //nolint:gosec
-					mu.Unlock()
-
-					return nil
-				})
-			}
-
-			err = collGrp.Wait()
-			if err != nil {
-				return errors.Wrapf(err, "collect collections for %q", db)
-			}
-
-			return nil
+			return c.collectDatabaseSizes(dbGrpCtx, db, collected)
 		})
 	}
 
@@ -1151,9 +1212,85 @@ func (c *Clone) collectSizeMap(ctx context.Context) error {
 	}
 
 	c.lock.Lock()
-	c.sizeMap = sm
-	c.totalSize = total
+	c.sizeMap = collected.sizes
+	c.totalSize = collected.total
 	c.lock.Unlock()
+
+	return nil
+}
+
+// collectDatabaseSizes adds every selected collection and view of db to
+// collected.
+func (c *Clone) collectDatabaseSizes(ctx context.Context, db string, collected *sizeCollector) error {
+	lg := log.Ctx(ctx)
+
+	collSpecs, err := mdb.ListCollectionSpecs(ctx, c.source, db)
+	if err != nil {
+		return errors.Wrap(err, "listCollections")
+	}
+
+	collGrp, collGrpCtx := errgroup.WithContext(ctx)
+	collGrp.SetLimit(runtime.NumCPU() * sizeReadersPerCPU)
+
+	for _, spec := range collSpecs {
+		if spec.Type == mdb.TypeTimeseries {
+			lg.With(log.NS(db, spec.Name)).
+				Warnf("Timeseries is not supported: %q. skipping", db+"."+spec.Name)
+
+			continue
+		}
+
+		if !c.resolver.Scope().Selected(db, spec.Name) {
+			lg.With(log.NS(db, spec.Name)).Infof("Namespace %q excluded", db+"."+spec.Name)
+
+			continue
+		}
+
+		lg.With(nsAttrs(c.resolver, catalog.Namespace{Database: db, Collection: spec.Name})...).
+			Infof("Namespace %q included", db+"."+spec.Name)
+
+		collGrp.Go(func() error {
+			return c.collectCollectionSize(collGrpCtx, db, spec, collected)
+		})
+	}
+
+	err = collGrp.Wait()
+	if err != nil {
+		return errors.Wrapf(err, "collect collections for %q", db)
+	}
+
+	return nil
+}
+
+// collectCollectionSize adds one collection or view to collected. A collection
+// dropped since it was listed is left out.
+func (c *Clone) collectCollectionSize(
+	ctx context.Context,
+	db string,
+	spec mdb.CollectionSpecification,
+	collected *sizeCollector,
+) error {
+	ns := db + "." + spec.Name
+	if spec.Type == mdb.TypeView {
+		collected.add(ns, sizeMapElem{})
+
+		return nil
+	}
+
+	stats, err := mdb.GetCollStats(ctx, c.source, db, spec.Name)
+	if err != nil {
+		if errors.Is(err, mdb.ErrNotFound) {
+			return nil
+		}
+
+		return errors.Wrapf(err, "get collection stats for %q", ns)
+	}
+
+	collected.add(ns, sizeMapElem{
+		UUID:  spec.UUID,
+		Size:  uint64(stats.Size), //nolint:gosec // A collection size is not negative.
+		Count: stats.Count,
+	})
 
 	return nil
 }
@@ -1252,15 +1389,32 @@ func (c *Clone) createIndexes(ctx context.Context, ns catalog.Namespace) error {
 	log.Ctx(ctx).Debugf("Indexes to create for %q: total=%d, unfinished=%d, inconsistent=%d",
 		ns.String(), len(indexes), len(unfinishedBuilds), len(inconsistentIndexes))
 
-	if len(unfinishedBuilds) == 0 && len(inconsistentIndexes) == 0 {
-		err = c.catalog.CreateIndexes(ctx, ns.Database, ns.Collection, indexes)
+	builtIndexes, incompleteIndexes := partitionIndexes(indexes, unfinishedBuilds, inconsistentIndexes)
+
+	// CreateIndexes reports a collection that has no index at all.
+	if len(builtIndexes) != 0 || len(unfinishedBuilds)+len(inconsistentIndexes) == 0 {
+		err = c.catalog.CreateIndexes(ctx, ns.Database, ns.Collection, builtIndexes)
 		if err != nil {
 			return errors.Wrap(err, "create indexes")
 		}
-
-		return nil
 	}
 
+	if len(incompleteIndexes) != 0 {
+		c.catalog.AddIncompleteIndexes(ctx, ns.Database, ns.Collection, incompleteIndexes)
+	}
+
+	if len(inconsistentIndexes) != 0 {
+		c.catalog.AddInconsistentIndexes(ctx, ns.Database, ns.Collection, inconsistentIndexes)
+	}
+
+	return nil
+}
+
+// partitionIndexes returns the built and the unfinished ones of indexes, without
+// the inconsistent ones.
+func partitionIndexes(
+	indexes []*mdb.IndexSpecification, unfinishedBuilds []string, inconsistentIndexes []*mdb.IndexSpecification,
+) ([]*mdb.IndexSpecification, []*mdb.IndexSpecification) {
 	// Inconsistent index specs come from $indexStats, which sees indexes
 	// that mongos `listIndexes` may hide. Skip those names when partitioning
 	// the mongos-visible list so we don't add the same index twice.
@@ -1288,22 +1442,7 @@ func (c *Clone) createIndexes(ctx context.Context, ns catalog.Namespace) error {
 		builtIndexes = append(builtIndexes, index)
 	}
 
-	if len(builtIndexes) != 0 {
-		err = c.catalog.CreateIndexes(ctx, ns.Database, ns.Collection, builtIndexes)
-		if err != nil {
-			return errors.Wrap(err, "create indexes")
-		}
-	}
-
-	if len(incompleteIndexes) != 0 {
-		c.catalog.AddIncompleteIndexes(ctx, ns.Database, ns.Collection, incompleteIndexes)
-	}
-
-	if len(inconsistentIndexes) != 0 {
-		c.catalog.AddInconsistentIndexes(ctx, ns.Database, ns.Collection, inconsistentIndexes)
-	}
-
-	return nil
+	return builtIndexes, incompleteIndexes
 }
 
 // ownsCopy reports whether the target copy under ns is the one a task copied
@@ -1339,8 +1478,8 @@ func (c *Clone) vacateForeignCopy(ctx context.Context, ns catalog.Namespace, uui
 }
 
 func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Binary, depth int) error {
-	other, ok := c.catalog.CollectionUUID(ns.Database, ns.Collection)
-	if !ok || other == nil || uuid == nil || bytes.Equal(other.Data, uuid.Data) {
+	other, ok := c.foreignCopy(ns, uuid)
+	if !ok {
 		return nil
 	}
 
@@ -1353,38 +1492,15 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 	// previous hop's.
 	lg := log.New("clone").With(nsAttrs(c.resolver, ns)...)
 
-	name, err := mdb.GetCollectionNameByUUID(lg.WithContext(ctx), c.source, ns.Database, *other)
-	if errors.Is(err, mdb.ErrNotFound) {
-		lg.Infof("Copy of a collection dropped on the source is removed from %q", ns)
-
-		return errors.Wrapf(c.catalog.DropCollection(lg.WithContext(ctx), ns.Database, ns.Collection),
-			"drop copy of a dropped collection under %q", ns)
+	dest, follows, err := c.copyDestination(lg.WithContext(ctx), ns, *other)
+	if err != nil || !follows {
+		return err
 	}
 
+	// The check comes before the recursion, which drops or moves another copy.
+	err = c.checkCopyMove(ns, dest)
 	if err != nil {
-		return errors.Wrapf(err, "find the collection copied under %q", ns)
-	}
-
-	dest := catalog.Namespace{Database: ns.Database, Collection: name}
-	if c.catalog.CollisionResolution().Fails() && !c.resolver.Scope().Selected(dest.Database, dest.Collection) {
-		lg.Infof("Copy under %q left the replicated namespaces as %q; dropped", ns, dest)
-
-		return errors.Wrapf(c.catalog.DropCollection(lg.WithContext(ctx), ns.Database, ns.Collection),
-			"drop copy under %q", ns)
-	}
-
-	// The copy moves to dest, which the target must hold under the mapping.
-	// The limit is the copy's own, as for a replicated rename: the source can
-	// have renamed dest again, and then reads as unsharded. The check comes
-	// before the recursion, which drops or moves another copy.
-	limit := sel.MaxNamespaceBytes
-	if sharded, held := c.catalog.CollectionSharded(ns.Database, ns.Collection); c.targetIsSharded && held && sharded {
-		limit = sel.MaxShardedNamespaceBytes
-	}
-
-	err = c.resolver.CheckTargetNamespace(dest.Database, dest.Collection, limit)
-	if err != nil {
-		return errors.Wrap(err, "check target namespaces")
+		return err
 	}
 
 	release, ok := c.holds.tryHold(dest)
@@ -1406,6 +1522,65 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 
 	lg.Infof("Copy under %q follows its source collection to %q", ns, dest)
 
-	return errors.Wrapf(c.catalog.Rename(lg.WithContext(ctx), ns.Database, ns.Collection, dest.Database, dest.Collection),
-		"move the copy under %q to %q", ns, dest)
+	err = c.catalog.Rename(lg.WithContext(ctx), ns.Database, ns.Collection, dest.Database, dest.Collection)
+
+	return errors.Wrapf(err, "move the copy under %q to %q", ns, dest)
+}
+
+// foreignCopy returns the source UUID of the copy under ns when it is of
+// another collection than the one with uuid.
+func (c *Clone) foreignCopy(ns catalog.Namespace, uuid *bson.Binary) (*bson.Binary, bool) {
+	other, ok := c.catalog.CollectionUUID(ns.Database, ns.Collection)
+	if !ok || other == nil || uuid == nil || bytes.Equal(other.Data, uuid.Data) {
+		return nil, false
+	}
+
+	return other, true
+}
+
+// copyDestination returns the name that the collection with uuid, copied under
+// ns, has on the source now. When there is none to move the copy to, it drops
+// the copy and returns false.
+func (c *Clone) copyDestination(
+	ctx context.Context, ns catalog.Namespace, uuid bson.Binary,
+) (catalog.Namespace, bool, error) {
+	lg := log.Ctx(ctx)
+
+	name, err := mdb.GetCollectionNameByUUID(ctx, c.source, ns.Database, uuid)
+	if errors.Is(err, mdb.ErrNotFound) {
+		lg.Infof("Copy of a collection dropped on the source is removed from %q", ns)
+
+		err = c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
+
+		return catalog.Namespace{}, false, errors.Wrapf(err, "drop copy of a dropped collection under %q", ns)
+	}
+
+	if err != nil {
+		return catalog.Namespace{}, false, errors.Wrapf(err, "find the collection copied under %q", ns)
+	}
+
+	dest := catalog.Namespace{Database: ns.Database, Collection: name}
+	if c.catalog.CollisionResolution().Fails() && !c.resolver.Scope().Selected(dest.Database, dest.Collection) {
+		lg.Infof("Copy under %q left the replicated namespaces as %q; dropped", ns, dest)
+
+		err = c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
+
+		return catalog.Namespace{}, false, errors.Wrapf(err, "drop copy under %q", ns)
+	}
+
+	return dest, true, nil
+}
+
+// checkCopyMove reports whether the target can hold the copy under ns as dest
+// under the mapping. The limit is the copy's own, as for a replicated rename:
+// the source can have renamed dest again, and then reads as unsharded.
+func (c *Clone) checkCopyMove(ns, dest catalog.Namespace) error {
+	limit := sel.MaxNamespaceBytes
+	if sharded, held := c.catalog.CollectionSharded(ns.Database, ns.Collection); c.targetIsSharded && held && sharded {
+		limit = sel.MaxShardedNamespaceBytes
+	}
+
+	err := c.resolver.CheckTargetNamespace(dest.Database, dest.Collection, limit)
+
+	return errors.Wrap(err, "check target namespaces")
 }

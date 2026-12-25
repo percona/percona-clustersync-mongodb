@@ -40,7 +40,7 @@ func TestBulkWriteRetriesUnlabeledTransientError(t *testing.T) {
 				},
 			}))
 		require.NoError(t, err)
-		defer disconnectReplTestClient(t, client)
+		defer disconnectReplTestClient(ctx, t, client)
 
 		version, err := mdb.Version(ctx, client)
 		require.NoError(t, err)

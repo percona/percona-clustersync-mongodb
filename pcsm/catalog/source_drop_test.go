@@ -118,15 +118,19 @@ var allResolutions = []CollisionResolution{ //nolint:gochecknoglobals // Shared 
 	CollisionFailDatabases, CollisionDropDatabases, CollisionFailCollections, CollisionDropCollections,
 }
 
+// sourceDropRow is a row of [TestApplySourceDropDatabase]: the command and the
+// claim that follow a drop of a selected and of an unselected database.
+type sourceDropRow struct {
+	resolution                       CollisionResolution
+	recorded, afterClone             bool
+	selectedCommand, hiddenCommand   string
+	selectedRecorded, hiddenRecorded bool
+}
+
 func TestApplySourceDropDatabase(t *testing.T) {
 	t.Parallel()
 
-	for _, tt := range []struct {
-		resolution                       CollisionResolution
-		recorded, afterClone             bool
-		selectedCommand, hiddenCommand   string
-		selectedRecorded, hiddenRecorded bool
-	}{
+	for _, tt := range []sourceDropRow{
 		{CollisionFailDatabases, false, false, "", "", false, false},
 		{CollisionFailDatabases, false, true, "", "", false, false},
 		{CollisionFailDatabases, true, false, "drop", "", true, true},
@@ -146,48 +150,54 @@ func TestApplySourceDropDatabase(t *testing.T) {
 					tt.resolution, tt.recorded, tt.afterClone, selected, stale), func(t *testing.T) {
 					t.Parallel()
 
-					command, recorded := tt.hiddenCommand, tt.hiddenRecorded
-					if selected {
-						command, recorded = tt.selectedCommand, tt.selectedRecorded
-					}
-					wireCommand := command
-					if stale {
-						command, recorded = "", tt.recorded
-					}
-
-					var responses []bson.D
-					switch wireCommand {
-					case "drop":
-						responses = []bson.D{mockListCollections("shop", "orders"), {{"ok", 1}}}
-					case "dropDatabase":
-						responses = []bson.D{{{"ok", 1}}}
-					}
-					cat, sent := newMockTargetCatalog(t, tt.resolution, sel.Resolver{}, responses...)
-					cat.addCollectionToCatalog(t.Context(), "shop", "orders", false)
-					if tt.recorded {
-						require.NoError(t, cat.claimPairs(cat.pair("shop")))
-					}
-
-					require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "shop", selected, tt.afterClone, stale))
-
-					var want []string
-					switch command {
-					case "drop":
-						want = []string{"listCollections", "drop"}
-					case "dropDatabase":
-						want = []string{"dropDatabase"}
-					}
-					commands := sent.names()
-					assert.Equal(t, want, commands)
-					for _, command := range sent.all() {
-						assert.Equal(t, "shop", command.Database)
-					}
-					assert.Equal(t, recorded, cat.IsDatabaseClaimed("shop"))
-					assert.Equal(t, command == "", cat.CollectionExists("shop", "orders"))
+					testSourceDrop(t, tt, selected, stale)
 				})
 			}
 		}
 	}
+}
+
+func testSourceDrop(t *testing.T, tt sourceDropRow, selected, stale bool) {
+	t.Helper()
+
+	command, recorded := tt.hiddenCommand, tt.hiddenRecorded
+	if selected {
+		command, recorded = tt.selectedCommand, tt.selectedRecorded
+	}
+
+	// The target answers what a drop that is not stale sends.
+	var (
+		responses []bson.D
+		sends     []string
+	)
+
+	switch command {
+	case "drop":
+		responses = []bson.D{mockListCollections("shop", "orders"), {{"ok", 1}}}
+		sends = []string{"listCollections", "drop"}
+	case "dropDatabase":
+		responses = []bson.D{{{"ok", 1}}}
+		sends = []string{"dropDatabase"}
+	}
+
+	if stale {
+		sends, recorded = nil, tt.recorded
+	}
+
+	cat, sent := newMockTargetCatalog(t, tt.resolution, sel.Resolver{}, responses...)
+	cat.addCollectionToCatalog(t.Context(), "shop", "orders", false)
+	if tt.recorded {
+		require.NoError(t, cat.claimPairs(cat.pair("shop")))
+	}
+
+	require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), "shop", selected, tt.afterClone, stale))
+
+	assert.Equal(t, sends, sent.names())
+	for _, command := range sent.all() {
+		assert.Equal(t, "shop", command.Database)
+	}
+	assert.Equal(t, recorded, cat.IsDatabaseClaimed("shop"))
+	assert.Equal(t, sends == nil, cat.CollectionExists("shop", "orders"))
 }
 
 func TestApplySourceDropDatabaseReleasesEmptyHiddenRecord(t *testing.T) {

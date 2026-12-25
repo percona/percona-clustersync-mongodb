@@ -76,12 +76,12 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 	requireSourceNamedUntouched := func() {
 		t.Helper()
 
-		names, err := sourceNamed.ListCollectionNames(ctx, bson.D{})
-		require.NoError(t, err)
+		names, listErr := sourceNamed.ListCollectionNames(ctx, bson.D{})
+		require.NoError(t, listErr)
 		require.Equal(t, []string{coll}, names)
 
-		cursor, err := sourceNamed.Collection(coll).Find(ctx, bson.D{})
-		require.NoError(t, err)
+		cursor, findErr := sourceNamed.Collection(coll).Find(ctx, bson.D{})
+		require.NoError(t, findErr)
 		var docs []bson.D
 		require.NoError(t, cursor.All(ctx, &docs))
 		require.Equal(t, []bson.D{{{"_id", "decoy"}}}, docs)
@@ -97,8 +97,8 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 			require.NoError(c, pipeline.Status(ctx).Error)
 
 			for _, id := range ids {
-				count, err := mapped.CountDocuments(ctx, bson.D{{"_id", id}})
-				require.NoError(c, err)
+				count, countErr := mapped.CountDocuments(ctx, bson.D{{"_id", id}})
+				require.NoError(c, countErr)
 				require.Equal(c, int64(1), count, "%q is not in %s", id, dstDB)
 			}
 		}, arrival, tick, "%q did not arrive in %s", ids, dstDB)
@@ -109,8 +109,8 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 	requireReplicated := func(pipeline *pcsm.PCSM, id string) {
 		t.Helper()
 
-		_, err := sourceColl.InsertOne(ctx, bson.D{{"_id", id}})
-		require.NoError(t, err)
+		_, insertErr := sourceColl.InsertOne(ctx, bson.D{{"_id", id}})
+		require.NoError(t, insertErr)
 		requireArrived(pipeline, id)
 	}
 	requireState := func(pipeline *pcsm.PCSM, want pcsm.State) {
@@ -147,8 +147,8 @@ func testMappedRunKeepsMappingAcrossPauseAndRestore(t *testing.T, resolution cat
 				subtype, uuid, ok := doc.Lookup("uuid").BinaryOK()
 				require.True(c, ok, "the claim on %s.%s holds no UUID", dstDB, coll)
 				require.Equal(c, bson.TypeBinaryUUID, subtype)
-				specs, err := mapped.Database().ListCollectionSpecifications(ctx, bson.D{{"name", coll}})
-				require.NoError(c, err)
+				specs, specsErr := mapped.Database().ListCollectionSpecifications(ctx, bson.D{{"name", coll}})
+				require.NoError(c, specsErr)
 				require.Len(c, specs, 1)
 				require.Equal(c, specs[0].UUID.Data, uuid, "the claim does not hold the target collection's UUID")
 				require.True(c, data.Lookup("catalog", "targetCollections", srcDB+"."+coll).IsZero(),

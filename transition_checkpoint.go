@@ -96,24 +96,16 @@ func (r transitionCheckpoint) save(ctx context.Context, persist func(context.Con
 	default:
 	}
 
-	data := r.data
-	if r.capture != nil {
-		var err error
+	data, err := r.capturedData(ctx)
+	if err != nil {
+		// Nothing was written. As for a periodic checkpoint, a failed
+		// capture ends the writer; no data only skips the write.
+		r.result <- errors.Join(err, r.settle(false))
 
-		data, err = r.capture(ctx)
-		if err == nil && len(data) == 0 {
-			err = errNoCheckpointCaptured
-		}
-		if err != nil {
-			// Nothing was written. As for a periodic checkpoint, a failed
-			// capture ends the writer; no data only skips the write.
-			r.result <- errors.Join(err, r.settle(false))
-
-			return errors.Wrap(err, "checkpoint")
-		}
+		return errors.Wrap(err, "checkpoint")
 	}
 
-	err := persist(ctx, data)
+	err = persist(ctx, data)
 	switch {
 	case err == nil:
 		// Publish before the writer can take its next periodic checkpoint.
@@ -127,6 +119,20 @@ func (r transitionCheckpoint) save(ctx context.Context, persist func(context.Con
 	}
 
 	return err
+}
+
+// capturedData returns the checkpoint to save: the one given, or a capture.
+func (r transitionCheckpoint) capturedData(ctx context.Context) ([]byte, error) {
+	if r.capture == nil {
+		return r.data, nil
+	}
+
+	data, err := r.capture(ctx)
+	if err == nil && len(data) == 0 {
+		err = errNoCheckpointCaptured
+	}
+
+	return data, err
 }
 
 var errTransitionCanceled = errors.New("checkpoint request canceled before the write")

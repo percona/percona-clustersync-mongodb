@@ -140,12 +140,7 @@ type databaseUnitPolicy struct {
 }
 
 func (p databaseUnitPolicy) prepare(ctx context.Context, c *Catalog, pairs []databasePair) error {
-	targets := make([]string, len(pairs))
-	for i, pair := range pairs {
-		targets[i] = pair.target
-	}
-
-	listed, err := c.port.listDatabases(ctx, targets)
+	listed, err := c.port.listDatabases(ctx, targetNames(pairs))
 	if err != nil {
 		return &TargetDatabaseError{Err: err}
 	}
@@ -159,12 +154,7 @@ func (p databaseUnitPolicy) prepare(ctx context.Context, c *Catalog, pairs []dat
 	}
 
 	if !p.dropOccupied && len(occupied) != 0 {
-		names := make([]string, len(occupied))
-		for i, pair := range occupied {
-			names[i] = pair.target
-		}
-
-		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: names}}
+		return &TargetDatabaseError{Err: NamespaceCollisionError{Databases: targetNames(occupied)}}
 	}
 
 	for _, pair := range occupied {
@@ -180,6 +170,15 @@ func (p databaseUnitPolicy) prepare(ctx context.Context, c *Catalog, pairs []dat
 	}
 
 	return c.claimPairs(pairs...)
+}
+
+func targetNames(pairs []databasePair) []string {
+	names := make([]string, len(pairs))
+	for i, pair := range pairs {
+		names[i] = pair.target
+	}
+
+	return names
 }
 
 func (p databaseUnitPolicy) admit(ctx context.Context, c *Catalog, pair databasePair) error {

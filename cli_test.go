@@ -23,7 +23,7 @@ import (
 
 var errCommandTimeout = errors.New("command timed out")
 
-var binaryPath string //nolint:gochecknoglobals
+var binaryPath string //nolint:gochecknoglobals // Built once by TestMain for every test.
 
 func TestMain(m *testing.M) {
 	os.Exit(runTestMain(m))

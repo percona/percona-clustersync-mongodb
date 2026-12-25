@@ -34,7 +34,7 @@ func TestCloneTargetWriteConcernCommands(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			require.NoError(t, util.CtxWithTimeout(t.Context(), 30*time.Second, func(ctx context.Context) error {
-				source := connect(t, sourceURI)
+				source := connect(ctx, t, sourceURI)
 				defer func() { require.NoError(t, source.Disconnect(ctx)) }()
 				commands := make(chan bson.Raw, 10)
 				target, err := mongo.Connect(options.Client().ApplyURI(targetURI).

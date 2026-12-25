@@ -190,6 +190,8 @@ func TestOccupiedTargetUnderMapping(t *testing.T) {
 					assert.Equal(t, b, commands[1].Lookup("$db").StringValue())
 					assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases)
 					target.assertNoCollections(t, b)
+				case CollisionFailCollections:
+					// Only the check after the switch applies.
 				case CollisionDropCollections:
 					require.NoError(t, err)
 					assert.Empty(t, names)
@@ -219,81 +221,84 @@ func TestOneOccupiedDatabaseUnderMapping(t *testing.T) {
 				t.Run(fmt.Sprintf("occupied=%s/prepare=%t/%s", occupied, prepare, resolution), func(t *testing.T) {
 					t.Parallel()
 
-					target := newMappingTarget(t)
-					a, b := target.database(t), target.database(t)
-					seeded, absent := b, a
-					if occupied == onlySourceNamed {
-						seeded, absent = a, b
-					}
-					target.seedSentinel(t, seeded)
-					cat := NewCatalog(nil, target.client, mdb.ServerVersion{}, resolution,
-						mappedResolver(t, map[string]string{a: b}))
-
-					var err error
-					if prepare {
-						err = cat.PrepareDatabases(t.Context(), []string{a})
-					} else {
-						err = cat.UseDatabases(t.Context(), a)
-					}
-
-					commands := target.monitor.take()
-					names := collisionCommandNames(t, commands)
-					// Database-unit resolutions ask for the resolved target
-					// database by name, never for the source's name.
-					listed := b
-					recorded, survives := true, true
-
-					switch {
-					case resolution == CollisionDropCollections || resolution == CollisionFailCollections:
-						// Neither judges a database occupied. Both claim its
-						// target name to prevent mapping collisions; failColls
-						// claims collections and views separately
-						// (pcsm/README.md, `failColls`).
-						require.NoError(t, err)
-						assert.Empty(t, names)
-					case occupied == onlySourceNamed:
-						require.NoError(t, err, "a target database named like the source is not in the way")
-						require.Equal(t, []string{"listDatabases"}, names)
-					case resolution == CollisionFailDatabases:
-						assert.True(t, IsTargetDatabaseError(err))
-						var collision NamespaceCollisionError
-						require.ErrorAs(t, err, &collision)
-						assert.Equal(t, []string{b}, collision.Databases)
-						var mapping MappingCollisionError
-						require.NotErrorAs(t, err, &mapping)
-						require.Equal(t, []string{"listDatabases"}, names)
-						recorded = false
-					default:
-						require.NoError(t, err)
-						require.Equal(t, []string{"listDatabases", "dropDatabase"}, names)
-						assert.Equal(t, b, commands[1].Lookup("$db").StringValue())
-						survives = false
-					}
-
-					if len(commands) != 0 {
-						assert.Equal(t, "admin", commands[0].Lookup("$db").StringValue())
-						assertCollisionListing(t, commands[0], listed)
-					}
-
-					if recorded {
-						assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases)
-						assert.Equal(t, map[string]struct{}{a: {}}, cat.ClaimedDatabases())
-					} else {
-						assert.Nil(t, collisionCheckpoint(t, cat))
-						assert.Empty(t, cat.ClaimedDatabases())
-					}
-
-					if survives {
-						target.assertSentinel(t, seeded)
-					} else {
-						target.assertNoCollections(t, seeded)
-					}
-
-					target.assertNoCollections(t, absent)
+					testOneOccupiedDatabase(t, occupied == onlySourceNamed, prepare, resolution)
 				})
 			}
 		}
 	}
+}
+
+func testOneOccupiedDatabase(t *testing.T, onlySourceNamed, prepare bool, resolution CollisionResolution) {
+	t.Helper()
+
+	target := newMappingTarget(t)
+	a, b := target.database(t), target.database(t)
+	seeded, absent := b, a
+	if onlySourceNamed {
+		seeded, absent = a, b
+	}
+	target.seedSentinel(t, seeded)
+	cat := NewCatalog(nil, target.client, mdb.ServerVersion{}, resolution,
+		mappedResolver(t, map[string]string{a: b}))
+
+	var err error
+	if prepare {
+		err = cat.PrepareDatabases(t.Context(), []string{a})
+	} else {
+		err = cat.UseDatabases(t.Context(), a)
+	}
+
+	commands := target.monitor.take()
+	names := collisionCommandNames(t, commands)
+	// Database-unit resolutions ask for the resolved target
+	// database by name, never for the source's name.
+	listed := b
+	recorded, survives := true, true
+
+	switch {
+	case isCollectionUnit(resolution):
+		// Neither judges a database occupied. Both claim its
+		// target name to prevent mapping collisions; failColls
+		// claims collections and views separately
+		// (pcsm/README.md, `failColls`).
+		require.NoError(t, err)
+		assert.Empty(t, names)
+	case onlySourceNamed:
+		require.NoError(t, err, "a target database named like the source is not in the way")
+		require.Equal(t, []string{"listDatabases"}, names)
+	case resolution == CollisionFailDatabases:
+		assertDatabaseCollision(t, err, b)
+		var mapping MappingCollisionError
+		require.NotErrorAs(t, err, &mapping)
+		require.Equal(t, []string{"listDatabases"}, names)
+		recorded = false
+	default:
+		require.NoError(t, err)
+		require.Equal(t, []string{"listDatabases", "dropDatabase"}, names)
+		assert.Equal(t, b, commands[1].Lookup("$db").StringValue())
+		survives = false
+	}
+
+	if len(commands) != 0 {
+		assert.Equal(t, "admin", commands[0].Lookup("$db").StringValue())
+		assertCollisionListing(t, commands[0], listed)
+	}
+
+	if recorded {
+		assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases)
+		assert.Equal(t, map[string]struct{}{a: {}}, cat.ClaimedDatabases())
+	} else {
+		assert.Nil(t, collisionCheckpoint(t, cat))
+		assert.Empty(t, cat.ClaimedDatabases())
+	}
+
+	if survives {
+		target.assertSentinel(t, seeded)
+	} else {
+		target.assertNoCollections(t, seeded)
+	}
+
+	target.assertNoCollections(t, absent)
 }
 
 // A send names a database the migration has not used yet, then a distinct one
@@ -429,58 +434,67 @@ func TestPrepareDatabasesDiscardsEarlierMappedRecord(t *testing.T) {
 			t.Run(fmt.Sprintf("occupied=%t/%s", occupied, resolution), func(t *testing.T) {
 				t.Parallel()
 
-				target := newMappingTarget(t)
-				a, b := target.database(t), target.database(t)
-				if occupied {
-					target.seedSentinel(t, b)
-				}
-				cat := NewCatalog(nil, target.client, mdb.ServerVersion{}, resolution,
-					mappedResolver(t, map[string]string{a: b}))
-				require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{b: a}}))
-
-				err := cat.PrepareDatabases(t.Context(), []string{b})
-
-				commands := target.monitor.take()
-				names := collisionCommandNames(t, commands)
-				var mapping MappingCollisionError
-				if err != nil {
-					require.NotErrorAs(t, err, &mapping)
-				}
-
-				collectionUnit := resolution == CollisionDropCollections || resolution == CollisionFailCollections
-
-				switch {
-				case collectionUnit:
-					require.NoError(t, err)
-					assert.Empty(t, names)
-				case !occupied:
-					require.NoError(t, err)
-					assert.Equal(t, []string{"listDatabases"}, names)
-				case resolution == CollisionFailDatabases:
-					assert.True(t, IsTargetDatabaseError(err))
-					var collision NamespaceCollisionError
-					require.ErrorAs(t, err, &collision)
-					assert.Equal(t, []string{b}, collision.Databases)
-					assert.Equal(t, []string{"listDatabases"}, names)
-					assert.Empty(t, cat.ClaimedDatabases(), "the earlier claim is discarded")
-					target.assertSentinel(t, b)
-
-					return
-				default:
-					require.NoError(t, err)
-					require.Equal(t, []string{"listDatabases", "dropDatabase"}, names)
-					assert.Equal(t, b, commands[1].Lookup("$db").StringValue())
-					target.assertNoCollections(t, b)
-				}
-
-				assert.Equal(t, map[string]string{b: b}, collisionCheckpoint(t, cat).TargetDatabases)
-				assert.Equal(t, map[string]struct{}{b: {}}, cat.ClaimedDatabases())
-				if occupied && collectionUnit {
-					target.assertSentinel(t, b)
-				}
+				testDiscardsEarlierMappedRecord(t, occupied, resolution)
 			})
 		}
 	}
+}
+
+func testDiscardsEarlierMappedRecord(t *testing.T, occupied bool, resolution CollisionResolution) {
+	t.Helper()
+
+	target := newMappingTarget(t)
+	a, b := target.database(t), target.database(t)
+	if occupied {
+		target.seedSentinel(t, b)
+	}
+	cat := NewCatalog(nil, target.client, mdb.ServerVersion{}, resolution,
+		mappedResolver(t, map[string]string{a: b}))
+	require.NoError(t, cat.Recover(&Checkpoint{TargetDatabases: map[string]string{b: a}}))
+
+	err := cat.PrepareDatabases(t.Context(), []string{b})
+
+	commands := target.monitor.take()
+	names := collisionCommandNames(t, commands)
+	var mapping MappingCollisionError
+	if err != nil {
+		require.NotErrorAs(t, err, &mapping)
+	}
+
+	collectionUnit := isCollectionUnit(resolution)
+
+	switch {
+	case collectionUnit:
+		require.NoError(t, err)
+		assert.Empty(t, names)
+	case !occupied:
+		require.NoError(t, err)
+		assert.Equal(t, []string{"listDatabases"}, names)
+	case resolution == CollisionFailDatabases:
+		assertDatabaseCollision(t, err, b)
+		assert.Equal(t, []string{"listDatabases"}, names)
+		assert.Empty(t, cat.ClaimedDatabases(), "the earlier claim is discarded")
+		target.assertSentinel(t, b)
+
+		return
+	default:
+		require.NoError(t, err)
+		require.Equal(t, []string{"listDatabases", "dropDatabase"}, names)
+		assert.Equal(t, b, commands[1].Lookup("$db").StringValue())
+		target.assertNoCollections(t, b)
+	}
+
+	assert.Equal(t, map[string]string{b: b}, collisionCheckpoint(t, cat).TargetDatabases)
+	assert.Equal(t, map[string]struct{}{b: {}}, cat.ClaimedDatabases())
+	if occupied && collectionUnit {
+		target.assertSentinel(t, b)
+	}
+}
+
+// isCollectionUnit reports whether resolution leaves whole target databases
+// unjudged.
+func isCollectionUnit(resolution CollisionResolution) bool {
+	return resolution == CollisionDropCollections || resolution == CollisionFailCollections
 }
 
 // A failed save removes the claim under its target key, so the retry checks

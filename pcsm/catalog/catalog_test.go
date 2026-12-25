@@ -1,10 +1,11 @@
 //go:build integration
 
-package catalog
+package catalog //nolint:testpackage // Integration tests inspect unexported catalog state.
 
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
@@ -24,108 +26,97 @@ import (
 const testDB = "pcsm_test_catalog"
 
 var (
-	mongoURI       string
-	targetMongoURI string
+	mongoURI       string //nolint:gochecknoglobals // test fixture set by TestMain
+	targetMongoURI string //nolint:gochecknoglobals // test fixture set by TestMain
 )
 
 func TestMain(m *testing.M) {
+	exitCode, err := runWithContainers(m)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to set up MongoDB: %v\n", err)
+		os.Exit(1)
+	}
+
+	os.Exit(exitCode)
+}
+
+// runWithContainers runs the tests with a source replica set and a standalone
+// target.
+func runWithContainers(m *testing.M) (int, error) {
 	ctx := context.Background()
 
-	mongoVersion := os.Getenv("MONGO_VERSION")
-	if mongoVersion == "" {
-		mongoVersion = "8.0.29-13"
-	}
-	image := "percona/percona-server-mongodb:" + mongoVersion
-
-	mongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        image,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd: []string{
-				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-				"--wiredTigerCacheSizeGB", "0.5",
-				"--setParameter", "enableTestCommands=1",
-				"--replSet", "rs0", "--port", "27017",
-			},
-			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
-		},
-		Started: true,
-	})
+	source, err := startMongod(ctx, "--replSet", "rs0")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to start mongod: %v\n", err)
-		os.Exit(1)
+		return 0, errors.Wrap(err, "start source mongod")
 	}
+	defer source.Terminate(ctx) //nolint:errcheck // The testcontainers reaper removes what is left.
 
-	targetMongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        image,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd: []string{
-				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-				"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
-				"--setParameter", "enableTestCommands=1",
-			},
-			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
-		},
-		Started: true,
-	})
+	target, err := startMongod(ctx)
 	if err != nil {
-		_ = mongod.Terminate(ctx)
-		fmt.Fprintf(os.Stderr, "Failed to start target mongod: %v\n", err)
-		os.Exit(1)
+		return 0, errors.Wrap(err, "start target mongod")
 	}
+	defer target.Terminate(ctx) //nolint:errcheck // The testcontainers reaper removes what is left.
 
-	cleanup := func() {
-		if mongod != nil {
-			_ = mongod.Terminate(ctx)
-		}
-		if targetMongod != nil {
-			_ = targetMongod.Terminate(ctx)
-		}
-	}
-
-	exitWithError := func(format string, args ...any) {
-		fmt.Fprintf(os.Stderr, format+"\n", args...)
-		cleanup()
-		os.Exit(1)
-	}
-
-	exitCode, _, err := mongod.Exec(ctx, []string{
+	exitCode, _, err := source.Exec(ctx, []string{
 		"mongosh", "--quiet", "--eval",
 		"rs.initiate({_id:'rs0', members:[{_id:0, host:'localhost:27017'}]})",
 	})
 	if err != nil || exitCode != 0 {
-		exitWithError("Failed to init replica set: err=%v exit=%d", err, exitCode)
+		return 0, errors.Errorf("init replica set: err=%v exit=%d", err, exitCode)
 	}
 
-	if err := waitForPrimary(ctx, mongod); err != nil {
-		exitWithError("Failed waiting for primary: %v", err)
-	}
-
-	host, err := mongod.Host(ctx)
+	err = waitForPrimary(ctx, source)
 	if err != nil {
-		exitWithError("Failed to get host: %v", err)
+		return 0, errors.Wrap(err, "wait for primary")
 	}
-	mappedPort, err := mongod.MappedPort(ctx, "27017/tcp")
-	if err != nil {
-		exitWithError("Failed to get port: %v", err)
-	}
-	mongoURI = fmt.Sprintf("mongodb://%s:%s/?directConnection=true", host, mappedPort.Port())
 
-	targetHost, err := targetMongod.Host(ctx)
+	mongoURI, err = mongodURI(ctx, source)
 	if err != nil {
-		exitWithError("Failed to get target host: %v", err)
+		return 0, errors.Wrap(err, "source URI")
 	}
-	targetMappedPort, err := targetMongod.MappedPort(ctx, "27017/tcp")
+
+	targetMongoURI, err = mongodURI(ctx, target)
 	if err != nil {
-		exitWithError("Failed to get target port: %v", err)
+		return 0, errors.Wrap(err, "target URI")
 	}
-	targetMongoURI = fmt.Sprintf("mongodb://%s:%s/?directConnection=true", targetHost, targetMappedPort.Port())
 
-	exitCode = m.Run()
+	return m.Run(), nil
+}
 
-	cleanup()
-	os.Exit(exitCode)
+func startMongod(ctx context.Context, args ...string) (*testcontainers.DockerContainer, error) {
+	mongoVersion := os.Getenv("MONGO_VERSION")
+	if mongoVersion == "" {
+		mongoVersion = "8.0.29-13"
+	}
+
+	cmd := append([]string{
+		"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+		"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
+		"--setParameter", "enableTestCommands=1",
+	}, args...)
+
+	container, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+mongoVersion,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(cmd...),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(60*time.Second),
+		))
+
+	return container, errors.Wrap(err, "run container")
+}
+
+func mongodURI(ctx context.Context, container testcontainers.Container) (string, error) {
+	host, err := container.Host(ctx)
+	if err != nil {
+		return "", errors.Wrap(err, "get host")
+	}
+
+	port, err := container.MappedPort(ctx, "27017/tcp")
+	if err != nil {
+		return "", errors.Wrap(err, "get port")
+	}
+
+	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
 }
 
 func waitForPrimary(ctx context.Context, container testcontainers.Container) error {
@@ -136,7 +127,7 @@ func waitForPrimary(ctx context.Context, container testcontainers.Container) err
 	for {
 		select {
 		case <-timeout:
-			return fmt.Errorf("timeout waiting for primary")
+			return errors.New("timeout waiting for primary")
 		case <-ticker.C:
 			exitCode, _, err := container.Exec(ctx, []string{
 				"mongosh", "--quiet",
@@ -150,10 +141,14 @@ func waitForPrimary(ctx context.Context, container testcontainers.Container) err
 }
 
 func connectToMongoDB(t *testing.T) *mongo.Client {
+	t.Helper()
+
 	return connectToMongoDBURI(t, mongoURI)
 }
 
 func connectToTargetMongoDB(t *testing.T) *mongo.Client {
+	t.Helper()
+
 	return connectToMongoDBURI(t, targetMongoURI)
 }
 
@@ -198,7 +193,7 @@ func TestCreateCollection_Idempotency(t *testing.T) {
 		"Collection should be tracked in catalog after first call")
 
 	err = cat.CreateCollection(ctx, db, coll, &CreateCollectionOptions{})
-	assert.NoError(t, err, "Second CreateCollection call should be idempotent")
+	require.NoError(t, err, "Second CreateCollection call should be idempotent")
 
 	assert.Contains(t, cat.Databases[db].Collections, coll,
 		"Collection should still be tracked in catalog after idempotent call")

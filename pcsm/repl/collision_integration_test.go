@@ -5,6 +5,7 @@ package repl //nolint:testpackage // Exercises the real dispatcher and catalog t
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -106,23 +107,23 @@ func (l *snapshotLog) saver(t *testing.T, cat *catalog.Catalog, r *Repl) func(co
 		data, err := bson.Marshal(cat.Checkpoint())
 		cat.UnlockWrite()
 		if err != nil {
-			return err //nolint:wrapcheck
+			return errors.Wrap(err, "marshal catalog checkpoint")
 		}
 		var catCP catalog.Checkpoint
 		err = bson.Unmarshal(data, &catCP)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return errors.Wrap(err, "unmarshal catalog checkpoint")
 		}
 		replCP := r.Checkpoint()
 		replCP.PauseTime = time.Time{}
 		data, err = bson.Marshal(replCP)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return errors.Wrap(err, "marshal change replication checkpoint")
 		}
 		var saved Checkpoint
 		err = bson.Unmarshal(data, &saved)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return errors.Wrap(err, "unmarshal change replication checkpoint")
 		}
 
 		l.mu.Lock()
@@ -137,9 +138,9 @@ func (l *snapshotLog) saver(t *testing.T, cat *catalog.Catalog, r *Repl) func(co
 func (l *snapshotLog) last(keep func(savedRun) bool) (savedRun, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for i := len(l.saves) - 1; i >= 0; i-- {
-		if keep(l.saves[i]) {
-			return l.saves[i], true
+	for _, v := range slices.Backward(l.saves) {
+		if keep(v) {
+			return v, true
 		}
 	}
 
@@ -398,7 +399,9 @@ type collisionFactory func(*testing.T, catalog.CollisionResolution) *collisionFi
 
 func testCollisionCreates(ctx context.Context, t *testing.T, newCase collisionFactory) {
 	t.Helper()
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropDatabases,
+	} {
 		for _, sibling := range []bool{false, true} {
 			t.Run(fmt.Sprintf("create_%s_sibling_%t", resolution, sibling), func(t *testing.T) {
 				f := newCase(t, resolution)
@@ -575,85 +578,29 @@ func testCollisionHiddenDrops(ctx context.Context, t *testing.T, newCase collisi
 func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisionFactory) {
 	t.Helper()
 
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropCollections} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropCollections,
+	} {
 		for _, boundary := range []string{"below", "equal"} {
 			t.Run(fmt.Sprintf("hidden_clone_window_%s_%s", resolution, boundary), func(t *testing.T) {
-				f := newCase(t, resolution)
-				f.record(ctx)
-				// The dropped generation has only an excluded collection.
-				f.insert(ctx, f.source, f.db, "excluded", "old")
-				start := f.anchor(ctx)
-				f.drop(ctx)
-				_, dropTS := f.dropTimes(ctx, start)
-				f.insert(ctx, f.source, f.db, "staging", "copied_only")
-				f.rename(ctx, f.db, "staging", f.db, "orders")
-				f.copyOrders(ctx)
-				f.insert(ctx, f.target, f.db, "orders", "copied_only")
-				finish := dropTS
-				if boundary == "below" {
-					finish = f.anchor(ctx)
-				}
-				f.start(ctx, start, finish, f.db+".orders")
-				if resolution.Fails() {
-					// A rename into scope stops the migration, inside the clone
-					// window too: nothing proves the clone copied the
-					// renamed collection, here it happens to have.
-					require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
-						awaitSignal(ctx, t, f.r.Done(), "change replication did not fail")
-
-						return nil
-					}))
-					var intoScope RenameIntoScopeError
-					require.ErrorAs(t, f.r.Status().Err, &intoScope)
-					assert.Equal(t, catalog.Namespace{Database: f.db, Collection: "staging"}, intoScope.From)
-					assert.Equal(t, catalog.Namespace{Database: f.db, Collection: "orders"}, intoScope.To)
-				} else {
-					f.marker(ctx, "window")
-					f.pause(ctx)
-				}
-				require.Empty(t, f.commands.names(f.db))
-				require.Zero(t, f.commands.count("", "listDatabases"))
-				f.has(ctx, f.target, f.db, "orders", "copied_only", true)
-				f.recorded(true)
-				require.Zero(t, f.commands.count(f.db, "dropDatabase"))
-				require.Zero(t, f.commands.count(f.db, "drop"))
-				require.Zero(t, f.commands.count(f.db, "create"))
+				testHiddenCloneWindow(ctx, t, newCase, resolution, boundary)
 			})
 		}
 	}
 
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropCollections} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropCollections,
+	} {
 		for _, window := range []bool{true, false} {
 			t.Run(fmt.Sprintf("selected_drop_%s_in_window_%t", resolution, window), func(t *testing.T) {
-				f := newCase(t, resolution)
-				f.record(ctx)
-				f.insert(ctx, f.source, f.db, "orders", "old")
-				f.copyOrders(ctx)
-				f.insert(ctx, f.target, f.db, "orders", "old")
-				f.insert(ctx, f.target, f.db, "sentinel", "foreign")
-				start := f.anchor(ctx)
-				f.drop(ctx)
-				finish := bson.Timestamp{}
-				if window {
-					finish = f.anchor(ctx)
-				}
-				f.start(ctx, start, finish, f.db+".*")
-				f.marker(ctx, "selected")
-				f.pause(ctx)
-				f.recorded(window)
-				f.has(ctx, f.target, f.db, "orders", "old", false)
-				f.has(ctx, f.target, f.db, "sentinel", "foreign", false)
-				if window || resolution == catalog.CollisionDropCollections {
-					require.Equal(t, 2, f.commands.count(f.db, "drop"))
-					require.Zero(t, f.commands.count(f.db, "dropDatabase"))
-				} else {
-					require.Equal(t, 1, f.commands.count(f.db, "dropDatabase"))
-				}
+				testSelectedDropCloneWindow(ctx, t, newCase, resolution, window)
 			})
 		}
 	}
 
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropCollections} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropCollections,
+	} {
 		t.Run("selected_unclaimed_drop_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
 			// A bare database include selects the database event but hides
@@ -698,6 +645,84 @@ func testCollisionCloneWindow(ctx context.Context, t *testing.T, newCase collisi
 		require.Equal(t, []string{"orders"}, names)
 		require.Zero(t, f.commands.count(f.db, "dropDatabase"))
 	})
+}
+
+func testHiddenCloneWindow(
+	ctx context.Context, t *testing.T, newCase collisionFactory, resolution catalog.CollisionResolution, boundary string,
+) {
+	t.Helper()
+
+	f := newCase(t, resolution)
+	f.record(ctx)
+	// The dropped generation has only an excluded collection.
+	f.insert(ctx, f.source, f.db, "excluded", "old")
+	start := f.anchor(ctx)
+	f.drop(ctx)
+	_, dropTS := f.dropTimes(ctx, start)
+	f.insert(ctx, f.source, f.db, "staging", "copied_only")
+	f.rename(ctx, f.db, "staging", f.db, "orders")
+	f.copyOrders(ctx)
+	f.insert(ctx, f.target, f.db, "orders", "copied_only")
+	finish := dropTS
+	if boundary == "below" {
+		finish = f.anchor(ctx)
+	}
+	f.start(ctx, start, finish, f.db+".orders")
+	if resolution.Fails() {
+		// A rename into scope stops the migration, inside the clone
+		// window too: nothing proves the clone copied the
+		// renamed collection, here it happens to have.
+		require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
+			awaitSignal(ctx, t, f.r.Done(), "change replication did not fail")
+
+			return nil
+		}))
+		var intoScope RenameIntoScopeError
+		require.ErrorAs(t, f.r.Status().Err, &intoScope)
+		assert.Equal(t, catalog.Namespace{Database: f.db, Collection: "staging"}, intoScope.From)
+		assert.Equal(t, catalog.Namespace{Database: f.db, Collection: "orders"}, intoScope.To)
+	} else {
+		f.marker(ctx, "window")
+		f.pause(ctx)
+	}
+	require.Empty(t, f.commands.names(f.db))
+	require.Zero(t, f.commands.count("", "listDatabases"))
+	f.has(ctx, f.target, f.db, "orders", "copied_only", true)
+	f.recorded(true)
+	require.Zero(t, f.commands.count(f.db, "dropDatabase"))
+	require.Zero(t, f.commands.count(f.db, "drop"))
+	require.Zero(t, f.commands.count(f.db, "create"))
+}
+
+func testSelectedDropCloneWindow(
+	ctx context.Context, t *testing.T, newCase collisionFactory, resolution catalog.CollisionResolution, window bool,
+) {
+	t.Helper()
+
+	f := newCase(t, resolution)
+	f.record(ctx)
+	f.insert(ctx, f.source, f.db, "orders", "old")
+	f.copyOrders(ctx)
+	f.insert(ctx, f.target, f.db, "orders", "old")
+	f.insert(ctx, f.target, f.db, "sentinel", "foreign")
+	start := f.anchor(ctx)
+	f.drop(ctx)
+	finish := bson.Timestamp{}
+	if window {
+		finish = f.anchor(ctx)
+	}
+	f.start(ctx, start, finish, f.db+".*")
+	f.marker(ctx, "selected")
+	f.pause(ctx)
+	f.recorded(window)
+	f.has(ctx, f.target, f.db, "orders", "old", false)
+	f.has(ctx, f.target, f.db, "sentinel", "foreign", false)
+	if window || resolution == catalog.CollisionDropCollections {
+		require.Equal(t, 2, f.commands.count(f.db, "drop"))
+		require.Zero(t, f.commands.count(f.db, "dropDatabase"))
+	} else {
+		require.Equal(t, 1, f.commands.count(f.db, "dropDatabase"))
+	}
 }
 
 func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionFactory) {
@@ -776,7 +801,9 @@ func testCollisionRecovery(ctx context.Context, t *testing.T, newCase collisionF
 		require.Equal(t, 1, f.commands.count(f.db, "dropDatabase"))
 	})
 
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropDatabases,
+	} {
 		t.Run("restore_missing_claim_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
 			require.NoError(t, f.source.Database(f.db).CreateCollection(ctx, "orders"))
@@ -827,7 +854,9 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 	// A crash, restart or PCSM failover after the first write into a new database
 	// restores the checkpoint saved before that write: the migration knows
 	// the database as its own (compare restore_missing_claim).
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropDatabases,
+	} {
 		t.Run("restore_from_claim_save_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
 			cat := f.cat
@@ -888,7 +917,9 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 	// saved before the first write into the recreated database may resume at or
 	// before the drop. A replayed drop disowns the recreated database and the
 	// events after it rebuild it, so the migration neither fails nor diverges.
-	for _, resolution := range []catalog.CollisionResolution{catalog.CollisionFailDatabases, catalog.CollisionDropDatabases} {
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionDropDatabases,
+	} {
 		t.Run("restore_after_drop_recreate_"+string(resolution), func(t *testing.T) {
 			f := newCase(t, resolution)
 			require.NoError(t, f.source.Database(f.db).CreateCollection(ctx, "orders"))

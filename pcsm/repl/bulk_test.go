@@ -1,4 +1,4 @@
-package repl //nolint:testpackage
+package repl //nolint:testpackage // Drives the unexported bulk writers.
 
 import (
 	"strconv"
@@ -827,52 +827,48 @@ func setKeys(setDoc bson.D) []string {
 func assertHasTruncationPush(t *testing.T, doc bson.D, field string, newSize int32) {
 	t.Helper()
 
+	spec := subDocument(t, subDocument(t, doc, pushOp), field)
+
+	var hasEach, hasSlice bool
+
+	for _, s := range spec {
+		switch s.Key {
+		case "$each":
+			arr, ok := s.Value.(bson.A)
+			assert.True(t, ok && len(arr) == 0, "$each must be empty array")
+
+			hasEach = true
+		case "$slice":
+			assert.Equal(t, newSize, s.Value, "$slice must equal newSize")
+
+			hasSlice = true
+		}
+	}
+
+	assert.True(t, hasEach, "$push.%s must include $each:[]", field)
+	assert.True(t, hasSlice, "$push.%s must include $slice", field)
+}
+
+// subDocument returns the document under key in doc.
+func subDocument(t *testing.T, doc bson.D, key string) bson.D {
+	t.Helper()
+
 	for _, elem := range doc {
-		if elem.Key != pushOp {
+		if elem.Key != key {
 			continue
 		}
 
-		pushDoc, ok := elem.Value.(bson.D)
+		sub, ok := elem.Value.(bson.D)
 		if !ok {
-			t.Fatalf("$push value is not bson.D: %T", elem.Value)
+			t.Fatalf("%s value is not bson.D: %T", key, elem.Value)
 		}
 
-		for _, p := range pushDoc {
-			if p.Key != field {
-				continue
-			}
-
-			spec, ok := p.Value.(bson.D)
-			if !ok {
-				t.Fatalf("$push.%s value is not bson.D: %T", field, p.Value)
-			}
-
-			var hasEach, hasSlice bool
-
-			for _, s := range spec {
-				switch s.Key {
-				case "$each":
-					arr, ok := s.Value.(bson.A)
-					assert.True(t, ok && len(arr) == 0, "$each must be empty array")
-
-					hasEach = true
-				case "$slice":
-					assert.Equal(t, newSize, s.Value, "$slice must equal newSize")
-
-					hasSlice = true
-				}
-			}
-
-			assert.True(t, hasEach, "$push.%s must include $each:[]", field)
-			assert.True(t, hasSlice, "$push.%s must include $slice", field)
-
-			return
-		}
-
-		t.Fatalf("$push does not contain field %q", field)
+		return sub
 	}
 
-	t.Fatalf("classic update doc does not contain $push for %q", field)
+	t.Fatalf("%v does not contain %q", doc, key)
+
+	return nil
 }
 
 // collectFollowUpKeys returns every $set key across follow-up updates in source order.
@@ -1014,7 +1010,7 @@ func TestExtractRecoverableUpdateTarget_ClientBulk(t *testing.T) {
 		t.Parallel()
 
 		// Build a longer writes slice with an update at idx 1 and idx 2.
-		writes := []mongo.ClientBulkWrite{
+		longerWrites := []mongo.ClientBulkWrite{
 			writes[0],
 			writes[1],
 			{
@@ -1034,7 +1030,7 @@ func TestExtractRecoverableUpdateTarget_ClientBulk(t *testing.T) {
 			},
 		}
 
-		idx, gotNS, _ := cbw.extractRecoverableUpdateTarget(bulkErr, writes)
+		idx, gotNS, _ := cbw.extractRecoverableUpdateTarget(bulkErr, longerWrites)
 		assert.Equal(t, 1, idx, "minimum index must be selected")
 		assert.Equal(t, ns, gotNS)
 	})

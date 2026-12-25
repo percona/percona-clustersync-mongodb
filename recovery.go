@@ -307,5 +307,5 @@ func saveCheckpoint(ctx context.Context, m *mongo.Client, term int64, instanceID
 func DeleteCheckpoint(ctx context.Context, m *mongo.Client) error {
 	_, err := recoveryCollection(m).DeleteOne(ctx, bson.D{{"_id", recoveryID}})
 
-	return err //nolint:wrapcheck
+	return err //nolint:wrapcheck // resetState wraps it; 'reset recovery' reports it as it is.
 }

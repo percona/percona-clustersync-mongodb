@@ -108,6 +108,11 @@ func String(key, val string) AttrFn {
 	}
 }
 
+// Logger wraps a zerolog.Logger to provide additional functionality.
+type Logger struct {
+	zl *zerolog.Logger
+}
+
 // New creates a scoped Logger from the process default.
 // Use Ctx when the caller's context fields must be inherited.
 func New(scope string) Logger {
@@ -123,11 +128,6 @@ func New(scope string) Logger {
 	})
 
 	return Logger{&log}
-}
-
-// Logger wraps a zerolog.Logger to provide additional functionality.
-type Logger struct {
-	zl *zerolog.Logger
 }
 
 // Ctx returns a Logger from the context.

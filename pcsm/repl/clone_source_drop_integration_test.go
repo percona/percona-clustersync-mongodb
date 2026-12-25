@@ -1,6 +1,6 @@
 //go:build integration
 
-package repl
+package repl //nolint:testpackage // Drives the real clone, dispatcher and catalog together.
 
 import (
 	"context"
@@ -17,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
+	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
@@ -68,45 +69,49 @@ func newSourceDropHooks(ctx context.Context, t *testing.T, source *mongo.Client,
 // hands that batch over before its second getMore.
 func (h *sourceDropHooks) sourceMonitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
-		Started: func(_ context.Context, e *event.CommandStartedEvent) {
-			if e.CommandName != "getMore" || e.DatabaseName != h.db {
-				return
-			}
-			coll, _ := e.Command.Lookup("collection").StringValueOK()
-			if coll != "a" {
-				return
-			}
+		Started: h.sourceStarted,
+		Failed:  h.sourceFailed,
+	}
+}
 
-			h.mu.Lock()
-			h.getMoreReq[e.RequestID] = true
-			h.mu.Unlock()
+func (h *sourceDropHooks) sourceStarted(_ context.Context, e *event.CommandStartedEvent) {
+	if e.CommandName != "getMore" || e.DatabaseName != h.db {
+		return
+	}
+	coll, _ := e.Command.Lookup("collection").StringValueOK()
+	if coll != "a" {
+		return
+	}
 
-			if h.getMores.Add(1) != 2 {
-				return
-			}
+	h.mu.Lock()
+	h.getMoreReq[e.RequestID] = true
+	h.mu.Unlock()
 
-			select {
-			case <-h.sourceDropped:
-			case <-h.ctx.Done():
-			}
-		},
-		Failed: func(_ context.Context, e *event.CommandFailedEvent) {
-			h.mu.Lock()
-			isGetMore := h.getMoreReq[e.RequestID]
-			h.mu.Unlock()
+	if h.getMores.Add(1) != 2 {
+		return
+	}
 
-			// The monitor reports the driver's internal error type, which
-			// mdb.IsCollectionDropped does not unwrap; these are its messages.
-			// Another reply fails the clone itself, which the test reports.
-			msg := ""
-			if e.Failure != nil {
-				msg = e.Failure.Error()
-			}
-			if isGetMore && strings.Contains(msg, "QueryPlanKilled") &&
-				(strings.Contains(msg, "collection dropped") || strings.Contains(msg, "index '_id_' dropped")) {
-				h.metDropOnce.Do(func() { close(h.readerMetDrop) })
-			}
-		},
+	select {
+	case <-h.sourceDropped:
+	case <-h.ctx.Done():
+	}
+}
+
+func (h *sourceDropHooks) sourceFailed(_ context.Context, e *event.CommandFailedEvent) {
+	h.mu.Lock()
+	isGetMore := h.getMoreReq[e.RequestID]
+	h.mu.Unlock()
+
+	// The monitor reports the driver's internal error type, which
+	// mdb.IsCollectionDropped does not unwrap; these are its messages.
+	// Another reply fails the clone itself, which the test reports.
+	msg := ""
+	if e.Failure != nil {
+		msg = e.Failure.Error()
+	}
+	if isGetMore && strings.Contains(msg, "QueryPlanKilled") &&
+		(strings.Contains(msg, "collection dropped") || strings.Contains(msg, "index '_id_' dropped")) {
+		h.metDropOnce.Do(func() { close(h.readerMetDrop) })
 	}
 }
 
@@ -117,52 +122,60 @@ func (h *sourceDropHooks) sourceMonitor() *event.CommandMonitor {
 // reader's error by milliseconds.
 func (h *sourceDropHooks) targetMonitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
-		Started: func(_ context.Context, e *event.CommandStartedEvent) {
-			if e.DatabaseName != h.db {
-				return
-			}
+		Started:   h.targetStarted,
+		Succeeded: h.targetSucceeded,
+	}
+}
 
-			switch e.CommandName {
-			case "insert":
-				coll, _ := e.Command.Lookup("insert").StringValueOK()
-				if coll != "a" || !h.insertHeld.CompareAndSwap(false, true) {
-					return
-				}
+func (h *sourceDropHooks) targetStarted(ctx context.Context, e *event.CommandStartedEvent) {
+	if e.DatabaseName != h.db {
+		return
+	}
 
-				err := h.source.Database(h.db).Collection("a").Drop(h.ctx)
-				close(h.sourceDropped)
+	switch e.CommandName {
+	case "insert":
+		coll, _ := e.Command.Lookup("insert").StringValueOK()
+		if coll != "a" || !h.insertHeld.CompareAndSwap(false, true) {
+			return
+		}
 
-				select {
-				case <-h.readerMetDrop:
-				case <-time.After(30 * time.Second):
-				}
+		h.holdInsert(ctx)
 
-				select {
-				case <-h.targetDropped:
-					h.dropWhileHeld.Store(true)
-				case <-time.After(5 * time.Second):
-				}
-
-				h.done <- err
-
-			case "drop":
-				coll, _ := e.Command.Lookup("drop").StringValueOK()
-				if coll == "a" && h.insertHeld.Load() {
-					h.mu.Lock()
-					h.dropReq = e.RequestID
-					h.mu.Unlock()
-				}
-			}
-		},
-		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
+	case "drop":
+		coll, _ := e.Command.Lookup("drop").StringValueOK()
+		if coll == "a" && h.insertHeld.Load() {
 			h.mu.Lock()
-			defer h.mu.Unlock()
+			h.dropReq = e.RequestID
+			h.mu.Unlock()
+		}
+	}
+}
 
-			if h.dropReq != 0 && e.RequestID == h.dropReq {
-				h.dropReq = 0
-				h.targetOnce.Do(func() { close(h.targetDropped) })
-			}
-		},
+func (h *sourceDropHooks) holdInsert(ctx context.Context) {
+	err := h.source.Database(h.db).Collection("a").Drop(ctx)
+	close(h.sourceDropped)
+
+	select {
+	case <-h.readerMetDrop:
+	case <-time.After(30 * time.Second):
+	}
+
+	select {
+	case <-h.targetDropped:
+		h.dropWhileHeld.Store(true)
+	case <-time.After(5 * time.Second):
+	}
+
+	h.done <- err
+}
+
+func (h *sourceDropHooks) targetSucceeded(_ context.Context, e *event.CommandSucceededEvent) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.dropReq != 0 && e.RequestID == h.dropReq {
+		h.dropReq = 0
+		h.targetOnce.Do(func() { close(h.targetDropped) })
 	}
 }
 
@@ -238,6 +251,79 @@ func TestCloneThenRepl_SourceDropDuringCopy(t *testing.T) {
 	}))
 }
 
+// replacementHooks runs the source writes of
+// [TestCloneThenRepl_ReplacementDroppedDuringCopy] at the clone's commands.
+type replacementHooks struct {
+	source *mongo.Client
+	db     string
+	// err receives the outcome of the rename and replacement, then of the drop.
+	err chan error
+
+	specChecked, replaced, dropped atomic.Bool
+}
+
+func (h *replacementHooks) started(ctx context.Context, e *event.CommandStartedEvent) {
+	if e.DatabaseName != h.db {
+		return
+	}
+
+	switch e.CommandName {
+	case "listCollections":
+		// The task's check of a by name; the inventory filters by a document.
+		if name, ok := e.Command.Lookup("filter", "name").StringValueOK(); ok && name == "a" {
+			h.specChecked.Store(true)
+		}
+
+	case "aggregate":
+		coll, _ := e.Command.Lookup("aggregate").StringValueOK()
+		if coll == "a" {
+			h.copyOpened(ctx)
+		}
+
+	case "getMore":
+		coll, _ := e.Command.Lookup("collection").StringValueOK()
+		if coll == "a" {
+			h.copyContinued(ctx)
+		}
+	}
+}
+
+// copyOpened replaces a when the task's reader first opens it.
+func (h *replacementHooks) copyOpened(ctx context.Context) {
+	if h.specChecked.Load() && h.replaced.CompareAndSwap(false, true) {
+		h.err <- h.replace(ctx)
+	}
+}
+
+// copyContinued drops the replacement at the reader's first getMore on it.
+func (h *replacementHooks) copyContinued(ctx context.Context) {
+	if h.replaced.Load() && h.dropped.CompareAndSwap(false, true) {
+		h.err <- h.source.Database(h.db).Collection("a").Drop(ctx)
+	}
+}
+
+// replace renames a to b and creates a new a.
+func (h *replacementHooks) replace(ctx context.Context) error {
+	// 2 KB documents: the replacement's reader needs a getMore after its
+	// first 16 MB batch.
+	const replacementDocs = 10_000
+	pad := strings.Repeat("x", 2000)
+
+	err := cloneWindowRenameColl(ctx, h.source, h.db, "a", "b")
+	if err != nil {
+		return err
+	}
+
+	docs := make([]any, 0, replacementDocs)
+	for id := range replacementDocs {
+		docs = append(docs, bson.D{{Key: "_id", Value: fmt.Sprintf("r%05d", id)}, {Key: "pad", Value: pad}})
+	}
+
+	_, err = h.source.Database(h.db).Collection("a").InsertMany(ctx, docs)
+
+	return errors.Wrap(err, "insert the replacement")
+}
+
 // TestCloneThenRepl_ReplacementDroppedDuringCopy renames a to b right after
 // the clone task checked a still holds its collection, and creates a new a:
 // the task's reader opens the replacement by name and meets its drop. The
@@ -254,91 +340,55 @@ func TestCloneThenRepl_ReplacementDroppedDuringCopy(t *testing.T) {
 		ver, err := mdb.Version(ctx, source)
 		require.NoError(t, err)
 
-		// 2 KB documents: the replacement's reader needs a getMore after its
-		// first 16 MB batch.
-		const replacementDocs = 10_000
-		pad := strings.Repeat("x", 2000)
-
 		for i, resolution := range []catalog.CollisionResolution{
 			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
 			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
 		} {
 			t.Run(string(resolution), func(t *testing.T) {
-				db := fmt.Sprintf("replacement_drop_%d", i)
-				_, err := source.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs(cloneWindowU1IDs))
-				require.NoError(t, err)
-
-				var specChecked, replaced, droppedReplacement atomic.Bool
-				hookErr := make(chan error, 2)
-				mon := &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
-					if e.DatabaseName != db {
-						return
-					}
-
-					switch e.CommandName {
-					case "listCollections":
-						// The task's check of a by name; the inventory filters
-						// by a document.
-						if name, ok := e.Command.Lookup("filter", "name").StringValueOK(); ok && name == "a" {
-							specChecked.Store(true)
-						}
-
-					case "aggregate":
-						coll, _ := e.Command.Lookup("aggregate").StringValueOK()
-						if coll != "a" || !specChecked.Load() || !replaced.CompareAndSwap(false, true) {
-							return
-						}
-
-						err := cloneWindowRenameColl(ctx, source, db, "a", "b")
-						if err == nil {
-							docs := make([]any, 0, replacementDocs)
-							for id := range replacementDocs {
-								docs = append(docs, bson.D{{Key: "_id", Value: fmt.Sprintf("r%05d", id)}, {Key: "pad", Value: pad}})
-							}
-							_, err = source.Database(db).Collection("a").InsertMany(ctx, docs)
-						}
-						hookErr <- err
-
-					case "getMore":
-						coll, _ := e.Command.Lookup("collection").StringValueOK()
-						if coll != "a" || !replaced.Load() || !droppedReplacement.CompareAndSwap(false, true) {
-							return
-						}
-
-						hookErr <- source.Database(db).Collection("a").Drop(ctx)
-					}
-				}}
-
-				target := connectReplTestClient(ctx, t, targetURI, nil)
-				f := &collisionFixture{
-					t: t, source: source, target: target,
-					cat: catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{}), ver: ver,
-					db: db, control: db + "_control", commands: &collisionCommands{},
-				}
-				require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
-
-				cloneSource := connectReplTestClient(ctx, t, sourceURI, mon)
-				c := clone.NewClone(cloneSource, target, f.cat,
-					sel.Unmapped(runScope(resolution, []string{db + ".*", f.control + ".marker"})),
-					&clone.Options{Parallelism: 1, ReadWorkers: 1}, false)
-				require.NoError(t, c.Start(ctx))
-				awaitSignal(ctx, t, c.Done(), "clone did not finish")
-				require.True(t, droppedReplacement.Load(), "the reader never met the replacement's drop")
-				require.NoError(t, <-hookErr, "rename a and create the replacement")
-				require.NoError(t, <-hookErr, "drop the replacement")
-				status := c.Status()
-				require.NoError(t, status.Err)
-
-				f.start(ctx, status.StartTS, status.FinishTS, db+".*")
-				f.marker(ctx, "caught_up")
-				f.pause(ctx)
-
-				assert.Equal(t, cloneWindowState(ctx, t, source, db), cloneWindowState(ctx, t, target, db),
-					"target after clone and catch-up")
-				require.NoError(t, f.r.Status().Err)
+				testReplacementDroppedDuringCopy(ctx, t, source, sourceURI, targetURI, ver, resolution,
+					fmt.Sprintf("replacement_drop_%d", i))
 			})
 		}
 
 		return nil
 	}))
+}
+
+func testReplacementDroppedDuringCopy(
+	ctx context.Context, t *testing.T, source *mongo.Client, sourceURI, targetURI string, ver mdb.ServerVersion,
+	resolution catalog.CollisionResolution, db string,
+) {
+	t.Helper()
+
+	_, err := source.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs(cloneWindowU1IDs))
+	require.NoError(t, err)
+
+	hooks := &replacementHooks{source: source, db: db, err: make(chan error, 2)}
+	target := connectReplTestClient(ctx, t, targetURI, nil)
+	f := &collisionFixture{
+		t: t, source: source, target: target,
+		cat: catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{}), ver: ver,
+		db: db, control: db + "_control", commands: &collisionCommands{},
+	}
+	require.NoError(t, source.Database(f.control).CreateCollection(ctx, "marker"))
+
+	cloneSource := connectReplTestClient(ctx, t, sourceURI, &event.CommandMonitor{Started: hooks.started})
+	c := clone.NewClone(cloneSource, target, f.cat,
+		sel.Unmapped(runScope(resolution, []string{db + ".*", f.control + ".marker"})),
+		&clone.Options{Parallelism: 1, ReadWorkers: 1}, false)
+	require.NoError(t, c.Start(ctx))
+	awaitSignal(ctx, t, c.Done(), "clone did not finish")
+	require.True(t, hooks.dropped.Load(), "the reader never met the replacement's drop")
+	require.NoError(t, <-hooks.err, "rename a and create the replacement")
+	require.NoError(t, <-hooks.err, "drop the replacement")
+	status := c.Status()
+	require.NoError(t, status.Err)
+
+	f.start(ctx, status.StartTS, status.FinishTS, db+".*")
+	f.marker(ctx, "caught_up")
+	f.pause(ctx)
+
+	assert.Equal(t, cloneWindowState(ctx, t, source, db), cloneWindowState(ctx, t, target, db),
+		"target after clone and catch-up")
+	require.NoError(t, f.r.Status().Err)
 }

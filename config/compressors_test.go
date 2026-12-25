@@ -1,4 +1,4 @@
-package config //nolint:testpackage
+package config //nolint:testpackage // Tests the unexported filterCompressors.
 
 import (
 	"testing"

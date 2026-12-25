@@ -100,7 +100,9 @@ func collisionDatabase(t *testing.T, client *mongo.Client) string {
 func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []CollisionResolution{CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections} {
+	for _, resolution := range []CollisionResolution{
+		CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections,
+	} {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 
@@ -109,30 +111,7 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 			client, monitor := collisionClient(t, targetMongoURI)
 			dbs := make([]string, 0, 4)
 			for _, shape := range []string{"documents", "empty", "view", "system.views"} {
-				db := collisionDatabase(t, admin)
-				dbs = append(dbs, db)
-				switch shape {
-				case "documents":
-					_, err := admin.Database(db).Collection("foreign").InsertOne(t.Context(), bson.D{{"_id", 1}})
-					require.NoError(t, err)
-				case "empty":
-					require.NoError(t, admin.Database(db).CreateCollection(t.Context(), "foreign"))
-				case "view", "system.views":
-					require.NoError(t, admin.Database(db).CreateView(t.Context(), "foreign", "absent", mongo.Pipeline{}))
-					if shape == "system.views" {
-						require.NoError(t, admin.Database(db).Collection("foreign").Drop(t.Context()))
-					}
-				}
-				colls, err := admin.Database(db).ListCollectionNames(t.Context(), bson.D{})
-				require.NoError(t, err)
-				switch shape {
-				case "view":
-					assert.ElementsMatch(t, []string{"foreign", "system.views"}, colls)
-				case "system.views":
-					assert.Equal(t, []string{"system.views"}, colls)
-				default:
-					assert.Equal(t, []string{"foreign"}, colls)
-				}
+				dbs = append(dbs, seedOccupiedShape(t, admin, shape))
 			}
 
 			cat := NewCatalog(nil, client, mdb.ServerVersion{}, resolution, sel.Resolver{})
@@ -141,11 +120,7 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 			names := collisionCommandNames(t, commands)
 			switch resolution {
 			case CollisionFailDatabases:
-				require.Error(t, err)
-				assert.True(t, IsTargetDatabaseError(err))
-				var collision NamespaceCollisionError
-				require.ErrorAs(t, err, &collision)
-				assert.ElementsMatch(t, dbs, collision.Databases)
+				assertDatabaseCollision(t, err, dbs...)
 				for _, db := range dbs {
 					assert.Contains(t, err.Error(), db)
 				}
@@ -154,18 +129,10 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 			case CollisionDropDatabases:
 				require.NoError(t, err)
 				assert.Equal(t, []string{"listDatabases", "dropDatabase", "dropDatabase", "dropDatabase", "dropDatabase"}, names)
-				dropped := make([]string, 0, len(dbs))
-				for _, command := range commands[1:] {
-					dropped = append(dropped, command.Lookup("$db").StringValue())
-					assert.Equal(t, "majority", command.Lookup("writeConcern", "w").StringValue())
-				}
-				assert.ElementsMatch(t, dbs, dropped)
-				for _, db := range dbs {
-					colls, listErr := admin.Database(db).ListCollectionNames(t.Context(), bson.D{})
-					require.NoError(t, listErr)
-					assert.Empty(t, colls)
-				}
+				assertDatabasesDropped(t, admin, commands[1:], dbs)
 				assert.Len(t, cat.ClaimedDatabases(), len(dbs))
+			case CollisionFailCollections:
+				// Not among the cases.
 			case CollisionDropCollections:
 				require.NoError(t, err)
 				assert.Empty(t, names)
@@ -184,10 +151,72 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 	}
 }
 
+// assertDatabaseCollision checks that err names the occupied target databases dbs.
+func assertDatabaseCollision(t *testing.T, err error, dbs ...string) {
+	t.Helper()
+
+	assert.True(t, IsTargetDatabaseError(err))
+	var collision NamespaceCollisionError
+	require.ErrorAs(t, err, &collision)
+	assert.ElementsMatch(t, dbs, collision.Databases)
+}
+
+// assertDatabasesDropped checks that commands are the dropDatabase of each of
+// dbs, and that they are gone.
+func assertDatabasesDropped(t *testing.T, admin *mongo.Client, commands []bson.Raw, dbs []string) {
+	t.Helper()
+
+	dropped := make([]string, 0, len(dbs))
+	for _, command := range commands {
+		dropped = append(dropped, command.Lookup("$db").StringValue())
+		assert.Equal(t, "majority", command.Lookup("writeConcern", "w").StringValue())
+	}
+	assert.ElementsMatch(t, dbs, dropped)
+
+	for _, db := range dbs {
+		colls, err := admin.Database(db).ListCollectionNames(t.Context(), bson.D{})
+		require.NoError(t, err)
+		assert.Empty(t, colls)
+	}
+}
+
+// seedOccupiedShape creates a target database that holds collection foreign in
+// the given shape and returns its name.
+func seedOccupiedShape(t *testing.T, admin *mongo.Client, shape string) string {
+	t.Helper()
+
+	name := collisionDatabase(t, admin)
+	db := admin.Database(name)
+	want := []string{"foreign"}
+
+	switch shape {
+	case "documents":
+		_, err := db.Collection("foreign").InsertOne(t.Context(), bson.D{{"_id", 1}})
+		require.NoError(t, err)
+	case "empty":
+		require.NoError(t, db.CreateCollection(t.Context(), "foreign"))
+	case "view":
+		require.NoError(t, db.CreateView(t.Context(), "foreign", "absent", mongo.Pipeline{}))
+		want = []string{"foreign", "system.views"}
+	case "system.views":
+		require.NoError(t, db.CreateView(t.Context(), "foreign", "absent", mongo.Pipeline{}))
+		require.NoError(t, db.Collection("foreign").Drop(t.Context()))
+		want = []string{"system.views"}
+	}
+
+	colls, err := db.ListCollectionNames(t.Context(), bson.D{})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, want, colls)
+
+	return name
+}
+
 func TestUseDatabaseRuntimeListing(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []CollisionResolution{CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections} {
+	for _, resolution := range []CollisionResolution{
+		CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections,
+	} {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 
@@ -348,7 +377,9 @@ func TestCatalogRecordSurvivesCollectionAndViewDrops(t *testing.T) {
 func TestApplySourceDropDatabaseStaleKeepsNewerData(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []CollisionResolution{CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections} {
+	for _, resolution := range []CollisionResolution{
+		CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections,
+	} {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 
@@ -500,19 +531,15 @@ func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
 	if version == "" {
 		version = "8.0.29-13"
 	}
-	request := testcontainers.ContainerRequest{
-		Image:        "percona/percona-server-mongodb:" + version,
-		ExposedPorts: []string{"27017/tcp"},
-		Cmd: []string{
+	container, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+version,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
 			"mongod", "--quiet", "--bind_ip_all", "--auth",
 			"--dbpath", "/data/db", "--wiredTigerCacheSizeGB", "0.5",
-		},
-		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(time.Minute),
-	}
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: request,
-		Started:          true,
-	})
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(time.Minute),
+		))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, container.Terminate(context.Background())) })
 	exitCode, output, err := container.Exec(ctx, []string{

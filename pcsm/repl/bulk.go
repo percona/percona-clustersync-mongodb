@@ -22,13 +22,13 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-//nolint:gochecknoglobals
+//nolint:gochecknoglobals // Upsert takes a pointer; sharing one saves an allocation per write.
 var yes = true // for ref
 
-//nolint:gochecknoglobals
+//nolint:gochecknoglobals // Read-only; the driver takes a collation as a pointer.
 var simpleCollation = &options.Collation{Locale: "simple"}
 
-//nolint:gochecknoglobals
+//nolint:gochecknoglobals // Read-only; the driver takes options as a pointer.
 var collectionBulkOptions = options.BulkWrite().
 	SetOrdered(true).
 	SetBypassDocumentValidation(false)
@@ -49,6 +49,10 @@ const (
 	maxFieldsPerSetOp = 100
 	maxBytesPerSetOp  = 512 * 1024 // 512 KiB
 )
+
+// maxUpdateOperators is how many operators one update document can hold here:
+// $set, $unset and $push.
+const maxUpdateOperators = 3
 
 // MongoDB server error codes with targeted write-recovery paths.
 const (
@@ -480,7 +484,7 @@ func (cbw *collectionBulkWrite) Do(ctx context.Context, m *mongo.Client) (int, e
 
 	err := grp.Wait()
 	if err != nil {
-		return 0, err //nolint:wrapcheck
+		return 0, err //nolint:wrapcheck // doWithRetry already names the failed write.
 	}
 
 	clear(cbw.writes)
@@ -767,7 +771,7 @@ func replaceWithDeleteInsert(
 	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, inner := coll.DeleteOne(ctx, bson.D{{Key: "_id", Value: docID}}, deleteOpts)
 
-		return inner //nolint:wrapcheck
+		return inner //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
 		return errors.Wrap(err, "delete before insert")
@@ -776,7 +780,7 @@ func replaceWithDeleteInsert(
 	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, inner := coll.InsertOne(ctx, replacement)
 
-		return inner //nolint:wrapcheck
+		return inner //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return errors.Wrap(err, "insert after delete")
@@ -843,7 +847,7 @@ func handleRecoverableUpdateError(
 	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, inner := targetColl.ReplaceOne(ctx, filter, doc, replaceOpts)
 
-		return inner //nolint:wrapcheck
+		return inner //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return errors.Wrap(err, "replace target with source doc")
@@ -874,7 +878,7 @@ func deleteTargetAfterSourceMissing(
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, inner := targetColl.DeleteOne(ctx, filter, deleteOpts)
 
-		return inner //nolint:wrapcheck
+		return inner //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
 		return errors.Wrap(err, "delete target after source missing")
@@ -960,20 +964,12 @@ func collectUpdateOps(event *UpdateEvent) updateOps {
 	if len(event.UpdateDescription.TruncatedArrays) != 0 {
 		prefixes := truncatedPrefixes(event)
 
-		for _, u := range event.UpdateDescription.UpdatedFields {
-			if conflictsWithTruncation(u.Key, prefixes) {
-				return collectUpdateOpsWithConflicts(event, prefixes)
-			}
-		}
-
-		for _, rf := range event.UpdateDescription.RemovedFields {
-			if conflictsWithTruncation(rf, prefixes) {
-				return collectUpdateOpsWithConflicts(event, prefixes)
-			}
+		if hasTruncationConflict(event, prefixes) {
+			return collectUpdateOpsWithConflicts(event, prefixes)
 		}
 	}
 
-	ops := make(bson.D, 0, 3) //nolint:mnd
+	ops := make(bson.D, 0, maxUpdateOperators)
 
 	if len(event.UpdateDescription.UpdatedFields) != 0 {
 		ops = append(ops, bson.E{Key: "$set", Value: event.UpdateDescription.UpdatedFields})
@@ -1017,7 +1013,7 @@ func collectUpdateOps(event *UpdateEvent) updateOps {
 // Splitting also bounds per-update work on the target side, keeping each update under
 // MongoDB's 125 MB BufBuilder ceiling (error 13548, PCSM-305).
 func collectUpdateOpsWithConflicts(event *UpdateEvent, prefixes []string) updateOps {
-	primary := make(bson.D, 0, 3) //nolint:mnd
+	primary := make(bson.D, 0, maxUpdateOperators)
 
 	// Truncations → $push: {field: {$each: [], $slice: NewSize}}.
 	if len(event.UpdateDescription.TruncatedArrays) != 0 {
@@ -1115,6 +1111,16 @@ func appendFieldChunks(followUp []bson.D, op string, fields bson.D) []bson.D {
 	}
 
 	return followUp
+}
+
+// hasTruncationConflict reports whether event sets or removes a field in conflict
+// with one of the truncated-array paths in prefixes.
+func hasTruncationConflict(event *UpdateEvent, prefixes []string) bool {
+	return slices.ContainsFunc(event.UpdateDescription.UpdatedFields, func(field bson.E) bool {
+		return conflictsWithTruncation(field.Key, prefixes)
+	}) || slices.ContainsFunc(event.UpdateDescription.RemovedFields, func(field string) bool {
+		return conflictsWithTruncation(field, prefixes)
+	})
 }
 
 // conflictsWithTruncation reports whether key is the same as, or a sub-path of, any

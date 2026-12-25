@@ -1,6 +1,7 @@
 //go:build integration
 
-package ha //nolint:testpackage
+//nolint:paralleltest // The HA integration suite shares one instances collection.
+package ha //nolint:testpackage // Shares TestMain with the lease tests.
 
 import (
 	"context"
@@ -23,7 +24,7 @@ import (
 
 const mongodStartupTimeout = 60 * time.Second
 
-var mongoURI string
+var mongoURI string //nolint:gochecknoglobals // test fixture set by TestMain
 
 func TestMain(m *testing.M) {
 	ctx := context.Background()
@@ -33,18 +34,15 @@ func TestMain(m *testing.M) {
 		version = "8.0.29-13"
 	}
 
-	mongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "percona/percona-server-mongodb:" + version,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd: []string{
-				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-				"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
-			},
-			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
-		},
-		Started: true,
-	})
+	mongod, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+version,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
+			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+			"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+		))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "start mongod container: %v\n", err)
 		os.Exit(1)
@@ -150,8 +148,9 @@ func TestInstanceRefreshesHeartbeat(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		var cur InstanceInfo
-		if err := instancesCollection(client).
-			FindOne(ctx, bson.D{{"_id", "pcsm-refresh"}}).Decode(&cur); err != nil {
+		err := instancesCollection(client).
+			FindOne(ctx, bson.D{{"_id", "pcsm-refresh"}}).Decode(&cur)
+		if err != nil {
 			return false
 		}
 

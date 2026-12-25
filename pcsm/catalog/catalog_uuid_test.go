@@ -1,4 +1,4 @@
-package catalog //nolint:testpackage
+package catalog //nolint:testpackage // Seeds unexported catalog entries.
 
 import (
 	"testing"

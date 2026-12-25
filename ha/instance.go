@@ -273,7 +273,7 @@ func (m *Instance) beat(ctx context.Context) error {
 			options.UpdateOne().SetUpsert(true),
 		)
 
-		return err //nolint:wrapcheck
+		return err //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
 	return errors.Wrap(err, "heartbeat")
@@ -289,7 +289,7 @@ func (m *Instance) Stop(ctx context.Context) error {
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, err := instancesColl(m.target).DeleteOne(ctx, bson.D{{"_id", m.instanceID}})
 
-		return err //nolint:wrapcheck
+		return err //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
 	return errors.Wrap(err, "delete instance")
@@ -338,7 +338,7 @@ func DeleteInstances(ctx context.Context, target *mongo.Client) error {
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		_, err := instancesColl(target).DeleteMany(ctx, bson.D{})
 
-		return err //nolint:wrapcheck
+		return err //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return errors.Wrap(err, "delete instances")

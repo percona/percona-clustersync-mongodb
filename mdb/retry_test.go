@@ -1,8 +1,7 @@
-package mdb //nolint:testpackage
+package mdb_test
 
 import (
 	"context"
-	"errors"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -11,12 +10,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+
+	"github.com/percona/percona-clustersync-mongodb/errors"
+	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
 func TestRunWithRetry_NonTransientError(t *testing.T) {
 	t.Parallel()
 
-	nonTransiantErr := errors.New("non-transient error") //nolint:err113
+	nonTransiantErr := errors.New("non-transient error")
 	calls := 0
 
 	fn := func(_ context.Context) error {
@@ -25,7 +27,7 @@ func TestRunWithRetry_NonTransientError(t *testing.T) {
 		return nonTransiantErr
 	}
 
-	err := RunWithRetry(t.Context(), fn, 10*time.Millisecond, 2)
+	err := mdb.RunWithRetry(t.Context(), fn, 10*time.Millisecond, 2)
 	if !errors.Is(err, nonTransiantErr) {
 		t.Errorf("expected error %v, got %v", nonTransiantErr, err)
 	}
@@ -57,7 +59,7 @@ func TestRunWithRetry_FalureOnAllRetries(t *testing.T) {
 
 	maxRetries := 3
 
-	err := RunWithRetry(t.Context(), fn, 1*time.Millisecond, maxRetries)
+	err := mdb.RunWithRetry(t.Context(), fn, 1*time.Millisecond, maxRetries)
 	if !errors.As(err, &transientErr) {
 		t.Errorf("expected error %v, got %v", transientErr, err)
 	}
@@ -89,7 +91,7 @@ func TestRunWithRetry_SuccessOnRetry(t *testing.T) {
 		return nil
 	}
 
-	err := RunWithRetry(t.Context(), fn, 1*time.Millisecond, 3)
+	err := mdb.RunWithRetry(t.Context(), fn, 1*time.Millisecond, 3)
 	if err != nil {
 		t.Errorf("expected nil error, got %v", err)
 	}
@@ -106,13 +108,13 @@ func TestRetryWithBackoff_TransientError(t *testing.T) {
 
 	fn := func() error {
 		if calls.Add(1) == 1 {
-			return errors.New("transient") //nolint:err113
+			return errors.New("transient")
 		}
 
 		return nil
 	}
 
-	err := RetryWithBackoff(t.Context(), fn, nil, time.Millisecond, time.Millisecond, 3)
+	err := mdb.RetryWithBackoff(t.Context(), fn, nil, time.Millisecond, time.Millisecond, 3)
 	require.NoError(t, err)
 	assert.Equal(t, int32(2), calls.Load())
 }
@@ -121,7 +123,7 @@ func TestRetryWithBackoff_UnrecoverableError(t *testing.T) {
 	t.Parallel()
 
 	var calls atomic.Int32
-	unrecoverableErr := errors.New("permanent") //nolint:err113
+	unrecoverableErr := errors.New("permanent")
 
 	fn := func() error {
 		calls.Add(1)
@@ -133,7 +135,7 @@ func TestRetryWithBackoff_UnrecoverableError(t *testing.T) {
 		return errors.Is(err, unrecoverableErr)
 	}
 
-	err := RetryWithBackoff(t.Context(), fn, isUnrecoverable, time.Millisecond, time.Millisecond, 3)
+	err := mdb.RetryWithBackoff(t.Context(), fn, isUnrecoverable, time.Millisecond, time.Millisecond, 3)
 	require.ErrorIs(t, err, unrecoverableErr)
 	assert.Equal(t, int32(1), calls.Load())
 }
@@ -142,7 +144,7 @@ func TestRetryWithBackoff_MaxRetriesExhausted(t *testing.T) {
 	t.Parallel()
 
 	var calls atomic.Int32
-	retryableErr := errors.New("retryable") //nolint:err113
+	retryableErr := errors.New("retryable")
 
 	fn := func() error {
 		calls.Add(1)
@@ -150,7 +152,7 @@ func TestRetryWithBackoff_MaxRetriesExhausted(t *testing.T) {
 		return retryableErr
 	}
 
-	err := RetryWithBackoff(t.Context(), fn, nil, time.Millisecond, time.Millisecond, 3)
+	err := mdb.RetryWithBackoff(t.Context(), fn, nil, time.Millisecond, time.Millisecond, 3)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "max retries exhausted")
 	assert.Equal(t, int32(3), calls.Load())
@@ -171,7 +173,7 @@ func TestRetryWithBackoff_ContextCanceled(t *testing.T) {
 		var err error
 
 		go func() {
-			err = RetryWithBackoff(ctx, fn, nil, time.Second, time.Second, 3)
+			err = mdb.RetryWithBackoff(ctx, fn, nil, time.Second, time.Second, 3)
 		}()
 
 		synctest.Wait()
@@ -186,7 +188,7 @@ func TestRetryWithBackoff_UnlimitedRetriesUntilSuccess(t *testing.T) {
 	t.Parallel()
 
 	var calls atomic.Int32
-	retryableErr := errors.New("retryable") //nolint:err113
+	retryableErr := errors.New("retryable")
 
 	fn := func() error {
 		if calls.Add(1) < 10 {
@@ -196,7 +198,7 @@ func TestRetryWithBackoff_UnlimitedRetriesUntilSuccess(t *testing.T) {
 		return nil
 	}
 
-	err := RetryWithBackoff(t.Context(), fn, nil, time.Millisecond, time.Millisecond, 0)
+	err := mdb.RetryWithBackoff(t.Context(), fn, nil, time.Millisecond, time.Millisecond, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int32(10), calls.Load())
 }
@@ -212,7 +214,7 @@ func TestRunWithRetry_FirstAttemptSuccess(t *testing.T) {
 		return nil
 	}
 
-	err := RunWithRetry(t.Context(), fn, 1*time.Millisecond, 3)
+	err := mdb.RunWithRetry(t.Context(), fn, 1*time.Millisecond, 3)
 	require.NoError(t, err)
 	assert.Equal(t, 1, calls)
 }
@@ -243,7 +245,7 @@ func TestRunWithRetry_NoSleepAfterFinalAttempt(t *testing.T) {
 		}
 
 		start := time.Now()
-		err := RunWithRetry(t.Context(), fn, time.Second, 3)
+		err := mdb.RunWithRetry(t.Context(), fn, time.Second, 3)
 		elapsed := time.Since(start)
 
 		require.ErrorAs(t, err, &transientErr)
@@ -277,7 +279,7 @@ func TestRunWithRetry_ContextCanceledDuringBackoff(t *testing.T) {
 		var err error
 
 		go func() {
-			err = RunWithRetry(ctx, fn, time.Second, 3)
+			err = mdb.RunWithRetry(ctx, fn, time.Second, 3)
 		}()
 
 		synctest.Wait()

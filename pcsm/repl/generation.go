@@ -89,42 +89,58 @@ func (r *Repl) matchDDLGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) 
 
 	switch {
 	case change.OperationType == Create:
-		if inside && (known || r.createSuperseded(change)) {
-			return generationSkipped
-		}
-
-		return generationActs
-
+		return r.matchCreate(change, known, inside)
+	case known && inside:
+		return r.matchCopiedGeneration(change, current)
 	case known:
-		if !inside {
-			return generationActs
-		}
-
-		if !change.ClusterTime.After(r.catalog.CollectionAddedAt(current.Database, current.Collection)) {
-			return generationSkipped // the clone's copy was taken after the event
-		}
-
-		if current.Database != change.Namespace.Database || current.Collection != change.Namespace.Collection {
-			source := change.Namespace
-			change.SourceNamespace = &source
-			change.Namespace = catalog.Namespace{Database: current.Database, Collection: current.Collection}
-		}
-
-		if change.OperationType == Rename && r.renameSuperseded(change, current) {
-			return generationSkipped
-		}
-
 		return generationActs
-
 	case inside:
 		return generationSkipped
+	default:
+		return r.matchUnknownGeneration(change)
+	}
+}
 
-	case !r.catalog.CollisionResolution().Fails():
+// matchCreate skips a create inside the clone window of a collection the clone
+// copied, or of one replaced before the copy.
+func (r *Repl) matchCreate(change *ChangeEvent, known, inside bool) generation {
+	if inside && (known || r.createSuperseded(change)) {
+		return generationSkipped
+	}
+
+	return generationActs
+}
+
+// matchCopiedGeneration matches an event inside the clone window to the
+// collection the catalog holds as current, which has the event's source UUID.
+func (r *Repl) matchCopiedGeneration(change *ChangeEvent, current catalog.Namespace) generation {
+	if !change.ClusterTime.After(r.catalog.CollectionAddedAt(current.Database, current.Collection)) {
+		return generationSkipped // the clone's copy was taken after the event
+	}
+
+	if current.Database != change.Namespace.Database || current.Collection != change.Namespace.Collection {
+		source := change.Namespace
+		change.SourceNamespace = &source
+		change.Namespace = catalog.Namespace{Database: current.Database, Collection: current.Collection}
+	}
+
+	if change.OperationType == Rename && r.renameSuperseded(change, current) {
+		return generationSkipped
+	}
+
+	return generationActs
+}
+
+// matchUnknownGeneration judges an event after the clone window, other than a
+// create, whose source UUID the catalog does not hold.
+func (r *Repl) matchUnknownGeneration(change *ChangeEvent) generation {
+	if !r.catalog.CollisionResolution().Fails() {
 		return generationActs
+	}
 
-	case change.OperationType == Drop:
-		if known, ok := r.catalog.CollectionUUID(change.Namespace.Database, change.Namespace.Collection); ok &&
-			known != nil {
+	if change.OperationType == Drop {
+		known, ok := r.catalog.CollectionUUID(change.Namespace.Database, change.Namespace.Collection)
+		if ok && known != nil {
 			return generationActs // a stale phantom drop, suppressed by the drop handler
 		}
 	}

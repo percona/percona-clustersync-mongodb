@@ -65,7 +65,7 @@ func TestClone_MappedRenameRetryNamesTheNewNameOnce(t *testing.T) {
 		dbName := "pcsm403_" + bson.NewObjectID().Hex()
 		dstName := "pcsm403_dst_" + bson.NewObjectID().Hex()
 
-		renamer := connect(t, sourceURI)
+		renamer := connect(ctx, t, sourceURI)
 		defer func() { _ = renamer.Disconnect(ctx) }()
 		defer func() { _ = renamer.Database(dbName).Drop(ctx) }()
 
@@ -74,10 +74,10 @@ func TestClone_MappedRenameRetryNamesTheNewNameOnce(t *testing.T) {
 			renamer: renamer,
 			renamed: make(chan error, 1),
 		}
-		source := connectWithMonitor(t, sourceURI, hook.monitor())
+		source := connectWithMonitor(ctx, t, sourceURI, hook.monitor())
 		defer func() { _ = source.Disconnect(ctx) }()
 
-		target := connect(t, targetURI)
+		target := connect(ctx, t, targetURI)
 		defer func() { _ = target.Disconnect(ctx) }()
 		defer func() { _ = target.Database(dstName).Drop(ctx) }()
 

@@ -1,4 +1,4 @@
-package pcsm //nolint:testpackage
+package pcsm //nolint:testpackage // Tests the unexported copyFinalizeStatus.
 
 import (
 	"context"

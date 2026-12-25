@@ -51,23 +51,17 @@ func startDemotedMongo(ctx context.Context) (string, string, error) {
 		"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
 	}
 
-	newMongod := func(extra ...string) (testcontainers.Container, error) {
+	newMongod := func(extra ...string) (*testcontainers.DockerContainer, error) {
 		cmd := make([]string, 0, len(base)+len(extra))
 		cmd = append(cmd, base...)
 		cmd = append(cmd, extra...)
 
-		req := testcontainers.ContainerRequest{
-			Image:        image,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd:          cmd,
-			WaitingFor: wait.ForLog("Waiting for connections").
-				WithStartupTimeout(mongodStartupTimeout),
-		}
-
-		return testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-			ContainerRequest: req,
-			Started:          true,
-		})
+		return testcontainers.Run(ctx, image,
+			testcontainers.WithExposedPorts("27017/tcp"),
+			testcontainers.WithCmd(cmd...),
+			testcontainers.WithWaitStrategy(
+				wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+			))
 	}
 
 	source, err := newMongod("--replSet", "rs0")
@@ -233,70 +227,72 @@ func isDataWrite(cmd *event.CommandStartedEvent) bool {
 // cancellation that ending the tenure must deliver. Signal sends never
 // block: every channel is buffered and written at most once per event.
 func (g *markerWriteGate) monitor() *event.CommandMonitor {
-	return &event.CommandMonitor{
-		Started: func(opCtx context.Context, cmd *event.CommandStartedEvent) {
-			if !isDataWrite(cmd) {
-				return
-			}
+	return &event.CommandMonitor{Started: g.onStarted, Failed: g.onFailed, Succeeded: g.onSucceeded}
+}
 
-			g.mu.Lock()
-			if g.demoted {
-				g.late++
-			}
+func (g *markerWriteGate) onStarted(opCtx context.Context, cmd *event.CommandStartedEvent) {
+	if !isDataWrite(cmd) {
+		return
+	}
 
-			carries := bytes.Contains(cmd.Command, g.marker)
-			if carries {
-				g.started[cmd.RequestID] = struct{}{}
-			}
+	g.mu.Lock()
+	if g.demoted {
+		g.late++
+	}
 
-			park := carries && g.enabled && !g.parkedSet
-			if park {
-				g.parkedSet = true
-				g.parkedID = cmd.RequestID
-			}
-			g.mu.Unlock()
+	carries := bytes.Contains(cmd.Command, g.marker)
+	if carries {
+		g.started[cmd.RequestID] = struct{}{}
+	}
 
-			if !park {
-				return
-			}
+	park := carries && g.enabled && !g.parkedSet
+	if park {
+		g.parkedSet = true
+		g.parkedID = cmd.RequestID
+	}
+	g.mu.Unlock()
 
-			g.armOnce.Do(func() { close(g.armed) })
+	if !park {
+		return
+	}
 
-			select {
-			case <-opCtx.Done():
-				g.parked <- true
-			case <-g.release:
-				g.parked <- false
-			}
-		},
-		Failed: func(_ context.Context, evt *event.CommandFailedEvent) {
-			g.mu.Lock()
-			isParked := g.parkedSet && evt.RequestID == g.parkedID
-			g.mu.Unlock()
+	g.armOnce.Do(func() { close(g.armed) })
 
-			if !isParked {
-				return
-			}
+	select {
+	case <-opCtx.Done():
+		g.parked <- true
+	case <-g.release:
+		g.parked <- false
+	}
+}
 
-			select {
-			case g.parkedFailed <- struct{}{}:
-			default:
-			}
-		},
-		Succeeded: func(_ context.Context, evt *event.CommandSucceededEvent) {
-			g.mu.Lock()
-			_, carries := g.started[evt.RequestID]
-			g.mu.Unlock()
+func (g *markerWriteGate) onFailed(_ context.Context, evt *event.CommandFailedEvent) {
+	g.mu.Lock()
+	isParked := g.parkedSet && evt.RequestID == g.parkedID
+	g.mu.Unlock()
 
-			if !carries {
-				return
-			}
+	if !isParked {
+		return
+	}
 
-			select {
-			case g.markerSucceeded <- struct{}{}:
-			default:
-			}
-		},
+	select {
+	case g.parkedFailed <- struct{}{}:
+	default:
+	}
+}
+
+func (g *markerWriteGate) onSucceeded(_ context.Context, evt *event.CommandSucceededEvent) {
+	g.mu.Lock()
+	_, carries := g.started[evt.RequestID]
+	g.mu.Unlock()
+
+	if !carries {
+		return
+	}
+
+	select {
+	case g.markerSucceeded <- struct{}{}:
+	default:
 	}
 }
 
@@ -320,7 +316,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 		source, err := mongo.Connect(options.Client().
 			ApplyURI(sourceURI).SetServerSelectionTimeout(30 * time.Second))
 		require.NoError(t, err)
-		defer func() { _ = source.Disconnect(context.Background()) }()
+		defer func() { _ = source.Disconnect(context.WithoutCancel(ctx)) }()
 
 		// The gate is installed up front but only parks writes once enabled, so
 		// the clone and the catalog setup run unimpeded.
@@ -333,7 +329,7 @@ func TestDemotedActiveMustNotWriteTargetData(t *testing.T) {
 			SetRetryWrites(false).
 			SetMonitor(gate.monitor()))
 		require.NoError(t, err)
-		defer func() { _ = target.Disconnect(context.Background()) }()
+		defer func() { _ = target.Disconnect(context.WithoutCancel(ctx)) }()
 
 		require.NoError(t, source.Database(demotedTestDB).Drop(ctx))
 		require.NoError(t, target.Database(demotedTestDB).Drop(ctx))

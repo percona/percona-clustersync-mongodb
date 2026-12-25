@@ -215,7 +215,7 @@ func bindEnvVars() {
 	_ = viper.BindEnv("clone-skip-presplit", "PCSM_CLONE_SKIP_PRESPLIT")
 }
 
-//nolint:gochecknoglobals
+//nolint:gochecknoglobals // Read-only; a slice can't be a constant.
 var allowedCompressors = []string{clientCompressorZstd, clientCompressorZlib, clientCompressorSnappy}
 
 func filterCompressors(compressors []string) []string {

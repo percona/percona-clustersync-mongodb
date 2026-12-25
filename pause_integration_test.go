@@ -41,7 +41,7 @@ func TestPauseHTTPReportsDrainingUntilTargetWriteCompletes(t *testing.T) {
 				SetMonitor(monitor))
 			require.NoError(t, connectErr)
 			t.Cleanup(func() {
-				require.NoError(t, util.CtxWithTimeout(context.Background(), 5*time.Second, client.Disconnect))
+				require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), 5*time.Second, client.Disconnect))
 			})
 
 			return client
@@ -74,9 +74,12 @@ func TestPauseHTTPReportsDrainingUntilTargetWriteCompletes(t *testing.T) {
 		pipeline.SetCheckpointSaver(func(context.Context) error { return nil })
 		t.Cleanup(func() {
 			gate.releaseAll()
-			require.NoError(t, util.CtxWithTimeout(context.Background(), 5*time.Second, func(stopCtx context.Context) error {
-				return errors.Wrap(pipeline.Stop(stopCtx), "stop paused pipeline")
-			}))
+			require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), 5*time.Second,
+				func(stopCtx context.Context) error {
+					stopErr := pipeline.Stop(stopCtx)
+
+					return errors.Wrap(stopErr, "stop paused pipeline")
+				}))
 		})
 		paused := make(chan struct{})
 		markPaused := sync.OnceFunc(func() { close(paused) })

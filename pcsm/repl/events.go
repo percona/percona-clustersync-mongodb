@@ -550,28 +550,25 @@ func parseDMLEvent(data bson.Raw, opType OperationType) (any, error) {
 		err   error
 	)
 
-	switch opType { //nolint:exhaustive
+	switch opType { //nolint:exhaustive // The callers pass only DML types.
 	case Insert:
-		var e InsertEvent
-		err = bson.Unmarshal(data, &e)
-		event = e
-
+		event, err = decodeEvent[InsertEvent](data)
 	case Update:
-		var e UpdateEvent
-		err = bson.Unmarshal(data, &e)
-		event = e
-
+		event, err = decodeEvent[UpdateEvent](data)
 	case Delete:
-		var e DeleteEvent
-		err = bson.Unmarshal(data, &e)
-		event = e
-
+		event, err = decodeEvent[DeleteEvent](data)
 	case Replace:
-		var e ReplaceEvent
-		err = bson.Unmarshal(data, &e)
-		event = e
+		event, err = decodeEvent[ReplaceEvent](data)
 	}
 
+	return event, err
+}
+
+// decodeEvent unmarshals an event body of type E.
+func decodeEvent[E any](data bson.Raw) (any, error) {
+	var event E
+
+	err := bson.Unmarshal(data, &event)
 	if err != nil {
 		return nil, ParsingError{cause: err}
 	}
@@ -589,76 +586,43 @@ func parseChangeEvent(data bson.Raw, change *ChangeEvent) error {
 	}
 
 	switch change.OperationType {
-	case Insert:
-		var e InsertEvent
-		err = bson.Unmarshal(data, &e)
-		change.Event = e
-
-	case Update:
-		var e UpdateEvent
-		err = bson.Unmarshal(data, &e)
-		change.Event = e
-
-	case Replace:
-		var e ReplaceEvent
-		err = bson.Unmarshal(data, &e)
-		change.Event = e
-
-	case Delete:
-		var e DeleteEvent
-		err = bson.Unmarshal(data, &e)
-		change.Event = e
-
-	case Create:
-		var e CreateEvent
-		err = bson.Unmarshal(data, &e)
-		change.Event = e
-
+	case Insert, Update, Replace, Delete:
+		change.Event, err = parseDMLEvent(data, change.OperationType)
 	case Drop:
 		change.Event = DropEvent{}
-
 	case DropDatabase:
 		change.Event = DropDatabaseEvent{}
+	case ReshardCollection, RefineCollectionShardKey:
+		err = errors.Errorf("%s operation is not supported", change.OperationType)
+	case Create, CreateIndexes, DropIndexes, Modify, Rename, ShardCollection, Invalidate:
+		change.Event, err = parseDDLBody(data, change.OperationType)
+	}
 
+	return err
+}
+
+func parseDDLBody(data bson.Raw, opType OperationType) (any, error) {
+	var (
+		event any
+		err   error
+	)
+
+	switch opType { //nolint:exhaustive // parseChangeEvent passes only these types.
+	case Create:
+		event, err = decodeEvent[CreateEvent](data)
 	case CreateIndexes:
-		var e CreateIndexesEvent
-		err = bson.Unmarshal(data, &e)
-		change.Event = e
-
+		event, err = decodeEvent[CreateIndexesEvent](data)
 	case DropIndexes:
-		var e DropIndexesEvent
-		err = bson.Unmarshal(data, &e)
-		change.Event = e
-
+		event, err = decodeEvent[DropIndexesEvent](data)
 	case Modify:
-		var e ModifyEvent
-		err = bson.Unmarshal(data, &e)
-		change.Event = e
-
+		event, err = decodeEvent[ModifyEvent](data)
 	case Rename:
-		var e RenameEvent
-		err = bson.Unmarshal(data, &e)
-		change.Event = e
-
+		event, err = decodeEvent[RenameEvent](data)
 	case ShardCollection:
-		var e ShardCollectionEvent
-		err = bson.Unmarshal(data, &e)
-		change.Event = e
-
-	case ReshardCollection:
-		return errors.New("reshardCollection operation is not supported")
-	case RefineCollectionShardKey:
-		return errors.New("refineCollectionShardKey operation is not supported")
-
+		event, err = decodeEvent[ShardCollectionEvent](data)
 	case Invalidate:
-		var e InvalidateEvent
-		err = bson.Unmarshal(data, &e)
-		change.Event = e
+		event, err = decodeEvent[InvalidateEvent](data)
 	}
 
-	if err != nil {
-		return ParsingError{cause: err}
-	}
-
-	return nil
+	return event, err
 }

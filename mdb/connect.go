@@ -57,6 +57,34 @@ func (d *abortOnCloseDialer) DialContext(ctx context.Context, network, address s
 
 // Connect establishes a client connection to a MongoDB deployment using the provided URI.
 func Connect(ctx context.Context, uri string, cfg *config.Config) (*mongo.Client, error) {
+	opts, err := clientOptions(ctx, uri, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	conn, err := mongo.Connect(opts)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // The callers wrap it as a connect error.
+	}
+
+	err = util.CtxWithTimeout(ctx, config.PingTimeout, func(ctx context.Context) error {
+		return conn.Ping(ctx, nil)
+	})
+	if err != nil {
+		err1 := util.CtxWithTimeout(ctx, config.DisconnectTimeout, conn.Disconnect)
+		if err1 != nil {
+			log.Ctx(ctx).Warn("Disconnect: " + err1.Error())
+		}
+
+		return nil, errors.Wrap(err, "ping")
+	}
+
+	return conn, nil
+}
+
+// clientOptions returns the options of the client for uri, which is the source
+// or the target of cfg.
+func clientOptions(ctx context.Context, uri string, cfg *config.Config) (*options.ClientOptions, error) {
 	if uri == "" {
 		return nil, errors.New("invalid MongoDB URI")
 	}
@@ -82,37 +110,18 @@ func Connect(ctx context.Context, uri string, cfg *config.Config) (*mongo.Client
 		SetWriteConcern(writeconcern.Majority()).
 		SetTimeout(cfg.MongoDB.OperationTimeout)
 
-	compressors := config.DefaultClientCompressors()
-
-	if uri == cfg.Source && len(cfg.MongoDB.SourceCompressors) > 0 {
-		compressors = cfg.MongoDB.SourceCompressors
-	}
-
-	if uri == cfg.Target && len(cfg.MongoDB.TargetCompressors) > 0 {
-		compressors = cfg.MongoDB.TargetCompressors
-	}
-
 	role := "source"
 	if uri == cfg.Target {
 		role = "target"
-	}
 
-	log.New("connect").Infof("Config: %s client compressors: %v", role, compressors)
-
-	opts.SetCompressors(compressors)
-
-	if role == "target" {
 		opts.SetDialer(&abortOnCloseDialer{})
 	}
 
-	switch {
-	case opts.MaxPoolSize == nil:
-		log.New("connect").Infof("Config: %s client maxPoolSize: %d (driver default)", role, DriverDefaultMaxPoolSize)
-	case *opts.MaxPoolSize == 0:
-		log.New("connect").Infof("Config: %s client maxPoolSize: 0 (unlimited)", role)
-	default:
-		log.New("connect").Infof("Config: %s client maxPoolSize: %d", role, *opts.MaxPoolSize)
-	}
+	compressors := clientCompressors(uri, cfg)
+	log.New("connect").Infof("Config: %s client compressors: %v", role, compressors)
+	opts.SetCompressors(compressors)
+
+	logMaxPoolSize(role, opts.MaxPoolSize)
 
 	if config.MongoLogEnabled {
 		opts = opts.SetLoggerOptions(options.Logger().
@@ -120,24 +129,30 @@ func Connect(ctx context.Context, uri string, cfg *config.Config) (*mongo.Client
 			SetComponentLevel(config.MongoLogComponent, config.MongoLogLevel))
 	}
 
-	conn, err := mongo.Connect(opts)
-	if err != nil {
-		return nil, err //nolint:wrapcheck
+	return opts, nil
+}
+
+func clientCompressors(uri string, cfg *config.Config) []string {
+	if uri == cfg.Target && len(cfg.MongoDB.TargetCompressors) > 0 {
+		return cfg.MongoDB.TargetCompressors
 	}
 
-	err = util.CtxWithTimeout(ctx, config.PingTimeout, func(ctx context.Context) error {
-		return conn.Ping(ctx, nil)
-	})
-	if err != nil {
-		err1 := util.CtxWithTimeout(ctx, config.DisconnectTimeout, conn.Disconnect)
-		if err1 != nil {
-			log.Ctx(ctx).Warn("Disconnect: " + err1.Error())
-		}
-
-		return nil, errors.Wrap(err, "ping")
+	if uri == cfg.Source && len(cfg.MongoDB.SourceCompressors) > 0 {
+		return cfg.MongoDB.SourceCompressors
 	}
 
-	return conn, nil
+	return config.DefaultClientCompressors()
+}
+
+func logMaxPoolSize(role string, size *uint64) {
+	switch {
+	case size == nil:
+		log.New("connect").Infof("Config: %s client maxPoolSize: %d (driver default)", role, DriverDefaultMaxPoolSize)
+	case *size == 0:
+		log.New("connect").Infof("Config: %s client maxPoolSize: 0 (unlimited)", role)
+	default:
+		log.New("connect").Infof("Config: %s client maxPoolSize: %d", role, *size)
+	}
 }
 
 func sanitizeMongoURI(uri string) (string, error) {
@@ -170,7 +185,7 @@ func sanitizeMongoURI(uri string) (string, error) {
 	return ret, nil
 }
 
-//nolint:gochecknoglobals
+//nolint:gochecknoglobals // Read-only; a slice can't be a constant.
 var allowedConnStringOptions = []string{
 	"appname",
 	"replicaset",

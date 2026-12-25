@@ -20,7 +20,7 @@ var errMissingClusterTime = errors.New("missig clusterTime")
 func ClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, error) {
 	raw, err := m.Database("admin").RunCommand(ctx, bson.D{{"ping", 1}}).Raw()
 	if err != nil {
-		return bson.Timestamp{}, err //nolint:wrapcheck
+		return bson.Timestamp{}, err //nolint:wrapcheck // The callers add which cluster time they read.
 	}
 
 	t, i, ok := raw.Lookup("$clusterTime", "clusterTime").TimestampOK()
@@ -38,7 +38,7 @@ func AdvanceClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, e
 		{"data", bson.D{{"msg", "pcsm:tick"}}},
 	}).Raw()
 	if err != nil {
-		return bson.Timestamp{}, err //nolint:wrapcheck
+		return bson.Timestamp{}, err //nolint:wrapcheck // The callers add which cluster time they advance.
 	}
 
 	t, i, ok := raw.Lookup("$clusterTime", "clusterTime").TimestampOK()
@@ -141,7 +141,7 @@ func SayHello(ctx context.Context, m *mongo.Client) (*Hello, error) {
 
 		err := m.Database("admin").RunCommand(ctx, bson.D{{"hello", 1}}).Decode(result)
 		if err != nil {
-			return nil, err //nolint:wrapcheck
+			return nil, err //nolint:wrapcheck // The callers wrap it as a hello error.
 		}
 
 		return result, nil
@@ -155,7 +155,7 @@ func GetDBStats(ctx context.Context, m *mongo.Client, dbName string) (*DBStats, 
 
 		err := m.Database(dbName).RunCommand(ctx, bson.D{{"dbStats", 1}}).Decode(result)
 		if err != nil {
-			return nil, err //nolint:wrapcheck
+			return nil, err //nolint:wrapcheck // Left to the caller, as in SayHello.
 		}
 
 		return result, nil
@@ -205,7 +205,7 @@ func collStatsFromStorageStats(ctx context.Context, m *mongo.Client, db, coll st
 
 		cur, err := m.Database(db).Collection(coll).Aggregate(ctx, p)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return err //nolint:wrapcheck // NamespaceNotFound is checked below, the rest wrapped.
 		}
 
 		defer func() {
@@ -219,7 +219,7 @@ func collStatsFromStorageStats(ctx context.Context, m *mongo.Client, db, coll st
 		if !cur.Next(ctx) {
 			cerr := cur.Err()
 			if cerr != nil {
-				return cerr //nolint:wrapcheck
+				return cerr //nolint:wrapcheck // NamespaceNotFound is checked below, the rest wrapped.
 			}
 
 			return ErrNotFound
@@ -267,7 +267,7 @@ func collStatsFromDocsAggregation(ctx context.Context, m *mongo.Client, db, coll
 
 		cur, err := m.Database(db).Collection(coll).Aggregate(ctx, p)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return err //nolint:wrapcheck // NamespaceNotFound is checked below, the rest wrapped.
 		}
 
 		defer func() {
@@ -281,7 +281,7 @@ func collStatsFromDocsAggregation(ctx context.Context, m *mongo.Client, db, coll
 		if !cur.Next(ctx) {
 			cerr := cur.Err()
 			if cerr != nil {
-				return cerr //nolint:wrapcheck
+				return cerr //nolint:wrapcheck // NamespaceNotFound is checked below, the rest wrapped.
 			}
 
 			empty = true

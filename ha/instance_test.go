@@ -1,4 +1,4 @@
-package ha //nolint:testpackage
+package ha //nolint:testpackage // Builds an Instance from its unexported fields.
 
 import (
 	"context"
@@ -22,30 +22,36 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
+// updateMonitor sends each update command and its success to the channels,
+// dropping what does not fit.
+func updateMonitor(commands chan<- bson.Raw, completed chan<- struct{}) *event.CommandMonitor {
+	return &event.CommandMonitor{
+		Started: func(_ context.Context, e *event.CommandStartedEvent) {
+			if e.CommandName == "update" {
+				select {
+				case commands <- append(bson.Raw(nil), e.Command...):
+				default:
+				}
+			}
+		},
+		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
+			if e.CommandName == "update" {
+				select {
+				case completed <- struct{}{}:
+				default:
+				}
+			}
+		},
+	}
+}
+
 func TestInstancePeriodicHeartbeatWithoutSetRole(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		commands := make(chan bson.Raw, 1)
 		completed := make(chan struct{}, 1)
-		opts := options.Client().SetMonitor(&event.CommandMonitor{
-			Started: func(_ context.Context, e *event.CommandStartedEvent) {
-				if e.CommandName == "update" {
-					select {
-					case commands <- append(bson.Raw(nil), e.Command...):
-					default:
-					}
-				}
-			},
-			Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
-				if e.CommandName == "update" {
-					select {
-					case completed <- struct{}{}:
-					default:
-					}
-				}
-			},
-		})
+		opts := options.Client().SetMonitor(updateMonitor(commands, completed))
 		require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment",
 			drivertest.NewMockDeployment(bson.D{{"ok", 1}, {"n", 1}})))
 		client, err := mongo.Connect(opts)
@@ -98,17 +104,8 @@ func TestInstancePeriodicHeartbeatWithoutSetRole(t *testing.T) {
 		// Time advances only inside the synctest bubble.
 		<-time.After(config.InstanceHeartbeatInterval)
 		synctest.Wait()
-		select {
-		case <-completed:
-		default:
-			require.FailNow(t, "periodic tick did not complete a heartbeat without SetRole")
-		}
-		var command bson.Raw
-		select {
-		case command = <-commands:
-		default:
-			require.FailNow(t, "completed heartbeat had no observed update command")
-		}
+		receiveNow(t, completed, "periodic tick did not complete a heartbeat without SetRole")
+		command := receiveNow(t, commands, "completed heartbeat had no observed update command")
 		assert.Equal(t, config.PCSMDatabase, command.Lookup("$db").StringValue())
 		assert.Equal(t, config.InstancesCollection, command.Lookup("update").StringValue())
 		update := command.Lookup("updates").Array().Index(0).Document()
@@ -126,12 +123,23 @@ func TestInstancePeriodicHeartbeatWithoutSetRole(t *testing.T) {
 
 		cancel()
 		synctest.Wait()
-		select {
-		case <-done:
-		default:
-			require.FailNow(t, "instance heartbeat loop did not exit on cancellation")
-		}
+		receiveNow(t, done, "instance heartbeat loop did not exit on cancellation")
 	})
+}
+
+// receiveNow returns what is ready in ch, and fails the test with message when
+// nothing is.
+func receiveNow[T any](t *testing.T, ch <-chan T, message string) T {
+	t.Helper()
+
+	var v T
+	select {
+	case v = <-ch:
+	default:
+		require.FailNow(t, message)
+	}
+
+	return v
 }
 
 // newTestInstance builds an Instance with only the in-memory fields needed

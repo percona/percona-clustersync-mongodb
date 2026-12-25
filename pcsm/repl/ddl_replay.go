@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -79,6 +80,10 @@ func (p *PendingDDL) String() string {
 
 	return fmt.Sprintf("%s %s at %d.%d", p.Op, ns, p.ClusterTime.T, p.ClusterTime.I)
 }
+
+// renamePreStates is the length of [PendingDDL.Pre] of a rename: the old name,
+// then the new one.
+const renamePreStates = 2
 
 // newPendingDDL describes change before it is sent. A rename also reads the
 // target state of both names, under every collision resolution: after a crash
@@ -160,7 +165,7 @@ var ErrAmbiguousRename = errors.New("replayed rename has an ambiguous outcome on
 // a cross-database rename gives the destination a new one and publishes it
 // before it drops the old name.
 func (r *Repl) judgeRename(ctx context.Context, pending *PendingDDL) (renameOutcome, error) {
-	if len(pending.Pre) != 2 { //nolint:mnd
+	if len(pending.Pre) != renamePreStates {
 		return 0, errors.Errorf("pending %s has no saved target state", pending)
 	}
 
@@ -179,19 +184,27 @@ func (r *Repl) judgeRename(ctx context.Context, pending *PendingDDL) (renameOutc
 		// The destination was cleared for the rename, which has not run.
 		return renameNotStarted, nil
 
-	case preOld.Exists && !oldNow.Exists && newNow.Exists:
-		sameDB := pending.DB == pending.ToDB
-		if sameDB && newNow.SameAs(preOld) {
-			return renameApplied, nil
-		}
-
-		if !sameDB && !newNow.SameAs(preNew) {
-			return renameApplied, nil
-		}
+	case preOld.Exists && !oldNow.Exists && pending.renamedInto(newNow):
+		return renameApplied, nil
 	}
 
 	return 0, errors.Wrapf(ErrAmbiguousRename,
 		"%s: before %s, now %s", pending, describeStates(preOld, preNew), describeStates(oldNow, newNow))
+}
+
+// renamedInto reports whether the destination, now in state, holds what the
+// rename moved. A rename within a database keeps the collection; one across
+// databases makes a new collection, so the destination must only have changed.
+func (p *PendingDDL) renamedInto(state mdb.NamespaceState) bool {
+	if !state.Exists {
+		return false
+	}
+
+	if p.DB == p.ToDB {
+		return state.SameAs(p.Pre[0].State)
+	}
+
+	return !state.SameAs(p.Pre[1].State)
 }
 
 func describeStates(oldName, newName mdb.NamespaceState) string {
@@ -214,72 +227,61 @@ func describeState(s mdb.NamespaceState) string {
 // ddlTargetDatabases returns the source database names whose resolved target
 // databases a parsed DDL event may send a command to, and whether it may send
 // anything at all. A command's databases are checked before the event is saved,
-// so no claim save runs while the event is being applied. A source dropDatabase
-// follows its own disownment rules and gates nothing.
+// so no claim save runs while the event is being applied. The names mean nothing
+// when nothing is sent. A source dropDatabase follows its own disownment rules and
+// gates nothing.
 func (r *Repl) ddlTargetDatabases(change *ChangeEvent) ([]string, bool) {
 	db := change.Namespace.Database
 
-	switch change.OperationType { //nolint:exhaustive
+	switch change.OperationType { //nolint:exhaustive // The other events send nothing to the target.
 	case Create:
-		event := change.Event.(CreateEvent) //nolint:forcetypeassert
-		if event.IsTimeseries() {
-			return nil, false
-		}
+		event := change.Event.(CreateEvent) //nolint:forcetypeassert // DDL parsing supplied the create body.
 
-		known, exists := r.catalog.CollectionUUID(db, change.Namespace.Collection)
-		if exists && known != nil && change.CollectionUUID != nil {
-			// movePrimary replay or phantom create: catalog bookkeeping only.
-			return nil, false
-		}
-
-		return []string{db}, true
+		// A create leaked by a movePrimary is catalog bookkeeping only.
+		return []string{db}, !event.IsTimeseries() && !r.isMovePrimaryCreate(change)
 
 	case Drop:
-		known, _ := r.catalog.CollectionUUID(db, change.Namespace.Collection)
-		if change.CollectionUUID != nil && known != nil && !uuidEqual(known, change.CollectionUUID) {
-			return nil, false // stale phantom drop
-		}
-
-		return []string{db}, true
+		return []string{db}, !r.isMovePrimaryDrop(change)
 
 	case DropDatabase:
 		return nil, true
 
 	case CreateIndexes:
-		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert
-		for _, index := range event.OperationDescription.Indexes {
-			if index.Name != catalog.IDIndex {
-				return []string{db}, true
-			}
-		}
+		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert // DDL parsing supplied the createIndexes body.
 
-		return nil, false
+		return []string{db}, slices.ContainsFunc(event.OperationDescription.Indexes,
+			func(index *mdb.IndexSpecification) bool { return index.Name != catalog.IDIndex })
 
 	case DropIndexes:
 		return []string{db}, true
 
 	case Modify:
-		event := change.Event.(ModifyEvent) //nolint:forcetypeassert
-		if modifySends(&event.OperationDescription) {
-			return []string{db}, true
-		}
+		event := change.Event.(ModifyEvent) //nolint:forcetypeassert // DDL parsing supplied the modify body.
 
-		return nil, false
+		return []string{db}, modifySends(&event.OperationDescription)
 
 	case Rename:
-		event := change.Event.(RenameEvent) //nolint:forcetypeassert
-		to := event.OperationDescription.To.Database
-		if to == db || r.leavesScope(change) {
-			return []string{db}, true
-		}
-
-		return []string{db, to}, true
+		return r.renameTargetDatabases(change), true
 
 	case ShardCollection:
 		return []string{db}, r.targetIsSharded
 	}
 
 	return nil, false
+}
+
+// renameTargetDatabases returns the database of the old name and, when the
+// rename moves the collection to another database in scope, that one.
+func (r *Repl) renameTargetDatabases(change *ChangeEvent) []string {
+	db := change.Namespace.Database
+
+	//nolint:forcetypeassert // DDL parsing supplied the rename body.
+	to := change.Event.(RenameEvent).OperationDescription.To.Database
+	if to == db || r.leavesScope(change) {
+		return []string{db}
+	}
+
+	return []string{db, to}
 }
 
 // modifySends reports whether doModify sends a command for opts.
@@ -314,7 +316,9 @@ func (r *Repl) saveCheckpoint(ctx context.Context) error {
 		return nil
 	}
 
-	return errors.Wrap(save(ctx), "save checkpoint")
+	err := save(ctx)
+
+	return errors.Wrap(err, "save checkpoint")
 }
 
 // cloneRaw copies a resume token out of a buffer the stream reuses.

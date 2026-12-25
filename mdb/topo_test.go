@@ -1,4 +1,4 @@
-package mdb //nolint:testpackage
+package mdb_test
 
 import (
 	"testing"
@@ -6,6 +6,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
 func TestCollStats_DecodeFromFloat64(t *testing.T) {
@@ -20,7 +22,7 @@ func TestCollStats_DecodeFromFloat64(t *testing.T) {
 	data, err := bson.Marshal(input)
 	require.NoError(t, err)
 
-	var stats CollStats
+	var stats mdb.CollStats
 	err = bson.Unmarshal(data, &stats)
 	require.NoError(t, err)
 
@@ -32,6 +34,6 @@ func TestCollStats_DecodeFromFloat64(t *testing.T) {
 func TestShardingInfo_IsSharded(t *testing.T) {
 	t.Parallel()
 
-	assert.False(t, ShardingInfo{}.IsSharded())
-	assert.True(t, ShardingInfo{ShardKey: bson.D{{Key: "tenant", Value: 1}}}.IsSharded())
+	assert.False(t, mdb.ShardingInfo{}.IsSharded())
+	assert.True(t, mdb.ShardingInfo{ShardKey: bson.D{{Key: "tenant", Value: 1}}}.IsSharded())
 }

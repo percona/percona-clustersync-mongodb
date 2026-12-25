@@ -71,12 +71,12 @@ func TestClone_MappedDatabaseIsClonedIntoResolvedTarget(t *testing.T) {
 			t.Parallel()
 
 			ctx := t.Context()
-			source := connect(t, sourceURI)
+			source := connect(ctx, t, sourceURI)
 			// The target is seeded and inspected through a client the
 			// recorder does not see.
-			inspect := connect(t, targetURI)
+			inspect := connect(ctx, t, targetURI)
 			var commands commandLog
-			target := connectWithMonitor(t, targetURI, commands.monitor())
+			target := connectWithMonitor(ctx, t, targetURI, commands.monitor())
 			src := uniqueDB("pcsm403_src")
 			dst := uniqueDB("pcsm403_dst")
 			dropAfter(t, []*mongo.Client{source, inspect}, src, dst)
@@ -140,10 +140,10 @@ func TestCloneStart_MappingCollisionFailsBeforeAnyTargetWrite(t *testing.T) {
 			t.Parallel()
 
 			ctx := t.Context()
-			source := connect(t, sourceURI)
-			inspect := connect(t, targetURI)
+			source := connect(ctx, t, sourceURI)
+			inspect := connect(ctx, t, targetURI)
 			var commands commandLog
-			target := connectWithMonitor(t, targetURI, commands.monitor())
+			target := connectWithMonitor(ctx, t, targetURI, commands.monitor())
 			a := uniqueDB("pcsm403_a")
 			b := uniqueDB("pcsm403_b")
 			dropAfter(t, []*mongo.Client{source, inspect}, a, b)
@@ -215,10 +215,10 @@ func TestCloneStart_MappedNamespaceTooLongFailsBeforePreparing(t *testing.T) {
 			t.Parallel()
 
 			ctx := t.Context()
-			source := connect(t, sourceURI)
-			inspect := connect(t, targetURI)
+			source := connect(ctx, t, sourceURI)
+			inspect := connect(ctx, t, targetURI)
 			var commands commandLog
-			target := connectWithMonitor(t, targetURI, commands.monitor())
+			target := connectWithMonitor(ctx, t, targetURI, commands.monitor())
 			src := uniqueDB("pcsm403_src")                       // 36 bytes
 			dst := uniqueDB("pcsm403_long_target_database_name") // 58 bytes
 			dropAfter(t, []*mongo.Client{source, inspect}, src, dst)

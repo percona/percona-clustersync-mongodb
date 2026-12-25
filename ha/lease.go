@@ -203,7 +203,7 @@ func (m *Instance) tryInsertLease(ctx context.Context) error {
 			{fieldExpiresAt, now.Add(m.leaseTTL)},
 		})
 
-		return err //nolint:wrapcheck
+		return err //nolint:wrapcheck // The caller checks for a duplicate key, then wraps.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
 	return err //nolint:wrapcheck // caller inspects for duplicate-key
@@ -214,12 +214,57 @@ func (m *Instance) tryInsertLease(ctx context.Context) error {
 // absent or held by another instance; the caller disambiguates. A match
 // renews the lease for the same instance ID or acquires it for a different one.
 func (m *Instance) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bool, error) {
+	// Filter without upsert may use $expr/$$NOW: take when we hold it or it expired.
+	filter := bson.D{{"_id", LeaseID}, {"$expr", bson.D{{"$or", bson.A{
+		bson.D{{"$eq", bson.A{"$" + fieldInstanceID, m.instanceID}}},
+		bson.D{{"$lte", bson.A{"$" + fieldExpiresAt, aggNow}}},
+	}}}}}
+
+	var (
+		updatedLease Lease
+		matched      bool
+	)
+
+	// ErrNoDocuments is the normal "filter did not match" outcome, not an error
+	// to retry, so it is absorbed inside the closure.
+	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
+		decodeErr := m.leaseColl().FindOneAndUpdate(
+			ctx, filter, m.leaseUpdate(),
+			options.FindOneAndUpdate().SetReturnDocument(options.After),
+		).Decode(&updatedLease)
+		if errors.Is(decodeErr, mongo.ErrNoDocuments) {
+			matched = false
+
+			return nil
+		}
+		if decodeErr != nil {
+			return decodeErr //nolint:wrapcheck // Wrapped below, after the retries.
+		}
+
+		matched = true
+
+		return nil
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	if err != nil {
+		return leaseAttempt{}, false, errors.Wrap(err, "take or renew lease")
+	}
+
+	if !matched {
+		return leaseAttempt{}, false, nil
+	}
+
+	return leaseAttempt{Acquired: true, Term: updatedLease.Term}, true, nil
+}
+
+// leaseUpdate returns the update that takes the lease, or renews it when this
+// instance already holds it.
+func (m *Instance) leaseUpdate() mongo.Pipeline {
 	ttlMS := m.leaseTTL.Milliseconds()
 
 	// isRenew is true when this instance already holds the lease in the pre-image.
 	isRenew := bson.D{{"$eq", bson.A{"$" + fieldInstanceID, m.instanceID}}}
 
-	pipeline := mongo.Pipeline{
+	return mongo.Pipeline{
 		{{"$set", bson.D{
 			{fieldGroup, m.group},
 			{fieldInstanceID, m.instanceID},
@@ -239,47 +284,6 @@ func (m *Instance) tryTakeOrRenewExisting(ctx context.Context) (leaseAttempt, bo
 			}}}},
 		}}},
 	}
-
-	// Filter without upsert may use $expr/$$NOW: take when we hold it or it expired.
-	filter := bson.D{{"_id", LeaseID}, {"$expr", bson.D{{"$or", bson.A{
-		bson.D{{"$eq", bson.A{"$" + fieldInstanceID, m.instanceID}}},
-		bson.D{{"$lte", bson.A{"$" + fieldExpiresAt, aggNow}}},
-	}}}}}
-
-	var (
-		updatedLease Lease
-		matched      bool
-	)
-
-	// ErrNoDocuments is the normal "filter did not match" outcome, not an error
-	// to retry, so it is absorbed inside the closure.
-	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		decodeErr := m.leaseColl().FindOneAndUpdate(
-			ctx, filter, pipeline,
-			options.FindOneAndUpdate().SetReturnDocument(options.After),
-		).Decode(&updatedLease)
-		if errors.Is(decodeErr, mongo.ErrNoDocuments) {
-			matched = false
-
-			return nil
-		}
-		if decodeErr != nil {
-			return decodeErr //nolint:wrapcheck
-		}
-
-		matched = true
-
-		return nil
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-	if err != nil {
-		return leaseAttempt{}, false, errors.Wrap(err, "take or renew lease")
-	}
-
-	if !matched {
-		return leaseAttempt{}, false, nil
-	}
-
-	return leaseAttempt{Acquired: true, Term: updatedLease.Term}, true, nil
 }
 
 // releaseLease expires the lease (only if this instance still holds it) so a
@@ -297,7 +301,7 @@ func (m *Instance) releaseLease(ctx context.Context) error {
 			},
 		)
 
-		return err //nolint:wrapcheck
+		return err //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
 	return errors.Wrap(err, "release lease")
@@ -337,7 +341,7 @@ func (m *Instance) AdvanceTerm(ctx context.Context, to LeaseTerm) (bool, error) 
 			return nil
 		}
 
-		return err //nolint:wrapcheck // RunWithRetry classifies the raw driver error
+		return err //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return false, errors.Wrap(err, "advance lease term")
@@ -357,7 +361,7 @@ func DeleteLease(ctx context.Context, target *mongo.Client) error {
 			Collection(config.LeaseCollection).
 			DeleteMany(ctx, bson.D{})
 
-		return err //nolint:wrapcheck
+		return err //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
 	return errors.Wrap(err, "delete lease")

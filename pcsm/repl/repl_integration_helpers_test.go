@@ -17,6 +17,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 
+	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
@@ -31,10 +32,10 @@ func runReplIntegrationTest(t *testing.T, fn func(context.Context)) {
 	}))
 }
 
-func disconnectReplTestClient(t *testing.T, client *mongo.Client) {
+func disconnectReplTestClient(ctx context.Context, t *testing.T, client *mongo.Client) {
 	t.Helper()
 
-	require.NoError(t, util.CtxWithTimeout(context.Background(), 10*time.Second, client.Disconnect))
+	require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), 10*time.Second, client.Disconnect))
 }
 
 func newReplTestReplicaSet(ctx context.Context, t *testing.T) string {
@@ -45,20 +46,17 @@ func newReplTestReplicaSet(ctx context.Context, t *testing.T) string {
 		mongoVersion = "8.0.29-13"
 	}
 
-	mongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        "percona/percona-server-mongodb:" + mongoVersion,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd: []string{
-				"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-				"--wiredTigerCacheSizeGB", "0.5",
-				"--replSet", "rs0", "--port", "27017",
-				"--setParameter", "enableTestCommands=1",
-			},
-			WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
-		},
-		Started: true,
-	})
+	mongod, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+mongoVersion,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
+			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+			"--wiredTigerCacheSizeGB", "0.5",
+			"--replSet", "rs0", "--port", "27017",
+			"--setParameter", "enableTestCommands=1",
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(60*time.Second),
+		))
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), 10*time.Second,
@@ -99,4 +97,43 @@ func newReplTestReplicaSet(ctx context.Context, t *testing.T) string {
 	require.NoError(t, probe.Database("pcsm_readiness").Drop(ctx))
 
 	return uri
+}
+
+// startTestWatch runs watchChangeEvents from startAt until ctx ends and returns
+// its events. The test ends only after the watcher did.
+func startTestWatch(ctx context.Context, t *testing.T, r *Repl, startAt bson.Timestamp) <-chan *ChangeEvent {
+	t.Helper()
+
+	changeCh := make(chan *ChangeEvent)
+	watchErr := make(chan error, 1)
+	go func() {
+		watchErr <- r.watchChangeEvents(ctx,
+			options.ChangeStream().SetStartAtOperationTime(&startAt), changeCh, nil)
+	}()
+
+	t.Cleanup(func() {
+		require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), 10*time.Second,
+			func(cleanupCtx context.Context) error {
+				return drainTestWatch(cleanupCtx, changeCh, watchErr)
+			}))
+	})
+
+	return changeCh
+}
+
+// drainTestWatch discards events until the watcher returns.
+func drainTestWatch(ctx context.Context, changeCh <-chan *ChangeEvent, watchErr <-chan error) error {
+	for {
+		select {
+		case <-changeCh:
+		case err := <-watchErr:
+			if err == nil || errors.Is(err, context.Canceled) {
+				return nil
+			}
+
+			return errors.Wrap(err, "watchChangeEvents stopped")
+		case <-ctx.Done():
+			return errors.Wrap(ctx.Err(), "watchChangeEvents did not stop after cancellation")
+		}
+	}
 }

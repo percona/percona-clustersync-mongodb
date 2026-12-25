@@ -34,7 +34,7 @@ type targetPort interface {
 	// is not success.
 	dropDatabase(ctx context.Context, db string) error
 	// createCollection creates ns with the create command's options.
-	createCollection(ctx context.Context, ns targetNamespace, options bson.D) error
+	createCollection(ctx context.Context, ns targetNamespace, opts bson.D) error
 	// dropCollection drops ns. A non-nil uuid guards it: the server drops ns
 	// only while ns holds the collection with that UUID.
 	dropCollection(ctx context.Context, ns targetNamespace, uuid *bson.Binary) error
@@ -122,7 +122,7 @@ func (t mongoTarget) listCollections(
 ) (map[string]mdb.NamespaceState, error) {
 	states, err := mdb.GetNamespaceStates(ctx, t.client, db, colls...)
 	if err != nil {
-		return nil, err //nolint:wrapcheck
+		return nil, err //nolint:wrapcheck // GetNamespaceStates names the database.
 	}
 
 	mongos, err := t.isMongos(ctx)
@@ -167,7 +167,7 @@ func (t mongoTarget) listCollections(
 // dropDatabase sends dropDatabase as a command, so the server's error is
 // kept: [mongo.Database.Drop] reports NamespaceNotFound as success.
 func (t mongoTarget) dropDatabase(ctx context.Context, db string) error {
-	//nolint:forbidigo,wrapcheck // Admission drops must not admit the database they drop.
+	//nolint:forbidigo,wrapcheck // Admission drops must not admit the database they drop; the caller wraps.
 	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		err := t.client.Database(db).RunCommand(ctx, bson.D{
 			{"dropDatabase", 1},
@@ -178,13 +178,15 @@ func (t mongoTarget) dropDatabase(ctx context.Context, db string) error {
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }
 
-func (t mongoTarget) createCollection(ctx context.Context, ns targetNamespace, options bson.D) error {
-	cmd := append(bson.D{{createCommand, ns.coll}}, options...)
+func (t mongoTarget) createCollection(ctx context.Context, ns targetNamespace, opts bson.D) error {
+	cmd := append(bson.D{{createCommand, ns.coll}}, opts...)
 	cmd = append(cmd, bson.E{writeConcernOption, bson.D{{"w", majorityWriteConcern}}})
 
 	//nolint:forbidigo,wrapcheck // Admitted by the caller; the closure wraps the error.
 	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		return errors.Wrapf(t.client.Database(ns.db).RunCommand(ctx, cmd).Err(), "create %s", ns)
+		err := t.client.Database(ns.db).RunCommand(ctx, cmd).Err()
+
+		return errors.Wrapf(err, "create %s", ns)
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }
 
@@ -220,7 +222,9 @@ func (t mongoTarget) renameCollection(
 
 	//nolint:forbidigo,wrapcheck // Admitted by the caller; the closure wraps the error.
 	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		return errors.Wrapf(t.client.Database("admin").RunCommand(ctx, cmd).Err(), "rename %s to %s", from, to)
+		err := t.client.Database("admin").RunCommand(ctx, cmd).Err()
+
+		return errors.Wrapf(err, "rename %s to %s", from, to)
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }
 
@@ -255,14 +259,12 @@ func (t mongoTarget) renameFeasible(ctx context.Context, from, to targetNamespac
 		return nil
 	}
 
-	config := t.client.Database("config")
-
 	var coll struct {
 		Unsplittable bool `bson:"unsplittable"`
 		Dropped      bool `bson:"dropped"`
 	}
 
-	err = config.Collection("collections").FindOne(ctx, bson.D{{"_id", from.String()}}).Decode(&coll)
+	err = t.client.Database("config").Collection("collections").FindOne(ctx, bson.D{{"_id", from.String()}}).Decode(&coll)
 	switch {
 	case err == nil && !coll.Unsplittable && !coll.Dropped:
 		return errors.Wrapf(ErrRenameInfeasible, "%s is sharded on the target", from)
@@ -270,10 +272,25 @@ func (t mongoTarget) renameFeasible(ctx context.Context, from, to targetNamespac
 		return errors.Wrap(err, "read config.collections")
 	}
 
-	cur, err := config.Collection("databases").Find(ctx,
-		bson.D{{"_id", bson.D{{inOperator, bson.A{from.db, to.db}}}}})
+	primaries, err := t.primaryShards(ctx, from.db, to.db)
 	if err != nil {
-		return errors.Wrap(err, "read config.databases")
+		return err
+	}
+
+	if primaries[from.db] != primaries[to.db] {
+		return errors.Wrapf(ErrRenameInfeasible, "%s and %s have different primary shards on the target",
+			from.db, to.db)
+	}
+
+	return nil
+}
+
+// primaryShards returns the primary shard of each database by name.
+func (t mongoTarget) primaryShards(ctx context.Context, names ...string) (map[string]string, error) {
+	cur, err := t.client.Database("config").Collection("databases").Find(ctx,
+		bson.D{{"_id", bson.D{{inOperator, names}}}})
+	if err != nil {
+		return nil, errors.Wrap(err, "read config.databases")
 	}
 
 	var dbs []struct {
@@ -283,7 +300,7 @@ func (t mongoTarget) renameFeasible(ctx context.Context, from, to targetNamespac
 
 	err = cur.All(ctx, &dbs)
 	if err != nil {
-		return errors.Wrap(err, "read config.databases")
+		return nil, errors.Wrap(err, "read config.databases")
 	}
 
 	primaries := map[string]string{}
@@ -291,10 +308,5 @@ func (t mongoTarget) renameFeasible(ctx context.Context, from, to targetNamespac
 		primaries[db.ID] = db.Primary
 	}
 
-	if primaries[from.db] != primaries[to.db] {
-		return errors.Wrapf(ErrRenameInfeasible, "%s and %s have different primary shards on the target",
-			from.db, to.db)
-	}
-
-	return nil
+	return primaries, nil
 }
