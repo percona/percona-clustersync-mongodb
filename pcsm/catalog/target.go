@@ -167,7 +167,7 @@ func (t mongoTarget) listCollections(
 // dropDatabase sends dropDatabase as a command, so the server's error is
 // kept: [mongo.Database.Drop] reports NamespaceNotFound as success.
 func (t mongoTarget) dropDatabase(ctx context.Context, db string) error {
-	//nolint:forbidigo,wrapcheck // Admission drops must not admit the database they drop.
+	//nolint:forbidigo,wrapcheck // Admission drops must not admit the database they drop; the caller wraps.
 	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
 		err := t.client.Database(db).RunCommand(ctx, bson.D{
 			{"dropDatabase", 1},

@@ -341,7 +341,7 @@ func (m *Instance) AdvanceTerm(ctx context.Context, to LeaseTerm) (bool, error) 
 			return nil
 		}
 
-		return err //nolint:wrapcheck // RunWithRetry classifies the raw driver error
+		return err //nolint:wrapcheck // Wrapped below, after the retries.
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 	if err != nil {
 		return false, errors.Wrap(err, "advance lease term")
