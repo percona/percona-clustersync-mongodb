@@ -260,7 +260,7 @@ func TestRoute_NonCappedIgnoresCappedRouting(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Mock bulkWriter and helpers for barrier deadlock tests
+// Barrier deadlock tests and their mock bulkWriter
 // ---------------------------------------------------------------------------
 
 // mockBulkWriter implements bulkWriter with configurable failure behavior.

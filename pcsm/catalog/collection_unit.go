@@ -134,6 +134,8 @@ func (c *Catalog) createOwned(ctx context.Context, ns Namespace, options bson.D)
 	return c.createAndClaim(ctx, ns, options)
 }
 
+// takeUnreadCreate reports whether [Catalog.markUnreadCreate] marked ns, and
+// removes the mark.
 func (c *Catalog) takeUnreadCreate(ns Namespace) bool {
 	c.lock.Lock()
 	defer c.lock.Unlock()

@@ -160,7 +160,7 @@ func TestDoModifyIndexOption(t *testing.T) {
 		}
 		seedIndex(t, cat, db, coll, uniqueSpec)
 
-		// Two-step conversion matching production flow (catalog.go:934-953):
+		// Two-step conversion matching finalizeUniqueIndex:
 		// MongoDB requires prepareUnique=true before unique=true.
 		err := cat.doModifyIndexOption(ctx, db, coll, indexName, "prepareUnique", true)
 		require.NoError(t, err)
