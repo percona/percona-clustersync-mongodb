@@ -239,12 +239,6 @@ func TestRecoverJoinsPreviousRunMonitors(t *testing.T) {
 	})
 }
 
-func finishedLifecycleCloner() *mockCloner {
-	return &mockCloner{status: clone.Status{
-		FinishTime: time.Unix(1, 0), FinishTS: bson.Timestamp{T: 1},
-	}}
-}
-
 func pausedPipelineWithExitingRun(t *testing.T, cln Cloner) (*PCSM, *drainingReplicator, func()) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -288,4 +282,10 @@ func pausedPipelineWithExitingRun(t *testing.T, cln Cloner) (*PCSM, *drainingRep
 	await(old.tailObserved)
 
 	return p, old, release
+}
+
+func finishedLifecycleCloner() *mockCloner {
+	return &mockCloner{status: clone.Status{
+		FinishTime: time.Unix(1, 0), FinishTS: bson.Timestamp{T: 1},
+	}}
 }

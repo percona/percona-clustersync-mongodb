@@ -27,93 +27,6 @@ type sentCommand struct {
 	Database string
 }
 
-// sentCommands records every command a client sends.
-type sentCommands struct {
-	lock sync.Mutex
-	sent []sentCommand
-}
-
-func (s *sentCommands) started(_ context.Context, e *event.CommandStartedEvent) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	s.sent = append(s.sent, sentCommand{Name: e.CommandName, Database: e.DatabaseName})
-}
-
-// all returns the commands sent so far, nil when there is none.
-func (s *sentCommands) all() []sentCommand {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	return slices.Clone(s.sent)
-}
-
-// names returns the names of the commands sent so far, nil when there is
-// none.
-func (s *sentCommands) names() []string {
-	sent := s.all()
-	if len(sent) == 0 {
-		return nil
-	}
-
-	names := make([]string, len(sent))
-	for i, command := range sent {
-		names[i] = command.Name
-	}
-
-	return names
-}
-
-// newMockTargetCatalog returns a catalog whose target is the driver's mock
-// deployment, answering with responses in order, and the record of every
-// command the catalog sends to it. A command beyond the responses fails.
-func newMockTargetCatalog(
-	t *testing.T,
-	resolution CollisionResolution,
-	resolver sel.Resolver,
-	responses ...bson.D,
-) (*Catalog, *sentCommands) {
-	t.Helper()
-
-	sent := &sentCommands{}
-	deployment := drivertest.NewMockDeployment(responses...)
-	opts := options.Client().SetMonitor(&event.CommandMonitor{Started: sent.started})
-	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", deployment))
-	client, err := mongo.Connect(opts)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
-
-	return NewCatalog(nil, client, mdb.ServerVersion{}, resolution, resolver), sent
-}
-
-// mockListCollections is the target's answer to listCollections on db.
-func mockListCollections(db string, colls ...string) bson.D {
-	batch := make(bson.A, len(colls))
-	for i, coll := range colls {
-		batch[i] = bson.D{{"name", coll}}
-	}
-
-	return bson.D{
-		{"ok", 1},
-		{"cursor", bson.D{
-			{"id", int64(0)},
-			{"ns", db + ".$cmd.listCollections"},
-			{"firstBatch", batch},
-		}},
-	}
-}
-
-// mappedResolver returns a resolver with the given namespace mapping and no
-// namespace filter.
-func mappedResolver(t *testing.T, mapping map[string]string) sel.Resolver {
-	t.Helper()
-
-	resolver, err := sel.NewResolver(nil, nil, mapping)
-	require.NoError(t, err)
-
-	return resolver
-}
-
 var allResolutions = []CollisionResolution{ //nolint:gochecknoglobals // Shared by table tests.
 	CollisionFailDatabases, CollisionDropDatabases, CollisionFailCollections, CollisionDropCollections,
 }
@@ -424,4 +337,91 @@ func TestApplySourceDropDatabaseDropCollsUnrecordedDropsResolvedTarget(t *testin
 			})
 		}
 	}
+}
+
+// mockListCollections is the target's answer to listCollections on db.
+func mockListCollections(db string, colls ...string) bson.D {
+	batch := make(bson.A, len(colls))
+	for i, coll := range colls {
+		batch[i] = bson.D{{"name", coll}}
+	}
+
+	return bson.D{
+		{"ok", 1},
+		{"cursor", bson.D{
+			{"id", int64(0)},
+			{"ns", db + ".$cmd.listCollections"},
+			{"firstBatch", batch},
+		}},
+	}
+}
+
+// sentCommands records every command a client sends.
+type sentCommands struct {
+	lock sync.Mutex
+	sent []sentCommand
+}
+
+func (s *sentCommands) started(_ context.Context, e *event.CommandStartedEvent) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	s.sent = append(s.sent, sentCommand{Name: e.CommandName, Database: e.DatabaseName})
+}
+
+// all returns the commands sent so far, nil when there is none.
+func (s *sentCommands) all() []sentCommand {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	return slices.Clone(s.sent)
+}
+
+// names returns the names of the commands sent so far, nil when there is
+// none.
+func (s *sentCommands) names() []string {
+	sent := s.all()
+	if len(sent) == 0 {
+		return nil
+	}
+
+	names := make([]string, len(sent))
+	for i, command := range sent {
+		names[i] = command.Name
+	}
+
+	return names
+}
+
+// newMockTargetCatalog returns a catalog whose target is the driver's mock
+// deployment, answering with responses in order, and the record of every
+// command the catalog sends to it. A command beyond the responses fails.
+func newMockTargetCatalog(
+	t *testing.T,
+	resolution CollisionResolution,
+	resolver sel.Resolver,
+	responses ...bson.D,
+) (*Catalog, *sentCommands) {
+	t.Helper()
+
+	sent := &sentCommands{}
+	deployment := drivertest.NewMockDeployment(responses...)
+	opts := options.Client().SetMonitor(&event.CommandMonitor{Started: sent.started})
+	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", deployment))
+	client, err := mongo.Connect(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
+
+	return NewCatalog(nil, client, mdb.ServerVersion{}, resolution, resolver), sent
+}
+
+// mappedResolver returns a resolver with the given namespace mapping and no
+// namespace filter.
+func mappedResolver(t *testing.T, mapping map[string]string) sel.Resolver {
+	t.Helper()
+
+	resolver, err := sel.NewResolver(nil, nil, mapping)
+	require.NoError(t, err)
+
+	return resolver
 }

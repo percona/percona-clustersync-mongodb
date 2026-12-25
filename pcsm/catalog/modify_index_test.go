@@ -14,29 +14,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-func mustMarshal(t *testing.T, v any) bson.Raw {
-	t.Helper()
-
-	raw, err := bson.Marshal(v)
-	require.NoError(t, err)
-
-	return raw
-}
-
-func seedIndex(t *testing.T, cat *Catalog, db, coll string, spec *mdb.IndexSpecification) {
-	t.Helper()
-
-	dbCat, ok := cat.Databases[db]
-	if !ok {
-		dbCat = databaseCatalog{Collections: make(map[string]collectionCatalog)}
-		cat.Databases[db] = dbCat
-	}
-
-	collCat := dbCat.Collections[coll]
-	collCat.Indexes = append(collCat.Indexes, indexCatalogEntry{IndexSpecification: spec})
-	dbCat.Collections[coll] = collCat
-}
-
 //nolint:paralleltest,tparallel // The subtests change one index in turn.
 func TestDropAndRecreateIndex(t *testing.T) {
 	t.Parallel()
@@ -206,4 +183,27 @@ func TestDoModifyIndexOption(t *testing.T) {
 		}
 		assert.True(t, found, "index %q should exist after unique modification", indexName)
 	})
+}
+
+func mustMarshal(t *testing.T, v any) bson.Raw {
+	t.Helper()
+
+	raw, err := bson.Marshal(v)
+	require.NoError(t, err)
+
+	return raw
+}
+
+func seedIndex(t *testing.T, cat *Catalog, db, coll string, spec *mdb.IndexSpecification) {
+	t.Helper()
+
+	dbCat, ok := cat.Databases[db]
+	if !ok {
+		dbCat = databaseCatalog{Collections: make(map[string]collectionCatalog)}
+		cat.Databases[db] = dbCat
+	}
+
+	collCat := dbCat.Collections[coll]
+	collCat.Indexes = append(collCat.Indexes, indexCatalogEntry{IndexSpecification: spec})
+	dbCat.Collections[coll] = collCat
 }

@@ -17,38 +17,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-func runningDrainPipeline(t *testing.T, cln Cloner) (*PCSM, *drainingReplicator, <-chan struct{}) {
-	t.Helper()
-	r := &drainingReplicator{
-		doneObserved: make(chan struct{}),
-		tailObserved: make(chan struct{}),
-		releaseTail:  make(chan struct{}),
-	}
-	r.doneCh = make(chan struct{})
-	t.Cleanup(func() {
-		select {
-		case <-r.doneCh:
-		default:
-			close(r.doneCh)
-		}
-	})
-	r.startCalled = make(chan struct{}, 1)
-	close(r.releaseTail)
-	p := &PCSM{
-		lifecycleCtx: t.Context(), state: StatePaused, clone: cln, repl: r,
-		catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
-		onStateChanged: func(State) {},
-	}
-	if c, ok := cln.(interface{ attachRepl(r *drainingReplicator) }); ok {
-		c.attachRepl(r)
-	}
-	require.NoError(t, p.Resume(t.Context(), ResumeOptions{}))
-	<-r.doneObserved
-	<-r.startCalled
-
-	return p, r, p.runDone
-}
-
 func TestPause_PublishesPausedAfterMonitorCleanup(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -448,4 +416,36 @@ func TestFinalize_RechecksFailureAfterPreviousRun(t *testing.T) {
 		require.ErrorIs(t, err, r.drainError)
 		require.Zero(t, fin.calls.Load())
 	})
+}
+
+func runningDrainPipeline(t *testing.T, cln Cloner) (*PCSM, *drainingReplicator, <-chan struct{}) {
+	t.Helper()
+	r := &drainingReplicator{
+		doneObserved: make(chan struct{}),
+		tailObserved: make(chan struct{}),
+		releaseTail:  make(chan struct{}),
+	}
+	r.doneCh = make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-r.doneCh:
+		default:
+			close(r.doneCh)
+		}
+	})
+	r.startCalled = make(chan struct{}, 1)
+	close(r.releaseTail)
+	p := &PCSM{
+		lifecycleCtx: t.Context(), state: StatePaused, clone: cln, repl: r,
+		catalog:        catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
+		onStateChanged: func(State) {},
+	}
+	if c, ok := cln.(interface{ attachRepl(r *drainingReplicator) }); ok {
+		c.attachRepl(r)
+	}
+	require.NoError(t, p.Resume(t.Context(), ResumeOptions{}))
+	<-r.doneObserved
+	<-r.startCalled
+
+	return p, r, p.runDone
 }

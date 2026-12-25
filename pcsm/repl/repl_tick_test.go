@@ -224,23 +224,6 @@ func TestApplyTick_ReportsProgressOnlyWhenPoolIdle(t *testing.T) {
 	assert.Equal(t, tick, r.Status().LastReplicatedTime, "older ticks cannot regress reported progress")
 }
 
-// commitRoutedEvent drains one routed event into a bulk and runs the writer
-// to completion so the worker records the commit exactly as production does.
-func commitRoutedEvent(t *testing.T, w *worker) {
-	t.Helper()
-
-	w.currentBulkWrite = &mockBulkWriter{}
-	w.newBulkWriter = func() bulkWriter { return &mockBulkWriter{} }
-	w.pendingBulkCh = make(chan *pendingBulk, 1)
-	w.writerDone = make(chan struct{})
-
-	require.NoError(t, w.addToCurrentBulk(<-w.routedEventCh))
-
-	require.True(t, w.enqueueBulk())
-	close(w.pendingBulkCh)
-	w.runWriter(t.Context())
-}
-
 // Distinct change events can share a clusterTime (multi-document transactions,
 // applyOps). Idleness must be decided by exact event accounting, not by
 // comparing the committed and routed timestamps, or a tick and the
@@ -308,4 +291,21 @@ func TestPoolIdle_WriterFailureNeverReportsIdle(t *testing.T) {
 
 	assert.False(t, pool.Idle(), "a failed bulk leaves its events uncommitted")
 	assert.Equal(t, shared, *w.lastCommittedTS.Load(), "timestamp equality alone would have looked idle")
+}
+
+// commitRoutedEvent drains one routed event into a bulk and runs the writer
+// to completion so the worker records the commit exactly as production does.
+func commitRoutedEvent(t *testing.T, w *worker) {
+	t.Helper()
+
+	w.currentBulkWrite = &mockBulkWriter{}
+	w.newBulkWriter = func() bulkWriter { return &mockBulkWriter{} }
+	w.pendingBulkCh = make(chan *pendingBulk, 1)
+	w.writerDone = make(chan struct{})
+
+	require.NoError(t, w.addToCurrentBulk(<-w.routedEventCh))
+
+	require.True(t, w.enqueueBulk())
+	close(w.pendingBulkCh)
+	w.runWriter(t.Context())
 }

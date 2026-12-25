@@ -8,44 +8,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// docIDForWorker returns a document id whose documentKey hashes to workerIdx
-// in a pool of numWorkers, so a test can pick the worker an event routes to.
-func docIDForWorker(t *testing.T, workerIdx, numWorkers int) string {
-	t.Helper()
-
-	for i := range 10_000 {
-		id := "doc-" + strconv.Itoa(i)
-		raw, err := bson.Marshal(bson.D{{"_id", id}})
-		require.NoError(t, err)
-
-		if hashDocumentKey(raw, numWorkers) == workerIdx {
-			return id
-		}
-	}
-
-	require.FailNowf(t, "no document id found", "no id hashes to worker %d of %d", workerIdx, numWorkers)
-
-	return ""
-}
-
-// makeRacePool is makeTestPool with tiny queues: the race test builds
-// thousands of pools and never drains them.
-func makeRacePool(numWorkers int) *workerPool {
-	p := &workerPool{
-		workers:    make([]*worker, numWorkers),
-		numWorkers: numWorkers,
-	}
-
-	for i := range numWorkers {
-		p.workers[i] = &worker{
-			id:            strconv.Itoa(i),
-			routedEventCh: make(chan *routedEvent, 4),
-		}
-	}
-
-	return p
-}
-
 // TestCheckpoint_ConcurrentRouteNeverSkipsNewlyRoutedWorker is a guard, not a
 // proof: it can only fail when the scan is not snapshot-consistent with Route.
 //
@@ -124,4 +86,42 @@ func runRouteRace(t *testing.T, scan func(*workerPool) bson.Timestamp) {
 
 		require.Equalf(t, floor, scan(pool), "round %d: settled value", round)
 	}
+}
+
+// makeRacePool is makeTestPool with tiny queues: the race test builds
+// thousands of pools and never drains them.
+func makeRacePool(numWorkers int) *workerPool {
+	p := &workerPool{
+		workers:    make([]*worker, numWorkers),
+		numWorkers: numWorkers,
+	}
+
+	for i := range numWorkers {
+		p.workers[i] = &worker{
+			id:            strconv.Itoa(i),
+			routedEventCh: make(chan *routedEvent, 4),
+		}
+	}
+
+	return p
+}
+
+// docIDForWorker returns a document id whose documentKey hashes to workerIdx
+// in a pool of numWorkers, so a test can pick the worker an event routes to.
+func docIDForWorker(t *testing.T, workerIdx, numWorkers int) string {
+	t.Helper()
+
+	for i := range 10_000 {
+		id := "doc-" + strconv.Itoa(i)
+		raw, err := bson.Marshal(bson.D{{"_id", id}})
+		require.NoError(t, err)
+
+		if hashDocumentKey(raw, numWorkers) == workerIdx {
+			return id
+		}
+	}
+
+	require.FailNowf(t, "no document id found", "no id hashes to worker %d of %d", workerIdx, numWorkers)
+
+	return ""
 }

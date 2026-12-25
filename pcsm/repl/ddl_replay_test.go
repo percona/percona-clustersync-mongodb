@@ -19,31 +19,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// testToken builds a resume token whose KeyString starts with ts, followed by
-// tag so that tokens of one cluster time differ.
-func testToken(ts bson.Timestamp, tag byte) bson.Raw {
-	key := make([]byte, 10)
-	key[0] = 0x82
-	binary.BigEndian.PutUint32(key[1:5], ts.T)
-	binary.BigEndian.PutUint32(key[5:9], ts.I)
-	key[9] = tag
-
-	raw, err := bson.Marshal(bson.D{{Key: "_data", Value: hex.EncodeToString(key)}})
-	if err != nil {
-		panic(err)
-	}
-
-	return raw
-}
-
-func testUUID(b byte) *bson.Binary {
-	return &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte{b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b}}
-}
-
-func present(uuid byte) mdb.NamespaceState {
-	return mdb.NamespaceState{Exists: true, UUID: testUUID(uuid)}
-}
-
 // ddlCatalog scripts target listings and records the DDL sends.
 type ddlCatalog struct {
 	*mockCatalog
@@ -83,43 +58,6 @@ func (c *ddlCatalog) ReconcileRename(context.Context, string, string, string, st
 	c.reconciled++
 
 	return nil
-}
-
-// renameChange builds the source event of a rename of shop.a.
-func renameChange(t *testing.T, ts bson.Timestamp, id bson.Raw, toDB, to string) *ChangeEvent {
-	t.Helper()
-
-	raw, err := bson.Marshal(bson.D{
-		{Key: "_id", Value: id},
-		{Key: "operationType", Value: Rename},
-		{Key: "clusterTime", Value: ts},
-		{Key: "ns", Value: bson.D{{Key: "db", Value: "shop"}, {Key: "coll", Value: "a"}}},
-		{Key: "operationDescription", Value: bson.D{
-			{Key: "to", Value: bson.D{{Key: "db", Value: toDB}, {Key: "coll", Value: to}}},
-		}},
-	})
-	require.NoError(t, err)
-
-	change := &ChangeEvent{RawData: raw}
-	require.NoError(t, parseEventHeader(raw, &change.EventHeader))
-
-	return change
-}
-
-func newDDLTestRepl(t *testing.T, cat Catalog) *Repl {
-	t.Helper()
-
-	// A failed event parks a pause goroutine until doneCh closes. No
-	// execution closes it here: the test does.
-	doneCh := make(chan struct{})
-	t.Cleanup(func() { close(doneCh) })
-
-	return &Repl{
-		catalog: cat, resolver: sel.Resolver{},
-		pool:      makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
-		claimedAt: map[string]bson.Timestamp{"shop": {}, "archive": {}},
-		startTime: time.Now(), pauseCh: make(chan struct{}), doneCh: doneCh,
-	}
 }
 
 func TestApplyDDL_SavesAroundTargetWritingDDL(t *testing.T) {
@@ -390,17 +328,6 @@ func TestWorkerPool_ForgetDrainedUnpinsIdleWorkers(t *testing.T) {
 	require.Equal(t, bson.Timestamp{T: 50}, pool.ResumeBound())
 }
 
-func buildStreamOptions(t *testing.T, b *options.ChangeStreamOptionsBuilder) *options.ChangeStreamOptions {
-	t.Helper()
-
-	opts := &options.ChangeStreamOptions{}
-	for _, set := range b.List() {
-		require.NoError(t, set(opts))
-	}
-
-	return opts
-}
-
 func TestReadPosition_ReopensAfterLastQueuedEvent(t *testing.T) {
 	t.Parallel()
 
@@ -425,6 +352,17 @@ func TestReadPosition_ReopensAfterLastQueuedEvent(t *testing.T) {
 	require.Equal(t, restored,
 		buildStreamOptions(t, (&readPosition{start: streamStart{token: restored}}).options()).StartAfter,
 		"an execution restored from a token starts right after it")
+}
+
+func buildStreamOptions(t *testing.T, b *options.ChangeStreamOptionsBuilder) *options.ChangeStreamOptions {
+	t.Helper()
+
+	opts := &options.ChangeStreamOptions{}
+	for _, set := range b.List() {
+		require.NoError(t, set(opts))
+	}
+
+	return opts
 }
 
 func TestRecover_KeepsInvalidateTokenKind(t *testing.T) {
@@ -876,4 +814,66 @@ func TestReadPosition_InvalidateTokenRejectedTwiceIsTerminal(t *testing.T) {
 
 	pos.queued(testToken(bson.Timestamp{T: 6}, 1), false)
 	assert.True(t, isChangeStreamUnrecoverable(pos.watchError(rejected)), "not on an invalidate")
+}
+
+// testToken builds a resume token whose KeyString starts with ts, followed by
+// tag so that tokens of one cluster time differ.
+func testToken(ts bson.Timestamp, tag byte) bson.Raw {
+	key := make([]byte, 10)
+	key[0] = 0x82
+	binary.BigEndian.PutUint32(key[1:5], ts.T)
+	binary.BigEndian.PutUint32(key[5:9], ts.I)
+	key[9] = tag
+
+	raw, err := bson.Marshal(bson.D{{Key: "_data", Value: hex.EncodeToString(key)}})
+	if err != nil {
+		panic(err)
+	}
+
+	return raw
+}
+
+func present(uuid byte) mdb.NamespaceState {
+	return mdb.NamespaceState{Exists: true, UUID: testUUID(uuid)}
+}
+
+func newDDLTestRepl(t *testing.T, cat Catalog) *Repl {
+	t.Helper()
+
+	// A failed event parks a pause goroutine until doneCh closes. No
+	// execution closes it here: the test does.
+	doneCh := make(chan struct{})
+	t.Cleanup(func() { close(doneCh) })
+
+	return &Repl{
+		catalog: cat, resolver: sel.Resolver{},
+		pool:      makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
+		claimedAt: map[string]bson.Timestamp{"shop": {}, "archive": {}},
+		startTime: time.Now(), pauseCh: make(chan struct{}), doneCh: doneCh,
+	}
+}
+
+// renameChange builds the source event of a rename of shop.a.
+func renameChange(t *testing.T, ts bson.Timestamp, id bson.Raw, toDB, to string) *ChangeEvent {
+	t.Helper()
+
+	raw, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: id},
+		{Key: "operationType", Value: Rename},
+		{Key: "clusterTime", Value: ts},
+		{Key: "ns", Value: bson.D{{Key: "db", Value: "shop"}, {Key: "coll", Value: "a"}}},
+		{Key: "operationDescription", Value: bson.D{
+			{Key: "to", Value: bson.D{{Key: "db", Value: toDB}, {Key: "coll", Value: to}}},
+		}},
+	})
+	require.NoError(t, err)
+
+	change := &ChangeEvent{RawData: raw}
+	require.NoError(t, parseEventHeader(raw, &change.EventHeader))
+
+	return change
+}
+
+func testUUID(b byte) *bson.Binary {
+	return &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: []byte{b, b, b, b, b, b, b, b, b, b, b, b, b, b, b, b}}
 }

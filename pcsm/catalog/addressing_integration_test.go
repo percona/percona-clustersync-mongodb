@@ -207,44 +207,6 @@ func (a *addressing) index(t *testing.T, db, name string) *mdb.IndexSpecificatio
 	return listedIndexByName(t, t.Context(), a.target.admin, db, "items", name)
 }
 
-// sentIndex returns the name and the ns of the one index specification of a
-// recorded createIndexes.
-func sentIndex(t *testing.T, command bson.Raw) (string, string) {
-	t.Helper()
-
-	specs, err := command.Lookup("indexes").Array().Values()
-	require.NoError(t, err)
-	require.Len(t, specs, 1)
-	ns, ok := specs[0].Document().Lookup("ns").StringValueOK()
-	require.True(t, ok, "the specification must carry ns")
-
-	return specs[0].Document().Lookup("name").StringValue(), ns
-}
-
-func addressingIndex(t *testing.T, name, ns string, ttl *int64) *mdb.IndexSpecification {
-	t.Helper()
-
-	return &mdb.IndexSpecification{
-		Name:               name,
-		Namespace:          ns,
-		KeysDocument:       mustMarshal(t, bson.D{{name, 1}}),
-		Version:            2,
-		ExpireAfterSeconds: ttl,
-	}
-}
-
-// seedSourceIndex creates index name on source collection db.items, with a
-// partial filter the stored specification of the catalog does not have.
-func seedSourceIndex(t *testing.T, source *mongo.Database, name string) {
-	t.Helper()
-
-	_, err := source.Collection("items").Indexes().CreateOne(t.Context(), mongo.IndexModel{
-		Keys:    bson.D{{name, 1}},
-		Options: options.Index().SetName(name).SetPartialFilterExpression(bson.D{{"active", true}}),
-	})
-	require.NoError(t, err)
-}
-
 // Every catalog send addresses the target database its source database
 // resolves to, and nothing addresses the database named like the source.
 //
@@ -551,6 +513,18 @@ func runAddressingSequence(t *testing.T, a *addressing, resolver sel.Resolver, s
 	}
 }
 
+// seedSourceIndex creates index name on source collection db.items, with a
+// partial filter the stored specification of the catalog does not have.
+func seedSourceIndex(t *testing.T, source *mongo.Database, name string) {
+	t.Helper()
+
+	_, err := source.Collection("items").Indexes().CreateOne(t.Context(), mongo.IndexModel{
+		Keys:    bson.D{{name, 1}},
+		Options: options.Index().SetName(name).SetPartialFilterExpression(bson.D{{"active", true}}),
+	})
+	require.NoError(t, err)
+}
+
 // Under mapping a=b,b=c both source databases are in use at once: every
 // command for source a addresses b and every command for source b addresses
 // c. A name resolved twice would send the commands of a to c.
@@ -680,4 +654,30 @@ func TestCatalogSendsAddressEachPairOfMappingChain(t *testing.T) {
 	}
 
 	assert.Empty(t, cat.ClaimedDatabases())
+}
+
+func addressingIndex(t *testing.T, name, ns string, ttl *int64) *mdb.IndexSpecification {
+	t.Helper()
+
+	return &mdb.IndexSpecification{
+		Name:               name,
+		Namespace:          ns,
+		KeysDocument:       mustMarshal(t, bson.D{{name, 1}}),
+		Version:            2,
+		ExpireAfterSeconds: ttl,
+	}
+}
+
+// sentIndex returns the name and the ns of the one index specification of a
+// recorded createIndexes.
+func sentIndex(t *testing.T, command bson.Raw) (string, string) {
+	t.Helper()
+
+	specs, err := command.Lookup("indexes").Array().Values()
+	require.NoError(t, err)
+	require.Len(t, specs, 1)
+	ns, ok := specs[0].Document().Lookup("ns").StringValueOK()
+	require.True(t, ok, "the specification must carry ns")
+
+	return specs[0].Document().Lookup("name").StringValue(), ns
 }

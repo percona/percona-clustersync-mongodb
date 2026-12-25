@@ -20,57 +20,6 @@ var (
 	pastOrders  = Namespace{Database: "past", Collection: "orders"}
 )
 
-// failCollsCatalog builds a failColls catalog over port with the collections
-// owned claimed as the migration's own, each holding its current target state.
-func failCollsCatalog(t *testing.T, port *memoryTarget, owned ...Namespace) *Catalog {
-	t.Helper()
-
-	c := newPortCatalog(CollisionFailCollections, port)
-	for _, ns := range owned {
-		s, ok := port.state(ns)
-		require.True(t, ok, "owned %s must exist on the target", ns)
-		rec := CollectionClaim{UUID: s.UUID}
-		if s.View {
-			rec = CollectionClaim{View: s.Definition}
-		}
-		c.setCollectionClaim(ns, rec)
-	}
-
-	return c
-}
-
-func collectionPort(nss ...Namespace) *memoryTarget {
-	port := newMemoryTarget()
-	for _, ns := range nss {
-		port.put(ns, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
-	}
-
-	return port
-}
-
-func requireCollision(t *testing.T, err error, ns Namespace) {
-	t.Helper()
-
-	require.True(t, IsTargetDatabaseError(err), "a collision is never skippable: %v", err)
-	var collision NamespaceCollisionError
-	require.ErrorAs(t, err, &collision)
-	assert.Equal(t, []string{ns.String()}, collision.Namespaces)
-}
-
-func sends(port *memoryTarget, prefix string) []string {
-	port.mu.Lock()
-	defer port.mu.Unlock()
-
-	var out []string
-	for _, s := range port.sent {
-		if len(s) >= len(prefix) && s[:len(prefix)] == prefix {
-			out = append(out, s)
-		}
-	}
-
-	return out
-}
-
 func TestFailColls_Create(t *testing.T) {
 	t.Parallel()
 
@@ -501,4 +450,55 @@ func TestFailColls_CreateRetriedAfterAFailedRead(t *testing.T) {
 	assert.True(t, c.CollectionClaimed("shop", "orders"))
 	requireCollision(t, newPortCatalog(CollisionFailCollections, port).CreateCollection(t.Context(),
 		"shop", "orders", &CreateCollectionOptions{}), shopOrders)
+}
+
+func collectionPort(nss ...Namespace) *memoryTarget {
+	port := newMemoryTarget()
+	for _, ns := range nss {
+		port.put(ns, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
+	}
+
+	return port
+}
+
+// failCollsCatalog builds a failColls catalog over port with the collections
+// owned claimed as the migration's own, each holding its current target state.
+func failCollsCatalog(t *testing.T, port *memoryTarget, owned ...Namespace) *Catalog {
+	t.Helper()
+
+	c := newPortCatalog(CollisionFailCollections, port)
+	for _, ns := range owned {
+		s, ok := port.state(ns)
+		require.True(t, ok, "owned %s must exist on the target", ns)
+		rec := CollectionClaim{UUID: s.UUID}
+		if s.View {
+			rec = CollectionClaim{View: s.Definition}
+		}
+		c.setCollectionClaim(ns, rec)
+	}
+
+	return c
+}
+
+func requireCollision(t *testing.T, err error, ns Namespace) {
+	t.Helper()
+
+	require.True(t, IsTargetDatabaseError(err), "a collision is never skippable: %v", err)
+	var collision NamespaceCollisionError
+	require.ErrorAs(t, err, &collision)
+	assert.Equal(t, []string{ns.String()}, collision.Namespaces)
+}
+
+func sends(port *memoryTarget, prefix string) []string {
+	port.mu.Lock()
+	defer port.mu.Unlock()
+
+	var out []string
+	for _, s := range port.sent {
+		if len(s) >= len(prefix) && s[:len(prefix)] == prefix {
+			out = append(out, s)
+		}
+	}
+
+	return out
 }

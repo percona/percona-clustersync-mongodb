@@ -78,75 +78,6 @@ func (l *commandLog) leases() []string {
 	return append([]string(nil), l.leaseWrites...)
 }
 
-func failedRecord(t *testing.T, term int64) bson.D {
-	t.Helper()
-
-	data, err := bson.Marshal(bson.D{{"state", pcsm.StateFailed}})
-	require.NoError(t, err)
-
-	return bson.D{{"_id", recoveryID}, {"term", term}, {"data", bson.Raw(data)}}
-}
-
-// Mocked replies of the checkpoint document's commands.
-func claimed(record bson.D) bson.D { return bson.D{{"ok", 1}, {"value", record}} }
-func noDocument() bson.D           { return bson.D{{"ok", 1}, {"value", nil}} }
-func inserted() bson.D             { return bson.D{{"ok", 1}, {"n", 1}} }
-
-func duplicateKey() bson.D {
-	return bson.D{{"ok", 1}, {"n", 0}, {"writeErrors", bson.A{
-		bson.D{{"index", 0}, {"code", 11000}, {"errmsg", "E11000 duplicate key error"}},
-	}}}
-}
-
-// holdFirstFence wraps monitor so the first checkpoint fence blocks before it
-// is sent until release is called: a test can capture the tenure that issued
-// it before that tenure can end on its outcome.
-func holdFirstFence(t *testing.T, monitor *event.CommandMonitor) (*event.CommandMonitor, func()) {
-	t.Helper()
-
-	var first atomic.Bool
-	released := make(chan struct{})
-	release := sync.OnceFunc(func() { close(released) })
-	t.Cleanup(release)
-
-	return &event.CommandMonitor{
-		Started: func(ctx context.Context, e *event.CommandStartedEvent) {
-			if monitor != nil && monitor.Started != nil {
-				monitor.Started(ctx, e)
-			}
-
-			if e.CommandName == "findAndModify" &&
-				e.Command.Lookup("findAndModify").StringValue() == config.RecoveryCollection &&
-				first.CompareAndSwap(false, true) {
-				select {
-				case <-released:
-				case <-ctx.Done():
-				case <-t.Context().Done():
-				case <-time.After(10 * time.Second):
-				}
-			}
-		},
-	}, release
-}
-
-func mockedTarget(t *testing.T, monitor *event.CommandMonitor, responses ...bson.D) *mongo.Client {
-	t.Helper()
-
-	opts := options.Client().SetMonitor(monitor)
-	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", drivertest.NewMockDeployment(responses...)))
-	target, err := mongo.Connect(opts)
-	require.NoError(t, err)
-
-	return target
-}
-
-func currentTenure(s *server) *tenure {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.tenure
-}
-
 // TestHoldingDrivesTenures pins the controller against the holding
 // levels the lease loop reports: holding opens a tenure that fences the
 // checkpoint at its lease term, restores it and checkpoints under that lease term; the
@@ -469,4 +400,73 @@ func TestRunCheckpointingSavesOnSignal(t *testing.T) {
 			require.FailNow(t, "a signaled save did not reach the target before the next tick")
 		}
 	})
+}
+
+func failedRecord(t *testing.T, term int64) bson.D {
+	t.Helper()
+
+	data, err := bson.Marshal(bson.D{{"state", pcsm.StateFailed}})
+	require.NoError(t, err)
+
+	return bson.D{{"_id", recoveryID}, {"term", term}, {"data", bson.Raw(data)}}
+}
+
+func mockedTarget(t *testing.T, monitor *event.CommandMonitor, responses ...bson.D) *mongo.Client {
+	t.Helper()
+
+	opts := options.Client().SetMonitor(monitor)
+	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", drivertest.NewMockDeployment(responses...)))
+	target, err := mongo.Connect(opts)
+	require.NoError(t, err)
+
+	return target
+}
+
+// Mocked replies of the checkpoint document's commands.
+func claimed(record bson.D) bson.D { return bson.D{{"ok", 1}, {"value", record}} }
+func noDocument() bson.D           { return bson.D{{"ok", 1}, {"value", nil}} }
+func inserted() bson.D             { return bson.D{{"ok", 1}, {"n", 1}} }
+
+func currentTenure(s *server) *tenure {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.tenure
+}
+
+// holdFirstFence wraps monitor so the first checkpoint fence blocks before it
+// is sent until release is called: a test can capture the tenure that issued
+// it before that tenure can end on its outcome.
+func holdFirstFence(t *testing.T, monitor *event.CommandMonitor) (*event.CommandMonitor, func()) {
+	t.Helper()
+
+	var first atomic.Bool
+	released := make(chan struct{})
+	release := sync.OnceFunc(func() { close(released) })
+	t.Cleanup(release)
+
+	return &event.CommandMonitor{
+		Started: func(ctx context.Context, e *event.CommandStartedEvent) {
+			if monitor != nil && monitor.Started != nil {
+				monitor.Started(ctx, e)
+			}
+
+			if e.CommandName == "findAndModify" &&
+				e.Command.Lookup("findAndModify").StringValue() == config.RecoveryCollection &&
+				first.CompareAndSwap(false, true) {
+				select {
+				case <-released:
+				case <-ctx.Done():
+				case <-t.Context().Done():
+				case <-time.After(10 * time.Second):
+				}
+			}
+		},
+	}, release
+}
+
+func duplicateKey() bson.D {
+	return bson.D{{"ok", 1}, {"n", 0}, {"writeErrors", bson.A{
+		bson.D{{"index", 0}, {"code", 11000}, {"errmsg", "E11000 duplicate key error"}},
+	}}}
 }

@@ -22,31 +22,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm"
 )
 
-func emptyCursor(ns string) bson.D {
-	return bson.D{{"ok", 1}, {"cursor", bson.D{
-		{"id", int64(0)}, {"ns", ns}, {"firstBatch", bson.A{}},
-	}}}
-}
-
-// mockTarget answers every command with an empty instances cursor, enough for
-// the not_active envelope's instances read.
-func mockTarget(t *testing.T, n int) *mongo.Client {
-	t.Helper()
-
-	responses := make([]bson.D, n)
-	for i := range responses {
-		responses[i] = emptyCursor(config.PCSMDatabase + "." + config.InstancesCollection)
-	}
-
-	opts := options.Client()
-	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", drivertest.NewMockDeployment(responses...)))
-	target, err := mongo.Connect(opts)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = target.Disconnect(context.Background()) })
-
-	return target
-}
-
 // TestRestoreReportsMissingCheckpoint pins that a fence on an absent document
 // creates it, at the tenure's lease term, and restores nothing.
 func TestRestoreReportsMissingCheckpoint(t *testing.T) {
@@ -86,19 +61,6 @@ func TestRestoreRefusesCheckpointOfNewerTerm(t *testing.T) {
 	require.ErrorIs(t, err, errCheckpointFenced)
 	assert.Equal(t, pcsm.State(pcsm.StateIdle), pipeline.Status(t.Context()).State,
 		"a refused restore must not recover the pipeline")
-}
-
-func newTestTenure(t *testing.T, target *mongo.Client) *tenure {
-	t.Helper()
-
-	tctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-
-	return &tenure{
-		term: 1, ctx: tctx, cancel: cancel,
-		pipeline: pcsm.New(tctx, nil, target, mdb.ServerVersion{}, false, false),
-		ready:    make(chan struct{}), done: make(chan struct{}),
-	}
 }
 
 // TestHandlersRefuseWithoutOpenTenure pins admission: an ACTIVE role is not
@@ -237,4 +199,42 @@ func TestRefusedNotActive(t *testing.T) {
 	assert.True(t, s.refusedNotActive(t.Context(), rec, errors.Wrap(pcsm.ErrNotActive, "start")))
 	assert.Equal(t, http.StatusConflict, rec.Code)
 	assert.Contains(t, rec.Body.String(), "not_active")
+}
+
+// mockTarget answers every command with an empty instances cursor, enough for
+// the not_active envelope's instances read.
+func mockTarget(t *testing.T, n int) *mongo.Client {
+	t.Helper()
+
+	responses := make([]bson.D, n)
+	for i := range responses {
+		responses[i] = emptyCursor(config.PCSMDatabase + "." + config.InstancesCollection)
+	}
+
+	opts := options.Client()
+	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", drivertest.NewMockDeployment(responses...)))
+	target, err := mongo.Connect(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = target.Disconnect(context.Background()) })
+
+	return target
+}
+
+func newTestTenure(t *testing.T, target *mongo.Client) *tenure {
+	t.Helper()
+
+	tctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	return &tenure{
+		term: 1, ctx: tctx, cancel: cancel,
+		pipeline: pcsm.New(tctx, nil, target, mdb.ServerVersion{}, false, false),
+		ready:    make(chan struct{}), done: make(chan struct{}),
+	}
+}
+
+func emptyCursor(ns string) bson.D {
+	return bson.D{{"ok", 1}, {"cursor", bson.D{
+		{"id", int64(0)}, {"ns", ns}, {"firstBatch", bson.A{}},
+	}}}
 }

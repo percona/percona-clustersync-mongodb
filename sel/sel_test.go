@@ -6,6 +6,26 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
+func TestFilter(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range filterCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			filter := sel.MakeFilter(tt.includeFilter, tt.excludeFilter)
+
+			for db, colls := range tt.testNamespaces {
+				for coll, expected := range colls {
+					if got := filter(db, coll); got != expected {
+						t.Errorf("%s.%s: expected %v, got %v", db, coll, expected, got)
+					}
+				}
+			}
+		})
+	}
+}
+
 // filterCase is one row of the namespace filter matrix: the verdict expected
 // for each listed namespace under the given include and exclude lists.
 type filterCase struct {
@@ -397,25 +417,5 @@ func filterCases() []filterCase { //nolint:maintidx // One flat case table, with
 				},
 			},
 		},
-	}
-}
-
-func TestFilter(t *testing.T) {
-	t.Parallel()
-
-	for _, tt := range filterCases() {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			filter := sel.MakeFilter(tt.includeFilter, tt.excludeFilter)
-
-			for db, colls := range tt.testNamespaces {
-				for coll, expected := range colls {
-					if got := filter(db, coll); got != expected {
-						t.Errorf("%s.%s: expected %v, got %v", db, coll, expected, got)
-					}
-				}
-			}
-		})
 	}
 }

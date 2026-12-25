@@ -32,6 +32,26 @@ type sentCommand struct {
 	names    []string
 }
 
+// commandLog records the commands a client starts. Only the client under test
+// is monitored: a test seeds and inspects the target through another client.
+type commandLog struct {
+	mu       sync.Mutex
+	commands []sentCommand
+}
+
+func (l *commandLog) monitor() *event.CommandMonitor {
+	return &event.CommandMonitor{
+		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
+			l.mu.Lock()
+			l.commands = append(l.commands, sentCommand{
+				db: cmd.DatabaseName, name: cmd.CommandName,
+				names: payloadDatabases(cmd.CommandName, cmd.Command),
+			})
+			l.mu.Unlock()
+		},
+	}
+}
+
 // payloadDatabases returns the databases the payload of command names: the
 // namespaces of a renameCollection or a shardCollection, and the databases a
 // listDatabases filter asks for.
@@ -73,26 +93,6 @@ func payloadDatabases(name string, command bson.Raw) []string {
 	return dbs
 }
 
-// commandLog records the commands a client starts. Only the client under test
-// is monitored: a test seeds and inspects the target through another client.
-type commandLog struct {
-	mu       sync.Mutex
-	commands []sentCommand
-}
-
-func (l *commandLog) monitor() *event.CommandMonitor {
-	return &event.CommandMonitor{
-		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
-			l.mu.Lock()
-			l.commands = append(l.commands, sentCommand{
-				db: cmd.DatabaseName, name: cmd.CommandName,
-				names: payloadDatabases(cmd.CommandName, cmd.Command),
-			})
-			l.mu.Unlock()
-		},
-	}
-}
-
 func (l *commandLog) reset() {
 	l.mu.Lock()
 	l.commands = nil
@@ -127,23 +127,6 @@ func (l *commandLog) sentTo(db string) []string {
 	}
 
 	return names
-}
-
-func uniqueDB(prefix string) string {
-	return prefix + "_" + bson.NewObjectID().Hex()
-}
-
-func dropAfter(t *testing.T, clients []*mongo.Client, dbs ...string) {
-	t.Helper()
-
-	t.Cleanup(func() {
-		ctx := context.WithoutCancel(t.Context())
-		for _, client := range clients {
-			for _, db := range dbs {
-				require.NoError(t, util.CtxWithTimeout(ctx, 10*time.Second, client.Database(db).Drop))
-			}
-		}
-	})
 }
 
 // With failDbs, an occupied target database the clone inventory copies into stops the
@@ -404,4 +387,21 @@ func TestCloneStart_FailCollsChecksOnlyInventoryNames(t *testing.T) {
 	for _, coll := range []string{"orders", "items", "fresh"} {
 		assert.True(t, cat.CollectionClaimed(db, coll), "the clone claims what it created")
 	}
+}
+
+func uniqueDB(prefix string) string {
+	return prefix + "_" + bson.NewObjectID().Hex()
+}
+
+func dropAfter(t *testing.T, clients []*mongo.Client, dbs ...string) {
+	t.Helper()
+
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		for _, client := range clients {
+			for _, db := range dbs {
+				require.NoError(t, util.CtxWithTimeout(ctx, 10*time.Second, client.Database(db).Drop))
+			}
+		}
+	})
 }

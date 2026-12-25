@@ -295,13 +295,6 @@ func (h *replacementHooks) copyOpened(ctx context.Context) {
 	}
 }
 
-// copyContinued drops the replacement at the reader's first getMore on it.
-func (h *replacementHooks) copyContinued(ctx context.Context) {
-	if h.replaced.Load() && h.dropped.CompareAndSwap(false, true) {
-		h.err <- h.source.Database(h.db).Collection("a").Drop(ctx)
-	}
-}
-
 // replace renames a to b and creates a new a.
 func (h *replacementHooks) replace(ctx context.Context) error {
 	// 2 KB documents: the replacement's reader needs a getMore after its
@@ -322,6 +315,13 @@ func (h *replacementHooks) replace(ctx context.Context) error {
 	_, err = h.source.Database(h.db).Collection("a").InsertMany(ctx, docs)
 
 	return errors.Wrap(err, "insert the replacement")
+}
+
+// copyContinued drops the replacement at the reader's first getMore on it.
+func (h *replacementHooks) copyContinued(ctx context.Context) {
+	if h.replaced.Load() && h.dropped.CompareAndSwap(false, true) {
+		h.err <- h.source.Database(h.db).Collection("a").Drop(ctx)
+	}
 }
 
 // TestCloneThenRepl_ReplacementDroppedDuringCopy renames a to b right after

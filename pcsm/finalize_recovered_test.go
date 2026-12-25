@@ -19,53 +19,6 @@ import (
 
 const finalizeProbeTimeout = 5 * time.Second
 
-// unreachableSource returns a client that fails server selection immediately.
-// Tests need StateFinalizing, so client is supplied and status treats the lookup
-// failure as "source cluster is lost" and carries on.
-func unreachableSource(ctx context.Context, t *testing.T) *mongo.Client {
-	t.Helper()
-
-	client, err := mongo.Connect(options.Client().
-		ApplyURI("mongodb://127.0.0.1:1").
-		SetServerSelectionTimeout(10 * time.Millisecond).
-		SetConnectTimeout(10 * time.Millisecond))
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), finalizeProbeTimeout, client.Disconnect))
-	})
-
-	return client
-}
-
-// recoveredFinalizingPipeline reproduces the state HA standby is left in
-// after becoming ACTIVE while the previous ACTIVE was finalizing.
-//
-// Recover restores StateFinalizing and rebuilds a replicator with an open
-// Done channel, but it does not restore an in-process finalizer goroutine.
-// The empty catalog lets resumed finalization complete without MongoDB clients.
-func recoveredFinalizingPipeline(ctx context.Context, t *testing.T) *PCSM {
-	t.Helper()
-
-	return &PCSM{
-		lifecycleCtx: t.Context(),
-		source:       unreachableSource(ctx, t),
-		state:        StateFinalizing,
-		catalog:      catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
-		clone: &mockCloner{status: clone.Status{
-			StartTime:  time.Unix(1, 0),
-			FinishTime: time.Unix(2, 0),
-			FinishTS:   bson.Timestamp{T: 1},
-		}},
-		repl: &mockReplicator{
-			doneCh:     make(chan struct{}),
-			startTime:  time.Unix(1, 0),
-			pauseTime:  time.Unix(2, 0),
-			lastOpTime: bson.Timestamp{T: 100},
-		},
-		onStateChanged: func(State) {},
-	}
-}
-
 // The normal StateRunning path still waits for a replicator that has run and
 // closed Done before starting catalog finalization.
 func TestFinalizeCompletesWhenReplicatorHasRun(t *testing.T) {
@@ -356,4 +309,51 @@ func TestFinalizeRejectsSecondCallWhileFinalizerActive(t *testing.T) {
 	case <-time.After(finalizeProbeTimeout):
 		require.FailNow(t, "Status did not return while finalizer was active")
 	}
+}
+
+// recoveredFinalizingPipeline reproduces the state HA standby is left in
+// after becoming ACTIVE while the previous ACTIVE was finalizing.
+//
+// Recover restores StateFinalizing and rebuilds a replicator with an open
+// Done channel, but it does not restore an in-process finalizer goroutine.
+// The empty catalog lets resumed finalization complete without MongoDB clients.
+func recoveredFinalizingPipeline(ctx context.Context, t *testing.T) *PCSM {
+	t.Helper()
+
+	return &PCSM{
+		lifecycleCtx: t.Context(),
+		source:       unreachableSource(ctx, t),
+		state:        StateFinalizing,
+		catalog:      catalog.NewCatalog(nil, nil, mdb.ServerVersion{}, catalog.CollisionFailDatabases, sel.Resolver{}),
+		clone: &mockCloner{status: clone.Status{
+			StartTime:  time.Unix(1, 0),
+			FinishTime: time.Unix(2, 0),
+			FinishTS:   bson.Timestamp{T: 1},
+		}},
+		repl: &mockReplicator{
+			doneCh:     make(chan struct{}),
+			startTime:  time.Unix(1, 0),
+			pauseTime:  time.Unix(2, 0),
+			lastOpTime: bson.Timestamp{T: 100},
+		},
+		onStateChanged: func(State) {},
+	}
+}
+
+// unreachableSource returns a client that fails server selection immediately.
+// Tests need StateFinalizing, so client is supplied and status treats the lookup
+// failure as "source cluster is lost" and carries on.
+func unreachableSource(ctx context.Context, t *testing.T) *mongo.Client {
+	t.Helper()
+
+	client, err := mongo.Connect(options.Client().
+		ApplyURI("mongodb://127.0.0.1:1").
+		SetServerSelectionTimeout(10 * time.Millisecond).
+		SetConnectTimeout(10 * time.Millisecond))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), finalizeProbeTimeout, client.Disconnect))
+	})
+
+	return client
 }

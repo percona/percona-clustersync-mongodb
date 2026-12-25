@@ -43,28 +43,393 @@ type resolverConstructor func(
 	include, exclude []string, mapping map[string]string, opts ...sel.ScopeOption,
 ) (sel.Resolver, error)
 
-func longName(n int) string {
-	return strings.Repeat("d", n)
+func TestResolverSelected(t *testing.T) {
+	t.Parallel()
+
+	constructors := []struct {
+		name    string
+		build   resolverConstructor
+		mapping map[string]string
+	}{
+		{"admission, nil mapping", sel.NewResolver, nil},
+		{"admission, empty mapping", sel.NewResolver, map[string]string{}},
+		{"restore, nil mapping", sel.RestoreResolver, nil},
+		{"restore, empty mapping", sel.RestoreResolver, map[string]string{}},
+		// Restore does not ask whether the filter selects the source, so it
+		// builds a mapped resolver for every row of the matrix.
+		{"restore, with a mapping", sel.RestoreResolver, map[string]string{
+			"db_0": "db_1", "test_db1": "elsewhere", "db": "DB", "any_db": "another_db",
+		}},
+	}
+
+	for _, tt := range filterCases() {
+		for _, ctor := range constructors {
+			t.Run(tt.name+"/"+ctor.name, func(t *testing.T) {
+				t.Parallel()
+
+				resolver, err := ctor.build(tt.includeFilter, tt.excludeFilter, ctor.mapping)
+				require.NoError(t, err)
+
+				filter := sel.MakeFilter(tt.includeFilter, tt.excludeFilter)
+
+				// Every collection name of the row is probed in every database
+				// of the row, together with the empty collection the
+				// dispatcher uses for database-level events.
+				probes := map[string]struct{}{"": {}}
+
+				for db, colls := range tt.testNamespaces {
+					for coll, expected := range colls {
+						probes[coll] = struct{}{}
+
+						assert.Equal(t, expected, resolver.Selected(db, coll), "Selected(%q, %q)", db, coll)
+					}
+				}
+
+				for db := range tt.testNamespaces {
+					for coll := range probes {
+						assert.Equal(t, filter(db, coll), resolver.Selected(db, coll),
+							"Selected(%q, %q) differs from MakeFilter", db, coll)
+					}
+				}
+			})
+		}
+	}
 }
 
-func tooLong(kind, name string) string {
-	return fmt.Sprintf("%s: name is %d bytes long, the limit is 63", kind, len(name))
+func TestResolverZeroValue(t *testing.T) {
+	t.Parallel()
+
+	var resolver sel.Resolver
+
+	assert.True(t, resolver.Selected("db", "coll"))
+	assert.True(t, resolver.Selected("db", ""))
+	assert.True(t, resolver.Selected("", ""))
+	assert.Equal(t, "db", resolver.Target("db"))
+	assert.Empty(t, resolver.Target(""))
+	assert.Nil(t, resolver.Mapping())
 }
 
-func forbiddenCharacter(kind string, ch rune) string {
-	return fmt.Sprintf("%s: name contains forbidden character %q", kind, ch)
+func TestResolverAdmission(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range admissionCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assertResolverCase(t, sel.NewResolver, admissionPrefix, tt)
+		})
+	}
 }
 
-func sourceDatabase(name string) string {
-	return fmt.Sprintf("source database %q", name)
+func TestResolverAdmissionCharacters(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range admissionCharacterCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assertResolverCase(t, sel.NewResolver, admissionPrefix, tt)
+		})
+	}
 }
 
-func targetDatabase(target, source string) string {
-	return fmt.Sprintf("target database %q of source database %q", target, source)
+func TestResolverRestore(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range restoreCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assertResolverCase(t, sel.RestoreResolver, restorePrefix, tt)
+		})
+	}
 }
 
-func notSelected(source string) string {
-	return fmt.Sprintf("source database %q is not selected by the namespace filter", source)
+// restoreCases returns the rows specific to [sel.RestoreResolver].
+func restoreCases() []resolverCase {
+	target64 := longName(64)
+
+	return []resolverCase{
+		// Accepted: admission-only rules are not re-run.
+		{
+			name:    "source the stored filter does not select",
+			include: []string{"q.*"},
+			mapping: map[string]string{"a": "b"},
+			targets: map[string]string{"a": "b"},
+		},
+		{
+			name:    "source the stored filter excludes",
+			exclude: []string{"a.*"},
+			mapping: map[string]string{"a": "b"},
+			targets: map[string]string{"a": "b"},
+		},
+		{
+			name:    "target with <",
+			mapping: map[string]string{"a": "x<y"},
+			targets: map[string]string{"a": "x<y"},
+		},
+		{
+			name:    "source with *",
+			mapping: map[string]string{"a*": "b"},
+			targets: map[string]string{"a*": "b"},
+		},
+
+		// Refused: not one database name.
+		{
+			name:    "target is a collection namespace",
+			mapping: map[string]string{"a": "x.y"},
+			wantErr: forbiddenCharacter(targetDatabase("x.y", "a"), '.'),
+		},
+		{
+			name:    "source is a collection namespace",
+			mapping: map[string]string{"a.b": "c"},
+			wantErr: forbiddenCharacter(sourceDatabase("a.b"), '.'),
+		},
+		{
+			name:    "source with a slash",
+			mapping: map[string]string{"src/": "dst"},
+			wantErr: forbiddenCharacter(sourceDatabase("src/"), '/'),
+		},
+		{
+			name:    "target with a slash",
+			mapping: map[string]string{"a": "x/y"},
+			wantErr: forbiddenCharacter(targetDatabase("x/y", "a"), '/'),
+		},
+		{
+			name:    "empty target",
+			mapping: map[string]string{"a": ""},
+			wantErr: targetDatabase("", "a") + ": name is empty",
+		},
+		{
+			name:    "empty source",
+			mapping: map[string]string{"": "b"},
+			wantErr: sourceDatabase("") + ": name is empty",
+		},
+		{
+			name:    "target of 64 bytes",
+			mapping: map[string]string{"a": target64},
+			wantErr: tooLong(targetDatabase(target64, "a"), target64),
+		},
+		{
+			name:    "source of 64 bytes",
+			mapping: map[string]string{target64: "b"},
+			wantErr: tooLong(sourceDatabase(target64), target64),
+		},
+
+		// Refused: check 2.
+		{
+			name:    "target admin",
+			mapping: map[string]string{"a": "admin"},
+			wantErr: targetDatabase("admin", "a") + ": name is reserved",
+		},
+		{
+			name:    "target Config",
+			mapping: map[string]string{"a": "Config"},
+			wantErr: targetDatabase("Config", "a") + ": name is reserved",
+		},
+		{
+			name:    "target local",
+			mapping: map[string]string{"a": "local"},
+			wantErr: targetDatabase("local", "a") + ": name is reserved",
+		},
+		{
+			name:    "target is the PCSM database",
+			mapping: map[string]string{"a": config.PCSMDatabase},
+			wantErr: targetDatabase(config.PCSMDatabase, "a") + ": name is reserved",
+		},
+
+		// Refused: check 1.
+		{
+			name:    "two sources, targets differing only by case",
+			mapping: map[string]string{"a": "b", "c": "B"},
+			wantErr: `source databases "a" and "c" resolve to target databases "b" and "B", ` +
+				"which differ only in ASCII case",
+		},
+		{
+			name:    "two sources, one target",
+			mapping: map[string]string{"a": "b", "c": "b"},
+			wantErr: `source databases "a" and "c" resolve to the same target database "b"`,
+		},
+
+		// Order: names, then check 2, then check 1.
+		{
+			name:    "order: source name before target name",
+			mapping: map[string]string{"a": "t/u", "b.x": "t"},
+			wantErr: forbiddenCharacter(sourceDatabase("b.x"), '.'),
+		},
+		{
+			name:    "order: target name before check 2",
+			mapping: map[string]string{"a": "admin", "b": "t/u"},
+			wantErr: forbiddenCharacter(targetDatabase("t/u", "b"), '/'),
+		},
+		{
+			name:    "order: check 2 before check 1",
+			mapping: map[string]string{"a": "t", "b": "T", "c": "local"},
+			wantErr: targetDatabase("local", "c") + ": name is reserved",
+		},
+	}
+}
+
+func TestResolverRestoreCharacters(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range restoreCharacterCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assertResolverCase(t, sel.RestoreResolver, restorePrefix, tt)
+		})
+	}
+}
+
+// restoreCharacterCases applies the portable forbidden-character checks to
+// source keys and targets alike; admission-only characters remain accepted.
+func restoreCharacterCases() []resolverCase {
+	return characterCases(portableForbidden, portableForbidden)
+}
+
+// TestResolverRestoreAcceptsAdmitted proves that a migration admitted by
+// [sel.NewResolver] restores: restore gives the same resolver for every
+// admitted row.
+func TestResolverRestoreAcceptsAdmitted(t *testing.T) {
+	t.Parallel()
+
+	admitted := 0
+
+	for _, tt := range append(admissionCases(), admissionCharacterCases()...) {
+		if tt.wantErr != "" {
+			continue
+		}
+
+		admitted++
+
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assertResolverCase(t, sel.RestoreResolver, restorePrefix, tt)
+
+			started, err := sel.NewResolver(tt.include, tt.exclude, tt.mapping)
+			require.NoError(t, err)
+
+			restored, err := sel.RestoreResolver(tt.include, tt.exclude, tt.mapping)
+			require.NoError(t, err)
+
+			assert.Equal(t, started, restored)
+		})
+	}
+
+	assert.Positive(t, admitted)
+}
+
+func TestResolverCopiesInputs(t *testing.T) {
+	t.Parallel()
+
+	constructors := map[string]resolverConstructor{
+		"admission": sel.NewResolver,
+		"restore":   sel.RestoreResolver,
+	}
+
+	for name, build := range constructors {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			include := []string{"a.x", "a.y", "c.*"}
+			exclude := []string{"a.y"}
+			mapping := map[string]string{"a": "b"}
+			want := maps.Clone(mapping)
+
+			resolver, err := build(include, exclude, mapping)
+			require.NoError(t, err)
+
+			assertVerdicts := func(when string) {
+				assert.True(t, resolver.Selected("a", "x"), when)
+				assert.False(t, resolver.Selected("a", "y"), when)
+				assert.True(t, resolver.Selected("c", "x"), when)
+				assert.False(t, resolver.Selected("q", "x"), when)
+				assert.Equal(t, "b", resolver.Target("a"), when)
+				assert.Equal(t, "c", resolver.Target("c"), when)
+				assert.Equal(t, "added", resolver.Target("added"), when)
+				assert.Equal(t, want, resolver.Mapping(), when)
+			}
+
+			assertVerdicts("before any change")
+
+			include[0], include[1], include[2] = "q.*", "a.y", "a.z"
+			exclude[0] = "a.x"
+			mapping["a"] = "changed"
+			mapping["added"] = "elsewhere"
+
+			assertVerdicts("after changing the inputs")
+
+			returned := resolver.Mapping()
+			returned["a"] = "changed"
+			returned["added"] = "elsewhere"
+
+			delete(returned, "a")
+
+			assertVerdicts("after changing the returned mapping")
+		})
+	}
+}
+
+// A target namespace is measured as database, dot and collection name. An
+// unmapped database is never refused: the source already holds the namespace.
+func TestResolverCheckTargetNamespace(t *testing.T) {
+	t.Parallel()
+
+	resolver, err := sel.NewResolver(nil, nil, map[string]string{
+		"a":    strings.Repeat("t", 30),
+		"long": "s",
+	})
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name    string
+		db      string
+		coll    string
+		limit   int
+		wantErr string
+	}{
+		{
+			name: "mapped, at the limit", db: "a", coll: strings.Repeat("c", 224),
+			limit: sel.MaxNamespaceBytes,
+		},
+		{
+			name: "mapped, a byte over the limit", db: "a", coll: strings.Repeat("c", 225),
+			limit: sel.MaxNamespaceBytes,
+			wantErr: fmt.Sprintf("invalid namespace mapping: "+
+				"target namespace %q of source namespace %q is 256 bytes long, the limit is 255",
+				strings.Repeat("t", 30)+"."+strings.Repeat("c", 225), "a."+strings.Repeat("c", 225)),
+		},
+		{
+			name: "mapped, over the sharded limit only", db: "a", coll: strings.Repeat("c", 210),
+			limit: sel.MaxShardedNamespaceBytes,
+			wantErr: fmt.Sprintf("invalid namespace mapping: "+
+				"target namespace %q of source namespace %q is 241 bytes long, the limit is 235",
+				strings.Repeat("t", 30)+"."+strings.Repeat("c", 210), "a."+strings.Repeat("c", 210)),
+		},
+		{
+			name: "mapped to a shorter name", db: "long", coll: strings.Repeat("c", 250),
+			limit: sel.MaxNamespaceBytes,
+		},
+		{
+			name: "unmapped, over the limit", db: "u", coll: strings.Repeat("c", 300),
+			limit: sel.MaxNamespaceBytes,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := resolver.CheckTargetNamespace(tt.db, tt.coll, tt.limit)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+
+				return
+			}
+
+			assert.EqualError(t, err, tt.wantErr)
+		})
+	}
 }
 
 // admissionCases returns the rows [sel.NewResolver] must accept or refuse.
@@ -426,178 +791,8 @@ func admissionCases() []resolverCase { //nolint:maintidx // One flat case table,
 	}
 }
 
-// characterCases returns two rows for every character a mapping rule names:
-// one with the character in the source key and one with it in the target.
-// A row is refused when its character is in the list given for its side.
-func characterCases(sourceForbidden, targetForbidden string) []resolverCase {
-	named := portableForbidden + "*" + platformForbidden
-	cases := make([]resolverCase, 0, 2*len(named))
-
-	for _, ch := range named {
-		source := "a" + string(ch) + "b"
-		target := "x" + string(ch) + "y"
-
-		sourceCase := resolverCase{
-			name:    fmt.Sprintf("source with %q", ch),
-			mapping: map[string]string{source: "t"},
-			targets: map[string]string{source: "t"},
-		}
-		if strings.ContainsRune(sourceForbidden, ch) {
-			sourceCase.targets = nil
-			sourceCase.wantErr = forbiddenCharacter(sourceDatabase(source), ch)
-		}
-
-		targetCase := resolverCase{
-			name:    fmt.Sprintf("target with %q", ch),
-			mapping: map[string]string{"s": target},
-			targets: map[string]string{"s": target},
-		}
-		if strings.ContainsRune(targetForbidden, ch) {
-			targetCase.targets = nil
-			targetCase.wantErr = forbiddenCharacter(targetDatabase(target, "s"), ch)
-		}
-
-		cases = append(cases, sourceCase, targetCase)
-	}
-
-	return cases
-}
-
-// admissionCharacterCases: a source key may hold the five platform characters,
-// a target may not, and neither may hold an asterisk.
-func admissionCharacterCases() []resolverCase {
-	return characterCases(portableForbidden+"*", portableForbidden+"*"+platformForbidden)
-}
-
-// restoreCharacterCases applies the portable forbidden-character checks to
-// source keys and targets alike; admission-only characters remain accepted.
-func restoreCharacterCases() []resolverCase {
-	return characterCases(portableForbidden, portableForbidden)
-}
-
-// restoreCases returns the rows specific to [sel.RestoreResolver].
-func restoreCases() []resolverCase {
-	target64 := longName(64)
-
-	return []resolverCase{
-		// Accepted: admission-only rules are not re-run.
-		{
-			name:    "source the stored filter does not select",
-			include: []string{"q.*"},
-			mapping: map[string]string{"a": "b"},
-			targets: map[string]string{"a": "b"},
-		},
-		{
-			name:    "source the stored filter excludes",
-			exclude: []string{"a.*"},
-			mapping: map[string]string{"a": "b"},
-			targets: map[string]string{"a": "b"},
-		},
-		{
-			name:    "target with <",
-			mapping: map[string]string{"a": "x<y"},
-			targets: map[string]string{"a": "x<y"},
-		},
-		{
-			name:    "source with *",
-			mapping: map[string]string{"a*": "b"},
-			targets: map[string]string{"a*": "b"},
-		},
-
-		// Refused: not one database name.
-		{
-			name:    "target is a collection namespace",
-			mapping: map[string]string{"a": "x.y"},
-			wantErr: forbiddenCharacter(targetDatabase("x.y", "a"), '.'),
-		},
-		{
-			name:    "source is a collection namespace",
-			mapping: map[string]string{"a.b": "c"},
-			wantErr: forbiddenCharacter(sourceDatabase("a.b"), '.'),
-		},
-		{
-			name:    "source with a slash",
-			mapping: map[string]string{"src/": "dst"},
-			wantErr: forbiddenCharacter(sourceDatabase("src/"), '/'),
-		},
-		{
-			name:    "target with a slash",
-			mapping: map[string]string{"a": "x/y"},
-			wantErr: forbiddenCharacter(targetDatabase("x/y", "a"), '/'),
-		},
-		{
-			name:    "empty target",
-			mapping: map[string]string{"a": ""},
-			wantErr: targetDatabase("", "a") + ": name is empty",
-		},
-		{
-			name:    "empty source",
-			mapping: map[string]string{"": "b"},
-			wantErr: sourceDatabase("") + ": name is empty",
-		},
-		{
-			name:    "target of 64 bytes",
-			mapping: map[string]string{"a": target64},
-			wantErr: tooLong(targetDatabase(target64, "a"), target64),
-		},
-		{
-			name:    "source of 64 bytes",
-			mapping: map[string]string{target64: "b"},
-			wantErr: tooLong(sourceDatabase(target64), target64),
-		},
-
-		// Refused: check 2.
-		{
-			name:    "target admin",
-			mapping: map[string]string{"a": "admin"},
-			wantErr: targetDatabase("admin", "a") + ": name is reserved",
-		},
-		{
-			name:    "target Config",
-			mapping: map[string]string{"a": "Config"},
-			wantErr: targetDatabase("Config", "a") + ": name is reserved",
-		},
-		{
-			name:    "target local",
-			mapping: map[string]string{"a": "local"},
-			wantErr: targetDatabase("local", "a") + ": name is reserved",
-		},
-		{
-			name:    "target is the PCSM database",
-			mapping: map[string]string{"a": config.PCSMDatabase},
-			wantErr: targetDatabase(config.PCSMDatabase, "a") + ": name is reserved",
-		},
-
-		// Refused: check 1.
-		{
-			name:    "two sources, targets differing only by case",
-			mapping: map[string]string{"a": "b", "c": "B"},
-			wantErr: `source databases "a" and "c" resolve to target databases "b" and "B", ` +
-				"which differ only in ASCII case",
-		},
-		{
-			name:    "two sources, one target",
-			mapping: map[string]string{"a": "b", "c": "b"},
-			wantErr: `source databases "a" and "c" resolve to the same target database "b"`,
-		},
-
-		// Order: names, then check 2, then check 1.
-		{
-			name:    "order: source name before target name",
-			mapping: map[string]string{"a": "t/u", "b.x": "t"},
-			wantErr: forbiddenCharacter(sourceDatabase("b.x"), '.'),
-		},
-		{
-			name:    "order: target name before check 2",
-			mapping: map[string]string{"a": "admin", "b": "t/u"},
-			wantErr: forbiddenCharacter(targetDatabase("t/u", "b"), '/'),
-		},
-		{
-			name:    "order: check 2 before check 1",
-			mapping: map[string]string{"a": "t", "b": "T", "c": "local"},
-			wantErr: targetDatabase("local", "c") + ": name is reserved",
-		},
-	}
+func notSelected(source string) string {
+	return fmt.Sprintf("source database %q is not selected by the namespace filter", source)
 }
 
 // assertResolverCase builds a resolver for tt and checks the row's outcome.
@@ -635,260 +830,65 @@ func assertResolverCase(t *testing.T, build resolverConstructor, prefix string, 
 	}
 }
 
-func TestResolverSelected(t *testing.T) {
-	t.Parallel()
+// admissionCharacterCases: a source key may hold the five platform characters,
+// a target may not, and neither may hold an asterisk.
+func admissionCharacterCases() []resolverCase {
+	return characterCases(portableForbidden+"*", portableForbidden+"*"+platformForbidden)
+}
 
-	constructors := []struct {
-		name    string
-		build   resolverConstructor
-		mapping map[string]string
-	}{
-		{"admission, nil mapping", sel.NewResolver, nil},
-		{"admission, empty mapping", sel.NewResolver, map[string]string{}},
-		{"restore, nil mapping", sel.RestoreResolver, nil},
-		{"restore, empty mapping", sel.RestoreResolver, map[string]string{}},
-		// Restore does not ask whether the filter selects the source, so it
-		// builds a mapped resolver for every row of the matrix.
-		{"restore, with a mapping", sel.RestoreResolver, map[string]string{
-			"db_0": "db_1", "test_db1": "elsewhere", "db": "DB", "any_db": "another_db",
-		}},
-	}
+func longName(n int) string {
+	return strings.Repeat("d", n)
+}
 
-	for _, tt := range filterCases() {
-		for _, ctor := range constructors {
-			t.Run(tt.name+"/"+ctor.name, func(t *testing.T) {
-				t.Parallel()
+func forbiddenCharacter(kind string, ch rune) string {
+	return fmt.Sprintf("%s: name contains forbidden character %q", kind, ch)
+}
 
-				resolver, err := ctor.build(tt.includeFilter, tt.excludeFilter, ctor.mapping)
-				require.NoError(t, err)
+func targetDatabase(target, source string) string {
+	return fmt.Sprintf("target database %q of source database %q", target, source)
+}
 
-				filter := sel.MakeFilter(tt.includeFilter, tt.excludeFilter)
+func sourceDatabase(name string) string {
+	return fmt.Sprintf("source database %q", name)
+}
 
-				// Every collection name of the row is probed in every database
-				// of the row, together with the empty collection the
-				// dispatcher uses for database-level events.
-				probes := map[string]struct{}{"": {}}
+func tooLong(kind, name string) string {
+	return fmt.Sprintf("%s: name is %d bytes long, the limit is 63", kind, len(name))
+}
 
-				for db, colls := range tt.testNamespaces {
-					for coll, expected := range colls {
-						probes[coll] = struct{}{}
+// characterCases returns two rows for every character a mapping rule names:
+// one with the character in the source key and one with it in the target.
+// A row is refused when its character is in the list given for its side.
+func characterCases(sourceForbidden, targetForbidden string) []resolverCase {
+	named := portableForbidden + "*" + platformForbidden
+	cases := make([]resolverCase, 0, 2*len(named))
 
-						assert.Equal(t, expected, resolver.Selected(db, coll), "Selected(%q, %q)", db, coll)
-					}
-				}
+	for _, ch := range named {
+		source := "a" + string(ch) + "b"
+		target := "x" + string(ch) + "y"
 
-				for db := range tt.testNamespaces {
-					for coll := range probes {
-						assert.Equal(t, filter(db, coll), resolver.Selected(db, coll),
-							"Selected(%q, %q) differs from MakeFilter", db, coll)
-					}
-				}
-			})
+		sourceCase := resolverCase{
+			name:    fmt.Sprintf("source with %q", ch),
+			mapping: map[string]string{source: "t"},
+			targets: map[string]string{source: "t"},
 		}
-	}
-}
-
-func TestResolverZeroValue(t *testing.T) {
-	t.Parallel()
-
-	var resolver sel.Resolver
-
-	assert.True(t, resolver.Selected("db", "coll"))
-	assert.True(t, resolver.Selected("db", ""))
-	assert.True(t, resolver.Selected("", ""))
-	assert.Equal(t, "db", resolver.Target("db"))
-	assert.Empty(t, resolver.Target(""))
-	assert.Nil(t, resolver.Mapping())
-}
-
-func TestResolverAdmission(t *testing.T) {
-	t.Parallel()
-
-	for _, tt := range admissionCases() {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			assertResolverCase(t, sel.NewResolver, admissionPrefix, tt)
-		})
-	}
-}
-
-func TestResolverAdmissionCharacters(t *testing.T) {
-	t.Parallel()
-
-	for _, tt := range admissionCharacterCases() {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			assertResolverCase(t, sel.NewResolver, admissionPrefix, tt)
-		})
-	}
-}
-
-func TestResolverRestore(t *testing.T) {
-	t.Parallel()
-
-	for _, tt := range restoreCases() {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			assertResolverCase(t, sel.RestoreResolver, restorePrefix, tt)
-		})
-	}
-}
-
-func TestResolverRestoreCharacters(t *testing.T) {
-	t.Parallel()
-
-	for _, tt := range restoreCharacterCases() {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			assertResolverCase(t, sel.RestoreResolver, restorePrefix, tt)
-		})
-	}
-}
-
-// TestResolverRestoreAcceptsAdmitted proves that a migration admitted by
-// [sel.NewResolver] restores: restore gives the same resolver for every
-// admitted row.
-func TestResolverRestoreAcceptsAdmitted(t *testing.T) {
-	t.Parallel()
-
-	admitted := 0
-
-	for _, tt := range append(admissionCases(), admissionCharacterCases()...) {
-		if tt.wantErr != "" {
-			continue
+		if strings.ContainsRune(sourceForbidden, ch) {
+			sourceCase.targets = nil
+			sourceCase.wantErr = forbiddenCharacter(sourceDatabase(source), ch)
 		}
 
-		admitted++
+		targetCase := resolverCase{
+			name:    fmt.Sprintf("target with %q", ch),
+			mapping: map[string]string{"s": target},
+			targets: map[string]string{"s": target},
+		}
+		if strings.ContainsRune(targetForbidden, ch) {
+			targetCase.targets = nil
+			targetCase.wantErr = forbiddenCharacter(targetDatabase(target, "s"), ch)
+		}
 
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			assertResolverCase(t, sel.RestoreResolver, restorePrefix, tt)
-
-			started, err := sel.NewResolver(tt.include, tt.exclude, tt.mapping)
-			require.NoError(t, err)
-
-			restored, err := sel.RestoreResolver(tt.include, tt.exclude, tt.mapping)
-			require.NoError(t, err)
-
-			assert.Equal(t, started, restored)
-		})
+		cases = append(cases, sourceCase, targetCase)
 	}
 
-	assert.Positive(t, admitted)
-}
-
-func TestResolverCopiesInputs(t *testing.T) {
-	t.Parallel()
-
-	constructors := map[string]resolverConstructor{
-		"admission": sel.NewResolver,
-		"restore":   sel.RestoreResolver,
-	}
-
-	for name, build := range constructors {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			include := []string{"a.x", "a.y", "c.*"}
-			exclude := []string{"a.y"}
-			mapping := map[string]string{"a": "b"}
-			want := maps.Clone(mapping)
-
-			resolver, err := build(include, exclude, mapping)
-			require.NoError(t, err)
-
-			assertVerdicts := func(when string) {
-				assert.True(t, resolver.Selected("a", "x"), when)
-				assert.False(t, resolver.Selected("a", "y"), when)
-				assert.True(t, resolver.Selected("c", "x"), when)
-				assert.False(t, resolver.Selected("q", "x"), when)
-				assert.Equal(t, "b", resolver.Target("a"), when)
-				assert.Equal(t, "c", resolver.Target("c"), when)
-				assert.Equal(t, "added", resolver.Target("added"), when)
-				assert.Equal(t, want, resolver.Mapping(), when)
-			}
-
-			assertVerdicts("before any change")
-
-			include[0], include[1], include[2] = "q.*", "a.y", "a.z"
-			exclude[0] = "a.x"
-			mapping["a"] = "changed"
-			mapping["added"] = "elsewhere"
-
-			assertVerdicts("after changing the inputs")
-
-			returned := resolver.Mapping()
-			returned["a"] = "changed"
-			returned["added"] = "elsewhere"
-
-			delete(returned, "a")
-
-			assertVerdicts("after changing the returned mapping")
-		})
-	}
-}
-
-// A target namespace is measured as database, dot and collection name. An
-// unmapped database is never refused: the source already holds the namespace.
-func TestResolverCheckTargetNamespace(t *testing.T) {
-	t.Parallel()
-
-	resolver, err := sel.NewResolver(nil, nil, map[string]string{
-		"a":    strings.Repeat("t", 30),
-		"long": "s",
-	})
-	require.NoError(t, err)
-
-	for _, tt := range []struct {
-		name    string
-		db      string
-		coll    string
-		limit   int
-		wantErr string
-	}{
-		{
-			name: "mapped, at the limit", db: "a", coll: strings.Repeat("c", 224),
-			limit: sel.MaxNamespaceBytes,
-		},
-		{
-			name: "mapped, a byte over the limit", db: "a", coll: strings.Repeat("c", 225),
-			limit: sel.MaxNamespaceBytes,
-			wantErr: fmt.Sprintf("invalid namespace mapping: "+
-				"target namespace %q of source namespace %q is 256 bytes long, the limit is 255",
-				strings.Repeat("t", 30)+"."+strings.Repeat("c", 225), "a."+strings.Repeat("c", 225)),
-		},
-		{
-			name: "mapped, over the sharded limit only", db: "a", coll: strings.Repeat("c", 210),
-			limit: sel.MaxShardedNamespaceBytes,
-			wantErr: fmt.Sprintf("invalid namespace mapping: "+
-				"target namespace %q of source namespace %q is 241 bytes long, the limit is 235",
-				strings.Repeat("t", 30)+"."+strings.Repeat("c", 210), "a."+strings.Repeat("c", 210)),
-		},
-		{
-			name: "mapped to a shorter name", db: "long", coll: strings.Repeat("c", 250),
-			limit: sel.MaxNamespaceBytes,
-		},
-		{
-			name: "unmapped, over the limit", db: "u", coll: strings.Repeat("c", 300),
-			limit: sel.MaxNamespaceBytes,
-		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			err := resolver.CheckTargetNamespace(tt.db, tt.coll, tt.limit)
-			if tt.wantErr == "" {
-				assert.NoError(t, err)
-
-				return
-			}
-
-			assert.EqualError(t, err, tt.wantErr)
-		})
-	}
+	return cases
 }

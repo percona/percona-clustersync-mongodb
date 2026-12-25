@@ -23,73 +23,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-func getNamespace() catalog.Namespace {
-	s := os.Getenv("PCSM_TEST_NAMESPACE")
-	if s == "" {
-		panic("PCSM_TEST_NAMESPACE is empty")
-	}
-
-	db, coll, _ := strings.Cut(s, ".")
-	if db == "" || coll == "" {
-		panic("PCSM_TEST_NAMESPACE contains invalid namespace")
-	}
-
-	return catalog.Namespace{Database: db, Collection: coll}
-}
-
-func getSourceURI() string {
-	s := os.Getenv("PCSM_SOURCE_URI")
-	if s == "" {
-		panic("PCSM_SOURCE_URI is empty")
-	}
-
-	return s
-}
-
-func getTargetURI() string {
-	s := os.Getenv("PCSM_TARGET_URI")
-	if s == "" {
-		panic("PCSM_TARGET_URI is empty")
-	}
-
-	return s
-}
-
-func getNumInsertWorker() int {
-	num, err := strconv.Atoi(os.Getenv("PCSM_TEST_NUM_INSERT_WORKER"))
-	if err != nil {
-		panic(fmt.Sprintf("PCSM_TEST_NUM_INSERT_WORKER: %v", err))
-	}
-
-	if num < 1 {
-		num = runtime.NumCPU()
-	}
-
-	return num
-}
-
-func getReadBatchSize() int {
-	size, err := humanize.ParseBytes(os.Getenv("PCSM_TEST_READ_BACTH_SIZE"))
-	if err != nil {
-		panic(fmt.Sprintf("PCSM_TEST_READ_BACTH_SIZE: %v", err))
-	}
-
-	size = max(size, 1)
-
-	return int(size) //nolint:gosec // Set by the developer; a useful size fits an int.
-}
-
-func getInsertBatchSize() int {
-	size, err := humanize.ParseBytes(os.Getenv("PCSM_TEST_INSERT_BACTH_SIZE"))
-	if err != nil {
-		panic(fmt.Sprintf("PCSM_TEST_INSERT_BACTH_SIZE: %v", err))
-	}
-
-	size = max(size, 1)
-
-	return int(size) //nolint:gosec // Set by the developer; a useful size fits an int.
-}
-
 func BenchmarkRead(b *testing.B) {
 	ctx := b.Context()
 
@@ -142,6 +75,26 @@ func BenchmarkRead(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+}
+
+func getSourceURI() string {
+	s := os.Getenv("PCSM_SOURCE_URI")
+	if s == "" {
+		panic("PCSM_SOURCE_URI is empty")
+	}
+
+	return s
+}
+
+func getReadBatchSize() int {
+	size, err := humanize.ParseBytes(os.Getenv("PCSM_TEST_READ_BACTH_SIZE"))
+	if err != nil {
+		panic(fmt.Sprintf("PCSM_TEST_READ_BACTH_SIZE: %v", err))
+	}
+
+	size = max(size, 1)
+
+	return int(size) //nolint:gosec // Set by the developer; a useful size fits an int.
 }
 
 func BenchmarkInsert(b *testing.B) {
@@ -201,6 +154,15 @@ func BenchmarkInsert(b *testing.B) {
 	}
 }
 
+func getTargetURI() string {
+	s := os.Getenv("PCSM_TARGET_URI")
+	if s == "" {
+		panic("PCSM_TARGET_URI is empty")
+	}
+
+	return s
+}
+
 // readInsertBatches splits the BSON documents of r into batches within the
 // server's write limits. Documents after the last full batch are left out.
 func readInsertBatches(r io.Reader, batchSize int) (*list.List, error) {
@@ -232,6 +194,30 @@ func readInsertBatches(r io.Reader, batchSize int) (*list.List, error) {
 	return batches, nil
 }
 
+func getInsertBatchSize() int {
+	size, err := humanize.ParseBytes(os.Getenv("PCSM_TEST_INSERT_BACTH_SIZE"))
+	if err != nil {
+		panic(fmt.Sprintf("PCSM_TEST_INSERT_BACTH_SIZE: %v", err))
+	}
+
+	size = max(size, 1)
+
+	return int(size) //nolint:gosec // Set by the developer; a useful size fits an int.
+}
+
+func getNumInsertWorker() int {
+	num, err := strconv.Atoi(os.Getenv("PCSM_TEST_NUM_INSERT_WORKER"))
+	if err != nil {
+		panic(fmt.Sprintf("PCSM_TEST_NUM_INSERT_WORKER: %v", err))
+	}
+
+	if num < 1 {
+		num = runtime.NumCPU()
+	}
+
+	return num
+}
+
 func insertBatches(
 	ctx context.Context, mcoll *mongo.Collection, batches <-chan []any,
 	opts *options.InsertManyOptionsBuilder,
@@ -244,4 +230,18 @@ func insertBatches(
 	}
 
 	return nil
+}
+
+func getNamespace() catalog.Namespace {
+	s := os.Getenv("PCSM_TEST_NAMESPACE")
+	if s == "" {
+		panic("PCSM_TEST_NAMESPACE is empty")
+	}
+
+	db, coll, _ := strings.Cut(s, ".")
+	if db == "" || coll == "" {
+		panic("PCSM_TEST_NAMESPACE contains invalid namespace")
+	}
+
+	return catalog.Namespace{Database: db, Collection: coll}
 }

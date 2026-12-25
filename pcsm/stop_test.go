@@ -16,73 +16,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-func awaitEvent[T any](ctx context.Context, t *testing.T, ch <-chan T, msg string) {
-	t.Helper()
-
-	select {
-	case <-ch:
-	case <-ctx.Done():
-		require.FailNow(t, msg, ctx.Err().Error())
-	}
-}
-
-func awaitStop(ctx context.Context, t *testing.T, res <-chan error) error {
-	t.Helper()
-
-	select {
-	case err := <-res:
-		return err
-	case <-ctx.Done():
-		require.FailNow(t, "Stop did not return", ctx.Err().Error())
-
-		return nil
-	}
-}
-
-func stopAsync(ctx context.Context, p *PCSM) <-chan error {
-	res := make(chan error, 1)
-
-	go func() { res <- p.Stop(ctx) }()
-
-	return res
-}
-
-func newRunMocks() (*mockCloner, *mockReplicator) {
-	cln := &mockCloner{doneCh: make(chan struct{}), startCalled: make(chan struct{}, 1)}
-	rpl := &mockReplicator{
-		doneCh: make(chan struct{}), startCalled: make(chan struct{}, 1), pauseCalled: make(chan struct{}, 1),
-	}
-
-	return cln, rpl
-}
-
-func finishedCloneStatus() clone.Status {
-	return clone.Status{StartTime: time.Unix(1, 0), FinishTime: time.Unix(2, 0), FinishTS: bson.Timestamp{T: 1}}
-}
-
-// startRunning launches run the way Start and doResume do, without their
-// state-change notification, and returns the execution's completion channel.
-func startRunning(ctx context.Context, t *testing.T, p *PCSM) <-chan struct{} {
-	t.Helper()
-
-	p.lock.Lock()
-	defer p.lock.Unlock()
-
-	p.state = StateRunning
-	execCtx, execution, err := p.admitExecution(ctx, &p.runExec)
-	require.NoError(t, err)
-	p.startRun(execCtx, execution)
-
-	return p.runDone
-}
-
-func pipelineState(p *PCSM) (State, error) {
-	p.lock.Lock()
-	defer p.lock.Unlock()
-
-	return p.state, p.err
-}
-
 func TestStop_IdleIsNoop(t *testing.T) {
 	t.Parallel()
 
@@ -488,4 +421,71 @@ func TestRun_PersistsCompletedCloneOnce(t *testing.T) {
 
 		return nil
 	}))
+}
+
+func pipelineState(p *PCSM) (State, error) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	return p.state, p.err
+}
+
+func newRunMocks() (*mockCloner, *mockReplicator) {
+	cln := &mockCloner{doneCh: make(chan struct{}), startCalled: make(chan struct{}, 1)}
+	rpl := &mockReplicator{
+		doneCh: make(chan struct{}), startCalled: make(chan struct{}, 1), pauseCalled: make(chan struct{}, 1),
+	}
+
+	return cln, rpl
+}
+
+// startRunning launches run the way Start and doResume do, without their
+// state-change notification, and returns the execution's completion channel.
+func startRunning(ctx context.Context, t *testing.T, p *PCSM) <-chan struct{} {
+	t.Helper()
+
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	p.state = StateRunning
+	execCtx, execution, err := p.admitExecution(ctx, &p.runExec)
+	require.NoError(t, err)
+	p.startRun(execCtx, execution)
+
+	return p.runDone
+}
+
+func awaitEvent[T any](ctx context.Context, t *testing.T, ch <-chan T, msg string) {
+	t.Helper()
+
+	select {
+	case <-ch:
+	case <-ctx.Done():
+		require.FailNow(t, msg, ctx.Err().Error())
+	}
+}
+
+func stopAsync(ctx context.Context, p *PCSM) <-chan error {
+	res := make(chan error, 1)
+
+	go func() { res <- p.Stop(ctx) }()
+
+	return res
+}
+
+func awaitStop(ctx context.Context, t *testing.T, res <-chan error) error {
+	t.Helper()
+
+	select {
+	case err := <-res:
+		return err
+	case <-ctx.Done():
+		require.FailNow(t, "Stop did not return", ctx.Err().Error())
+
+		return nil
+	}
+}
+
+func finishedCloneStatus() clone.Status {
+	return clone.Status{StartTime: time.Unix(1, 0), FinishTime: time.Unix(2, 0), FinishTS: bson.Timestamp{T: 1}}
 }

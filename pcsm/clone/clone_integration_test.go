@@ -115,20 +115,6 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func containerURI(ctx context.Context, container testcontainers.Container) (string, error) {
-	host, err := container.Host(ctx)
-	if err != nil {
-		return "", errors.Wrap(err, "container host")
-	}
-
-	port, err := container.MappedPort(ctx, "27017/tcp")
-	if err != nil {
-		return "", errors.Wrap(err, "container mapped port")
-	}
-
-	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
-}
-
 func waitForPrimary(ctx context.Context, container testcontainers.Container) error {
 	timeout := time.After(60 * time.Second)
 	ticker := time.NewTicker(time.Second)
@@ -150,49 +136,18 @@ func waitForPrimary(ctx context.Context, container testcontainers.Container) err
 	}
 }
 
-func connect(ctx context.Context, t *testing.T, uri string) *mongo.Client {
-	t.Helper()
-
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetServerSelectionTimeout(5 * time.Second))
-	require.NoError(t, err, "MongoDB connection should succeed")
-	require.NoError(t, client.Ping(ctx, nil), "MongoDB ping should succeed")
-
-	return client
-}
-
-// includeResolver returns a resolver whose filter includes the given
-// namespaces.
-func includeResolver(t *testing.T, include ...string) sel.Resolver {
-	t.Helper()
-
-	resolver, err := sel.NewResolver(include, nil, nil)
-	require.NoError(t, err)
-
-	return resolver
-}
-
-const (
-	// oplogHole is how long the failpoint keeps each in-flight insert invisible.
-	// It must exceed the clone's startTS-capture-plus-scan window.
-	oplogHole = 10 * time.Second
-
-	inflightFailpoint = "sleepBetweenInsertOpTimeGenerationAndLogOp"
-)
-
-// setFailpoint toggles the named failpoint. data may be nil to turn it off.
-func setFailpoint(t *testing.T, client *mongo.Client, name, mode string, data bson.D) {
-	t.Helper()
-
-	cmd := bson.D{{"configureFailPoint", name}, {"mode", mode}}
-	if data != nil {
-		cmd = append(cmd, bson.E{Key: "data", Value: data})
+func containerURI(ctx context.Context, container testcontainers.Container) (string, error) {
+	host, err := container.Host(ctx)
+	if err != nil {
+		return "", errors.Wrap(err, "container host")
 	}
 
-	err := client.Database("admin").RunCommand(t.Context(), cmd).Err()
-	require.NoError(t, err, "configureFailPoint %s=%s", name, mode)
+	port, err := container.MappedPort(ctx, "27017/tcp")
+	if err != nil {
+		return "", errors.Wrap(err, "container mapped port")
+	}
+
+	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
 }
 
 // TestClone_DoesNotLoseInflightWrite is the clone-path regression gate for
@@ -311,26 +266,25 @@ func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 			"not ping", startTS)
 }
 
-// scanIDs returns the set of _id string values currently visible in coll,
-// modeling the clone's collection scan (committed reads only).
-func scanIDs(t *testing.T, ctx context.Context, coll *mongo.Collection) map[string]struct{} {
+const (
+	// oplogHole is how long the failpoint keeps each in-flight insert invisible.
+	// It must exceed the clone's startTS-capture-plus-scan window.
+	oplogHole = 10 * time.Second
+
+	inflightFailpoint = "sleepBetweenInsertOpTimeGenerationAndLogOp"
+)
+
+// setFailpoint toggles the named failpoint. data may be nil to turn it off.
+func setFailpoint(t *testing.T, client *mongo.Client, name, mode string, data bson.D) {
 	t.Helper()
 
-	cur, err := coll.Find(ctx, bson.D{})
-	require.NoError(t, err, "clone scan Find")
-	defer func() { _ = cur.Close(ctx) }()
-
-	ids := map[string]struct{}{}
-	for cur.Next(ctx) {
-		var doc struct {
-			ID string `bson:"_id"`
-		}
-		require.NoError(t, cur.Decode(&doc))
-		ids[doc.ID] = struct{}{}
+	cmd := bson.D{{"configureFailPoint", name}, {"mode", mode}}
+	if data != nil {
+		cmd = append(cmd, bson.E{Key: "data", Value: data})
 	}
-	require.NoError(t, cur.Err())
 
-	return ids
+	err := client.Database("admin").RunCommand(t.Context(), cmd).Err()
+	require.NoError(t, err, "configureFailPoint %s=%s", name, mode)
 }
 
 // drainUntil reads change-stream events until it observes the sentinel _id (or
@@ -361,6 +315,28 @@ func drainUntil(t *testing.T, ctx context.Context, stream *mongo.ChangeStream, s
 	return ids
 }
 
+// scanIDs returns the set of _id string values currently visible in coll,
+// modeling the clone's collection scan (committed reads only).
+func scanIDs(t *testing.T, ctx context.Context, coll *mongo.Collection) map[string]struct{} {
+	t.Helper()
+
+	cur, err := coll.Find(ctx, bson.D{})
+	require.NoError(t, err, "clone scan Find")
+	defer func() { _ = cur.Close(ctx) }()
+
+	ids := map[string]struct{}{}
+	for cur.Next(ctx) {
+		var doc struct {
+			ID string `bson:"_id"`
+		}
+		require.NoError(t, cur.Decode(&doc))
+		ids[doc.ID] = struct{}{}
+	}
+	require.NoError(t, cur.Err())
+
+	return ids
+}
+
 func union(a, b map[string]struct{}) map[string]struct{} {
 	out := make(map[string]struct{}, len(a)+len(b))
 	for k := range a {
@@ -371,4 +347,28 @@ func union(a, b map[string]struct{}) map[string]struct{} {
 	}
 
 	return out
+}
+
+func connect(ctx context.Context, t *testing.T, uri string) *mongo.Client {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetServerSelectionTimeout(5 * time.Second))
+	require.NoError(t, err, "MongoDB connection should succeed")
+	require.NoError(t, client.Ping(ctx, nil), "MongoDB ping should succeed")
+
+	return client
+}
+
+// includeResolver returns a resolver whose filter includes the given
+// namespaces.
+func includeResolver(t *testing.T, include ...string) sel.Resolver {
+	t.Helper()
+
+	resolver, err := sel.NewResolver(include, nil, nil)
+	require.NoError(t, err)
+
+	return resolver
 }

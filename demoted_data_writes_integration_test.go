@@ -34,116 +34,6 @@ const (
 	cloneWaitInterval = 200 * time.Millisecond
 )
 
-// startDemotedMongo starts the source and target containers. The source must
-// be a replica set to serve change streams; the target is a separate
-// standalone because the migration copies into the same namespace. No TestMain
-// is possible in this package (cli_test.go already defines one), so
-// termination is left to the testcontainers reaper.
-func startDemotedMongo(ctx context.Context) (string, string, error) {
-	version := os.Getenv("MONGO_VERSION")
-	if version == "" {
-		version = "8.0.29-13"
-	}
-	image := "percona/percona-server-mongodb:" + version
-
-	base := []string{
-		"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-		"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
-	}
-
-	newMongod := func(extra ...string) (*testcontainers.DockerContainer, error) {
-		cmd := make([]string, 0, len(base)+len(extra))
-		cmd = append(cmd, base...)
-		cmd = append(cmd, extra...)
-
-		return testcontainers.Run(ctx, image,
-			testcontainers.WithExposedPorts("27017/tcp"),
-			testcontainers.WithCmd(cmd...),
-			testcontainers.WithWaitStrategy(
-				wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
-			))
-	}
-
-	source, err := newMongod("--replSet", "rs0")
-	if err != nil {
-		return "", "", errors.Wrap(err, "start source mongod container")
-	}
-
-	target, err := newMongod()
-	if err != nil {
-		_ = source.Terminate(ctx)
-
-		return "", "", errors.Wrap(err, "start target mongod container")
-	}
-
-	exitCode, _, err := source.Exec(ctx, []string{
-		"mongosh", "--quiet", "--eval",
-		"rs.initiate({_id:'rs0', members:[{_id:0, host:'localhost:27017'}]})",
-	})
-	if err != nil {
-		return "", "", errors.Wrap(err, "init source replica set")
-	}
-	// Wrapf returns nil for a nil cause, so a nonzero exit needs its own error
-	// or the caller gets empty URIs and no failure.
-	if exitCode != 0 {
-		return "", "", errors.Errorf("init source replica set: mongosh exited %d", exitCode)
-	}
-
-	err = waitForDemotedSourcePrimary(ctx, source)
-	if err != nil {
-		return "", "", err
-	}
-
-	sourceURI, err := demotedContainerURI(ctx, source)
-	if err != nil {
-		return "", "", err
-	}
-
-	targetURI, err := demotedContainerURI(ctx, target)
-	if err != nil {
-		return "", "", err
-	}
-
-	return sourceURI, targetURI, nil
-}
-
-// waitForDemotedSourcePrimary blocks until the source replica set has elected
-// itself, so the first write does not race the election.
-func waitForDemotedSourcePrimary(ctx context.Context, container testcontainers.Container) error {
-	timeout := time.After(mongodStartupTimeout)
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-timeout:
-			return errors.New("timeout waiting for the source primary")
-		case <-ticker.C:
-			exitCode, _, err := container.Exec(ctx, []string{
-				"mongosh", "--quiet",
-				"--eval", "exit(db.hello().isWritablePrimary ? 0 : 1)",
-			})
-			if err == nil && exitCode == 0 {
-				return nil
-			}
-		}
-	}
-}
-
-func demotedContainerURI(ctx context.Context, container testcontainers.Container) (string, error) {
-	host, err := container.Host(ctx)
-	if err != nil {
-		return "", errors.Wrap(err, "container host")
-	}
-
-	port, err := container.MappedPort(ctx, "27017/tcp")
-	if err != nil {
-		return "", errors.Wrap(err, "container mapped port")
-	}
-
-	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
-}
-
 // markerWriteGate parks the first target data write that carries marker
 // inside its CommandStarted hook. The hook returns when the write's own
 // context is canceled (the containment under test) or, as a failure bound only,
@@ -205,22 +95,6 @@ func (g *markerWriteGate) releaseAll() {
 	g.relOnce.Do(func() { close(g.release) })
 }
 
-// isDataWrite reports whether cmd is a user-data write issued by the pipeline.
-func isDataWrite(cmd *event.CommandStartedEvent) bool {
-	switch cmd.CommandName {
-	case "bulkWrite":
-		// Client-level, used against 8.0. It runs on admin with the
-		// namespaces inside the command, so the marker match is the filter.
-		return true
-	case "insert", "update", "delete":
-		// Collection-level, used below 8.0. Checkpoints are written to the
-		// target too, and parking one would deadlock DoCheckpoint.
-		return cmd.DatabaseName == demotedTestDB
-	default:
-		return false
-	}
-}
-
 // monitor parks the first enabled data write carrying the marker. The driver
 // invokes these callbacks synchronously on the operation's goroutine and
 // passes the operation's own context to Started, so the hook can observe the
@@ -263,6 +137,22 @@ func (g *markerWriteGate) onStarted(opCtx context.Context, cmd *event.CommandSta
 		g.parked <- true
 	case <-g.release:
 		g.parked <- false
+	}
+}
+
+// isDataWrite reports whether cmd is a user-data write issued by the pipeline.
+func isDataWrite(cmd *event.CommandStartedEvent) bool {
+	switch cmd.CommandName {
+	case "bulkWrite":
+		// Client-level, used against 8.0. It runs on admin with the
+		// namespaces inside the command, so the marker match is the filter.
+		return true
+	case "insert", "update", "delete":
+		// Collection-level, used below 8.0. Checkpoints are written to the
+		// target too, and parking one would deadlock DoCheckpoint.
+		return cmd.DatabaseName == demotedTestDB
+	default:
+		return false
 	}
 }
 
@@ -455,4 +345,114 @@ func requireDemotedCloneDone(t *testing.T, ctx context.Context, pipeline *pcsm.P
 
 		time.Sleep(cloneWaitInterval)
 	}
+}
+
+// startDemotedMongo starts the source and target containers. The source must
+// be a replica set to serve change streams; the target is a separate
+// standalone because the migration copies into the same namespace. No TestMain
+// is possible in this package (cli_test.go already defines one), so
+// termination is left to the testcontainers reaper.
+func startDemotedMongo(ctx context.Context) (string, string, error) {
+	version := os.Getenv("MONGO_VERSION")
+	if version == "" {
+		version = "8.0.29-13"
+	}
+	image := "percona/percona-server-mongodb:" + version
+
+	base := []string{
+		"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+		"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
+	}
+
+	newMongod := func(extra ...string) (*testcontainers.DockerContainer, error) {
+		cmd := make([]string, 0, len(base)+len(extra))
+		cmd = append(cmd, base...)
+		cmd = append(cmd, extra...)
+
+		return testcontainers.Run(ctx, image,
+			testcontainers.WithExposedPorts("27017/tcp"),
+			testcontainers.WithCmd(cmd...),
+			testcontainers.WithWaitStrategy(
+				wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+			))
+	}
+
+	source, err := newMongod("--replSet", "rs0")
+	if err != nil {
+		return "", "", errors.Wrap(err, "start source mongod container")
+	}
+
+	target, err := newMongod()
+	if err != nil {
+		_ = source.Terminate(ctx)
+
+		return "", "", errors.Wrap(err, "start target mongod container")
+	}
+
+	exitCode, _, err := source.Exec(ctx, []string{
+		"mongosh", "--quiet", "--eval",
+		"rs.initiate({_id:'rs0', members:[{_id:0, host:'localhost:27017'}]})",
+	})
+	if err != nil {
+		return "", "", errors.Wrap(err, "init source replica set")
+	}
+	// Wrapf returns nil for a nil cause, so a nonzero exit needs its own error
+	// or the caller gets empty URIs and no failure.
+	if exitCode != 0 {
+		return "", "", errors.Errorf("init source replica set: mongosh exited %d", exitCode)
+	}
+
+	err = waitForDemotedSourcePrimary(ctx, source)
+	if err != nil {
+		return "", "", err
+	}
+
+	sourceURI, err := demotedContainerURI(ctx, source)
+	if err != nil {
+		return "", "", err
+	}
+
+	targetURI, err := demotedContainerURI(ctx, target)
+	if err != nil {
+		return "", "", err
+	}
+
+	return sourceURI, targetURI, nil
+}
+
+// waitForDemotedSourcePrimary blocks until the source replica set has elected
+// itself, so the first write does not race the election.
+func waitForDemotedSourcePrimary(ctx context.Context, container testcontainers.Container) error {
+	timeout := time.After(mongodStartupTimeout)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-timeout:
+			return errors.New("timeout waiting for the source primary")
+		case <-ticker.C:
+			exitCode, _, err := container.Exec(ctx, []string{
+				"mongosh", "--quiet",
+				"--eval", "exit(db.hello().isWritablePrimary ? 0 : 1)",
+			})
+			if err == nil && exitCode == 0 {
+				return nil
+			}
+		}
+	}
+}
+
+func demotedContainerURI(ctx context.Context, container testcontainers.Container) (string, error) {
+	host, err := container.Host(ctx)
+	if err != nil {
+		return "", errors.Wrap(err, "container host")
+	}
+
+	port, err := container.MappedPort(ctx, "27017/tcp")
+	if err != nil {
+		return "", errors.Wrap(err, "container mapped port")
+	}
+
+	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
 }

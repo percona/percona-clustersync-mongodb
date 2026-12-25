@@ -56,17 +56,6 @@ func newTargetWriteGate(marker string) *targetWriteGate {
 
 func (g *targetWriteGate) releaseAll() { g.relOnce.Do(func() { close(g.release) }) }
 
-func isCancelTestDataWrite(cmd *event.CommandStartedEvent) bool {
-	switch cmd.CommandName {
-	case "bulkWrite":
-		return true
-	case "insert", "update", "delete":
-		return cmd.DatabaseName == cancelTestDB
-	default:
-		return false
-	}
-}
-
 func (g *targetWriteGate) monitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
 		Started: func(opCtx context.Context, cmd *event.CommandStartedEvent) {
@@ -110,41 +99,14 @@ func (g *targetWriteGate) monitor() *event.CommandMonitor {
 	}
 }
 
-func connectReplTestClient(
-	ctx context.Context, t *testing.T, uri string, mon *event.CommandMonitor,
-) *mongo.Client {
-	t.Helper()
-
-	opts := options.Client().
-		ApplyURI(uri).
-		SetServerSelectionTimeout(30 * time.Second).
-		SetRetryWrites(false)
-	if mon != nil {
-		opts.SetMonitor(mon)
-	}
-
-	client, err := mongo.Connect(opts)
-	require.NoError(t, err)
-	t.Cleanup(func() { disconnectReplTestClient(ctx, t, client) })
-	require.NoError(t, client.Ping(ctx, nil))
-
-	return client
-}
-
-// awaitSignal returns the next value of ch, or fails the test with msg when ctx
-// ends first.
-func awaitSignal[T any](ctx context.Context, t *testing.T, ch <-chan T, msg string) T {
-	t.Helper()
-
-	select {
-	case value := <-ch:
-		return value
-	case <-ctx.Done():
-		require.FailNow(t, msg, ctx.Err().Error())
-
-		var zero T
-
-		return zero
+func isCancelTestDataWrite(cmd *event.CommandStartedEvent) bool {
+	switch cmd.CommandName {
+	case "bulkWrite":
+		return true
+	case "insert", "update", "delete":
+		return cmd.DatabaseName == cancelTestDB
+	default:
+		return false
 	}
 }
 
@@ -226,4 +188,42 @@ func TestRepl_CancelSuspendsAtFloorAndResumeReplays(t *testing.T) {
 		require.True(t, resumedStatus.IsPaused())
 		require.NoError(t, resumedStatus.Err)
 	})
+}
+
+func connectReplTestClient(
+	ctx context.Context, t *testing.T, uri string, mon *event.CommandMonitor,
+) *mongo.Client {
+	t.Helper()
+
+	opts := options.Client().
+		ApplyURI(uri).
+		SetServerSelectionTimeout(30 * time.Second).
+		SetRetryWrites(false)
+	if mon != nil {
+		opts.SetMonitor(mon)
+	}
+
+	client, err := mongo.Connect(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { disconnectReplTestClient(ctx, t, client) })
+	require.NoError(t, client.Ping(ctx, nil))
+
+	return client
+}
+
+// awaitSignal returns the next value of ch, or fails the test with msg when ctx
+// ends first.
+func awaitSignal[T any](ctx context.Context, t *testing.T, ch <-chan T, msg string) T {
+	t.Helper()
+
+	select {
+	case value := <-ch:
+		return value
+	case <-ctx.Done():
+		require.FailNow(t, msg, ctx.Err().Error())
+
+		var zero T
+
+		return zero
+	}
 }

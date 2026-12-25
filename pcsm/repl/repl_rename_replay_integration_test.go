@@ -40,32 +40,6 @@ const (
 	renameReplayLatest = "latest"
 )
 
-func renameReplayIDs(ctx context.Context, t *testing.T, client *mongo.Client, db, coll string) []string {
-	t.Helper()
-	cur, err := client.Database(db).Collection(coll).Find(ctx, bson.D{})
-	require.NoError(t, err)
-	var docs []struct {
-		ID string `bson:"_id"`
-	}
-	require.NoError(t, cur.All(ctx, &docs))
-	ids := make([]string, 0, len(docs))
-	for _, d := range docs {
-		ids = append(ids, d.ID)
-	}
-	slices.Sort(ids)
-
-	return ids
-}
-
-func renameReplayCollections(ctx context.Context, t *testing.T, client *mongo.Client, db string) []string {
-	t.Helper()
-	names, err := client.Database(db).ListCollectionNames(ctx, bson.D{})
-	require.NoError(t, err)
-	slices.Sort(names)
-
-	return names
-}
-
 type renameReplayShape struct {
 	name               string
 	history            string
@@ -201,6 +175,32 @@ func testRenameReplay(
 	require.True(t, ok, "the catalog follows the rename")
 	require.NotNil(t, uuid)
 	assert.False(t, f.cat.CollectionExists(f.db, "a"))
+}
+
+func renameReplayIDs(ctx context.Context, t *testing.T, client *mongo.Client, db, coll string) []string {
+	t.Helper()
+	cur, err := client.Database(db).Collection(coll).Find(ctx, bson.D{})
+	require.NoError(t, err)
+	var docs []struct {
+		ID string `bson:"_id"`
+	}
+	require.NoError(t, cur.All(ctx, &docs))
+	ids := make([]string, 0, len(docs))
+	for _, d := range docs {
+		ids = append(ids, d.ID)
+	}
+	slices.Sort(ids)
+
+	return ids
+}
+
+func renameReplayCollections(ctx context.Context, t *testing.T, client *mongo.Client, db string) []string {
+	t.Helper()
+	names, err := client.Database(db).ListCollectionNames(ctx, bson.D{})
+	require.NoError(t, err)
+	slices.Sort(names)
+
+	return names
 }
 
 // renameReplaySave returns the checkpoint the migration restores after crash.

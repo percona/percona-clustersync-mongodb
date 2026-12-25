@@ -120,36 +120,6 @@ func TestIsCollisionError(t *testing.T) {
 	}
 }
 
-// databaseWrites is one send that writes into each of source databases dbs:
-// every database gets the check before the migration's first write into it
-// ([Catalog.UseDatabases]).
-func databaseWrites(dbs ...string) []Namespace {
-	nss := make([]Namespace, len(dbs))
-	for i, db := range dbs {
-		nss[i] = Namespace{Database: db}
-	}
-
-	return nss
-}
-
-func collisionCheckpoint(t *testing.T, cat *Catalog) *Checkpoint {
-	t.Helper()
-	cat.LockWrite()
-	defer cat.UnlockWrite()
-
-	cp := cat.Checkpoint()
-	if cp == nil {
-		return nil
-	}
-
-	data, err := bson.Marshal(cp)
-	require.NoError(t, err)
-	var restored Checkpoint
-	require.NoError(t, bson.Unmarshal(data, &restored))
-
-	return &restored
-}
-
 func TestCatalogCheckpointRecordsWithoutCollections(t *testing.T) {
 	t.Parallel()
 
@@ -446,4 +416,34 @@ func TestPrepareDatabasesMappingCollisionKeepsEverything(t *testing.T) {
 			assert.Equal(t, map[string]string{"earlier": "earlier"}, collisionCheckpoint(t, cat).TargetDatabases)
 		})
 	}
+}
+
+func collisionCheckpoint(t *testing.T, cat *Catalog) *Checkpoint {
+	t.Helper()
+	cat.LockWrite()
+	defer cat.UnlockWrite()
+
+	cp := cat.Checkpoint()
+	if cp == nil {
+		return nil
+	}
+
+	data, err := bson.Marshal(cp)
+	require.NoError(t, err)
+	var restored Checkpoint
+	require.NoError(t, bson.Unmarshal(data, &restored))
+
+	return &restored
+}
+
+// databaseWrites is one send that writes into each of source databases dbs:
+// every database gets the check before the migration's first write into it
+// ([Catalog.UseDatabases]).
+func databaseWrites(dbs ...string) []Namespace {
+	nss := make([]Namespace, len(dbs))
+	for i, db := range dbs {
+		nss[i] = Namespace{Database: db}
+	}
+
+	return nss
 }

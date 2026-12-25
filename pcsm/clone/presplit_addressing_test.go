@@ -27,103 +27,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// wireCommand is what a command sent to a mock deployment addressed.
-type wireCommand struct {
-	// DB is the database the command was sent to.
-	DB string
-	// Name is the command name.
-	Name string
-	// Arg is the command's own value when it is a string: the namespace of
-	// split, moveChunk and dataSize, the collection of find.
-	Arg string
-	// ID is the _id a find filters by, when it is a string.
-	ID string
-}
-
-// wireLog records every command a client sends.
-type wireLog struct {
-	lock sync.Mutex
-	sent []wireCommand
-}
-
-func (w *wireLog) started(_ context.Context, e *event.CommandStartedEvent) {
-	arg, _ := e.Command.Lookup(e.CommandName).StringValueOK()
-	id, _ := e.Command.Lookup("filter", "_id").StringValueOK()
-
-	w.lock.Lock()
-	defer w.lock.Unlock()
-
-	w.sent = append(w.sent, wireCommand{DB: e.DatabaseName, Name: e.CommandName, Arg: arg, ID: id})
-}
-
-func (w *wireLog) all() []wireCommand {
-	w.lock.Lock()
-	defer w.lock.Unlock()
-
-	return slices.Clone(w.sent)
-}
-
-// newWireMockClient returns a client of the driver's mock deployment, which
-// answers with responses in order, and the record of every command sent to
-// it. A command beyond the responses fails. The mock serves one command at a
-// time.
-func newWireMockClient(t *testing.T, responses ...bson.D) (*mongo.Client, *wireLog) {
-	t.Helper()
-
-	sent := &wireLog{}
-	opts := options.Client().SetMonitor(&event.CommandMonitor{Started: sent.started})
-	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", drivertest.NewMockDeployment(responses...)))
-	client, err := mongo.Connect(opts)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
-
-	return client, sent
-}
-
-func mockOK() bson.D {
-	return bson.D{{"ok", 1}}
-}
-
-func mockListShards(shards ...string) bson.D {
-	list := make(bson.A, len(shards))
-	for i, shard := range shards {
-		list[i] = bson.D{{"_id", shard}}
-	}
-
-	return bson.D{{"ok", 1}, {"shards", list}}
-}
-
-func mockCursor(ns string, docs ...bson.D) bson.D {
-	batch := make(bson.A, len(docs))
-	for i, doc := range docs {
-		batch[i] = doc
-	}
-
-	return bson.D{
-		{"ok", 1},
-		{"cursor", bson.D{{"id", int64(0)}, {"ns", ns}, {"firstBatch", batch}}},
-	}
-}
-
-// mockShardedCollection is the target's config.collections entry. The mock
-// answers whatever is asked, so its _id is not what a test asserts.
-func mockShardedCollection() bson.D {
-	return mockCursor("config.collections", bson.D{
-		{"_id", "any.c"},
-		{"key", bson.D{{"_id", 1}}},
-		{"uuid", bson.Binary{Subtype: bson.TypeBinaryUUID, Data: make([]byte, 16)}},
-	})
-}
-
-func mockChunks(chunks ...mdb.ChunkInfo) bson.D {
-	docs := make([]bson.D, len(chunks))
-	for i, chunk := range chunks {
-		docs[i] = bson.D{{"shard", chunk.Shard}, {"min", chunk.Min}, {"max", chunk.Max}}
-	}
-
-	return mockCursor("config.chunks", docs...)
-}
-
 var presplitAddressingCases = []struct { //nolint:gochecknoglobals // Shared by the presplit addressing tests.
 	name    string
 	mapping map[string]string
@@ -205,6 +108,15 @@ func TestPresplit_TargetCommandsNameResolvedDatabase(t *testing.T) {
 	}
 }
 
+func mockListShards(shards ...string) bson.D {
+	list := make(bson.A, len(shards))
+	for i, shard := range shards {
+		list[i] = bson.D{{"_id", shard}}
+	}
+
+	return bson.D{{"ok", 1}, {"shards", list}}
+}
+
 // Size-weighted placement names the resolved target namespace on the target,
 // while the source size estimate and the placement ledger keep the source
 // namespace. One chunk keeps the estimate to one command at a time.
@@ -255,5 +167,93 @@ func TestPresplitRangedUneven_SourceAndLedgerKeepSourceNamespace(t *testing.T) {
 			ledger.release(ns.String())
 			assert.Zero(t, ledger.sizes["t0"], "the source namespace releases the charge")
 		})
+	}
+}
+
+// wireCommand is what a command sent to a mock deployment addressed.
+type wireCommand struct {
+	// DB is the database the command was sent to.
+	DB string
+	// Name is the command name.
+	Name string
+	// Arg is the command's own value when it is a string: the namespace of
+	// split, moveChunk and dataSize, the collection of find.
+	Arg string
+	// ID is the _id a find filters by, when it is a string.
+	ID string
+}
+
+// wireLog records every command a client sends.
+type wireLog struct {
+	lock sync.Mutex
+	sent []wireCommand
+}
+
+func (w *wireLog) started(_ context.Context, e *event.CommandStartedEvent) {
+	arg, _ := e.Command.Lookup(e.CommandName).StringValueOK()
+	id, _ := e.Command.Lookup("filter", "_id").StringValueOK()
+
+	w.lock.Lock()
+	defer w.lock.Unlock()
+
+	w.sent = append(w.sent, wireCommand{DB: e.DatabaseName, Name: e.CommandName, Arg: arg, ID: id})
+}
+
+func (w *wireLog) all() []wireCommand {
+	w.lock.Lock()
+	defer w.lock.Unlock()
+
+	return slices.Clone(w.sent)
+}
+
+// newWireMockClient returns a client of the driver's mock deployment, which
+// answers with responses in order, and the record of every command sent to
+// it. A command beyond the responses fails. The mock serves one command at a
+// time.
+func newWireMockClient(t *testing.T, responses ...bson.D) (*mongo.Client, *wireLog) {
+	t.Helper()
+
+	sent := &wireLog{}
+	opts := options.Client().SetMonitor(&event.CommandMonitor{Started: sent.started})
+	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", drivertest.NewMockDeployment(responses...)))
+	client, err := mongo.Connect(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
+
+	return client, sent
+}
+
+func mockOK() bson.D {
+	return bson.D{{"ok", 1}}
+}
+
+// mockShardedCollection is the target's config.collections entry. The mock
+// answers whatever is asked, so its _id is not what a test asserts.
+func mockShardedCollection() bson.D {
+	return mockCursor("config.collections", bson.D{
+		{"_id", "any.c"},
+		{"key", bson.D{{"_id", 1}}},
+		{"uuid", bson.Binary{Subtype: bson.TypeBinaryUUID, Data: make([]byte, 16)}},
+	})
+}
+
+func mockChunks(chunks ...mdb.ChunkInfo) bson.D {
+	docs := make([]bson.D, len(chunks))
+	for i, chunk := range chunks {
+		docs[i] = bson.D{{"shard", chunk.Shard}, {"min", chunk.Min}, {"max", chunk.Max}}
+	}
+
+	return mockCursor("config.chunks", docs...)
+}
+
+func mockCursor(ns string, docs ...bson.D) bson.D {
+	batch := make(bson.A, len(docs))
+	for i, doc := range docs {
+		batch[i] = doc
+	}
+
+	return bson.D{
+		{"ok", 1},
+		{"cursor", bson.D{{"id", int64(0)}, {"ns", ns}, {"firstBatch", batch}}},
 	}
 }

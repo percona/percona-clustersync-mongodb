@@ -16,55 +16,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/config"
 )
 
-func leaseCollection(client *mongo.Client) *mongo.Collection {
-	return client.Database(config.PCSMDatabase).Collection(config.LeaseCollection)
-}
-
-// cleanLease drops the lease collection so each test starts from a known baseline.
-func cleanLease(t *testing.T, ctx context.Context, client *mongo.Client) {
-	t.Helper()
-
-	require.NoError(t, leaseCollection(client).Drop(ctx))
-}
-
-// newLeaseInstanceForTest joins the PCSM group for instanceID, mirroring production
-// wiring. The refresh loop is stopped on test cleanup.
-func newLeaseInstanceForTest(t *testing.T, ctx context.Context, client *mongo.Client, instanceID string) *Instance {
-	t.Helper()
-
-	m, err := JoinGroup(ctx, client, InstanceOptions{InstanceID: instanceID, Group: "group-a"})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = m.Stop(ctx) })
-
-	return m
-}
-
-// forceExpireLease moves expiresAt into the past so the lease is immediately
-// acquirable, keeping PCSM failover tests deterministic without sleeping a full TTL.
-func forceExpireLease(t *testing.T, ctx context.Context, client *mongo.Client) {
-	t.Helper()
-
-	res, err := leaseCollection(client).UpdateOne(
-		ctx,
-		bson.D{{"_id", LeaseID}},
-		mongo.Pipeline{
-			{{"$set", bson.D{{"expiresAt", bson.D{{"$subtract", bson.A{"$$NOW", config.LeaseTTL.Milliseconds()}}}}}}},
-		},
-	)
-	require.NoError(t, err)
-	require.Equal(t, int64(1), res.MatchedCount, "lease document should exist to expire")
-}
-
-func readLease(t *testing.T, ctx context.Context, client *mongo.Client) Lease {
-	t.Helper()
-
-	var lease Lease
-	err := leaseCollection(client).FindOne(ctx, bson.D{{"_id", LeaseID}}).Decode(&lease)
-	require.NoError(t, err)
-
-	return lease
-}
-
 func TestLeaseSingleAcquirer(t *testing.T) {
 	ctx := t.Context()
 	client := connectToMongoDB(t)
@@ -292,6 +243,22 @@ func TestLeaseFailoverBumpsTerm(t *testing.T) {
 	assert.Equal(t, "pcsm-standby", lease.InstanceID)
 }
 
+// forceExpireLease moves expiresAt into the past so the lease is immediately
+// acquirable, keeping PCSM failover tests deterministic without sleeping a full TTL.
+func forceExpireLease(t *testing.T, ctx context.Context, client *mongo.Client) {
+	t.Helper()
+
+	res, err := leaseCollection(client).UpdateOne(
+		ctx,
+		bson.D{{"_id", LeaseID}},
+		mongo.Pipeline{
+			{{"$set", bson.D{{"expiresAt", bson.D{{"$subtract", bson.A{"$$NOW", config.LeaseTTL.Milliseconds()}}}}}}},
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), res.MatchedCount, "lease document should exist to expire")
+}
+
 func TestLeaseReleaseFreesPromptly(t *testing.T) {
 	ctx := t.Context()
 	client := connectToMongoDB(t)
@@ -361,4 +328,37 @@ func TestLeaseFirstTickReportsHolding(t *testing.T) {
 
 	assert.Equal(t, []Holding{{Held: true, Term: 1}}, reports, "the sole instance holds the lease at lease term 1")
 	assert.True(t, m.held)
+}
+
+// cleanLease drops the lease collection so each test starts from a known baseline.
+func cleanLease(t *testing.T, ctx context.Context, client *mongo.Client) {
+	t.Helper()
+
+	require.NoError(t, leaseCollection(client).Drop(ctx))
+}
+
+// newLeaseInstanceForTest joins the PCSM group for instanceID, mirroring production
+// wiring. The refresh loop is stopped on test cleanup.
+func newLeaseInstanceForTest(t *testing.T, ctx context.Context, client *mongo.Client, instanceID string) *Instance {
+	t.Helper()
+
+	m, err := JoinGroup(ctx, client, InstanceOptions{InstanceID: instanceID, Group: "group-a"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = m.Stop(ctx) })
+
+	return m
+}
+
+func readLease(t *testing.T, ctx context.Context, client *mongo.Client) Lease {
+	t.Helper()
+
+	var lease Lease
+	err := leaseCollection(client).FindOne(ctx, bson.D{{"_id", LeaseID}}).Decode(&lease)
+	require.NoError(t, err)
+
+	return lease
+}
+
+func leaseCollection(client *mongo.Client) *mongo.Collection {
+	return client.Database(config.PCSMDatabase).Collection(config.LeaseCollection)
 }

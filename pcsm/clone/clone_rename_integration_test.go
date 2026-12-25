@@ -22,57 +22,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-func connectWithMonitor(
-	ctx context.Context, t *testing.T, uri string, mon *event.CommandMonitor,
-) *mongo.Client {
-	t.Helper()
-
-	client, err := mongo.Connect(options.Client().
-		ApplyURI(uri).
-		SetServerSelectionTimeout(5 * time.Second).
-		SetRetryWrites(false).
-		SetMonitor(mon))
-	require.NoError(t, err)
-	require.NoError(t, util.CtxWithTimeout(ctx, 5*time.Second, func(ctx context.Context) error {
-		require.NoError(t, client.Ping(ctx, nil))
-
-		return nil
-	}))
-
-	return client
-}
-
-func awaitClone(ctx context.Context, t *testing.T, done <-chan struct{}, msg string) {
-	t.Helper()
-
-	select {
-	case <-done:
-	case <-ctx.Done():
-		require.FailNow(t, msg, ctx.Err().Error())
-	}
-}
-
-func seedPadded(ctx context.Context, t *testing.T, coll *mongo.Collection, n, pad int) {
-	t.Helper()
-
-	docs := make([]any, 0, n)
-	for i := range n {
-		docs = append(docs, bson.D{{"_id", i}, {"pad", strings.Repeat("x", pad)}})
-	}
-
-	_, err := coll.InsertMany(ctx, docs)
-	require.NoError(t, err)
-}
-
-func countDocs(ctx context.Context, t *testing.T, coll *mongo.Collection) int64 {
-	t.Helper()
-
-	n, err := coll.CountDocuments(ctx, bson.D{})
-	require.NoError(t, err)
-
-	return n
-}
-
 // sourceRenameHook renames db.from to db.to on the source while the second
 // $collStats on from is about to reach the server: the first sizes the clone
 // inventory, the second builds the copy segmenter. The collection is then gone
@@ -298,4 +247,55 @@ func TestClone_RenameOutOfScopeDuringClone(t *testing.T) {
 			}))
 		})
 	}
+}
+
+func connectWithMonitor(
+	ctx context.Context, t *testing.T, uri string, mon *event.CommandMonitor,
+) *mongo.Client {
+	t.Helper()
+
+	client, err := mongo.Connect(options.Client().
+		ApplyURI(uri).
+		SetServerSelectionTimeout(5 * time.Second).
+		SetRetryWrites(false).
+		SetMonitor(mon))
+	require.NoError(t, err)
+	require.NoError(t, util.CtxWithTimeout(ctx, 5*time.Second, func(ctx context.Context) error {
+		require.NoError(t, client.Ping(ctx, nil))
+
+		return nil
+	}))
+
+	return client
+}
+
+func seedPadded(ctx context.Context, t *testing.T, coll *mongo.Collection, n, pad int) {
+	t.Helper()
+
+	docs := make([]any, 0, n)
+	for i := range n {
+		docs = append(docs, bson.D{{"_id", i}, {"pad", strings.Repeat("x", pad)}})
+	}
+
+	_, err := coll.InsertMany(ctx, docs)
+	require.NoError(t, err)
+}
+
+func awaitClone(ctx context.Context, t *testing.T, done <-chan struct{}, msg string) {
+	t.Helper()
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		require.FailNow(t, msg, ctx.Err().Error())
+	}
+}
+
+func countDocs(ctx context.Context, t *testing.T, coll *mongo.Collection) int64 {
+	t.Helper()
+
+	n, err := coll.CountDocuments(ctx, bson.D{})
+	require.NoError(t, err)
+
+	return n
 }

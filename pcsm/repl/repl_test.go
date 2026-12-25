@@ -463,19 +463,6 @@ func (m *mockCatalog) ModifyValidation(
 	return nil
 }
 
-func newInvalidateTestRepl(sourceIsSharded bool, sourceVer mdb.ServerVersion) *Repl {
-	doneCh := make(chan struct{})
-	close(doneCh)
-
-	return &Repl{
-		catalog:         &mockCatalog{},
-		sourceIsSharded: sourceIsSharded,
-		sourceVer:       sourceVer,
-		pauseCh:         make(chan struct{}, 1),
-		doneCh:          doneCh,
-	}
-}
-
 func TestDispatch_Invalidate(t *testing.T) {
 	t.Parallel()
 
@@ -950,57 +937,6 @@ func TestChangeStreamCursorErrorPrefersInvalidateError(t *testing.T) {
 	assert.NotContains(t, err.Error(), "cursor")
 }
 
-func advanceCases() []struct {
-	name     string
-	current  bson.Timestamp
-	input    bson.Timestamp
-	expected bson.Timestamp
-} {
-	return []struct {
-		name     string
-		current  bson.Timestamp
-		input    bson.Timestamp
-		expected bson.Timestamp
-	}{
-		{
-			name:     "lower timestamp",
-			current:  bson.Timestamp{T: 100, I: 10},
-			input:    bson.Timestamp{T: 99, I: 5},
-			expected: bson.Timestamp{T: 100, I: 10},
-		},
-		{
-			name:     "equal timestamp",
-			current:  bson.Timestamp{T: 100, I: 10},
-			input:    bson.Timestamp{T: 100, I: 10},
-			expected: bson.Timestamp{T: 100, I: 10},
-		},
-		{
-			name:     "higher timestamp",
-			current:  bson.Timestamp{T: 100, I: 10},
-			input:    bson.Timestamp{T: 101, I: 1},
-			expected: bson.Timestamp{T: 101, I: 1},
-		},
-		{
-			name:     "same T lower I",
-			current:  bson.Timestamp{T: 100, I: 10},
-			input:    bson.Timestamp{T: 100, I: 8},
-			expected: bson.Timestamp{T: 100, I: 10},
-		},
-		{
-			name:     "same T higher I",
-			current:  bson.Timestamp{T: 100, I: 10},
-			input:    bson.Timestamp{T: 100, I: 15},
-			expected: bson.Timestamp{T: 100, I: 15},
-		},
-		{
-			name:     "zero current",
-			current:  bson.Timestamp{T: 0, I: 0},
-			input:    bson.Timestamp{T: 50, I: 1},
-			expected: bson.Timestamp{T: 50, I: 1},
-		},
-	}
-}
-
 func TestAdvanceCheckpoint(t *testing.T) {
 	t.Parallel()
 
@@ -1217,5 +1153,69 @@ func TestOptionsApplyDefaults_ChangeStreamBatchSize(t *testing.T) {
 			opts.applyDefaults()
 			assert.Equal(t, tt.want, opts.ChangeStreamBatchSize)
 		})
+	}
+}
+
+func newInvalidateTestRepl(sourceIsSharded bool, sourceVer mdb.ServerVersion) *Repl {
+	doneCh := make(chan struct{})
+	close(doneCh)
+
+	return &Repl{
+		catalog:         &mockCatalog{},
+		sourceIsSharded: sourceIsSharded,
+		sourceVer:       sourceVer,
+		pauseCh:         make(chan struct{}, 1),
+		doneCh:          doneCh,
+	}
+}
+
+func advanceCases() []struct {
+	name     string
+	current  bson.Timestamp
+	input    bson.Timestamp
+	expected bson.Timestamp
+} {
+	return []struct {
+		name     string
+		current  bson.Timestamp
+		input    bson.Timestamp
+		expected bson.Timestamp
+	}{
+		{
+			name:     "lower timestamp",
+			current:  bson.Timestamp{T: 100, I: 10},
+			input:    bson.Timestamp{T: 99, I: 5},
+			expected: bson.Timestamp{T: 100, I: 10},
+		},
+		{
+			name:     "equal timestamp",
+			current:  bson.Timestamp{T: 100, I: 10},
+			input:    bson.Timestamp{T: 100, I: 10},
+			expected: bson.Timestamp{T: 100, I: 10},
+		},
+		{
+			name:     "higher timestamp",
+			current:  bson.Timestamp{T: 100, I: 10},
+			input:    bson.Timestamp{T: 101, I: 1},
+			expected: bson.Timestamp{T: 101, I: 1},
+		},
+		{
+			name:     "same T lower I",
+			current:  bson.Timestamp{T: 100, I: 10},
+			input:    bson.Timestamp{T: 100, I: 8},
+			expected: bson.Timestamp{T: 100, I: 10},
+		},
+		{
+			name:     "same T higher I",
+			current:  bson.Timestamp{T: 100, I: 10},
+			input:    bson.Timestamp{T: 100, I: 15},
+			expected: bson.Timestamp{T: 100, I: 15},
+		},
+		{
+			name:     "zero current",
+			current:  bson.Timestamp{T: 0, I: 0},
+			input:    bson.Timestamp{T: 50, I: 1},
+			expected: bson.Timestamp{T: 50, I: 1},
+		},
 	}
 }

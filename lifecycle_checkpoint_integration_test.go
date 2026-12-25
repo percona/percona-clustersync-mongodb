@@ -27,31 +27,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-// holdFirstCheckpoint closes saved when the first checkpoint is saved and holds
-// its writer until released is closed.
-func holdFirstCheckpoint(ctx context.Context, saved chan<- struct{}, released <-chan struct{}) *event.CommandMonitor {
-	var first atomic.Int64
-
-	return &event.CommandMonitor{
-		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
-			data := cmd.Command.Lookup("update", "$set", "data")
-			if cmd.CommandName == "findAndModify" && !data.IsZero() {
-				first.CompareAndSwap(0, cmd.RequestID)
-			}
-		},
-		Succeeded: func(_ context.Context, cmd *event.CommandSucceededEvent) {
-			if cmd.CommandName == "findAndModify" && cmd.RequestID == first.Load() {
-				close(saved)
-
-				select {
-				case <-released:
-				case <-ctx.Done():
-				}
-			}
-		},
-	}
-}
-
 func TestLifecycleCheckpointSurvivesFailover(t *testing.T) {
 	t.Parallel()
 
@@ -152,6 +127,83 @@ func TestLifecycleCheckpointSurvivesFailover(t *testing.T) {
 	requireStatusNSCollisionResolution(t, ctx, promoted, catalog.CollisionDropCollections)
 }
 
+// holdFirstCheckpoint closes saved when the first checkpoint is saved and holds
+// its writer until released is closed.
+func holdFirstCheckpoint(ctx context.Context, saved chan<- struct{}, released <-chan struct{}) *event.CommandMonitor {
+	var first atomic.Int64
+
+	return &event.CommandMonitor{
+		Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
+			data := cmd.Command.Lookup("update", "$set", "data")
+			if cmd.CommandName == "findAndModify" && !data.IsZero() {
+				first.CompareAndSwap(0, cmd.RequestID)
+			}
+		},
+		Succeeded: func(_ context.Context, cmd *event.CommandSucceededEvent) {
+			if cmd.CommandName == "findAndModify" && cmd.RequestID == first.Load() {
+				close(saved)
+
+				select {
+				case <-released:
+				case <-ctx.Done():
+				}
+			}
+		},
+	}
+}
+
+func requireStatusNSCollisionResolution(
+	t *testing.T, ctx context.Context, s *server, want catalog.CollisionResolution,
+) {
+	t.Helper()
+
+	rec := httptest.NewRecorder()
+	s.HandleStatus(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/status", nil))
+	var status statusResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &status))
+	require.Equal(t, want, status.NSCollisionResolution)
+}
+
+func checkFailoverAndFinalize(
+	t *testing.T, ctx context.Context, active *server, current *tenure,
+	chosen *mongo.Collection, target *mongo.Database, targetDecoy *mongo.Collection,
+) {
+	t.Helper()
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		status := current.pipeline.Status(ctx)
+		require.NoError(c, status.Error)
+		require.True(c, status.Clone.IsFinished())
+	}, 25*time.Second, 50*time.Millisecond)
+	count, err := target.Collection("chosen").CountDocuments(ctx, bson.D{{"_id", "cloned"}})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	count, err = targetDecoy.CountDocuments(ctx, bson.D{{"_id", "must-survive"}})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), count)
+	count, err = targetDecoy.CountDocuments(ctx, bson.D{{"_id", "source-only"}})
+	require.NoError(t, err)
+	require.Zero(t, count)
+
+	_, err = chosen.InsertOne(ctx, bson.D{{"_id", "catch-up"}})
+	require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		status := current.pipeline.Status(ctx)
+		require.NoError(c, status.Error)
+		require.True(c, status.InitialSyncCompleted)
+	}, 25*time.Second, 50*time.Millisecond)
+
+	rec := httptest.NewRecorder()
+	active.HandleFinalize(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/finalize", nil))
+	var accepted finalizeResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &accepted))
+	require.True(t, accepted.Ok, accepted.Err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		require.Equal(c, pcsm.State(pcsm.StateFinalized), current.pipeline.Status(ctx).State)
+	}, 5*time.Second, 50*time.Millisecond)
+	require.Equal(t, pcsm.StateFinalized, readCheckpoint(t, ctx, active.targetCluster).Data.Lookup("state").StringValue())
+}
+
 // cloneStartRecorder watches the target commands of an instance that starts a
 // clone into database db and holds the clone after its first create.
 type cloneStartRecorder struct {
@@ -232,6 +284,14 @@ func (r *cloneStartRecorder) recordSaved(cmd *event.CommandSucceededEvent) {
 	}
 }
 
+// checkpointAcked reports whether a checkpoint write's reply matched the
+// document without a write concern error. A fenced write matches nothing.
+func checkpointAcked(reply bson.Raw) bool {
+	n, ok := reply.Lookup("lastErrorObject", "n").AsInt64OK()
+
+	return ok && n == 1 && reply.Lookup("writeConcernError").IsZero()
+}
+
 // A tenure that ends after the clone's first target write leaves a checkpoint
 // of the started clone, so the next tenure restores the migration as an interrupted
 // clone. Restored from the start checkpoint, it would clone again and, with
@@ -310,66 +370,6 @@ func TestCloneInterruptedAfterFirstWriteRestoresAsInterrupted(t *testing.T) {
 		require.Equal(c, pcsm.State(pcsm.StateFailed), status.State)
 		require.ErrorContains(c, status.Error, "clone interrupted")
 	}, 10*time.Second, 50*time.Millisecond)
-}
-
-// checkpointAcked reports whether a checkpoint write's reply matched the
-// document without a write concern error. A fenced write matches nothing.
-func checkpointAcked(reply bson.Raw) bool {
-	n, ok := reply.Lookup("lastErrorObject", "n").AsInt64OK()
-
-	return ok && n == 1 && reply.Lookup("writeConcernError").IsZero()
-}
-
-func requireStatusNSCollisionResolution(
-	t *testing.T, ctx context.Context, s *server, want catalog.CollisionResolution,
-) {
-	t.Helper()
-
-	rec := httptest.NewRecorder()
-	s.HandleStatus(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/status", nil))
-	var status statusResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &status))
-	require.Equal(t, want, status.NSCollisionResolution)
-}
-
-func checkFailoverAndFinalize(
-	t *testing.T, ctx context.Context, active *server, current *tenure,
-	chosen *mongo.Collection, target *mongo.Database, targetDecoy *mongo.Collection,
-) {
-	t.Helper()
-
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		status := current.pipeline.Status(ctx)
-		require.NoError(c, status.Error)
-		require.True(c, status.Clone.IsFinished())
-	}, 25*time.Second, 50*time.Millisecond)
-	count, err := target.Collection("chosen").CountDocuments(ctx, bson.D{{"_id", "cloned"}})
-	require.NoError(t, err)
-	require.Equal(t, int64(1), count)
-	count, err = targetDecoy.CountDocuments(ctx, bson.D{{"_id", "must-survive"}})
-	require.NoError(t, err)
-	require.Equal(t, int64(1), count)
-	count, err = targetDecoy.CountDocuments(ctx, bson.D{{"_id", "source-only"}})
-	require.NoError(t, err)
-	require.Zero(t, count)
-
-	_, err = chosen.InsertOne(ctx, bson.D{{"_id", "catch-up"}})
-	require.NoError(t, err)
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		status := current.pipeline.Status(ctx)
-		require.NoError(c, status.Error)
-		require.True(c, status.InitialSyncCompleted)
-	}, 25*time.Second, 50*time.Millisecond)
-
-	rec := httptest.NewRecorder()
-	active.HandleFinalize(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/finalize", nil))
-	var accepted finalizeResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &accepted))
-	require.True(t, accepted.Ok, accepted.Err)
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		require.Equal(c, pcsm.State(pcsm.StateFinalized), current.pipeline.Status(ctx).State)
-	}, 5*time.Second, 50*time.Millisecond)
-	require.Equal(t, pcsm.StateFinalized, readCheckpoint(t, ctx, active.targetCluster).Data.Lookup("state").StringValue())
 }
 
 func connectLifecycleTestClient(t *testing.T, uri string, monitor *event.CommandMonitor) *mongo.Client {

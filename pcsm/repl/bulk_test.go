@@ -181,6 +181,16 @@ func TestCollectUpdateOps(t *testing.T) {
 	}
 }
 
+// topLevelKeys returns the top-level keys of a classic update document in source order.
+func topLevelKeys(doc bson.D) []string {
+	keys := make([]string, len(doc))
+	for i, e := range doc {
+		keys[i] = e.Key
+	}
+
+	return keys
+}
+
 // TestCollectUpdateOpsWithConflicts_ChunksConflictingFields verifies that many array-index
 // updates conflicting with a truncation are chunked into multiple follow-up $set ops by
 // maxBytesPerSetOp / maxFieldsPerSetOp, keeping each individual update bounded.
@@ -579,6 +589,52 @@ func TestCollectUpdateOps_TruncationWithRemovedFieldOnSamePathSpills(t *testing.
 	}
 }
 
+// findUnsetDoc returns the $unset sub-document from a classic update doc, or nil if absent.
+func findUnsetDoc(t *testing.T, doc bson.D) bson.D {
+	t.Helper()
+
+	for _, elem := range doc {
+		if elem.Key != unsetOp {
+			continue
+		}
+
+		unsetDoc, ok := elem.Value.(bson.D)
+		if !ok {
+			t.Fatalf("$unset value is not bson.D: %T", elem.Value)
+		}
+
+		return unsetDoc
+	}
+
+	return nil
+}
+
+// collectFollowUpUnsetKeys returns every $unset key across follow-up updates in source order.
+func collectFollowUpUnsetKeys(t *testing.T, followUp []bson.D) []string {
+	t.Helper()
+
+	keys := make([]string, 0)
+
+	for _, fu := range followUp {
+		for _, elem := range fu {
+			if elem.Key != unsetOp {
+				continue
+			}
+
+			unsetDoc, ok := elem.Value.(bson.D)
+			if !ok {
+				t.Fatalf("$unset value is not bson.D: %T", elem.Value)
+			}
+
+			for _, f := range unsetDoc {
+				keys = append(keys, f.Key)
+			}
+		}
+	}
+
+	return keys
+}
+
 // TestClientBulkWrite_FullAfterUpdateWithFollowUps (issue #2) verifies that Full() honors
 // the count cap even after Update appends primary + multiple follow-ups, which can grow
 // the underlying slice past its initial cap.
@@ -722,179 +778,6 @@ func TestBulkWriter_WouldOverflowPreflight(t *testing.T) {
 				"estimate exceeding remaining budget must trigger overflow")
 		})
 	}
-}
-
-// mustMarshal marshals v with bson.Marshal or fails the test on error.
-func mustMarshal(t *testing.T, v any) []byte {
-	t.Helper()
-
-	b, err := bson.Marshal(v)
-	if err != nil {
-		t.Fatalf("bson.Marshal: %v", err)
-	}
-
-	return b
-}
-
-// findUnsetDoc returns the $unset sub-document from a classic update doc, or nil if absent.
-func findUnsetDoc(t *testing.T, doc bson.D) bson.D {
-	t.Helper()
-
-	for _, elem := range doc {
-		if elem.Key != unsetOp {
-			continue
-		}
-
-		unsetDoc, ok := elem.Value.(bson.D)
-		if !ok {
-			t.Fatalf("$unset value is not bson.D: %T", elem.Value)
-		}
-
-		return unsetDoc
-	}
-
-	return nil
-}
-
-// collectFollowUpUnsetKeys returns every $unset key across follow-up updates in source order.
-func collectFollowUpUnsetKeys(t *testing.T, followUp []bson.D) []string {
-	t.Helper()
-
-	keys := make([]string, 0)
-
-	for _, fu := range followUp {
-		for _, elem := range fu {
-			if elem.Key != unsetOp {
-				continue
-			}
-
-			unsetDoc, ok := elem.Value.(bson.D)
-			if !ok {
-				t.Fatalf("$unset value is not bson.D: %T", elem.Value)
-			}
-
-			for _, f := range unsetDoc {
-				keys = append(keys, f.Key)
-			}
-		}
-	}
-
-	return keys
-}
-
-// topLevelKeys returns the top-level keys of a classic update document in source order.
-func topLevelKeys(doc bson.D) []string {
-	keys := make([]string, len(doc))
-	for i, e := range doc {
-		keys[i] = e.Key
-	}
-
-	return keys
-}
-
-// findSetDoc returns the $set sub-document from a classic update doc, or nil if absent.
-func findSetDoc(t *testing.T, doc bson.D) bson.D {
-	t.Helper()
-
-	for _, elem := range doc {
-		if elem.Key != setOp {
-			continue
-		}
-
-		setDoc, ok := elem.Value.(bson.D)
-		if !ok {
-			t.Fatalf("$set value is not bson.D: %T", elem.Value)
-		}
-
-		return setDoc
-	}
-
-	return nil
-}
-
-// setKeys returns the keys of a $set sub-document in source order.
-func setKeys(setDoc bson.D) []string {
-	keys := make([]string, len(setDoc))
-	for i, e := range setDoc {
-		keys[i] = e.Key
-	}
-
-	return keys
-}
-
-// assertHasTruncationPush verifies the classic update doc carries
-// $push: {field: {$each: [], $slice: newSize}}.
-func assertHasTruncationPush(t *testing.T, doc bson.D, field string, newSize int32) {
-	t.Helper()
-
-	spec := subDocument(t, subDocument(t, doc, pushOp), field)
-
-	var hasEach, hasSlice bool
-
-	for _, s := range spec {
-		switch s.Key {
-		case "$each":
-			arr, ok := s.Value.(bson.A)
-			assert.True(t, ok && len(arr) == 0, "$each must be empty array")
-
-			hasEach = true
-		case "$slice":
-			assert.Equal(t, newSize, s.Value, "$slice must equal newSize")
-
-			hasSlice = true
-		}
-	}
-
-	assert.True(t, hasEach, "$push.%s must include $each:[]", field)
-	assert.True(t, hasSlice, "$push.%s must include $slice", field)
-}
-
-// subDocument returns the document under key in doc.
-func subDocument(t *testing.T, doc bson.D, key string) bson.D {
-	t.Helper()
-
-	for _, elem := range doc {
-		if elem.Key != key {
-			continue
-		}
-
-		sub, ok := elem.Value.(bson.D)
-		if !ok {
-			t.Fatalf("%s value is not bson.D: %T", key, elem.Value)
-		}
-
-		return sub
-	}
-
-	t.Fatalf("%v does not contain %q", doc, key)
-
-	return nil
-}
-
-// collectFollowUpKeys returns every $set key across follow-up updates in source order.
-func collectFollowUpKeys(t *testing.T, followUp []bson.D) []string {
-	t.Helper()
-
-	keys := make([]string, 0)
-
-	for _, fu := range followUp {
-		for _, elem := range fu {
-			if elem.Key != setOp {
-				continue
-			}
-
-			setDoc, ok := elem.Value.(bson.D)
-			if !ok {
-				t.Fatalf("$set value is not bson.D: %T", elem.Value)
-			}
-
-			for _, f := range setDoc {
-				keys = append(keys, f.Key)
-			}
-		}
-	}
-
-	return keys
 }
 
 // TestExtractRecoverableUpdateTarget_ClientBulk verifies that the extractor
@@ -1224,4 +1107,121 @@ func TestExtractRecoverableUpdateTarget_CollectionBulk(t *testing.T) {
 		assert.Equal(t, -1, idx)
 		assert.Nil(t, gotFilter)
 	})
+}
+
+// assertHasTruncationPush verifies the classic update doc carries
+// $push: {field: {$each: [], $slice: newSize}}.
+func assertHasTruncationPush(t *testing.T, doc bson.D, field string, newSize int32) {
+	t.Helper()
+
+	spec := subDocument(t, subDocument(t, doc, pushOp), field)
+
+	var hasEach, hasSlice bool
+
+	for _, s := range spec {
+		switch s.Key {
+		case "$each":
+			arr, ok := s.Value.(bson.A)
+			assert.True(t, ok && len(arr) == 0, "$each must be empty array")
+
+			hasEach = true
+		case "$slice":
+			assert.Equal(t, newSize, s.Value, "$slice must equal newSize")
+
+			hasSlice = true
+		}
+	}
+
+	assert.True(t, hasEach, "$push.%s must include $each:[]", field)
+	assert.True(t, hasSlice, "$push.%s must include $slice", field)
+}
+
+// subDocument returns the document under key in doc.
+func subDocument(t *testing.T, doc bson.D, key string) bson.D {
+	t.Helper()
+
+	for _, elem := range doc {
+		if elem.Key != key {
+			continue
+		}
+
+		sub, ok := elem.Value.(bson.D)
+		if !ok {
+			t.Fatalf("%s value is not bson.D: %T", key, elem.Value)
+		}
+
+		return sub
+	}
+
+	t.Fatalf("%v does not contain %q", doc, key)
+
+	return nil
+}
+
+// findSetDoc returns the $set sub-document from a classic update doc, or nil if absent.
+func findSetDoc(t *testing.T, doc bson.D) bson.D {
+	t.Helper()
+
+	for _, elem := range doc {
+		if elem.Key != setOp {
+			continue
+		}
+
+		setDoc, ok := elem.Value.(bson.D)
+		if !ok {
+			t.Fatalf("$set value is not bson.D: %T", elem.Value)
+		}
+
+		return setDoc
+	}
+
+	return nil
+}
+
+// collectFollowUpKeys returns every $set key across follow-up updates in source order.
+func collectFollowUpKeys(t *testing.T, followUp []bson.D) []string {
+	t.Helper()
+
+	keys := make([]string, 0)
+
+	for _, fu := range followUp {
+		for _, elem := range fu {
+			if elem.Key != setOp {
+				continue
+			}
+
+			setDoc, ok := elem.Value.(bson.D)
+			if !ok {
+				t.Fatalf("$set value is not bson.D: %T", elem.Value)
+			}
+
+			for _, f := range setDoc {
+				keys = append(keys, f.Key)
+			}
+		}
+	}
+
+	return keys
+}
+
+// setKeys returns the keys of a $set sub-document in source order.
+func setKeys(setDoc bson.D) []string {
+	keys := make([]string, len(setDoc))
+	for i, e := range setDoc {
+		keys[i] = e.Key
+	}
+
+	return keys
+}
+
+// mustMarshal marshals v with bson.Marshal or fails the test on error.
+func mustMarshal(t *testing.T, v any) []byte {
+	t.Helper()
+
+	b, err := bson.Marshal(v)
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+
+	return b
 }

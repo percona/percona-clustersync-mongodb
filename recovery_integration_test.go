@@ -27,59 +27,6 @@ import (
 
 const mongodStartupTimeout = 60 * time.Second
 
-//nolint:gochecknoglobals // shared testcontainer for the recovery integration suite
-var (
-	recoveryMongoURI  string
-	errRecoveryMongo  error
-	recoveryMongoOnce sync.Once
-)
-
-// recoveryMongo starts the suite's MongoDB container once. No TestMain is
-// possible here (cli_test.go in the external test package already defines
-// one), so termination is left to the testcontainers reaper.
-func recoveryMongo(t *testing.T) string {
-	t.Helper()
-
-	recoveryMongoOnce.Do(func() {
-		recoveryMongoURI, errRecoveryMongo = startRecoveryMongo(context.Background())
-	})
-	require.NoError(t, errRecoveryMongo)
-
-	return recoveryMongoURI
-}
-
-func startRecoveryMongo(ctx context.Context) (string, error) {
-	version := os.Getenv("MONGO_VERSION")
-	if version == "" {
-		version = "8.0.29-13"
-	}
-
-	mongod, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+version,
-		testcontainers.WithExposedPorts("27017/tcp"),
-		testcontainers.WithCmd(
-			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
-			"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
-		),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
-		))
-	if err != nil {
-		return "", errors.Wrap(err, "start mongod container")
-	}
-
-	host, err := mongod.Host(ctx)
-	if err != nil {
-		return "", errors.Wrap(err, "container host")
-	}
-
-	port, err := mongod.MappedPort(ctx, "27017/tcp")
-	if err != nil {
-		return "", errors.Wrap(err, "container mapped port")
-	}
-
-	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
-}
-
 // staticRecoverable is a Recoverable that returns fixed checkpoint bytes.
 type staticRecoverable struct {
 	data []byte
@@ -87,49 +34,6 @@ type staticRecoverable struct {
 
 func (s staticRecoverable) Checkpoint(context.Context) ([]byte, error) { return s.data, nil }
 func (s staticRecoverable) Recover(context.Context, []byte) error      { return nil }
-
-func recoveryTestClient(t *testing.T) *mongo.Client {
-	t.Helper()
-
-	// Image pulls and container startup must not consume the connection deadline.
-	uri := recoveryMongo(t)
-
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	client, err := mongo.Connect(
-		options.Client().ApplyURI(uri).SetServerSelectionTimeout(5 * time.Second),
-	)
-	require.NoError(t, err)
-	require.NoError(t, client.Ping(ctx, nil))
-
-	return client
-}
-
-func recoveryColl(client *mongo.Client) *mongo.Collection {
-	return client.Database(config.PCSMDatabase).Collection(config.RecoveryCollection)
-}
-
-func readCheckpoint(t *testing.T, ctx context.Context, client *mongo.Client) checkpoint {
-	t.Helper()
-
-	var cp checkpoint
-	err := recoveryColl(client).FindOne(ctx, bson.D{{"_id", recoveryID}}).Decode(&cp)
-	require.NoError(t, err)
-
-	return cp
-}
-
-// dataFieldType returns the BSON type of the stored checkpoint's "data" field,
-// asserting it is an embedded document rather than BSON Binary.
-func dataFieldType(t *testing.T, ctx context.Context, client *mongo.Client) bson.Type {
-	t.Helper()
-
-	raw, err := recoveryColl(client).FindOne(ctx, bson.D{{"_id", recoveryID}}).Raw()
-	require.NoError(t, err)
-
-	return raw.Lookup("data").Type
-}
 
 func TestRestoreFencesAndCheckpointWrites(t *testing.T) {
 	ctx := t.Context()
@@ -164,6 +68,17 @@ func TestRestoreFencesAndCheckpointWrites(t *testing.T) {
 		"a fence must keep the stored checkpoint")
 	require.NoError(t, DoCheckpoint(ctx, client, rec, 2, "pcsm-b"))
 	assert.Equal(t, int64(2), readCheckpoint(t, ctx, client).Term)
+}
+
+// dataFieldType returns the BSON type of the stored checkpoint's "data" field,
+// asserting it is an embedded document rather than BSON Binary.
+func dataFieldType(t *testing.T, ctx context.Context, client *mongo.Client) bson.Type {
+	t.Helper()
+
+	raw, err := recoveryColl(client).FindOne(ctx, bson.D{{"_id", recoveryID}}).Raw()
+	require.NoError(t, err)
+
+	return raw.Lookup("data").Type
 }
 
 // TestDoCheckpointNeverCreatesTheDocument pins that a write only lands on a
@@ -327,4 +242,89 @@ func TestCheckNoLegacyInstance(t *testing.T) {
 	// Case 4: dropLegacyHeartbeat drops the collection -> ok.
 	require.NoError(t, dropLegacyHeartbeat(ctx, client))
 	require.NoError(t, checkNoLegacyInstance(ctx, client))
+}
+
+func recoveryTestClient(t *testing.T) *mongo.Client {
+	t.Helper()
+
+	// Image pulls and container startup must not consume the connection deadline.
+	uri := recoveryMongo(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	client, err := mongo.Connect(
+		options.Client().ApplyURI(uri).SetServerSelectionTimeout(5 * time.Second),
+	)
+	require.NoError(t, err)
+	require.NoError(t, client.Ping(ctx, nil))
+
+	return client
+}
+
+func recoveryColl(client *mongo.Client) *mongo.Collection {
+	return client.Database(config.PCSMDatabase).Collection(config.RecoveryCollection)
+}
+
+func readCheckpoint(t *testing.T, ctx context.Context, client *mongo.Client) checkpoint {
+	t.Helper()
+
+	var cp checkpoint
+	err := recoveryColl(client).FindOne(ctx, bson.D{{"_id", recoveryID}}).Decode(&cp)
+	require.NoError(t, err)
+
+	return cp
+}
+
+//nolint:gochecknoglobals // shared testcontainer for the recovery integration suite
+var (
+	recoveryMongoURI  string
+	errRecoveryMongo  error
+	recoveryMongoOnce sync.Once
+)
+
+// recoveryMongo starts the suite's MongoDB container once. No TestMain is
+// possible here (cli_test.go in the external test package already defines
+// one), so termination is left to the testcontainers reaper.
+func recoveryMongo(t *testing.T) string {
+	t.Helper()
+
+	recoveryMongoOnce.Do(func() {
+		recoveryMongoURI, errRecoveryMongo = startRecoveryMongo(context.Background())
+	})
+	require.NoError(t, errRecoveryMongo)
+
+	return recoveryMongoURI
+}
+
+func startRecoveryMongo(ctx context.Context) (string, error) {
+	version := os.Getenv("MONGO_VERSION")
+	if version == "" {
+		version = "8.0.29-13"
+	}
+
+	mongod, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+version,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
+			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
+			"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+		))
+	if err != nil {
+		return "", errors.Wrap(err, "start mongod container")
+	}
+
+	host, err := mongod.Host(ctx)
+	if err != nil {
+		return "", errors.Wrap(err, "container host")
+	}
+
+	port, err := mongod.MappedPort(ctx, "27017/tcp")
+	if err != nil {
+		return "", errors.Wrap(err, "container mapped port")
+	}
+
+	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
 }
