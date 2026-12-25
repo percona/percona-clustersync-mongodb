@@ -1177,7 +1177,18 @@ func (p *PCSM) Finalize(ctx context.Context) error {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	err = p.checkCanFinalize()
+	err = p.checkFinalizeAdmission()
+	if err != nil {
+		return err
+	}
+
+	// p.err is nil when the checkpoint held no error text: the call then
+	// returns nil without starting finalization.
+	if p.state == StateFailed {
+		return errors.Wrap(p.err, "failed state")
+	}
+
+	err = p.checkFinalizePreconditions()
 	if err != nil {
 		return err
 	}
@@ -1190,6 +1201,11 @@ func (p *PCSM) Finalize(ctx context.Context) error {
 	err = p.joinRunForFinalize(ctx, parent)
 	if err != nil {
 		return err
+	}
+
+	// The execution can have failed while it was joined.
+	if p.state == StateFailed {
+		return errors.Wrap(p.err, "failed state")
 	}
 
 	err = p.checkStoppedForFinalize()
@@ -1207,9 +1223,9 @@ func (p *PCSM) Finalize(ctx context.Context) error {
 	return p.startFinalize(parent, lg)
 }
 
-// checkCanFinalize reports why a finalize request cannot be accepted. The
-// caller holds p.lock.
-func (p *PCSM) checkCanFinalize() error {
+// checkFinalizeAdmission reports why a finalize request cannot be considered at
+// all. The caller holds p.lock.
+func (p *PCSM) checkFinalizeAdmission() error {
 	if p.startPending {
 		return errStartPending
 	}
@@ -1222,20 +1238,33 @@ func (p *PCSM) checkCanFinalize() error {
 		return errors.New("clone is not completed")
 	}
 
+	return nil
+}
+
+// checkFinalizePreconditions reports why the pipeline cannot start finalization.
+// The caller holds p.lock and has ruled out a failed pipeline.
+func (p *PCSM) checkFinalizePreconditions() error {
 	// A recovered "finalizing" pipeline passed these checks in the tenure
 	// that started it; only catalog finalization is left to run again.
 	if p.state == StateFinalizing {
 		return nil
 	}
 
-	status := &Status{
-		State: p.state, Error: p.err,
-		Clone: p.clone.Status(), Repl: p.repl.Status(),
-	}
-	status.InitialSyncCompleted = status.Repl.IsStarted() &&
-		status.Repl.LastReplicatedTime.After(status.Clone.FinishTS)
+	cloneStatus, replStatus := p.clone.Status(), p.repl.Status()
 
-	return checkFinalizePreconditions(status)
+	if !cloneStatus.IsFinished() {
+		return errors.New("clone is not completed")
+	}
+
+	if !replStatus.IsStarted() {
+		return errors.New("change replication is not started")
+	}
+
+	if !replStatus.LastReplicatedTime.After(cloneStatus.FinishTS) {
+		return errors.New("initial sync is not completed")
+	}
+
+	return nil
 }
 
 // pauseForFinalize asks a running change replication to stop. The caller holds
@@ -1300,12 +1329,9 @@ func (p *PCSM) joinRunForFinalize(ctx, parent context.Context) error {
 }
 
 // checkStoppedForFinalize reports why the joined pipeline did not settle in a
-// state that finalization can start from. The caller holds p.lock.
+// state that finalization can start from. The caller holds p.lock and has ruled
+// out a failed pipeline.
 func (p *PCSM) checkStoppedForFinalize() error {
-	if p.state == StateFailed {
-		return failedStateError(p.err)
-	}
-
 	err := p.repl.Status().Err
 	if err != nil {
 		// no need to set the PCSM failed status here.
@@ -1315,37 +1341,6 @@ func (p *PCSM) checkStoppedForFinalize() error {
 
 	if p.state != StatePaused && p.state != StateFinalizing && p.state != StateFinalized {
 		return errors.Errorf("cannot finalize: invalid PCSM state %s", p.state)
-	}
-
-	return nil
-}
-
-// failedStateError returns why a failed pipeline cannot be finalized. cause is
-// nil when the pipeline was restored from a checkpoint without error text.
-func failedStateError(cause error) error {
-	if cause == nil {
-		return errors.New("failed state")
-	}
-
-	return errors.Wrap(cause, "failed state")
-}
-
-// checkFinalizePreconditions reports why the pipeline cannot start finalization.
-func checkFinalizePreconditions(status *Status) error {
-	if status.State == StateFailed {
-		return failedStateError(status.Error)
-	}
-
-	if !status.Clone.IsFinished() {
-		return errors.New("clone is not completed")
-	}
-
-	if !status.Repl.IsStarted() {
-		return errors.New("change replication is not started")
-	}
-
-	if !status.InitialSyncCompleted {
-		return errors.New("initial sync is not completed")
 	}
 
 	return nil
