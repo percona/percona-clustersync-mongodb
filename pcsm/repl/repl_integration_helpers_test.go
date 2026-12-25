@@ -46,18 +46,17 @@ func newReplTestReplicaSet(ctx context.Context, t *testing.T) string {
 		mongoVersion = "8.0.29-13"
 	}
 
-	mongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image:        "percona/percona-server-mongodb:" + mongoVersion,
-		ExposedPorts: []string{"27017/tcp"},
-		Cmd: []string{
+	mongod, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+mongoVersion,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
 			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
 			"--wiredTigerCacheSizeGB", "0.5",
 			"--replSet", "rs0", "--port", "27017",
 			"--setParameter", "enableTestCommands=1",
-		},
-		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
-		Started:    true,
-	})
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(60*time.Second),
+		))
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), 10*time.Second,

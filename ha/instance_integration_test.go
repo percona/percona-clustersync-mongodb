@@ -34,16 +34,15 @@ func TestMain(m *testing.M) {
 		version = "8.0.29-13"
 	}
 
-	mongod, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image:        "percona/percona-server-mongodb:" + version,
-		ExposedPorts: []string{"27017/tcp"},
-		Cmd: []string{
+	mongod, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+version,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
 			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
 			"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
-		},
-		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
-		Started:    true,
-	})
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+		))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "start mongod container: %v\n", err)
 		os.Exit(1)

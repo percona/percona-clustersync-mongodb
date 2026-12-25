@@ -51,23 +51,17 @@ func startDemotedMongo(ctx context.Context) (string, string, error) {
 		"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
 	}
 
-	newMongod := func(extra ...string) (testcontainers.Container, error) {
+	newMongod := func(extra ...string) (*testcontainers.DockerContainer, error) {
 		cmd := make([]string, 0, len(base)+len(extra))
 		cmd = append(cmd, base...)
 		cmd = append(cmd, extra...)
 
-		req := testcontainers.ContainerRequest{
-			Image:        image,
-			ExposedPorts: []string{"27017/tcp"},
-			Cmd:          cmd,
-			WaitingFor: wait.ForLog("Waiting for connections").
-				WithStartupTimeout(mongodStartupTimeout),
-		}
-
-		return testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-			ContainerRequest: req,
-			Started:          true,
-		})
+		return testcontainers.Run(ctx, image,
+			testcontainers.WithExposedPorts("27017/tcp"),
+			testcontainers.WithCmd(cmd...),
+			testcontainers.WithWaitStrategy(
+				wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+			))
 	}
 
 	source, err := newMongod("--replSet", "rs0")

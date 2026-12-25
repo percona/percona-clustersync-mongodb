@@ -42,19 +42,15 @@ func checkpointFaultMongo(t *testing.T) (string, *mongo.Client) {
 		version = "8.0.29-13"
 	}
 
-	request := testcontainers.ContainerRequest{
-		Image:        "percona/percona-server-mongodb:" + version,
-		ExposedPorts: []string{"27017/tcp"},
-		Cmd: []string{
+	container, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+version,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
 			"mongod", "--quiet", "--bind_ip_all", "--replSet", "rs0",
 			"--wiredTigerCacheSizeGB", "0.5", "--setParameter", "enableTestCommands=1",
-		},
-		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
-	}
-	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		ContainerRequest: request,
-		Started:          true,
-	})
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+		))
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)

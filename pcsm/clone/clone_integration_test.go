@@ -42,18 +42,17 @@ func TestMain(m *testing.M) {
 
 	// Source: single-node replica set with test commands enabled so the
 	// sleepBetweenInsertOpTimeGenerationAndLogOp failpoint is available.
-	source, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image:        image,
-		ExposedPorts: []string{"27017/tcp"},
-		Cmd: []string{
+	source, err := testcontainers.Run(ctx, image,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
 			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
 			"--wiredTigerCacheSizeGB", "0.5",
 			"--replSet", "rs0", "--port", "27017",
 			"--setParameter", "enableTestCommands=1",
-		},
-		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
-		Started:    true,
-	})
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(60*time.Second),
+		))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "start source mongod container: %v\n", err)
 		os.Exit(1)
@@ -62,17 +61,16 @@ func TestMain(m *testing.M) {
 	// Target: standalone mongod. The clone copies into the same namespace as the
 	// source, so the target must be a separate deployment. Test commands enable
 	// the failCommand failpoint for insert errors.
-	target, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
-		Image:        image,
-		ExposedPorts: []string{"27017/tcp"},
-		Cmd: []string{
+	target, err := testcontainers.Run(ctx, image,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
 			"mongod", "--quiet", "--bind_ip_all", "--dbpath", "/data/db",
 			"--wiredTigerCacheSizeGB", "0.5", "--port", "27017",
 			"--setParameter", "enableTestCommands=1",
-		},
-		WaitingFor: wait.ForLog("Waiting for connections").WithStartupTimeout(60 * time.Second),
-		Started:    true,
-	})
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(60*time.Second),
+		))
 	if err != nil {
 		_ = source.Terminate(ctx)
 		fmt.Fprintf(os.Stderr, "start target mongod container: %v\n", err)
