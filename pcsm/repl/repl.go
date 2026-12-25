@@ -198,6 +198,9 @@ type Repl struct {
 	lastHandledTS bson.Timestamp
 	// lastHandledInvalidate marks lastHandled as an invalidate's token.
 	lastHandledInvalidate bool
+	// lastHandledNS is the namespace that event names, empty before the first
+	// event of an execution.
+	lastHandledNS catalog.Namespace
 	// uuidMap is the dispatcher's map of the catalog's source UUIDs, renewed
 	// after every DDL event. Only the dispatcher goroutine touches it.
 	uuidMap catalog.UUIDMap
@@ -1138,6 +1141,7 @@ func (r *Repl) seedDispatcher(start streamStart) {
 	r.lastHandled = start.token
 	r.lastHandledTS = bson.Timestamp{}
 	r.lastHandledInvalidate = start.token != nil && start.invalidated
+	r.lastHandledNS = catalog.Namespace{}
 	if start.token != nil {
 		r.lastHandledTS, _ = mdb.ResumeTokenTimestamp(start.token)
 	}
@@ -1313,6 +1317,13 @@ func (r *Repl) dispatch(ctx context.Context, change *ChangeEvent, lastRoutedTS *
 		return r.dispatchDML(ctx, change, lastRoutedTS)
 
 	default:
+		if r.isShardCopy(change) {
+			r.loggerForEvent(change).Debug("Another shard's copy of the DDL event just handled; skipped")
+			r.passOver(change, *lastRoutedTS)
+
+			return true
+		}
+
 		if !r.applyDDL(ctx, change) {
 			return false
 		}
@@ -1576,6 +1587,21 @@ func (r *Repl) claimCollection(ctx context.Context, ns catalog.Namespace) bool {
 	r.uuidMap = r.catalog.UUIDMap()
 
 	return true
+}
+
+// isShardCopy reports whether the DDL event change is another shard's copy of
+// the event handled right before it. Every shard emits its own event for a DDL
+// on a sharded collection, and copies that share a cluster time share their
+// resume position, which orders them next to each other. The DDL went through
+// the target's mongos once already. Saved as pending, a copy would sit behind
+// its own position, and startAfter that skips it: the restore would wait for
+// an event that never comes. The namespace is compared too, because the token
+// of a dropDatabase doesn't name the database.
+func (r *Repl) isShardCopy(change *ChangeEvent) bool {
+	ns := change.eventNamespace()
+
+	return mdb.SameResumePosition(change.ID, r.lastHandled) &&
+		ns.Database == r.lastHandledNS.Database && ns.Collection == r.lastHandledNS.Collection
 }
 
 // applyDDL applies a DDL change behind a worker barrier: every routed DML is
@@ -1908,6 +1934,7 @@ func (r *Repl) markHandled(change *ChangeEvent) {
 	r.lastHandled = change.ID
 	r.lastHandledTS = change.ClusterTime
 	r.lastHandledInvalidate = change.OperationType == Invalidate
+	r.lastHandledNS = change.eventNamespace()
 }
 
 // doPause requests a graceful pause: it asks the execution to cancel its
@@ -2036,6 +2063,14 @@ func (r *Repl) passOver(change *ChangeEvent, lastRoutedTS bson.Timestamp) {
 	metrics.AddEventsApplied(1)
 }
 
+// loggerForEvent returns the logger of a change event's replay.
+func (r *Repl) loggerForEvent(change *ChangeEvent) log.Logger {
+	return log.New("repl").With(
+		log.OpTime(change.ClusterTime.T, change.ClusterTime.I),
+		log.Op(string(change.OperationType)),
+	).With(eventNSAttrs(r.resolver, change.Namespace)...)
+}
+
 // sourceIsPre8AndMongos returns true when the source is a mongos (sharded) and
 // runs MongoDB 6.x or 7.x (pre-8). Used to gate invalidate-stream handling for
 // movePrimary on older sharded topologies.
@@ -2094,14 +2129,6 @@ func (r *Repl) failUnlessCanceled(ctx context.Context, err error, msg string) bo
 	}
 
 	return false
-}
-
-// loggerForEvent returns the logger of a change event's replay.
-func (r *Repl) loggerForEvent(change *ChangeEvent) log.Logger {
-	return log.New("repl").With(
-		log.OpTime(change.ClusterTime.T, change.ClusterTime.I),
-		log.Op(string(change.OperationType)),
-	).With(eventNSAttrs(r.resolver, change.Namespace)...)
 }
 
 // applyUnsavedDDL applies a DDL event that sends nothing to the target, or

@@ -66,3 +66,45 @@ func TestResumeTokenTimestamp(t *testing.T) {
 		assert.Zero(t, got)
 	})
 }
+
+func TestSameResumePosition(t *testing.T) {
+	t.Parallel()
+
+	const data = "8263F2B1A3000000012B042C0100"
+	typeBits := bson.E{"_typeBits", bson.Binary{Data: []byte{0x82, 0x00, 0x04}}}
+
+	tests := []struct {
+		name string
+		a, b bson.D
+		want bool
+	}{
+		{name: "same token", a: bson.D{{"_data", data}}, b: bson.D{{"_data", data}}, want: true},
+		{name: "other type bits", a: bson.D{{"_data", data}}, b: bson.D{{"_data", data}, typeBits}, want: true},
+		{name: "other data", a: bson.D{{"_data", data}}, b: bson.D{{"_data", data + "04"}}},
+		{name: "empty data", a: bson.D{{"_data", ""}}, b: bson.D{{"_data", ""}}},
+		{name: "missing data", a: bson.D{typeBits}, b: bson.D{typeBits}},
+		{name: "nil tokens"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, mdb.SameResumePosition(marshalToken(t, tt.a), marshalToken(t, tt.b)))
+		})
+	}
+}
+
+// marshalToken returns nil for a nil token, as a cursor without one does.
+func marshalToken(t *testing.T, token bson.D) bson.Raw {
+	t.Helper()
+
+	if token == nil {
+		return nil
+	}
+
+	raw, err := bson.Marshal(token)
+	require.NoError(t, err)
+
+	return raw
+}

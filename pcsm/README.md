@@ -222,6 +222,10 @@ both gone stops the migration. Change replication resumes from a saved token wit
 `startAfter`, and from the resume timestamp once every event up to the token's
 cluster time is applied.
 
+On a sharded source every shard emits its own event for a DDL on a sharded
+collection. Consecutive events of one DDL can share a resume position, and
+`startAfter` it skips them all, so only the first of them is saved and applied.
+
 Each such event waits for two full checkpoints, whose cost grows with the
 catalog: workloads heavy in DDL, such as frequent `$out`, index builds or
 collection creation, and the catch-up after a DDL-heavy clone window, replicate
