@@ -1,4 +1,4 @@
-package mdb //nolint:testpackage
+package mdb_test
 
 import (
 	"testing"
@@ -6,6 +6,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
 // MongoDB 8.0 tracks an unsharded collection in config.collections once
@@ -50,7 +52,7 @@ func TestShardingInfo_TrackedUnshardedIsNotSharded(t *testing.T) {
 			raw, err := bson.Marshal(tt.stored)
 			require.NoError(t, err)
 
-			var info ShardingInfo
+			var info mdb.ShardingInfo
 			require.NoError(t, bson.Unmarshal(raw, &info))
 
 			assert.Equal(t, tt.sharded, info.IsSharded())

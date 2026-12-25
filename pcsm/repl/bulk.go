@@ -50,6 +50,10 @@ const (
 	maxBytesPerSetOp  = 512 * 1024 // 512 KiB
 )
 
+// maxUpdateOperators is how many operators one update document can hold here:
+// $set, $unset and $push.
+const maxUpdateOperators = 3
+
 // MongoDB server error codes with targeted write-recovery paths.
 const (
 	// errCodePathNotViable - "Cannot create field 'X' in element {Y: null}".
@@ -965,7 +969,7 @@ func collectUpdateOps(event *UpdateEvent) updateOps {
 		}
 	}
 
-	ops := make(bson.D, 0, 3) //nolint:mnd
+	ops := make(bson.D, 0, maxUpdateOperators)
 
 	if len(event.UpdateDescription.UpdatedFields) != 0 {
 		ops = append(ops, bson.E{Key: "$set", Value: event.UpdateDescription.UpdatedFields})
@@ -1009,7 +1013,7 @@ func collectUpdateOps(event *UpdateEvent) updateOps {
 // Splitting also bounds per-update work on the target side, keeping each update under
 // MongoDB's 125 MB BufBuilder ceiling (error 13548, PCSM-305).
 func collectUpdateOpsWithConflicts(event *UpdateEvent, prefixes []string) updateOps {
-	primary := make(bson.D, 0, 3) //nolint:mnd
+	primary := make(bson.D, 0, maxUpdateOperators)
 
 	// Truncations → $push: {field: {$each: [], $slice: NewSize}}.
 	if len(event.UpdateDescription.TruncatedArrays) != 0 {

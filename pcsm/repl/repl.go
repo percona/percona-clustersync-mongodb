@@ -92,6 +92,10 @@ var ErrOplogHistoryLost = errors.New("oplog history is lost")
 
 const advanceTimePseudoEvent = "@tick"
 
+// implicitCollationMajor is the first major version of a target that needs no
+// explicit simple collation on writes to a sharded collection.
+const implicitCollationMajor = 8
+
 type barrierController interface {
 	Barrier() error
 	ReleaseBarrier()
@@ -466,7 +470,7 @@ func (r *Repl) Recover(ctx context.Context, cp *Checkpoint) error {
 	}
 
 	r.useCollectionBulk = !cp.UseClientBulkWrite
-	r.useSimpleCollation = targetVer.Major() < 8 //nolint:mnd
+	r.useSimpleCollation = targetVer.Major() < implicitCollationMajor
 
 	if cp.Error != "" {
 		r.err = errors.New(cp.Error)
@@ -553,7 +557,7 @@ func (r *Repl) Start(ctx context.Context, startAt, cloneFinishTS bson.Timestamp)
 	}
 
 	r.useCollectionBulk = !mdb.Support(targetVer).ClientBulkWrite() || r.options.UseCollectionBulkWrite
-	r.useSimpleCollation = targetVer.Major() < 8 //nolint:mnd
+	r.useSimpleCollation = targetVer.Major() < implicitCollationMajor
 
 	if r.useCollectionBulk {
 		log.New("repl").Debug("Use collection-level bulk write")

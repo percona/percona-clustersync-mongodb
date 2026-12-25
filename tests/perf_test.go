@@ -284,7 +284,7 @@ func insertDocuments(
 		if len(batch) == maxCount || batchSize+len(doc) > config.MaxWriteBatchSizeBytes {
 			_, err := coll.InsertMany(ctx, batch, insertOptions)
 			if err != nil {
-				return totalSize, err //nolint:wrapcheck
+				return totalSize, errors.Wrap(err, "insert batch")
 			}
 
 			totalSize += int64(batchSize)
@@ -302,7 +302,7 @@ func insertDocuments(
 
 	_, err := coll.InsertMany(ctx, batch, insertOptions)
 	if err != nil {
-		return totalSize, err //nolint:wrapcheck
+		return totalSize, errors.Wrap(err, "insert batch")
 	}
 
 	return totalSize + int64(batchSize), nil

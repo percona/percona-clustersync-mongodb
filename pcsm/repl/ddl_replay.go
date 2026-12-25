@@ -81,6 +81,10 @@ func (p *PendingDDL) String() string {
 	return fmt.Sprintf("%s %s at %d.%d", p.Op, ns, p.ClusterTime.T, p.ClusterTime.I)
 }
 
+// renamePreStates is the length of [PendingDDL.Pre] of a rename: the old name,
+// then the new one.
+const renamePreStates = 2
+
 // newPendingDDL describes change before it is sent. A rename also reads the
 // target state of both names, under every collision resolution: after a crash
 // inside the rename, names alone cannot tell not started, applied and partial
@@ -161,7 +165,7 @@ var ErrAmbiguousRename = errors.New("replayed rename has an ambiguous outcome on
 // a cross-database rename gives the destination a new one and publishes it
 // before it drops the old name.
 func (r *Repl) judgeRename(ctx context.Context, pending *PendingDDL) (renameOutcome, error) {
-	if len(pending.Pre) != 2 { //nolint:mnd
+	if len(pending.Pre) != renamePreStates {
 		return 0, errors.Errorf("pending %s has no saved target state", pending)
 	}
 

@@ -62,6 +62,9 @@ func Version(ctx context.Context, m *mongo.Client) (ServerVersion, error) {
 	return parseServerVersion(raw.Lookup("version").StringValue())
 }
 
+// coreVersionParts is the number of parts of MAJOR.MINOR.PATCH.
+const coreVersionParts = 3
+
 type InvalidVersionError struct {
 	value string
 }
@@ -77,9 +80,9 @@ func parseServerVersion(s string) (ServerVersion, error) {
 	var version ServerVersion
 
 	server, build, hasBuildVersion := strings.Cut(s, "-")
-	parts := strings.SplitN(server, ".", 3) //nolint:mnd
+	parts := strings.SplitN(server, ".", coreVersionParts)
 
-	if len(parts) != 3 { //nolint:mnd
+	if len(parts) != coreVersionParts {
 		return version, InvalidVersionError{s}
 	}
 
@@ -328,8 +331,11 @@ func CheckFCVCompat(source, target FCV) error {
 	return nil
 }
 
+// clientBulkWriteMajor is the first major version with the bulkWrite command.
+const clientBulkWriteMajor = 8
+
 type Support ServerVersion
 
 func (s Support) ClientBulkWrite() bool {
-	return ServerVersion(s).Major() >= 8 //nolint:mnd
+	return ServerVersion(s).Major() >= clientBulkWriteMajor
 }

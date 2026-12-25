@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/hex"
-	"errors"
 	"maps"
 	"slices"
 	"testing"
@@ -14,6 +13,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
+	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
@@ -903,7 +903,7 @@ func TestIsChangeStreamUnrecoverable(t *testing.T) {
 			false,
 		},
 		{"ShutdownInProgress", mongo.CommandError{Code: 91, Name: "ShutdownInProgress"}, false},
-		{"generic error", errors.New("something broke"), false}, //nolint:err113
+		{"generic error", errors.New("something broke"), false},
 		{"context canceled", context.Canceled, false},
 	}
 	for _, tt := range tests {

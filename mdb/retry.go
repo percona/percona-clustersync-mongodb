@@ -14,6 +14,9 @@ const (
 	DefaultRetryInterval = 5 * time.Second
 	// DefaultMaxRetries is the default maximum number of attempts for transient errors.
 	DefaultMaxRetries = 3
+
+	// backoffFactor multiplies the delay after each failed attempt.
+	backoffFactor = 2
 )
 
 // RunWithRetry executes the provided function with retry logic for transient errors.
@@ -67,7 +70,7 @@ func runWithRetry(
 				return errors.Wrap(ctx.Err(), "retry wait")
 			}
 
-			currentInterval *= 2
+			currentInterval *= backoffFactor
 		}
 	}
 
@@ -139,7 +142,7 @@ func RetryWithBackoff(
 			return err
 		}
 
-		delay = min(delay*2, maxDelay) //nolint:mnd
+		delay = min(delay*backoffFactor, maxDelay)
 	}
 }
 

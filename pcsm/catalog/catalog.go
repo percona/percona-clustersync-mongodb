@@ -74,15 +74,14 @@ func (ns Namespace) String() string {
 
 // ParseNamespace parses a namespace string into a Namespace struct.
 func ParseNamespace(ns string) (Namespace, error) {
-	parts := strings.SplitN(ns, ".", 2) //nolint:mnd
-
-	if len(parts) != 2 { //nolint:mnd
+	db, coll, ok := strings.Cut(ns, ".")
+	if !ok {
 		return Namespace{}, errors.Errorf("invalid namespace %q", ns)
 	}
 
 	return Namespace{
-		Database:   parts[0],
-		Collection: parts[1],
+		Database:   db,
+		Collection: coll,
 	}, nil
 }
 

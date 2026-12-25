@@ -107,23 +107,23 @@ func (l *snapshotLog) saver(t *testing.T, cat *catalog.Catalog, r *Repl) func(co
 		data, err := bson.Marshal(cat.Checkpoint())
 		cat.UnlockWrite()
 		if err != nil {
-			return err //nolint:wrapcheck
+			return errors.Wrap(err, "marshal catalog checkpoint")
 		}
 		var catCP catalog.Checkpoint
 		err = bson.Unmarshal(data, &catCP)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return errors.Wrap(err, "unmarshal catalog checkpoint")
 		}
 		replCP := r.Checkpoint()
 		replCP.PauseTime = time.Time{}
 		data, err = bson.Marshal(replCP)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return errors.Wrap(err, "marshal change replication checkpoint")
 		}
 		var saved Checkpoint
 		err = bson.Unmarshal(data, &saved)
 		if err != nil {
-			return err //nolint:wrapcheck
+			return errors.Wrap(err, "unmarshal change replication checkpoint")
 		}
 
 		l.mu.Lock()

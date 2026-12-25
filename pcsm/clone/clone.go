@@ -1181,6 +1181,10 @@ func (s *sizeCollector) add(ns string, elem sizeMapElem) {
 	s.total += elem.Size
 }
 
+// sizeReadersPerCPU sets how many databases, and how many collections of each,
+// are read for their sizes at a time.
+const sizeReadersPerCPU = 2
+
 func (c *Clone) collectSizeMap(ctx context.Context) error {
 	databases, err := mdb.ListDatabaseNames(ctx, c.source)
 	if err != nil {
@@ -1188,7 +1192,7 @@ func (c *Clone) collectSizeMap(ctx context.Context) error {
 	}
 
 	dbGrp, dbGrpCtx := errgroup.WithContext(ctx)
-	dbGrp.SetLimit(runtime.NumCPU() * 2) //nolint:mnd
+	dbGrp.SetLimit(runtime.NumCPU() * sizeReadersPerCPU)
 
 	collected := &sizeCollector{sizes: make(sizeMap)}
 
@@ -1226,7 +1230,7 @@ func (c *Clone) collectDatabaseSizes(ctx context.Context, db string, collected *
 	}
 
 	collGrp, collGrpCtx := errgroup.WithContext(ctx)
-	collGrp.SetLimit(runtime.NumCPU() * 2) //nolint:mnd
+	collGrp.SetLimit(runtime.NumCPU() * sizeReadersPerCPU)
 
 	for _, spec := range collSpecs {
 		if spec.Type == mdb.TypeTimeseries {
