@@ -145,6 +145,9 @@ func (o *Options) applyDefaults() {
 		o.ChangeStreamBatchSize = config.ChangeStreamBatchSize
 	}
 
+	// The driver takes an int32.
+	o.ChangeStreamBatchSize = min(o.ChangeStreamBatchSize, math.MaxInt32)
+
 	if o.EventQueueSize <= 0 {
 		o.EventQueueSize = config.ReplQueueSize
 	}
@@ -872,8 +875,8 @@ func (r *Repl) watchChangeEvents(
 	changeCh chan<- *ChangeEvent,
 	pos *readPosition,
 ) error {
-	//nolint:gosec // Capped to fit, and applyDefaults left it above zero.
-	batchSize := int32(min(r.options.ChangeStreamBatchSize, math.MaxInt32))
+	//nolint:gosec // applyDefaults keeps it between 1 and MaxInt32.
+	batchSize := int32(r.options.ChangeStreamBatchSize)
 
 	cur, err := r.source.Watch(ctx, mongo.Pipeline{},
 		streamOptions.SetShowExpandedEvents(true).

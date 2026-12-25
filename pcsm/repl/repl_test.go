@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"maps"
+	"math"
 	"slices"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
+	"github.com/percona/percona-clustersync-mongodb/config"
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
@@ -1189,6 +1191,31 @@ func TestApplyDDLChange_ShardCollection_SkipsOnRSTarget(t *testing.T) {
 			err := r.applyDDLChange(t.Context(), change, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantCalled, cat.shardCollectionCalled)
+		})
+	}
+}
+
+func TestOptionsApplyDefaults_ChangeStreamBatchSize(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		size int
+		want int
+	}{
+		{"unset", 0, config.ChangeStreamBatchSize},
+		{"negative", -1, config.ChangeStreamBatchSize},
+		{"set", 5, 5},
+		{"largest the driver takes", math.MaxInt32, math.MaxInt32},
+		{"too large", math.MaxInt32 + 1, math.MaxInt32},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			opts := &Options{ChangeStreamBatchSize: tt.size}
+			opts.applyDefaults()
+			assert.Equal(t, tt.want, opts.ChangeStreamBatchSize)
 		})
 	}
 }
