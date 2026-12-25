@@ -2231,7 +2231,9 @@ func doClientRequest[T clientResponse](ctx context.Context, port int, method, pa
 		return errors.New(resp.GetError())
 	}
 
-	return errors.Wrap(printJSON(resp), "print response")
+	err = printJSON(resp)
+
+	return errors.Wrap(err, "print response")
 }
 
 // printNotActive prints a not_active envelope and returns its message, or false

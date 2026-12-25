@@ -76,7 +76,9 @@ func TestPauseHTTPReportsDrainingUntilTargetWriteCompletes(t *testing.T) {
 			gate.releaseAll()
 			require.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), 5*time.Second,
 				func(stopCtx context.Context) error {
-					return errors.Wrap(pipeline.Stop(stopCtx), "stop paused pipeline")
+					stopErr := pipeline.Stop(stopCtx)
+
+					return errors.Wrap(stopErr, "stop paused pipeline")
 				}))
 		})
 		paused := make(chan struct{})

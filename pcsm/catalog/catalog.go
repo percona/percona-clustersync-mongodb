@@ -1663,14 +1663,13 @@ func (c *Catalog) dropAndRecreateIndex(
 	target := c.targetHandle(p)
 
 	recreate := func(ctx context.Context) error {
-		return errors.Wrapf(
-			target.RunCommand(ctx, bson.D{
-				{"createIndexes", coll},
-				{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-				{"indexes", bson.A{p.targetIndexSpec(spec, coll)}},
-			}).Err(),
-			"recreate index %s.%s.%s after conflict", db, coll, indexName,
-		)
+		createErr := target.RunCommand(ctx, bson.D{
+			{"createIndexes", coll},
+			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
+			{"indexes", bson.A{p.targetIndexSpec(spec, coll)}},
+		}).Err()
+
+		return errors.Wrapf(createErr, "recreate index %s.%s.%s after conflict", db, coll, indexName)
 	}
 
 	//nolint:forbidigo // Finalize recreates the existing index without acquiring a claim.

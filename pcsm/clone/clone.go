@@ -1522,8 +1522,9 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 
 	lg.Infof("Copy under %q follows its source collection to %q", ns, dest)
 
-	return errors.Wrapf(c.catalog.Rename(lg.WithContext(ctx), ns.Database, ns.Collection, dest.Database, dest.Collection),
-		"move the copy under %q to %q", ns, dest)
+	err = c.catalog.Rename(lg.WithContext(ctx), ns.Database, ns.Collection, dest.Database, dest.Collection)
+
+	return errors.Wrapf(err, "move the copy under %q to %q", ns, dest)
 }
 
 // foreignCopy returns the source UUID of the copy under ns when it is of

@@ -295,10 +295,12 @@ type cloneWindowShape struct {
 var cloneWindowOtherIDs = []string{"d_0", "d_1", "d_2"}
 
 func cloneWindowRenameColl(ctx context.Context, src *mongo.Client, db, from, to string) error {
-	return errors.Wrapf(src.Database("admin").RunCommand(ctx, bson.D{
+	err := src.Database("admin").RunCommand(ctx, bson.D{
 		{Key: "renameCollection", Value: db + "." + from},
 		{Key: "to", Value: db + "." + to},
-	}).Err(), "rename %s to %s", from, to)
+	}).Err()
+
+	return errors.Wrapf(err, "rename %s to %s", from, to)
 }
 
 // cloneWindowStep writes to source database db.
@@ -430,13 +432,15 @@ func cloneWindowShapes() []cloneWindowShape {
 					return errors.Wrap(err, "create view v")
 				}
 
-				return errors.Wrap(src.Database(db).RunCommand(ctx, bson.D{
+				err = src.Database(db).RunCommand(ctx, bson.D{
 					{Key: "collMod", Value: "v"},
 					{Key: "viewOn", Value: "a"},
 					{Key: "pipeline", Value: bson.A{bson.D{{Key: "$match", Value: bson.D{
 						{Key: "_id", Value: bson.D{{Key: "$ne", Value: "u1_1"}}},
 					}}}}},
-				}).Err(), "modify view v")
+				}).Err()
+
+				return errors.Wrap(err, "modify view v")
 			},
 			windowOp: func(db string) bson.D {
 				// A view is created by an insert into system.views.

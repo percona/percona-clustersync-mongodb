@@ -184,7 +184,9 @@ func (t mongoTarget) createCollection(ctx context.Context, ns targetNamespace, o
 
 	//nolint:forbidigo,wrapcheck // Admitted by the caller; the closure wraps the error.
 	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		return errors.Wrapf(t.client.Database(ns.db).RunCommand(ctx, cmd).Err(), "create %s", ns)
+		err := t.client.Database(ns.db).RunCommand(ctx, cmd).Err()
+
+		return errors.Wrapf(err, "create %s", ns)
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }
 
@@ -220,7 +222,9 @@ func (t mongoTarget) renameCollection(
 
 	//nolint:forbidigo,wrapcheck // Admitted by the caller; the closure wraps the error.
 	return mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		return errors.Wrapf(t.client.Database("admin").RunCommand(ctx, cmd).Err(), "rename %s to %s", from, to)
+		err := t.client.Database("admin").RunCommand(ctx, cmd).Err()
+
+		return errors.Wrapf(err, "rename %s to %s", from, to)
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }
 

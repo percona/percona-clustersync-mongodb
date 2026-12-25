@@ -914,10 +914,11 @@ func (p *PCSM) runClone(ctx context.Context) (clone.Status, bool) {
 func (p *PCSM) startRepl(ctx context.Context, replStatus *repl.Status, cloneStatus *clone.Status) bool {
 	var err error
 	if replStatus.IsStarted() {
-		err = errors.Wrap(p.repl.Resume(ctx, cloneStatus.FinishTS), "resume change replication")
+		err = p.repl.Resume(ctx, cloneStatus.FinishTS)
+		err = errors.Wrap(err, "resume change replication")
 	} else {
-		err = errors.Wrap(p.repl.Start(ctx, cloneStatus.StartTS, cloneStatus.FinishTS),
-			"start change replication")
+		err = p.repl.Start(ctx, cloneStatus.StartTS, cloneStatus.FinishTS)
+		err = errors.Wrap(err, "start change replication")
 	}
 
 	if err == nil {

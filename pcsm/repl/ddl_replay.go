@@ -316,7 +316,9 @@ func (r *Repl) saveCheckpoint(ctx context.Context) error {
 		return nil
 	}
 
-	return errors.Wrap(save(ctx), "save checkpoint")
+	err := save(ctx)
+
+	return errors.Wrap(err, "save checkpoint")
 }
 
 // cloneRaw copies a resume token out of a buffer the stream reuses.
