@@ -307,9 +307,9 @@ func (w *worker) step(ctx context.Context, lg log.Logger, flushTick <-chan time.
 func (w *worker) completeBarrier(ctx context.Context, lg log.Logger) bool {
 	lg.Trace("Barrier requested")
 
-	err := w.drainForBarrier()
+	drained, err := w.drainForBarrier()
 	w.barrierDone <- err
-	if err != nil {
+	if !drained {
 		return false
 	}
 
@@ -328,23 +328,25 @@ func (w *worker) completeBarrier(ctx context.Context, lg log.Logger) bool {
 	}
 }
 
-func (w *worker) drainForBarrier() error {
+// drainForBarrier writes every buffered event. It returns false when the worker
+// must stop, and the writer's error, which is nil after a parse error: that one
+// goes through reportError.
+func (w *worker) drainForBarrier() (bool, error) {
 	// Drain all buffered events routed before the barrier was requested.
-	err := w.drainRoutedEvents()
-	if err != nil {
-		return err
+	if !w.drainRoutedEvents() {
+		return false, errors.Wrap(w.writerErr, "writer failed during barrier drain")
 	}
 
 	// Enqueue remaining ops to the writer goroutine.
 	if !w.enqueueBulk() {
-		return errors.Wrap(w.writerErr, "writer failed during barrier enqueue")
+		return false, errors.Wrap(w.writerErr, "writer failed during barrier enqueue")
 	}
 
 	// Close pendingBulkCh and wait for the writer to finish all pending bulks.
 	close(w.pendingBulkCh)
 	<-w.writerDone
 
-	return w.writerErr
+	return w.writerErr == nil, w.writerErr
 }
 
 // addRoutedEvent adds event to the current bulk and flushes a full one. It
@@ -466,8 +468,8 @@ func (w *worker) enqueueBulk() bool {
 // to the current batch, enqueuing when the batch is full. This must be called
 // when handling a barrier request to ensure all events routed before the
 // barrier are included in the bulk.
-// It returns the parse error or writer failure that stopped the drain.
-func (w *worker) drainRoutedEvents() error {
+// Returns true on success, false if a parse error or writer failure occurred.
+func (w *worker) drainRoutedEvents() bool {
 	for {
 		select {
 		case event := <-w.routedEventCh:
@@ -475,16 +477,16 @@ func (w *worker) drainRoutedEvents() error {
 			if err != nil {
 				w.reportError(err)
 
-				return err
+				return false
 			}
 
 			if w.currentBulkWrite.Full() {
 				if !w.enqueueBulk() {
-					return errors.Wrap(w.writerErr, "writer failed during barrier drain")
+					return false
 				}
 			}
 		default:
-			return nil
+			return true
 		}
 	}
 }
