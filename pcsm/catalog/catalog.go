@@ -626,7 +626,9 @@ func (c *Catalog) dropDatabaseCollections(ctx context.Context, p databasePair) e
 	for _, coll := range colls {
 		eg.Go(func() error {
 			drop := func(ctx context.Context) error {
-				return errors.Wrapf(target.Collection(coll).Drop(ctx), "drop namespace %s.%s", p.target, coll)
+				dropErr := target.Collection(coll).Drop(ctx)
+
+				return errors.Wrapf(dropErr, "drop namespace %s.%s", p.target, coll)
 			}
 
 			//nolint:forbidigo // Legacy source database drops do not acquire a database claim.
@@ -1242,8 +1244,9 @@ func (c *Catalog) DropIndex(ctx context.Context, db, coll, index string) error {
 		err = c.dropOwnedIndex(ctx, ns, index)
 	} else {
 		err = c.runAdmitted(ctx, []Namespace{ns}, func(ctx context.Context, targets []*mongo.Database) error {
-			return errors.Wrapf(targets[0].Collection(coll).Indexes().DropOne(ctx, index),
-				"drop index %s.%s.%s", db, coll, index)
+			dropErr := targets[0].Collection(coll).Indexes().DropOne(ctx, index)
+
+			return errors.Wrapf(dropErr, "drop index %s.%s.%s", db, coll, index)
 		})
 	}
 	if err != nil {

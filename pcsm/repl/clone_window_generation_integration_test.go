@@ -328,7 +328,9 @@ func cloneWindowInsert(coll string, ids ...string) cloneWindowStep {
 
 func cloneWindowDrop(coll string) cloneWindowStep {
 	return func(ctx context.Context, src *mongo.Client, db string) error {
-		return errors.Wrapf(src.Database(db).Collection(coll).Drop(ctx), "drop %s", coll)
+		err := src.Database(db).Collection(coll).Drop(ctx)
+
+		return errors.Wrapf(err, "drop %s", coll)
 	}
 }
 
