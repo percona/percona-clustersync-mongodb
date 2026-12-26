@@ -80,6 +80,31 @@ def _next_event(stream, predicate, timeout: float = 30.0):
     raise AssertionError(f"expected change event not seen within {timeout}s")
 
 
+def _wait_until_behind(target: MongoClient, ddl: dict, timeout: float = 30.0):
+    """Wait until PCSM has saved a pending DDL right behind ddl, or is past it.
+
+    It reads the checkpoint itself: a change stream on an idle sharded cluster
+    can deliver the save long after the pending command has run.
+    """
+    checkpoints = target["percona_clustersync_mongodb"]["checkpoints"]
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        repl = ((checkpoints.find_one() or {}).get("data") or {}).get("repl") or {}
+        if repl.get("checkpointOpTS", ddl["clusterTime"]) > ddl["clusterTime"]:
+            return
+        token = repl.get("resumeToken") or {}
+        if "pendingDDL" in repl and token.get("_data") == ddl["_id"]["_data"]:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"no checkpoint behind {ddl['_id']} within {timeout}s")
+
+
+def _drop_indexes_run(target: MongoClient) -> int:
+    """Count the dropIndexes commands mongos has run, without a blocked one."""
+    metrics = target.admin.command("serverStatus")["metrics"]
+    return int(metrics["commands"]["dropIndexes"]["total"])
+
+
 def _block_drop_indexes(target: MongoClient, mode):
     target.admin.command(
         {
@@ -107,17 +132,14 @@ def test_kill_between_shard_copies_of_a_ddl(t: Testing, instance: PCSMInstance):
     instance.client.start()
     _wait_for_state(instance, PCSM.State.RUNNING)
 
-    checkpoints = target["percona_clustersync_mongodb"]["checkpoints"]
     for i in range(INDEXES):
         # An earlier round can have left PCSM blocked: it must catch up before
         # the fail point counts the commands of this round.
         source[DB][MARKER].insert_one({"_id": i})
         _wait_for_document(target, MARKER, i)
+        drops = _drop_indexes_run(target)
 
-        with (
-            source.watch(show_expanded_events=True, max_await_time_ms=200) as events,
-            checkpoints.watch(full_document="updateLookup", max_await_time_ms=200) as saves,
-        ):
+        with source.watch(show_expanded_events=True, max_await_time_ms=200) as events:
             _block_drop_indexes(target, {"skip": 1})
             try:
                 source[DB][COLL].drop_index(f"idx_{i}")
@@ -130,16 +152,11 @@ def test_kill_between_shard_copies_of_a_ddl(t: Testing, instance: PCSMInstance):
 
                 # PCSM gets to this DDL only if it doesn't send the second copy.
                 source[DB][MARKER].create_index(f"m{i}")
-
-                def behind_first_copy(event, ddl=first):
-                    repl = event["fullDocument"]["data"].get("repl", {})
-                    if repl.get("checkpointOpTS", ddl["clusterTime"]) > ddl["clusterTime"]:
-                        return True
-                    token = repl.get("resumeToken") or {}
-                    return "pendingDDL" in repl and token.get("_data") == ddl["_id"]["_data"]
-
-                _next_event(saves, behind_first_copy)
+                _wait_until_behind(target, first)
                 instance.kill()
+                assert _drop_indexes_run(target) == drops + 1, (
+                    "the second copy also ran before the kill: nothing is left to recover from"
+                )
                 break
             finally:
                 _block_drop_indexes(target, "off")
