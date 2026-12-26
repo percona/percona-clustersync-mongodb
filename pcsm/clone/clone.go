@@ -765,25 +765,27 @@ func (c *Clone) cloneUnderName(
 	defer release()
 
 	for {
-		copied, dropped, err := c.copyOnce(ctx, copyManager, abortTask, ns)
+		copied, missing, err := c.copyOnce(ctx, copyManager, abortTask, ns)
 		if err != nil {
 			return ns, false, errors.Wrap(err, ns.String())
 		}
 
 		// Resolve the inventory's collection generation by UUID after each copy.
-		name, found, err := c.currentSourceName(ctx, ns)
+		name, found, err := c.currentSourceName(ctx, ns, missing)
 		if err != nil {
 			return ns, false, err
 		}
 
 		switch {
-		case !found, name == ns.Collection && !dropped:
+		case !found, name == ns.Collection && !missing:
 			c.commitTask(ctx, ns, copied)
 
 			return ns, false, nil
 
 		case name == ns.Collection:
 			lg.Infof("Collection %s survived the drop its copy met; copying it again", ns.Namespace)
+
+			c.forgetCopied(ns, copied)
 
 		default:
 			return c.followRename(ctx, ns, name, copied)
@@ -792,7 +794,8 @@ func (c *Clone) cloneUnderName(
 }
 
 // copyOnce copies ns and returns the bytes of the copy left on the target. It
-// reports true after removing a copy whose reader met a drop.
+// reports true when the collection was gone: before the copy began, or during
+// it, and then the copy is removed.
 func (c *Clone) copyOnce(
 	ctx context.Context, copyManager *CopyManager, abort func(error), ns namespaceInfo,
 ) (uint64, bool, error) {
@@ -815,7 +818,11 @@ func (c *Clone) copyOnce(
 		return 0, true, nil
 	}
 
-	if err != nil && !errors.As(err, &NamespaceNotFoundError{}) {
+	if errors.As(err, &NamespaceNotFoundError{}) {
+		return copied, true, nil
+	}
+
+	if err != nil {
 		return 0, false, err
 	}
 
@@ -1412,10 +1419,26 @@ func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespac
 }
 
 // currentSourceName returns the name the source collection of ns has now, and
-// false when there is none to follow.
-func (c *Clone) currentSourceName(ctx context.Context, ns namespaceInfo) (string, bool, error) {
+// false when there is none to follow. missing tells that the copy didn't find
+// the collection.
+func (c *Clone) currentSourceName(ctx context.Context, ns namespaceInfo, missing bool) (string, bool, error) {
+	// The source can still roll back the drop the copy met. No change event
+	// tells, and a task that ends here loses the collection. After the wait
+	// the drop is final, or the lookup finds the collection again. See PCSM-408.
+	if missing {
+		err := mdb.WaitForOpenWrites(ctx, c.source)
+		if err != nil {
+			return "", false, errors.Wrapf(err, "wait for the source drop: %s", ns)
+		}
+	}
+
 	if ns.UUID == nil { // view cannot be renamed
-		return "", false, nil
+		_, err := mdb.GetCollectionSpec(ctx, c.source, ns.Database, ns.Collection)
+		if errors.Is(err, mdb.ErrNotFound) {
+			return "", false, nil
+		}
+
+		return ns.Collection, err == nil, errors.Wrapf(err, "get view: %s", ns)
 	}
 
 	name, err := mdb.GetCollectionNameByUUID(ctx, c.source, ns.Database, *ns.UUID)

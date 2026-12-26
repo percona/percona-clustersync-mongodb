@@ -64,6 +64,9 @@ func AdvanceClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, e
 // committed. The write concern is explicit: a cluster can default to w: 1,
 // which waits for nothing.
 //
+// The majority also settles what was read before the call: the source can't roll
+// it back anymore, or has done so and the next read shows it.
+//
 // MongoDB 6.0 updates its in-memory catalog only after the commit, so a listing
 // right after the wait can still miss a DDL if the server stalls in between. 7.0
 // and 8.0 list every committed one.
