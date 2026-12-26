@@ -164,7 +164,7 @@ func getTargetURI() string {
 }
 
 // readInsertBatches splits the BSON documents of r into batches within the
-// server's write limits. Documents after the last full batch are left out.
+// server's write limits.
 func readInsertBatches(r io.Reader, batchSize int) (*list.List, error) {
 	batches := list.New()
 	size := 0
@@ -189,6 +189,10 @@ func readInsertBatches(r io.Reader, batchSize int) (*list.List, error) {
 
 		docs = append(docs, raw)
 		size += len(raw)
+	}
+
+	if len(docs) != 0 {
+		batches.PushBack(docs)
 	}
 
 	return batches, nil
