@@ -3,6 +3,7 @@ package pcsm //nolint:testpackage // Exercises unexported recovered lifecycle st
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -309,6 +310,46 @@ func TestFinalizeRejectsSecondCallWhileFinalizerActive(t *testing.T) {
 	case <-time.After(finalizeProbeTimeout):
 		require.FailNow(t, "Status did not return while finalizer was active")
 	}
+}
+
+// The error text of a checkpoint is optional: a failed pipeline restored
+// without it must be refused, not reported as finalized.
+func TestFinalizeRefusesFailedStateWithoutErrorText(t *testing.T) {
+	t.Parallel()
+
+	p := recoveredFinalizingPipeline(t.Context(), t)
+	p.state = StateFailed
+
+	require.EqualError(t, p.Finalize(t.Context()), "failed state")
+	require.EqualValues(t, StateFailed, p.state)
+	require.Nil(t, p.finalizeStatus)
+}
+
+// The state is checked again after the join: the execution can have failed
+// meanwhile.
+func TestFinalizeRefusesFailureWithoutErrorTextDuringJoin(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		p := recoveredFinalizingPipeline(t.Context(), t)
+		p.state = StatePaused
+		done := make(chan struct{})
+		p.runDone = done
+
+		finalized := make(chan error, 1)
+		go func() { finalized <- p.Finalize(t.Context()) }()
+		synctest.Wait()
+		require.Empty(t, finalized, "Finalize did not wait for the execution")
+
+		p.lock.Lock()
+		p.state = StateFailed
+		p.lock.Unlock()
+		close(done)
+
+		require.EqualError(t, <-finalized, "failed state")
+		require.EqualValues(t, StateFailed, p.state)
+		require.Nil(t, p.finalizeStatus)
+	})
 }
 
 // recoveredFinalizingPipeline reproduces the state HA standby is left in
