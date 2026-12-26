@@ -144,86 +144,6 @@ func newWorker(
 	return w
 }
 
-// runWriter is the writer goroutine. It reads sealed bulks from pendingBulkCh,
-// executes them against MongoDB, and updates the committed timestamp.
-// It exits when pendingBulkCh is closed (normal), a write fails (error), or
-// ctx is canceled (abandon). Abandoned work is recorded in writerErr without
-// being reported: a barrier over it must not report a successful drain, and
-// the execution already knows it was canceled. On exit it closes writerDone so
-// the main loop can detect it.
-func (w *worker) runWriter(ctx context.Context) {
-	defer close(w.writerDone)
-
-	lg := log.New("repl:writer").With(log.String("id", w.id))
-
-	for pb := range w.pendingBulkCh {
-		if ctx.Err() != nil {
-			w.writerAbandoned = true
-			w.writerErr = errors.Wrap(ctx.Err(), "bulk write abandoned")
-
-			return
-		}
-
-		start := time.Now()
-
-		size, err := pb.writer.Do(ctx, w.target)
-		if err != nil {
-			// Bulk-write exceptions may not retain the context error. Once
-			// this execution is canceled, a returning write is abandonment.
-			if ctx.Err() != nil {
-				w.writerAbandoned = true
-				w.writerErr = errors.Wrap(ctx.Err(), "bulk write abandoned")
-
-				return
-			}
-
-			w.writerErr = errors.Wrap(err, "bulk write")
-			w.reportError(w.writerErr)
-
-			return
-		}
-
-		if size > 0 {
-			w.eventsApplied.Add(int64(size))
-			metrics.AddEventsApplied(size)
-			metrics.AddReplWorkerEventsApplied(w.id, size)
-			metrics.ObserveReplWorkerFlushBatchSize(w.id, size)
-			metrics.ObserveReplWorkerFlushDuration(w.id, time.Since(start))
-
-			ts := pb.commitTS
-			w.lastCommittedTS.Store(&ts)
-			w.eventsCommitted.Add(pb.events)
-
-			lg.With(log.Int64("size", int64(size))).Trace("Flushed batch")
-		}
-	}
-}
-
-// stopWriter closes the bulk queue and waits for the writer goroutine to
-// finish. It is safe to call even if the writer has already exited.
-func (w *worker) stopWriter() {
-	select {
-	case <-w.writerDone:
-		return // writer already exited
-	default:
-	}
-
-	close(w.pendingBulkCh)
-	<-w.writerDone
-}
-
-// restartWriter creates fresh async writer state and launches a new writer
-// goroutine. Called after a barrier+resume cycle to resume async writing.
-func (w *worker) restartWriter(ctx context.Context) {
-	w.writerErr = nil
-	w.writerAbandoned = false
-	w.pendingBulkCh = make(chan *pendingBulk, w.bulkQueueSize)
-	w.writerDone = make(chan struct{})
-	w.currentBulkWrite = w.newBulkWriter()
-
-	go w.runWriter(ctx)
-}
-
 // run is the main loop for the worker. It processes events from routedEventCh,
 // batches them, and enqueues bulks to the async writer on buffer full, time interval,
 // or barrier signal.
@@ -246,6 +166,19 @@ func (w *worker) run(ctx context.Context) {
 
 	for w.step(ctx, lg, ticker.C) {
 	}
+}
+
+// stopWriter closes the bulk queue and waits for the writer goroutine to
+// finish. It is safe to call even if the writer has already exited.
+func (w *worker) stopWriter() {
+	select {
+	case <-w.writerDone:
+		return // writer already exited
+	default:
+	}
+
+	close(w.pendingBulkCh)
+	<-w.writerDone
 }
 
 // awaitTickerOffset staggers the ticker start to spread flushes evenly across
@@ -349,6 +282,45 @@ func (w *worker) drainForBarrier() (bool, error) {
 	return w.writerErr == nil, w.writerErr
 }
 
+// drainRoutedEvents reads all buffered events from routedEventCh and adds them
+// to the current batch, enqueuing when the batch is full. This must be called
+// when handling a barrier request to ensure all events routed before the
+// barrier are included in the bulk.
+// Returns true on success, false if a parse error or writer failure occurred.
+func (w *worker) drainRoutedEvents() bool {
+	for {
+		select {
+		case event := <-w.routedEventCh:
+			err := w.addToCurrentBulk(event)
+			if err != nil {
+				w.reportError(err)
+
+				return false
+			}
+
+			if w.currentBulkWrite.Full() {
+				if !w.enqueueBulk() {
+					return false
+				}
+			}
+		default:
+			return true
+		}
+	}
+}
+
+// restartWriter creates fresh async writer state and launches a new writer
+// goroutine. Called after a barrier+resume cycle to resume async writing.
+func (w *worker) restartWriter(ctx context.Context) {
+	w.writerErr = nil
+	w.writerAbandoned = false
+	w.pendingBulkCh = make(chan *pendingBulk, w.bulkQueueSize)
+	w.writerDone = make(chan struct{})
+	w.currentBulkWrite = w.newBulkWriter()
+
+	go w.runWriter(ctx)
+}
+
 // addRoutedEvent adds event to the current bulk and flushes a full one. It
 // returns false when the worker must stop.
 func (w *worker) addRoutedEvent(lg log.Logger, event *routedEvent) bool {
@@ -362,6 +334,61 @@ func (w *worker) addRoutedEvent(lg log.Logger, event *routedEvent) bool {
 	return !w.currentBulkWrite.Full() || w.flush(lg)
 }
 
+// runWriter is the writer goroutine. It reads sealed bulks from pendingBulkCh,
+// executes them against MongoDB, and updates the committed timestamp.
+// It exits when pendingBulkCh is closed (normal), a write fails (error), or
+// ctx is canceled (abandon). Abandoned work is recorded in writerErr without
+// being reported: a barrier over it must not report a successful drain, and
+// the execution already knows it was canceled. On exit it closes writerDone so
+// the main loop can detect it.
+func (w *worker) runWriter(ctx context.Context) {
+	defer close(w.writerDone)
+
+	lg := log.New("repl:writer").With(log.String("id", w.id))
+
+	for pb := range w.pendingBulkCh {
+		if ctx.Err() != nil {
+			w.writerAbandoned = true
+			w.writerErr = errors.Wrap(ctx.Err(), "bulk write abandoned")
+
+			return
+		}
+
+		start := time.Now()
+
+		size, err := pb.writer.Do(ctx, w.target)
+		if err != nil {
+			// Bulk-write exceptions may not retain the context error. Once
+			// this execution is canceled, a returning write is abandonment.
+			if ctx.Err() != nil {
+				w.writerAbandoned = true
+				w.writerErr = errors.Wrap(ctx.Err(), "bulk write abandoned")
+
+				return
+			}
+
+			w.writerErr = errors.Wrap(err, "bulk write")
+			w.reportError(w.writerErr)
+
+			return
+		}
+
+		if size > 0 {
+			w.eventsApplied.Add(int64(size))
+			metrics.AddEventsApplied(size)
+			metrics.AddReplWorkerEventsApplied(w.id, size)
+			metrics.ObserveReplWorkerFlushBatchSize(w.id, size)
+			metrics.ObserveReplWorkerFlushDuration(w.id, time.Since(start))
+
+			ts := pb.commitTS
+			w.lastCommittedTS.Store(&ts)
+			w.eventsCommitted.Add(pb.events)
+
+			lg.With(log.Int64("size", int64(size))).Trace("Flushed batch")
+		}
+	}
+}
+
 // flush enqueues the current bulk and returns false when the writer has died.
 func (w *worker) flush(lg log.Logger) bool {
 	if w.enqueueBulk() {
@@ -371,6 +398,33 @@ func (w *worker) flush(lg log.Logger) bool {
 	lg.Debug("Worker stopped (writer error)")
 
 	return false
+}
+
+// enqueueBulk seals the current bulk, sends it to the writer goroutine, and
+// creates a fresh bulkWriter for the next batch. Returns true on success,
+// false if the writer goroutine has died (error already reported).
+func (w *worker) enqueueBulk() bool {
+	if w.currentBulkWrite.Empty() {
+		return true
+	}
+
+	pb := &pendingBulk{
+		writer:   w.currentBulkWrite,
+		commitTS: w.lastPendingTS,
+		events:   w.pendingEvents,
+	}
+
+	select {
+	case w.pendingBulkCh <- pb:
+		metrics.SetReplWorkerBulkQueueSize(w.id, len(w.pendingBulkCh))
+	case <-w.writerDone:
+		return false
+	}
+
+	w.currentBulkWrite = w.newBulkWriter()
+	w.pendingEvents = 0
+
+	return true
 }
 
 // addToCurrentBulk parses the deferred DML event body from raw BSON and adds
@@ -434,60 +488,6 @@ func (w *worker) reportError(err error) {
 	case w.errCh <- err:
 	default:
 		// Error channel full, another error already reported
-	}
-}
-
-// enqueueBulk seals the current bulk, sends it to the writer goroutine, and
-// creates a fresh bulkWriter for the next batch. Returns true on success,
-// false if the writer goroutine has died (error already reported).
-func (w *worker) enqueueBulk() bool {
-	if w.currentBulkWrite.Empty() {
-		return true
-	}
-
-	pb := &pendingBulk{
-		writer:   w.currentBulkWrite,
-		commitTS: w.lastPendingTS,
-		events:   w.pendingEvents,
-	}
-
-	select {
-	case w.pendingBulkCh <- pb:
-		metrics.SetReplWorkerBulkQueueSize(w.id, len(w.pendingBulkCh))
-	case <-w.writerDone:
-		return false
-	}
-
-	w.currentBulkWrite = w.newBulkWriter()
-	w.pendingEvents = 0
-
-	return true
-}
-
-// drainRoutedEvents reads all buffered events from routedEventCh and adds them
-// to the current batch, enqueuing when the batch is full. This must be called
-// when handling a barrier request to ensure all events routed before the
-// barrier are included in the bulk.
-// Returns true on success, false if a parse error or writer failure occurred.
-func (w *worker) drainRoutedEvents() bool {
-	for {
-		select {
-		case event := <-w.routedEventCh:
-			err := w.addToCurrentBulk(event)
-			if err != nil {
-				w.reportError(err)
-
-				return false
-			}
-
-			if w.currentBulkWrite.Full() {
-				if !w.enqueueBulk() {
-					return false
-				}
-			}
-		default:
-			return true
-		}
 	}
 }
 
@@ -587,6 +587,28 @@ func (p *workerPool) Route(change *ChangeEvent, ns catalog.Namespace) {
 	}
 
 	metrics.SetReplWorkerEventQueueSize(w.id, len(w.routedEventCh))
+}
+
+// hashNamespace computes a consistent hash of the namespace (database.collection)
+// and returns a worker index in range [0, numWorkers).
+// Used for capped collections to route all events for the same collection to the
+// same worker, preserving insertion order.
+func hashNamespace(ns catalog.Namespace, numWorkers int) int {
+	h := fnv.New32a()
+	h.Write([]byte(ns.Database))
+	h.Write([]byte("."))
+	h.Write([]byte(ns.Collection))
+
+	return int(h.Sum32()) % numWorkers
+}
+
+// hashDocumentKey computes a consistent hash of the document key
+// and returns a worker index in range [0, numWorkers).
+func hashDocumentKey(key []byte, numWorkers int) int {
+	h := fnv.New32a()
+	h.Write(key)
+
+	return int(h.Sum32()) % numWorkers
 }
 
 // Barrier flushes all workers and waits for them to complete.
@@ -851,26 +873,4 @@ func (p *workerPool) Err() <-chan error {
 // NumWorkers returns the number of workers in the pool.
 func (p *workerPool) NumWorkers() int {
 	return p.numWorkers
-}
-
-// hashDocumentKey computes a consistent hash of the document key
-// and returns a worker index in range [0, numWorkers).
-func hashDocumentKey(key []byte, numWorkers int) int {
-	h := fnv.New32a()
-	h.Write(key)
-
-	return int(h.Sum32()) % numWorkers
-}
-
-// hashNamespace computes a consistent hash of the namespace (database.collection)
-// and returns a worker index in range [0, numWorkers).
-// Used for capped collections to route all events for the same collection to the
-// same worker, preserving insertion order.
-func hashNamespace(ns catalog.Namespace, numWorkers int) int {
-	h := fnv.New32a()
-	h.Write([]byte(ns.Database))
-	h.Write([]byte("."))
-	h.Write([]byte(ns.Collection))
-
-	return int(h.Sum32()) % numWorkers
 }

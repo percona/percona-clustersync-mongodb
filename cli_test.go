@@ -115,41 +115,6 @@ func newMockServer(t *testing.T, response any) *mockServer {
 	return mock
 }
 
-func extractPort(serverURL string) string {
-	parts := strings.Split(serverURL, ":")
-	if len(parts) < 3 {
-		return ""
-	}
-
-	return parts[len(parts)-1]
-}
-
-func runPCSM(t *testing.T, args []string, env map[string]string) (string, string, error) {
-	t.Helper()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, binaryPath, args...)
-	cmd.Env = os.Environ()
-
-	for k, v := range env {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
-	}
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return stdout.String(), stderr.String(), errCommandTimeout
-	}
-
-	return stdout.String(), stderr.String(), err
-}
-
 func TestServerRejectsRemovedStartFlag(t *testing.T) {
 	t.Parallel()
 
@@ -284,44 +249,6 @@ func TestResetRejectsArguments(t *testing.T) {
 			assert.NotContains(t, stderr, "connect")
 		})
 	}
-}
-
-type commandTestCase struct {
-	name         string
-	args         []string
-	expectedBody map[string]any
-}
-
-// testCommandHTTPRequest tests that a command creates the expected HTTP request.
-func testCommandHTTPRequest(t *testing.T, tc commandTestCase, expectedPath string) {
-	t.Helper()
-
-	server := newMockServer(t, mockResponse{Ok: true})
-	defer server.Close()
-
-	port := extractPort(server.URL)
-	args := append([]string{"--port", port}, tc.args...)
-
-	_, stderr, err := runPCSM(t, args, nil)
-	require.NoError(t, err, "stderr: %s", stderr)
-
-	assert.Equal(t, http.MethodPost, server.request.Method)
-	assert.Equal(t, expectedPath, server.request.Path)
-
-	var capturedBody map[string]any
-	if len(server.request.Body) > 0 {
-		require.NoError(t, json.Unmarshal(server.request.Body, &capturedBody))
-	} else {
-		capturedBody = map[string]any{}
-	}
-
-	want, err := json.Marshal(tc.expectedBody)
-	require.NoError(t, err)
-
-	got, err := json.Marshal(capturedBody)
-	require.NoError(t, err)
-
-	assert.JSONEq(t, string(want), string(got))
 }
 
 func TestStatusCommandStates(t *testing.T) {
@@ -840,4 +767,77 @@ func TestConnectionRefused(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, stderr, "connection refused", "expected connection error, got: %s", stderr)
+}
+
+func runPCSM(t *testing.T, args []string, env map[string]string) (string, string, error) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, binaryPath, args...)
+	cmd.Env = os.Environ()
+
+	for k, v := range env {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return stdout.String(), stderr.String(), errCommandTimeout
+	}
+
+	return stdout.String(), stderr.String(), err
+}
+
+func extractPort(serverURL string) string {
+	parts := strings.Split(serverURL, ":")
+	if len(parts) < 3 {
+		return ""
+	}
+
+	return parts[len(parts)-1]
+}
+
+type commandTestCase struct {
+	name         string
+	args         []string
+	expectedBody map[string]any
+}
+
+// testCommandHTTPRequest tests that a command creates the expected HTTP request.
+func testCommandHTTPRequest(t *testing.T, tc commandTestCase, expectedPath string) {
+	t.Helper()
+
+	server := newMockServer(t, mockResponse{Ok: true})
+	defer server.Close()
+
+	port := extractPort(server.URL)
+	args := append([]string{"--port", port}, tc.args...)
+
+	_, stderr, err := runPCSM(t, args, nil)
+	require.NoError(t, err, "stderr: %s", stderr)
+
+	assert.Equal(t, http.MethodPost, server.request.Method)
+	assert.Equal(t, expectedPath, server.request.Path)
+
+	var capturedBody map[string]any
+	if len(server.request.Body) > 0 {
+		require.NoError(t, json.Unmarshal(server.request.Body, &capturedBody))
+	} else {
+		capturedBody = map[string]any{}
+	}
+
+	want, err := json.Marshal(tc.expectedBody)
+	require.NoError(t, err)
+
+	got, err := json.Marshal(capturedBody)
+	require.NoError(t, err)
+
+	assert.JSONEq(t, string(want), string(got))
 }

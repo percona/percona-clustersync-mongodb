@@ -105,20 +105,6 @@ func startMongod(ctx context.Context, args ...string) (*testcontainers.DockerCon
 	return container, errors.Wrap(err, "run container")
 }
 
-func mongodURI(ctx context.Context, container testcontainers.Container) (string, error) {
-	host, err := container.Host(ctx)
-	if err != nil {
-		return "", errors.Wrap(err, "get host")
-	}
-
-	port, err := container.MappedPort(ctx, "27017/tcp")
-	if err != nil {
-		return "", errors.Wrap(err, "get port")
-	}
-
-	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
-}
-
 func waitForPrimary(ctx context.Context, container testcontainers.Container) error {
 	timeout := time.After(60 * time.Second)
 	ticker := time.NewTicker(1 * time.Second)
@@ -140,31 +126,24 @@ func waitForPrimary(ctx context.Context, container testcontainers.Container) err
 	}
 }
 
-func connectToMongoDB(t *testing.T) *mongo.Client {
-	t.Helper()
+func mongodURI(ctx context.Context, container testcontainers.Container) (string, error) {
+	host, err := container.Host(ctx)
+	if err != nil {
+		return "", errors.Wrap(err, "get host")
+	}
 
-	return connectToMongoDBURI(t, mongoURI)
+	port, err := container.MappedPort(ctx, "27017/tcp")
+	if err != nil {
+		return "", errors.Wrap(err, "get port")
+	}
+
+	return "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true", nil
 }
 
 func connectToTargetMongoDB(t *testing.T) *mongo.Client {
 	t.Helper()
 
 	return connectToMongoDBURI(t, targetMongoURI)
-}
-
-func connectToMongoDBURI(t *testing.T, uri string) *mongo.Client {
-	t.Helper()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetServerSelectionTimeout(5 * time.Second))
-	require.NoError(t, err, "MongoDB connection should succeed")
-
-	err = client.Ping(ctx, nil)
-	require.NoError(t, err, "MongoDB ping should succeed")
-
-	return client
 }
 
 func TestCreateCollection_Idempotency(t *testing.T) {
@@ -231,4 +210,25 @@ func TestCreateView_Idempotency(t *testing.T) {
 
 	err = cat.CreateCollection(ctx, db, view, opts)
 	assert.NoError(t, err, "Second CreateView call should be idempotent")
+}
+
+func connectToMongoDBURI(t *testing.T, uri string) *mongo.Client {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetServerSelectionTimeout(5 * time.Second))
+	require.NoError(t, err, "MongoDB connection should succeed")
+
+	err = client.Ping(ctx, nil)
+	require.NoError(t, err, "MongoDB ping should succeed")
+
+	return client
+}
+
+func connectToMongoDB(t *testing.T) *mongo.Client {
+	t.Helper()
+
+	return connectToMongoDBURI(t, mongoURI)
 }

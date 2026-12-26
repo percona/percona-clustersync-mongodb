@@ -116,16 +116,11 @@ make metrics-up; make metrics-down
 
 ### Regeneration
 
-Regenerate the baseline above the marker; preserve and reconcile this tail separately.
-The marker is a project convention, not built-in `init-deep` protection. Before any
-`--create-new` run, retain authored tails; afterward compare them before accepting
-the result. Existing whole-file line limits still include these short supplements.
-The generated header records the baseline scan, not later authored-note revisions.
+Regenerate the baseline above the marker; preserve and reconcile this tail separately. The marker is a project convention, not built-in `init-deep` protection. Before any `--create-new` run, retain authored tails; afterward compare them before accepting the result. Existing whole-file line limits still include these short supplements. The generated header records the baseline scan, not later authored-note revisions.
 
 ### Reference owners
 
-Read [HA](ha/README.md) before changing election, tenure, recovery, HA-facing HTTP,
-or PCSM failover tooling, including files outside `ha/`.
+Read [HA](ha/README.md) before changing election, tenure, recovery, HA-facing HTTP, or PCSM failover tooling, including files outside `ha/`.
 
 | Topic | Canonical reference |
 | --- | --- |
@@ -135,16 +130,21 @@ or PCSM failover tooling, including files outside `ha/`.
 | Local setup, configuration, diagnostics | [Contributing](CONTRIBUTING.md#running-pcsm-locally) |
 | Tests, CI matrix and QA branch selection | [Contributing](CONTRIBUTING.md#running-tests-locally) |
 
+### Function order within a file
+
+- Applies to Go files, production and tests. Helpers are unexported functions and methods. Not helpers, so they keep their place: tests, `main`, constructors (`new...` whose first result is a type of the same file), and methods called from outside their type and its constructors.
+- A caller is a top-level function or a method that references the helper, passing it as a callback included. References in its nested functions are its own; a helper calling itself is not a caller. Callers in other files count; tests count only for test helpers.
+- One caller, in the same file: directly below that caller, in the order it is first referenced, followed by its own helpers. Types, constants and variables used only by this caller and the helpers below it may sit in between, with their methods.
+- Several callers: at the end of the file. Shared methods go there only when the file is mostly about their type, otherwise to the end of their type's methods.
+- More callers in other files than in this one: no fixed place.
+- When a change adds or removes a helper's second caller, move the helper in the same change.
+
 ### Version changes
 
-A migration runs on one PCSM version on every instance; non-disruptive upgrades
-aren't supported ([PCSM version changes](ha/README.md#pcsm-version-changes)).
-Scope compatibility designs and reviews to one version per migration: version
-skew between instances and version changes mid-migration need no handling.
+A migration runs on one PCSM version on every instance; non-disruptive upgrades aren't supported ([PCSM version changes](ha/README.md#pcsm-version-changes)). Scope compatibility designs and reviews to one version per migration: version skew between instances and version changes mid-migration need no handling.
 
 ### Maintainer context
 
-These practices require maintainer access and explicit authorization; verify current
-external policy and availability before acting. They are not public contributor requirements.
+These practices require maintainer access and explicit authorization; verify current external policy and availability before acting. They are not public contributor requirements.
 - Existing QA practice pushes approved fixes directly to the selected ticket branch in `Percona-QA/psmdb-testing`, without a QA PR.
 - Jenkins entry: `hetzner-pcsm-functional-tests` at <https://psmdb.cd.percona.com/view/PCSM/> (not verified by this repository). Existing hosting preference is Hetzner for cost, with AWS for capacity-stuck builds.

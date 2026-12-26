@@ -101,19 +101,6 @@ func TestCollision_TargetDatabaseErrorsKeepResumeFloor(t *testing.T) {
 	}
 }
 
-// keyNotFoundCollisions are the two collisions of a migration that has a database
-// named KeyNotFound. Their text holds the name of a transient server error.
-func keyNotFoundCollisions() map[string]error {
-	return map[string]error{
-		"mapping": &catalog.TargetDatabaseError{Err: catalog.MappingCollisionError{
-			Owner: "orders", Claimant: "KeyNotFound", Target: "KeyNotFound",
-		}},
-		"namespace": &catalog.TargetDatabaseError{Err: catalog.NamespaceCollisionError{
-			Databases: []string{"KeyNotFound"},
-		}},
-	}
-}
-
 // A collision is final by its type, whatever its text says. A target failure
 // that is transient stays retried inside a TargetDatabaseError.
 func TestIsNonTransient_TargetDatabaseError(t *testing.T) {
@@ -475,4 +462,17 @@ func includeResolver(t *testing.T, include ...string) sel.Resolver {
 	require.NoError(t, err)
 
 	return resolver
+}
+
+// keyNotFoundCollisions are the two collisions of a migration that has a database
+// named KeyNotFound. Their text holds the name of a transient server error.
+func keyNotFoundCollisions() map[string]error {
+	return map[string]error{
+		"mapping": &catalog.TargetDatabaseError{Err: catalog.MappingCollisionError{
+			Owner: "orders", Claimant: "KeyNotFound", Target: "KeyNotFound",
+		}},
+		"namespace": &catalog.TargetDatabaseError{Err: catalog.NamespaceCollisionError{
+			Databases: []string{"KeyNotFound"},
+		}},
+	}
 }

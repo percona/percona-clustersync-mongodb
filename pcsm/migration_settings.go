@@ -81,19 +81,6 @@ func newMigrationSettings(opts *StartOptions) (migrationSettings, error) {
 	return s, nil
 }
 
-// scopeOptions are the options of the scope of a migration under resolution. Under
-// a failing resolution a server temporary collection is in scope when its
-// database can hold a selected collection, unless its name is explicitly
-// excluded: $out into a selected collection under an exact include renames it
-// inside the scope instead of into it.
-func scopeOptions(resolution catalog.CollisionResolution) []sel.ScopeOption {
-	if resolution.Fails() {
-		return []sel.ScopeOption{sel.WithServerTemporaryCollections()}
-	}
-
-	return nil
-}
-
 // settings decodes the settings the checkpointed migration was started with. The
 // write concern and the collision resolution are parsed as at start: their
 // rules are the same for both. A checkpoint written before options were
@@ -135,6 +122,24 @@ func (cp *checkpoint) settings() (migrationSettings, error) {
 		clone:                 tuning.cloneOptions(),
 		repl:                  tuning.replOptions(),
 	}, nil
+}
+
+// decodeNSMapping reads the checkpoint value of a namespace mapping, as it
+// was written or not at all (see [mdb.DecodeStringMap]). An absent field is
+// no mapping, an empty map. A present one must be a document of strings that
+// holds each source database once: a mapping that is lost or altered sends
+// the migration's writes and drops to another database.
+func decodeNSMapping(stored bson.RawValue) (map[string]string, error) {
+	mapping, err := mdb.DecodeStringMap(stored)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // The caller names the field.
+	}
+
+	if mapping == nil {
+		mapping = make(map[string]string)
+	}
+
+	return mapping, nil
 }
 
 // checkpoint returns a checkpoint of a migration with these settings in state,
@@ -203,20 +208,15 @@ func unmarshalCheckpoint(data []byte, cp *checkpoint) error {
 	return errors.Wrap(err, "unmarshal")
 }
 
-// decodeNSMapping reads the checkpoint value of a namespace mapping, as it
-// was written or not at all (see [mdb.DecodeStringMap]). An absent field is
-// no mapping, an empty map. A present one must be a document of strings that
-// holds each source database once: a mapping that is lost or altered sends
-// the migration's writes and drops to another database.
-func decodeNSMapping(stored bson.RawValue) (map[string]string, error) {
-	mapping, err := mdb.DecodeStringMap(stored)
-	if err != nil {
-		return nil, err //nolint:wrapcheck // The caller names the field.
+// scopeOptions are the options of the scope of a migration under resolution. Under
+// a failing resolution a server temporary collection is in scope when its
+// database can hold a selected collection, unless its name is explicitly
+// excluded: $out into a selected collection under an exact include renames it
+// inside the scope instead of into it.
+func scopeOptions(resolution catalog.CollisionResolution) []sel.ScopeOption {
+	if resolution.Fails() {
+		return []sel.ScopeOption{sel.WithServerTemporaryCollections()}
 	}
 
-	if mapping == nil {
-		mapping = make(map[string]string)
-	}
-
-	return mapping, nil
+	return nil
 }

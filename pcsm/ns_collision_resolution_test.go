@@ -14,24 +14,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-// startCheckpoint returns the start checkpoint Start saves for opts. The
-// saver reports it unsaved, so nothing is launched.
-func startCheckpoint(t *testing.T, opts *StartOptions) bson.Raw {
-	t.Helper()
-
-	var saved []byte
-	p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
-	p.SetTransitionSaver(func(_ context.Context, data []byte, settle func(bool) error) error {
-		saved = data
-
-		return settle(false)
-	})
-	require.NoError(t, p.Start(t.Context(), opts))
-	require.NotNil(t, saved, "start saved no checkpoint")
-
-	return saved
-}
-
 func TestStartStoresNSCollisionResolution(t *testing.T) {
 	t.Parallel()
 
@@ -225,4 +207,22 @@ func TestRunCanceledCloneStartIsNotFailure(t *testing.T) {
 	assert.Equal(t, State(StateRunning), p.state)
 	require.NoError(t, p.err)
 	assert.Nil(t, cln.lastCtx(), "the clone must not start")
+}
+
+// startCheckpoint returns the start checkpoint Start saves for opts. The
+// saver reports it unsaved, so nothing is launched.
+func startCheckpoint(t *testing.T, opts *StartOptions) bson.Raw {
+	t.Helper()
+
+	var saved []byte
+	p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
+	p.SetTransitionSaver(func(_ context.Context, data []byte, settle func(bool) error) error {
+		saved = data
+
+		return settle(false)
+	})
+	require.NoError(t, p.Start(t.Context(), opts))
+	require.NotNil(t, saved, "start saved no checkpoint")
+
+	return saved
 }

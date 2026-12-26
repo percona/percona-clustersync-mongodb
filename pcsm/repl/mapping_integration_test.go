@@ -164,36 +164,6 @@ func (f *mappedFixture) prepare(ctx context.Context) {
 	f.copyMarker(ctx)
 }
 
-// copyMarker puts the marker collection, which exists on the source before
-// every execution, where a clone would: the target and the catalog, under
-// its source UUID.
-//
-// Only a failing resolution needs the copy. After the clone window it stops a
-// migration on an event of a collection whose source UUID the catalog does
-// not hold ([UnknownGenerationError]): without the copy, on the first marker.
-// The other resolutions replay a marker by name, into a collection its first
-// write creates: for them nothing is copied, and their cases run as they did
-// before source generations were matched.
-//
-// The copy sends commands on the migration's target client: the create and,
-// when prepare has not claimed the marker database, the check of its first
-// use. It happens once, in prepare or else before the first execution starts
-// (see start).
-// A case that counts the commands of a window opened before start must
-// prepare first.
-func (f *mappedFixture) copyMarker(ctx context.Context) {
-	f.t.Helper()
-
-	if !f.resolution.Fails() || f.cat.CollectionExists(f.control, "marker") {
-		return
-	}
-
-	require.NoError(f.t, f.cat.CreateCollection(ctx, f.control, "marker", &catalog.CreateCollectionOptions{}))
-	spec, err := mdb.GetCollectionSpec(ctx, f.source, f.control, "marker")
-	require.NoError(f.t, err)
-	f.cat.SetCollectionUUID(ctx, f.control, "marker", spec.UUID)
-}
-
 // copyCollection puts a collection of source database a and its documents
 // where a clone would: the catalog, and target database b.
 func (f *mappedFixture) copyCollection(ctx context.Context, coll string, docs ...any) {
@@ -548,70 +518,34 @@ func (f *mappedFixture) requireWrite(sent []wireCommand, ns string) {
 	require.True(f.t, found, "no write into %s (client bulk write: %t) among %v", ns, clientBulk, sent)
 }
 
-// probing returns the listDatabases commands that ask the target about
-// database db, in the order sent.
-func probing(sent []wireCommand, db string) []wireCommand {
-	var found []wireCommand
+// copyMarker puts the marker collection, which exists on the source before
+// every execution, where a clone would: the target and the catalog, under
+// its source UUID.
+//
+// Only a failing resolution needs the copy. After the clone window it stops a
+// migration on an event of a collection whose source UUID the catalog does
+// not hold ([UnknownGenerationError]): without the copy, on the first marker.
+// The other resolutions replay a marker by name, into a collection its first
+// write creates: for them nothing is copied, and their cases run as they did
+// before source generations were matched.
+//
+// The copy sends commands on the migration's target client: the create and,
+// when prepare has not claimed the marker database, the check of its first
+// use. It happens once, in prepare or else before the first execution starts
+// (see start).
+// A case that counts the commands of a window opened before start must
+// prepare first.
+func (f *mappedFixture) copyMarker(ctx context.Context) {
+	f.t.Helper()
 
-	for _, cmd := range sent {
-		if probes(cmd, db) {
-			found = append(found, cmd)
-		}
+	if !f.resolution.Fails() || f.cat.CollectionExists(f.control, "marker") {
+		return
 	}
 
-	return found
-}
-
-// probeOf is the listDatabases that asks the target about database db alone.
-func probeOf(db string) wireCommand {
-	return wireCommand{Name: "listDatabases", Database: "admin", Probes: []string{db}}
-}
-
-// schemaCommands returns the commands that create, change, rename, shard or
-// drop a collection, an index or a database, in the order sent.
-func schemaCommands(sent []wireCommand) []wireCommand {
-	var found []wireCommand
-
-	for _, cmd := range sent {
-		switch cmd.Name {
-		case "create", "createIndexes", "collMod", "dropIndexes", "renameCollection", "drop", "dropDatabase",
-			"shardCollection":
-			found = append(found, cmd)
-		}
-	}
-
-	return found
-}
-
-func dropOf(db, coll string) wireCommand {
-	return wireCommand{Name: "drop", Database: db, Namespaces: []string{db + "." + coll}}
-}
-
-func createOf(db, coll string) wireCommand {
-	return wireCommand{Name: "create", Database: db, Namespaces: []string{db + "." + coll}}
-}
-
-func renameOf(fromDB, from, toDB, to string) wireCommand {
-	return wireCommand{
-		Name: "renameCollection", Database: "admin",
-		Namespaces: []string{fromDB + "." + from, toDB + "." + to},
-	}
-}
-
-// statesOf is the listCollections that reads what target database db lists
-// under both names of a rename inside it. Change replication sends it before
-// the rename, under every resolution: the state is saved with the pending
-// event, and a replay of the rename is judged against it (see
-// [Repl.newPendingDDL]).
-// statesOf is the listCollections that reads the state of collections colls
-// of database db, in that order.
-func statesOf(db string, colls ...string) wireCommand {
-	cmd := wireCommand{Name: "listCollections", Database: db}
-	for _, coll := range colls {
-		cmd.Namespaces = append(cmd.Namespaces, db+"."+coll)
-	}
-
-	return cmd
+	require.NoError(f.t, f.cat.CreateCollection(ctx, f.control, "marker", &catalog.CreateCollectionOptions{}))
+	spec, err := mdb.GetCollectionSpec(ctx, f.source, f.control, "marker")
+	require.NoError(f.t, err)
+	f.cat.SetCollectionUUID(ctx, f.control, "marker", spec.UUID)
 }
 
 type mappedFactory func(*testing.T, catalog.CollisionResolution) *mappedFixture
@@ -621,47 +555,14 @@ var mappedResolutions = []catalog.CollisionResolution{ //nolint:gochecknoglobals
 	catalog.CollisionDropCollections,
 }
 
-// withMappedClusters runs cases on one source and one target replica set.
-// Its cases run one after another: some run without an include filter, so
-// they replicate every source event made while they run.
-func withMappedClusters(t *testing.T, cases func(context.Context, mappedFactory)) {
-	t.Helper()
+// Replayed DDL and renames under a mapping: cases 1 and 7.
+func TestRepl_MappedDDLIntegration(t *testing.T) {
+	t.Parallel()
 
-	runReplIntegrationTest(t, func(ctx context.Context) {
-		source := connectReplTestClient(ctx, t, newReplTestReplicaSet(ctx, t), nil)
-		targetURI := newReplTestReplicaSet(ctx, t)
-		admin := connectReplTestClient(ctx, t, targetURI, nil)
-
-		sourceVer, err := mdb.Version(ctx, source)
-		require.NoError(t, err)
-		targetVer, err := mdb.Version(ctx, admin)
-		require.NoError(t, err)
-
-		sequence := 0
-
-		cases(ctx, func(t *testing.T, resolution catalog.CollisionResolution) *mappedFixture {
-			t.Helper()
-
-			sequence++
-			prefix := fmt.Sprintf("mapped_%d", sequence)
-			sent := &wireCommands{}
-
-			// The marker collection exists before any execution starts, so no
-			// execution replays its create.
-			require.NoError(t, source.Database(prefix+"_control").CreateCollection(ctx, "marker"))
-
-			return &mappedFixture{
-				t:      t,
-				source: source,
-				target: connectReplTestClient(ctx, t, targetURI, &event.CommandMonitor{Started: sent.started}),
-				sent:   sent,
-				admin:  admin,
-
-				sourceVer: sourceVer, targetVer: targetVer, resolution: resolution,
-
-				prefix: prefix, a: prefix + "_a", b: prefix + "_b", control: prefix + "_control",
-			}
-		})
+	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
+		testMappedDDLReplay(ctx, t, newCase)
+		testMappedSyntheticRename(ctx, t, newCase)
+		testMappedCrossDatabaseRename(ctx, t, newCase)
 	})
 }
 
@@ -805,6 +706,157 @@ func testMappedDDLReplay(ctx context.Context, t *testing.T, newCase mappedFactor
 	}
 }
 
+// Case 7, the rename event no replica set emits: both endpoints of a
+// cross-database rename resolve to one target database.
+func testMappedSyntheticRename(ctx context.Context, t *testing.T, newCase mappedFactory) {
+	t.Helper()
+
+	for _, direction := range []string{"from_mapped", "to_mapped"} {
+		t.Run("synthetic_rename_dropDbs_"+direction, func(t *testing.T) {
+			f := newCase(t, catalog.CollisionDropDatabases)
+			f.filter(nil, nil)
+
+			// Target database b is occupied and the migration has not claimed it:
+			// dropDbs would drop it for the first endpoint.
+			f.insert(ctx, f.admin, f.b, "c", "foreign")
+			f.insert(ctx, f.admin, f.b, "other", "foreign")
+
+			owned := f.data(ctx, f.b)
+			decoy := f.decoy(ctx, "c")
+
+			require.Empty(t, f.cat.ClaimedDatabases())
+
+			from, to := f.a, f.b
+			if direction == "to_mapped" {
+				from, to = f.b, f.a
+			}
+
+			change := &ChangeEvent{
+				OperationType: Rename,
+				Namespace:     catalog.Namespace{Database: from, Collection: "c"},
+				ClusterTime:   f.anchor(ctx),
+				Event: RenameEvent{OperationDescription: renameOpDesc{
+					To: catalog.Namespace{Database: to, Collection: "c"},
+				}},
+			}
+
+			sentBefore := f.commands()
+			err := f.newRepl().applyDDLChange(ctx, change, nil)
+
+			// The endpoint named first is the owner.
+			f.requireMappingCollision(err, from, to)
+			// No command at all: neither a listDatabases that asks whether
+			// the target holds b nor a command into it.
+			require.Empty(t, f.window(sentBefore, f.commands()), "the rename sent a command")
+			require.Equal(t, owned, f.data(ctx, f.b))
+			require.Equal(t, decoy, f.data(ctx, f.a))
+			require.Empty(t, f.cat.ClaimedDatabases())
+		})
+	}
+}
+
+// Case 7, the events a replica set does emit for a cross-database
+// rename: a temporary collection in the destination database, its inserts, a
+// rename inside that database, and the drop of the source collection. Each is
+// applied to the target database its own source database resolves to.
+func testMappedCrossDatabaseRename(ctx context.Context, t *testing.T, newCase mappedFactory) {
+	t.Helper()
+
+	t.Run("cross_database_rename_fail", func(t *testing.T) {
+		f := newCase(t, catalog.CollisionFailDatabases)
+		// No filter: every database of the case is selected, and only a is
+		// mapped.
+		f.filter(nil, nil)
+
+		decoy := f.decoy(ctx, "c")
+		x, y := f.prefix+"_x", f.prefix+"_y"
+
+		f.start(ctx, f.anchor(ctx), bson.Timestamp{})
+		f.insert(ctx, f.source, x, "c", "one", "two")
+
+		at := f.mark(ctx, "seeded")
+		require.Equal(t, []any{"one", "two"}, f.ids(ctx, x, "c"))
+
+		// move renames a source collection into another database. It returns
+		// the commands the migration sent for it and the name of the temporary
+		// collection the source copied through.
+		move := func(id, fromDB, toDB string) ([]wireCommand, string) {
+			t.Helper()
+
+			from, start := at, f.anchor(ctx)
+
+			f.rename(ctx, fromDB, "c", toDB, "c")
+
+			at = f.mark(ctx, id)
+
+			events := f.events(ctx, start, []string{fromDB, toDB}, func(change *ChangeEvent) bool {
+				return change.OperationType == Drop && change.Namespace.Database == fromDB
+			})
+
+			// What this replica set emitted: no event crosses databases.
+			temporary := events[0].Namespace.Collection
+			require.True(t, strings.HasPrefix(temporary, "tmp"), temporary)
+
+			got := make([]string, len(events))
+			for i, change := range events {
+				got[i] = string(change.OperationType) + " " + change.Namespace.String()
+
+				if change.OperationType == Rename {
+					renamed := change.Event.(RenameEvent) //nolint:forcetypeassert // Parsed as a rename.
+					require.Equal(t, catalog.Namespace{Database: toDB, Collection: "c"}, renamed.OperationDescription.To)
+				}
+			}
+
+			require.Equal(t, []string{
+				"create " + toDB + "." + temporary,
+				"insert " + toDB + "." + temporary,
+				"insert " + toDB + "." + temporary,
+				"rename " + toDB + "." + temporary,
+				"drop " + fromDB + ".c",
+			}, got)
+
+			sent := f.window(from, at)
+			require.Empty(t, addressing(sent, f.a), "commands addressed target database %s", f.a)
+			require.Equal(t, decoy, f.data(ctx, f.a))
+			f.running()
+
+			return sent, temporary
+		}
+
+		// Into the mapped database: source x.c becomes source a.c, which is
+		// target b.c.
+		sent, temporary := move("renamed_in", x, f.a)
+		require.Equal(t, []wireCommand{
+			dropOf(f.b, temporary), createOf(f.b, temporary), renameOf(f.b, temporary, f.b, "c"), dropOf(x, "c"),
+		}, schemaCommands(sent))
+		f.requireWrite(sent, f.b+"."+temporary)
+		require.Equal(t, map[string][]bson.M{"c": {{"_id": "one"}, {"_id": "two"}}}, f.data(ctx, f.b))
+		require.Empty(t, f.data(ctx, x))
+		f.owner(f.a)
+
+		// Out of the mapped database: source a.c becomes source y.c, and the
+		// drop of source a.c is the drop of target b.c.
+		sent, temporary = move("renamed_out", f.a, y)
+		require.Equal(t, []wireCommand{
+			dropOf(y, temporary), createOf(y, temporary), renameOf(y, temporary, y, "c"), dropOf(f.b, "c"),
+		}, schemaCommands(sent))
+		f.requireWrite(sent, y+"."+temporary)
+		require.Equal(t, map[string][]bson.M{"c": {{"_id": "one"}, {"_id": "two"}}}, f.data(ctx, y))
+		require.Empty(t, f.data(ctx, f.b))
+	})
+}
+
+// Source dropDatabase events under a mapping: cases 2, 5 and 6.
+func TestRepl_MappedSourceDropIntegration(t *testing.T) {
+	t.Parallel()
+
+	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
+		testMappedAliasDrops(ctx, t, newCase)
+		testMappedReleaseAndReuse(ctx, t, newCase)
+		testMappedDropCollsSurvivor(ctx, t, newCase)
+	})
+}
+
 // Case 2: a dropDatabase of source database b, which resolves to the target
 // database claimed for source database a, does nothing.
 func testMappedAliasDrops(ctx context.Context, t *testing.T, newCase mappedFactory) {
@@ -878,333 +930,6 @@ func testMappedAliasDrops(ctx context.Context, t *testing.T, newCase mappedFacto
 			}
 		}
 	}
-}
-
-// Case 3: a collection created in source database b while target database b
-// is claimed for source database a fails the migration for good.
-func testMappedCompetingCreate(ctx context.Context, t *testing.T, newCase mappedFactory) {
-	t.Helper()
-
-	for _, resolution := range mappedResolutions {
-		t.Run("competing_create_"+string(resolution), func(t *testing.T) {
-			f := newCase(t, resolution)
-			f.filter([]string{f.a + ".*", f.b + ".*"}, nil)
-
-			decoy := f.decoy(ctx, "c")
-			f.prepare(ctx)
-			f.copyCollection(ctx, "c", bson.D{{Key: "_id", Value: "owned"}})
-
-			start := f.anchor(ctx)
-			f.start(ctx, start, bson.Timestamp{})
-			f.insert(ctx, f.source, f.a, "c", "running")
-
-			from := f.mark(ctx, "running")
-			f.requireWrite(f.window(0, from), f.b+".c")
-
-			owned := f.data(ctx, f.b)
-			require.Equal(t, map[string][]bson.M{"c": {{"_id": "owned"}, {"_id": "running"}}}, owned)
-
-			// The source has only a.c until now.
-			require.NoError(t, f.source.Database(f.b).CreateCollection(ctx, "c"))
-			created := f.eventTime(ctx, start, Create, f.b, "c")
-
-			// check is what holds after the first failure and after the
-			// failure of a resume from it. from is the first command of the
-			// failed attempt's window.
-			check := func(err error, from int) {
-				t.Helper()
-
-				f.requireMappingCollision(err, f.a, f.b)
-
-				sent := f.window(from, f.commands())
-				require.Empty(t, addressing(sent, f.b), "the create of source %s.c addressed target %s", f.b, f.b)
-				require.Empty(t, schemaCommands(sent))
-				require.Equal(t, owned, f.data(ctx, f.b))
-				require.Equal(t, decoy, f.data(ctx, f.a))
-				require.False(t, f.r.Status().ResumePoint.After(created))
-				f.owner(f.a)
-			}
-
-			first := f.failed(ctx)
-			check(first, from)
-
-			from = f.commands()
-			f.resumeFromFailure(ctx)
-
-			again := f.failed(ctx)
-			require.EqualError(t, again, first.Error())
-			check(again, from)
-		})
-	}
-}
-
-// Case 8: a source create of a namespace the mapped target name makes too
-// long for the target fails the migration before any command addresses the target
-// database. The occupied target database is not checked, so dropDbs leaves
-// it as it was, and a resume from the failure fails the same way.
-func testMappedNamespaceTooLong(ctx context.Context, t *testing.T, newCase mappedFactory) {
-	t.Helper()
-
-	for _, resolution := range mappedResolutions {
-		t.Run("namespace_too_long_"+string(resolution), func(t *testing.T) {
-			f := newCase(t, resolution)
-			f.b = f.prefix + "_b_" + strings.Repeat("l", 40)
-			f.filter([]string{f.a + ".*"}, nil)
-
-			// One byte too long on the target, and shorter on the source by
-			// the difference of the database names.
-			coll := strings.Repeat("c", sel.MaxNamespaceBytes-len(f.b))
-			require.LessOrEqual(t, len(f.a)+1+len(coll), sel.MaxNamespaceBytes)
-
-			f.insert(ctx, f.admin, f.b, "occupied", "sentinel")
-			occupied := f.data(ctx, f.b)
-
-			start := f.anchor(ctx)
-			f.start(ctx, start, bson.Timestamp{})
-			from := f.mark(ctx, "started")
-
-			require.NoError(t, f.source.Database(f.a).CreateCollection(ctx, coll))
-			created := f.eventTime(ctx, start, Create, f.a, coll)
-
-			check := func(err error, from int) {
-				t.Helper()
-
-				require.ErrorContains(t, err, fmt.Sprintf("is %d bytes long, the limit is %d",
-					sel.MaxNamespaceBytes+1, sel.MaxNamespaceBytes))
-
-				sent := f.window(from, f.commands())
-				require.Empty(t, addressing(sent, f.b), "the create addressed target %s", f.b)
-				require.Empty(t, schemaCommands(sent))
-				require.Equal(t, occupied, f.data(ctx, f.b))
-				require.False(t, f.r.Status().ResumePoint.After(created))
-			}
-
-			first := f.failed(ctx)
-			check(first, from)
-
-			from = f.commands()
-			f.resumeFromFailure(ctx)
-
-			again := f.failed(ctx)
-			require.EqualError(t, again, first.Error())
-			check(again, from)
-		})
-	}
-}
-
-// Case 9: an index build is the first event of a namespace the mapped target
-// name makes too long: the collection came into the namespace filter by a
-// rename the filter hides by its old name. The build would create the
-// collection on the target, so it fails the migration before any command
-// addresses the target database, and dropDbs leaves the occupied one as it
-// was.
-//
-// Under a failing resolution change replication never reaches the build: the
-// rename into the filter stops it ([RenameIntoScopeError]), before any
-// command addresses the target database too.
-func testMappedIndexBuildTooLong(ctx context.Context, t *testing.T, newCase mappedFactory) {
-	t.Helper()
-
-	for _, resolution := range mappedResolutions {
-		t.Run("index_build_too_long_"+string(resolution), func(t *testing.T) {
-			f := newCase(t, resolution)
-			f.b = f.prefix + "_b_" + strings.Repeat("l", 40)
-
-			coll := strings.Repeat("c", sel.MaxNamespaceBytes-len(f.b))
-			f.filter([]string{f.a + "." + coll}, nil)
-
-			f.insert(ctx, f.source, f.a, "hidden", "doc")
-			f.insert(ctx, f.admin, f.b, "occupied", "sentinel")
-			occupied := f.data(ctx, f.b)
-
-			start := f.anchor(ctx)
-			f.start(ctx, start, bson.Timestamp{})
-			from := f.mark(ctx, "started")
-
-			f.rename(ctx, f.a, "hidden", f.a, coll)
-
-			// stopped is the cluster time of the source event the migration
-			// fails at.
-			var stopped bson.Timestamp
-
-			if resolution.Fails() {
-				// Only the new name of the rename is selected: it stops
-				// change replication, which never sees an index build.
-				stopped = f.eventTime(ctx, start, Rename, f.a, "hidden")
-
-				f.requireRenameIntoScope(f.failed(ctx), f.a, "hidden", f.a, coll)
-			} else {
-				_, err := f.source.Database(f.a).Collection(coll).Indexes().CreateOne(ctx,
-					mongo.IndexModel{Keys: bson.D{{Key: "x", Value: 1}}, Options: options.Index().SetName(mappedIndex)})
-				require.NoError(t, err)
-
-				stopped = f.eventTime(ctx, start, CreateIndexes, f.a, coll)
-
-				require.ErrorContains(t, f.failed(ctx), fmt.Sprintf("is %d bytes long, the limit is %d",
-					sel.MaxNamespaceBytes+1, sel.MaxNamespaceBytes))
-			}
-
-			sent := f.window(from, f.commands())
-			require.Empty(t, addressing(sent, f.b), "the failed event addressed target %s", f.b)
-			require.Empty(t, schemaCommands(sent))
-			require.Equal(t, occupied, f.data(ctx, f.b))
-			require.False(t, f.r.Status().ResumePoint.After(stopped))
-		})
-	}
-}
-
-// Case 4: a write into source database b that no selected create preceded,
-// while target database b is claimed for source database a, fails the
-// migration before the write is routed.
-//
-// Under a failing resolution the written collection can't come into the
-// filter by a rename: that rename stops the migration first
-// ([RenameIntoScopeError]), and nothing addresses target database b either.
-func testMappedCompetingDML(ctx context.Context, t *testing.T, newCase mappedFactory) {
-	t.Helper()
-
-	for _, resolution := range mappedResolutions {
-		// rename_into_filter starts a migration; existing_collection restores
-		// one from a checkpoint that holds the claim.
-		for _, shape := range []string{"rename_into_filter", "existing_collection"} {
-			t.Run(fmt.Sprintf("competing_dml_%s_%s", resolution, shape), func(t *testing.T) {
-				testMappedCompetingWrite(ctx, t, newCase(t, resolution), resolution, shape == "rename_into_filter")
-			})
-		}
-	}
-}
-
-func testMappedCompetingWrite(
-	ctx context.Context, t *testing.T, f *mappedFixture, resolution catalog.CollisionResolution, intoFilter bool,
-) {
-	t.Helper()
-
-	f.filter([]string{f.a + ".*", f.b + ".c"}, nil)
-
-	decoy := f.decoy(ctx, "c")
-	ownerDoc := bson.M{"_id": "same_id", "owner": f.a}
-
-	f.prepare(ctx)
-	f.copyCollection(ctx, "c", ownerDoc)
-
-	// The collection the claimant writes exists before the start
-	// position of change replication, under a name the filter
-	// hides or its own.
-	existing := "c"
-	if intoFilter {
-		existing = "audit"
-	}
-
-	require.NoError(t, f.source.Database(f.b).CreateCollection(ctx, existing))
-
-	start := f.anchor(ctx)
-	if intoFilter {
-		f.start(ctx, start, bson.Timestamp{})
-	} else {
-		cp := f.checkpoint()
-		require.Equal(t, f.a, cp.TargetDatabases[f.b])
-		f.restore(ctx, cp, start)
-	}
-
-	// The recorder sees the owner's write in the form the
-	// claimant's write would have.
-	f.insert(ctx, f.source, f.a, "c", "running")
-
-	from := f.mark(ctx, "running")
-	f.requireWrite(f.window(0, from), f.b+".c")
-
-	owned := f.data(ctx, f.b)
-	require.Equal(t, map[string][]bson.M{"c": {{"_id": "running"}, ownerDoc}}, owned)
-
-	// passed is the last source time change replication is known
-	// to have passed while running, and stopped the cluster time
-	// of the source event it fails at.
-	passed := f.marked
-
-	var stopped bson.Timestamp
-
-	// Under a failing resolution the rename into the filter
-	// stops the migration itself: the claimant's write is never made.
-	intoScope := intoFilter && resolution.Fails()
-
-	if intoFilter {
-		// The filter hides the rename: its namespace is b.audit.
-		f.rename(ctx, f.b, "audit", f.b, "c")
-		renamed := f.eventTime(ctx, start, Rename, f.b, "audit")
-		require.True(t, passed.Before(renamed))
-
-		if intoScope {
-			// Only the new name is selected. The rename is not
-			// judged by the target database of its names: the
-			// failure is no mapping collision.
-			stopped = renamed
-
-			f.requireRenameIntoScope(f.failed(ctx), f.b, "audit", f.b, "c")
-		} else {
-			// Change replication passes the rename and goes on: a
-			// marker made after it is applied, and nothing was sent
-			// for the rename. A migration that failed on the rename
-			// would report the same collision as one that fails on
-			// the insert.
-			to := f.mark(ctx, "renamed")
-			passed = f.marked
-
-			require.True(t, renamed.Before(passed))
-			f.running()
-
-			sent := f.window(from, to)
-			require.Empty(t, addressing(sent, f.b),
-				"the rename of source %s.audit addressed target %s", f.b, f.b)
-			require.Empty(t, schemaCommands(sent))
-			require.Equal(t, owned, f.data(ctx, f.b))
-		}
-	}
-
-	if !intoScope {
-		_, err := f.source.Database(f.b).Collection("c").InsertOne(ctx,
-			bson.D{{Key: "_id", Value: "same_id"}, {Key: "claimant", Value: f.b}})
-		require.NoError(t, err)
-
-		stopped = f.eventTime(ctx, start, Insert, f.b, "c")
-		require.True(t, passed.Before(stopped))
-
-		f.requireMappingCollision(f.failed(ctx), f.a, f.b)
-	}
-
-	// Nothing of the claimant reached the target: nothing at all
-	// addressed target database b, by its database, by a
-	// namespace of a bulk write's payload or by a listDatabases
-	// that asks about it. The collision is found in the migration's
-	// claims, before the occupancy check, and the rename into
-	// the filter by its source names.
-	sent := f.window(from, f.commands())
-	require.Empty(t, addressing(sent, f.b), "source %s.c addressed target %s", f.b, f.b)
-
-	for _, cmd := range sent {
-		if cmd.Name == "bulkWrite" {
-			require.NotContains(t, cmd.Namespaces, f.b+".c", "bulkWrite nsInfo")
-		}
-	}
-
-	var doc bson.M
-	require.NoError(t, f.admin.Database(f.b).Collection("c").
-		FindOne(ctx, bson.D{{Key: "_id", Value: "same_id"}}).Decode(&doc))
-	require.Equal(t, ownerDoc, doc)
-	require.Equal(t, owned, f.data(ctx, f.b))
-	require.Equal(t, decoy, f.data(ctx, f.a))
-
-	// The resume point is inclusive: it has not passed the
-	// event, so a resume delivers it again.
-	require.False(t, f.r.Status().ResumePoint.After(stopped))
-	require.False(t, f.r.Checkpoint().ResumePoint.After(stopped))
-
-	// The failure is at that event: change replication was
-	// running after everything up to passed, a hidden rename it
-	// went on from included, and its resume point is not
-	// behind that.
-	require.False(t, f.r.Status().ResumePoint.Before(passed))
-	require.False(t, f.r.Checkpoint().ResumePoint.Before(passed))
-	f.owner(f.a)
 }
 
 // Case 5: source database a is dropped after the clone window, which
@@ -1434,166 +1159,20 @@ func testMappedDropCollsSurvivor(ctx context.Context, t *testing.T, newCase mapp
 	})
 }
 
-// Case 7, the rename event no replica set emits: both endpoints of a
-// cross-database rename resolve to one target database.
-func testMappedSyntheticRename(ctx context.Context, t *testing.T, newCase mappedFactory) {
-	t.Helper()
-
-	for _, direction := range []string{"from_mapped", "to_mapped"} {
-		t.Run("synthetic_rename_dropDbs_"+direction, func(t *testing.T) {
-			f := newCase(t, catalog.CollisionDropDatabases)
-			f.filter(nil, nil)
-
-			// Target database b is occupied and the migration has not claimed it:
-			// dropDbs would drop it for the first endpoint.
-			f.insert(ctx, f.admin, f.b, "c", "foreign")
-			f.insert(ctx, f.admin, f.b, "other", "foreign")
-
-			owned := f.data(ctx, f.b)
-			decoy := f.decoy(ctx, "c")
-
-			require.Empty(t, f.cat.ClaimedDatabases())
-
-			from, to := f.a, f.b
-			if direction == "to_mapped" {
-				from, to = f.b, f.a
-			}
-
-			change := &ChangeEvent{
-				OperationType: Rename,
-				Namespace:     catalog.Namespace{Database: from, Collection: "c"},
-				ClusterTime:   f.anchor(ctx),
-				Event: RenameEvent{OperationDescription: renameOpDesc{
-					To: catalog.Namespace{Database: to, Collection: "c"},
-				}},
-			}
-
-			sentBefore := f.commands()
-			err := f.newRepl().applyDDLChange(ctx, change, nil)
-
-			// The endpoint named first is the owner.
-			f.requireMappingCollision(err, from, to)
-			// No command at all: neither a listDatabases that asks whether
-			// the target holds b nor a command into it.
-			require.Empty(t, f.window(sentBefore, f.commands()), "the rename sent a command")
-			require.Equal(t, owned, f.data(ctx, f.b))
-			require.Equal(t, decoy, f.data(ctx, f.a))
-			require.Empty(t, f.cat.ClaimedDatabases())
-		})
+// statesOf is the listCollections that reads what target database db lists
+// under both names of a rename inside it. Change replication sends it before
+// the rename, under every resolution: the state is saved with the pending
+// event, and a replay of the rename is judged against it (see
+// [Repl.newPendingDDL]).
+// statesOf is the listCollections that reads the state of collections colls
+// of database db, in that order.
+func statesOf(db string, colls ...string) wireCommand {
+	cmd := wireCommand{Name: "listCollections", Database: db}
+	for _, coll := range colls {
+		cmd.Namespaces = append(cmd.Namespaces, db+"."+coll)
 	}
-}
 
-// Case 7, the events a replica set does emit for a cross-database
-// rename: a temporary collection in the destination database, its inserts, a
-// rename inside that database, and the drop of the source collection. Each is
-// applied to the target database its own source database resolves to.
-func testMappedCrossDatabaseRename(ctx context.Context, t *testing.T, newCase mappedFactory) {
-	t.Helper()
-
-	t.Run("cross_database_rename_fail", func(t *testing.T) {
-		f := newCase(t, catalog.CollisionFailDatabases)
-		// No filter: every database of the case is selected, and only a is
-		// mapped.
-		f.filter(nil, nil)
-
-		decoy := f.decoy(ctx, "c")
-		x, y := f.prefix+"_x", f.prefix+"_y"
-
-		f.start(ctx, f.anchor(ctx), bson.Timestamp{})
-		f.insert(ctx, f.source, x, "c", "one", "two")
-
-		at := f.mark(ctx, "seeded")
-		require.Equal(t, []any{"one", "two"}, f.ids(ctx, x, "c"))
-
-		// move renames a source collection into another database. It returns
-		// the commands the migration sent for it and the name of the temporary
-		// collection the source copied through.
-		move := func(id, fromDB, toDB string) ([]wireCommand, string) {
-			t.Helper()
-
-			from, start := at, f.anchor(ctx)
-
-			f.rename(ctx, fromDB, "c", toDB, "c")
-
-			at = f.mark(ctx, id)
-
-			events := f.events(ctx, start, []string{fromDB, toDB}, func(change *ChangeEvent) bool {
-				return change.OperationType == Drop && change.Namespace.Database == fromDB
-			})
-
-			// What this replica set emitted: no event crosses databases.
-			temporary := events[0].Namespace.Collection
-			require.True(t, strings.HasPrefix(temporary, "tmp"), temporary)
-
-			got := make([]string, len(events))
-			for i, change := range events {
-				got[i] = string(change.OperationType) + " " + change.Namespace.String()
-
-				if change.OperationType == Rename {
-					renamed := change.Event.(RenameEvent) //nolint:forcetypeassert // Parsed as a rename.
-					require.Equal(t, catalog.Namespace{Database: toDB, Collection: "c"}, renamed.OperationDescription.To)
-				}
-			}
-
-			require.Equal(t, []string{
-				"create " + toDB + "." + temporary,
-				"insert " + toDB + "." + temporary,
-				"insert " + toDB + "." + temporary,
-				"rename " + toDB + "." + temporary,
-				"drop " + fromDB + ".c",
-			}, got)
-
-			sent := f.window(from, at)
-			require.Empty(t, addressing(sent, f.a), "commands addressed target database %s", f.a)
-			require.Equal(t, decoy, f.data(ctx, f.a))
-			f.running()
-
-			return sent, temporary
-		}
-
-		// Into the mapped database: source x.c becomes source a.c, which is
-		// target b.c.
-		sent, temporary := move("renamed_in", x, f.a)
-		require.Equal(t, []wireCommand{
-			dropOf(f.b, temporary), createOf(f.b, temporary), renameOf(f.b, temporary, f.b, "c"), dropOf(x, "c"),
-		}, schemaCommands(sent))
-		f.requireWrite(sent, f.b+"."+temporary)
-		require.Equal(t, map[string][]bson.M{"c": {{"_id": "one"}, {"_id": "two"}}}, f.data(ctx, f.b))
-		require.Empty(t, f.data(ctx, x))
-		f.owner(f.a)
-
-		// Out of the mapped database: source a.c becomes source y.c, and the
-		// drop of source a.c is the drop of target b.c.
-		sent, temporary = move("renamed_out", f.a, y)
-		require.Equal(t, []wireCommand{
-			dropOf(y, temporary), createOf(y, temporary), renameOf(y, temporary, y, "c"), dropOf(f.b, "c"),
-		}, schemaCommands(sent))
-		f.requireWrite(sent, y+"."+temporary)
-		require.Equal(t, map[string][]bson.M{"c": {{"_id": "one"}, {"_id": "two"}}}, f.data(ctx, y))
-		require.Empty(t, f.data(ctx, f.b))
-	})
-}
-
-// Replayed DDL and renames under a mapping: cases 1 and 7.
-func TestRepl_MappedDDLIntegration(t *testing.T) {
-	t.Parallel()
-
-	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
-		testMappedDDLReplay(ctx, t, newCase)
-		testMappedSyntheticRename(ctx, t, newCase)
-		testMappedCrossDatabaseRename(ctx, t, newCase)
-	})
-}
-
-// Source dropDatabase events under a mapping: cases 2, 5 and 6.
-func TestRepl_MappedSourceDropIntegration(t *testing.T) {
-	t.Parallel()
-
-	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
-		testMappedAliasDrops(ctx, t, newCase)
-		testMappedReleaseAndReuse(ctx, t, newCase)
-		testMappedDropCollsSurvivor(ctx, t, newCase)
-	})
+	return cmd
 }
 
 // Mapping collisions and namespaces too long for the target, met during
@@ -1607,4 +1186,425 @@ func TestRepl_MappingCollisionIntegration(t *testing.T) {
 		testMappedNamespaceTooLong(ctx, t, newCase)
 		testMappedIndexBuildTooLong(ctx, t, newCase)
 	})
+}
+
+// Case 3: a collection created in source database b while target database b
+// is claimed for source database a fails the migration for good.
+func testMappedCompetingCreate(ctx context.Context, t *testing.T, newCase mappedFactory) {
+	t.Helper()
+
+	for _, resolution := range mappedResolutions {
+		t.Run("competing_create_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			f.filter([]string{f.a + ".*", f.b + ".*"}, nil)
+
+			decoy := f.decoy(ctx, "c")
+			f.prepare(ctx)
+			f.copyCollection(ctx, "c", bson.D{{Key: "_id", Value: "owned"}})
+
+			start := f.anchor(ctx)
+			f.start(ctx, start, bson.Timestamp{})
+			f.insert(ctx, f.source, f.a, "c", "running")
+
+			from := f.mark(ctx, "running")
+			f.requireWrite(f.window(0, from), f.b+".c")
+
+			owned := f.data(ctx, f.b)
+			require.Equal(t, map[string][]bson.M{"c": {{"_id": "owned"}, {"_id": "running"}}}, owned)
+
+			// The source has only a.c until now.
+			require.NoError(t, f.source.Database(f.b).CreateCollection(ctx, "c"))
+			created := f.eventTime(ctx, start, Create, f.b, "c")
+
+			// check is what holds after the first failure and after the
+			// failure of a resume from it. from is the first command of the
+			// failed attempt's window.
+			check := func(err error, from int) {
+				t.Helper()
+
+				f.requireMappingCollision(err, f.a, f.b)
+
+				sent := f.window(from, f.commands())
+				require.Empty(t, addressing(sent, f.b), "the create of source %s.c addressed target %s", f.b, f.b)
+				require.Empty(t, schemaCommands(sent))
+				require.Equal(t, owned, f.data(ctx, f.b))
+				require.Equal(t, decoy, f.data(ctx, f.a))
+				require.False(t, f.r.Status().ResumePoint.After(created))
+				f.owner(f.a)
+			}
+
+			first := f.failed(ctx)
+			check(first, from)
+
+			from = f.commands()
+			f.resumeFromFailure(ctx)
+
+			again := f.failed(ctx)
+			require.EqualError(t, again, first.Error())
+			check(again, from)
+		})
+	}
+}
+
+// Case 4: a write into source database b that no selected create preceded,
+// while target database b is claimed for source database a, fails the
+// migration before the write is routed.
+//
+// Under a failing resolution the written collection can't come into the
+// filter by a rename: that rename stops the migration first
+// ([RenameIntoScopeError]), and nothing addresses target database b either.
+func testMappedCompetingDML(ctx context.Context, t *testing.T, newCase mappedFactory) {
+	t.Helper()
+
+	for _, resolution := range mappedResolutions {
+		// rename_into_filter starts a migration; existing_collection restores
+		// one from a checkpoint that holds the claim.
+		for _, shape := range []string{"rename_into_filter", "existing_collection"} {
+			t.Run(fmt.Sprintf("competing_dml_%s_%s", resolution, shape), func(t *testing.T) {
+				testMappedCompetingWrite(ctx, t, newCase(t, resolution), resolution, shape == "rename_into_filter")
+			})
+		}
+	}
+}
+
+func testMappedCompetingWrite(
+	ctx context.Context, t *testing.T, f *mappedFixture, resolution catalog.CollisionResolution, intoFilter bool,
+) {
+	t.Helper()
+
+	f.filter([]string{f.a + ".*", f.b + ".c"}, nil)
+
+	decoy := f.decoy(ctx, "c")
+	ownerDoc := bson.M{"_id": "same_id", "owner": f.a}
+
+	f.prepare(ctx)
+	f.copyCollection(ctx, "c", ownerDoc)
+
+	// The collection the claimant writes exists before the start
+	// position of change replication, under a name the filter
+	// hides or its own.
+	existing := "c"
+	if intoFilter {
+		existing = "audit"
+	}
+
+	require.NoError(t, f.source.Database(f.b).CreateCollection(ctx, existing))
+
+	start := f.anchor(ctx)
+	if intoFilter {
+		f.start(ctx, start, bson.Timestamp{})
+	} else {
+		cp := f.checkpoint()
+		require.Equal(t, f.a, cp.TargetDatabases[f.b])
+		f.restore(ctx, cp, start)
+	}
+
+	// The recorder sees the owner's write in the form the
+	// claimant's write would have.
+	f.insert(ctx, f.source, f.a, "c", "running")
+
+	from := f.mark(ctx, "running")
+	f.requireWrite(f.window(0, from), f.b+".c")
+
+	owned := f.data(ctx, f.b)
+	require.Equal(t, map[string][]bson.M{"c": {{"_id": "running"}, ownerDoc}}, owned)
+
+	// passed is the last source time change replication is known
+	// to have passed while running, and stopped the cluster time
+	// of the source event it fails at.
+	passed := f.marked
+
+	var stopped bson.Timestamp
+
+	// Under a failing resolution the rename into the filter
+	// stops the migration itself: the claimant's write is never made.
+	intoScope := intoFilter && resolution.Fails()
+
+	if intoFilter {
+		// The filter hides the rename: its namespace is b.audit.
+		f.rename(ctx, f.b, "audit", f.b, "c")
+		renamed := f.eventTime(ctx, start, Rename, f.b, "audit")
+		require.True(t, passed.Before(renamed))
+
+		if intoScope {
+			// Only the new name is selected. The rename is not
+			// judged by the target database of its names: the
+			// failure is no mapping collision.
+			stopped = renamed
+
+			f.requireRenameIntoScope(f.failed(ctx), f.b, "audit", f.b, "c")
+		} else {
+			// Change replication passes the rename and goes on: a
+			// marker made after it is applied, and nothing was sent
+			// for the rename. A migration that failed on the rename
+			// would report the same collision as one that fails on
+			// the insert.
+			to := f.mark(ctx, "renamed")
+			passed = f.marked
+
+			require.True(t, renamed.Before(passed))
+			f.running()
+
+			sent := f.window(from, to)
+			require.Empty(t, addressing(sent, f.b),
+				"the rename of source %s.audit addressed target %s", f.b, f.b)
+			require.Empty(t, schemaCommands(sent))
+			require.Equal(t, owned, f.data(ctx, f.b))
+		}
+	}
+
+	if !intoScope {
+		_, err := f.source.Database(f.b).Collection("c").InsertOne(ctx,
+			bson.D{{Key: "_id", Value: "same_id"}, {Key: "claimant", Value: f.b}})
+		require.NoError(t, err)
+
+		stopped = f.eventTime(ctx, start, Insert, f.b, "c")
+		require.True(t, passed.Before(stopped))
+
+		f.requireMappingCollision(f.failed(ctx), f.a, f.b)
+	}
+
+	// Nothing of the claimant reached the target: nothing at all
+	// addressed target database b, by its database, by a
+	// namespace of a bulk write's payload or by a listDatabases
+	// that asks about it. The collision is found in the migration's
+	// claims, before the occupancy check, and the rename into
+	// the filter by its source names.
+	sent := f.window(from, f.commands())
+	require.Empty(t, addressing(sent, f.b), "source %s.c addressed target %s", f.b, f.b)
+
+	for _, cmd := range sent {
+		if cmd.Name == "bulkWrite" {
+			require.NotContains(t, cmd.Namespaces, f.b+".c", "bulkWrite nsInfo")
+		}
+	}
+
+	var doc bson.M
+	require.NoError(t, f.admin.Database(f.b).Collection("c").
+		FindOne(ctx, bson.D{{Key: "_id", Value: "same_id"}}).Decode(&doc))
+	require.Equal(t, ownerDoc, doc)
+	require.Equal(t, owned, f.data(ctx, f.b))
+	require.Equal(t, decoy, f.data(ctx, f.a))
+
+	// The resume point is inclusive: it has not passed the
+	// event, so a resume delivers it again.
+	require.False(t, f.r.Status().ResumePoint.After(stopped))
+	require.False(t, f.r.Checkpoint().ResumePoint.After(stopped))
+
+	// The failure is at that event: change replication was
+	// running after everything up to passed, a hidden rename it
+	// went on from included, and its resume point is not
+	// behind that.
+	require.False(t, f.r.Status().ResumePoint.Before(passed))
+	require.False(t, f.r.Checkpoint().ResumePoint.Before(passed))
+	f.owner(f.a)
+}
+
+// Case 8: a source create of a namespace the mapped target name makes too
+// long for the target fails the migration before any command addresses the target
+// database. The occupied target database is not checked, so dropDbs leaves
+// it as it was, and a resume from the failure fails the same way.
+func testMappedNamespaceTooLong(ctx context.Context, t *testing.T, newCase mappedFactory) {
+	t.Helper()
+
+	for _, resolution := range mappedResolutions {
+		t.Run("namespace_too_long_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			f.b = f.prefix + "_b_" + strings.Repeat("l", 40)
+			f.filter([]string{f.a + ".*"}, nil)
+
+			// One byte too long on the target, and shorter on the source by
+			// the difference of the database names.
+			coll := strings.Repeat("c", sel.MaxNamespaceBytes-len(f.b))
+			require.LessOrEqual(t, len(f.a)+1+len(coll), sel.MaxNamespaceBytes)
+
+			f.insert(ctx, f.admin, f.b, "occupied", "sentinel")
+			occupied := f.data(ctx, f.b)
+
+			start := f.anchor(ctx)
+			f.start(ctx, start, bson.Timestamp{})
+			from := f.mark(ctx, "started")
+
+			require.NoError(t, f.source.Database(f.a).CreateCollection(ctx, coll))
+			created := f.eventTime(ctx, start, Create, f.a, coll)
+
+			check := func(err error, from int) {
+				t.Helper()
+
+				require.ErrorContains(t, err, fmt.Sprintf("is %d bytes long, the limit is %d",
+					sel.MaxNamespaceBytes+1, sel.MaxNamespaceBytes))
+
+				sent := f.window(from, f.commands())
+				require.Empty(t, addressing(sent, f.b), "the create addressed target %s", f.b)
+				require.Empty(t, schemaCommands(sent))
+				require.Equal(t, occupied, f.data(ctx, f.b))
+				require.False(t, f.r.Status().ResumePoint.After(created))
+			}
+
+			first := f.failed(ctx)
+			check(first, from)
+
+			from = f.commands()
+			f.resumeFromFailure(ctx)
+
+			again := f.failed(ctx)
+			require.EqualError(t, again, first.Error())
+			check(again, from)
+		})
+	}
+}
+
+// Case 9: an index build is the first event of a namespace the mapped target
+// name makes too long: the collection came into the namespace filter by a
+// rename the filter hides by its old name. The build would create the
+// collection on the target, so it fails the migration before any command
+// addresses the target database, and dropDbs leaves the occupied one as it
+// was.
+//
+// Under a failing resolution change replication never reaches the build: the
+// rename into the filter stops it ([RenameIntoScopeError]), before any
+// command addresses the target database too.
+func testMappedIndexBuildTooLong(ctx context.Context, t *testing.T, newCase mappedFactory) {
+	t.Helper()
+
+	for _, resolution := range mappedResolutions {
+		t.Run("index_build_too_long_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			f.b = f.prefix + "_b_" + strings.Repeat("l", 40)
+
+			coll := strings.Repeat("c", sel.MaxNamespaceBytes-len(f.b))
+			f.filter([]string{f.a + "." + coll}, nil)
+
+			f.insert(ctx, f.source, f.a, "hidden", "doc")
+			f.insert(ctx, f.admin, f.b, "occupied", "sentinel")
+			occupied := f.data(ctx, f.b)
+
+			start := f.anchor(ctx)
+			f.start(ctx, start, bson.Timestamp{})
+			from := f.mark(ctx, "started")
+
+			f.rename(ctx, f.a, "hidden", f.a, coll)
+
+			// stopped is the cluster time of the source event the migration
+			// fails at.
+			var stopped bson.Timestamp
+
+			if resolution.Fails() {
+				// Only the new name of the rename is selected: it stops
+				// change replication, which never sees an index build.
+				stopped = f.eventTime(ctx, start, Rename, f.a, "hidden")
+
+				f.requireRenameIntoScope(f.failed(ctx), f.a, "hidden", f.a, coll)
+			} else {
+				_, err := f.source.Database(f.a).Collection(coll).Indexes().CreateOne(ctx,
+					mongo.IndexModel{Keys: bson.D{{Key: "x", Value: 1}}, Options: options.Index().SetName(mappedIndex)})
+				require.NoError(t, err)
+
+				stopped = f.eventTime(ctx, start, CreateIndexes, f.a, coll)
+
+				require.ErrorContains(t, f.failed(ctx), fmt.Sprintf("is %d bytes long, the limit is %d",
+					sel.MaxNamespaceBytes+1, sel.MaxNamespaceBytes))
+			}
+
+			sent := f.window(from, f.commands())
+			require.Empty(t, addressing(sent, f.b), "the failed event addressed target %s", f.b)
+			require.Empty(t, schemaCommands(sent))
+			require.Equal(t, occupied, f.data(ctx, f.b))
+			require.False(t, f.r.Status().ResumePoint.After(stopped))
+		})
+	}
+}
+
+// withMappedClusters runs cases on one source and one target replica set.
+// Its cases run one after another: some run without an include filter, so
+// they replicate every source event made while they run.
+func withMappedClusters(t *testing.T, cases func(context.Context, mappedFactory)) {
+	t.Helper()
+
+	runReplIntegrationTest(t, func(ctx context.Context) {
+		source := connectReplTestClient(ctx, t, newReplTestReplicaSet(ctx, t), nil)
+		targetURI := newReplTestReplicaSet(ctx, t)
+		admin := connectReplTestClient(ctx, t, targetURI, nil)
+
+		sourceVer, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+		targetVer, err := mdb.Version(ctx, admin)
+		require.NoError(t, err)
+
+		sequence := 0
+
+		cases(ctx, func(t *testing.T, resolution catalog.CollisionResolution) *mappedFixture {
+			t.Helper()
+
+			sequence++
+			prefix := fmt.Sprintf("mapped_%d", sequence)
+			sent := &wireCommands{}
+
+			// The marker collection exists before any execution starts, so no
+			// execution replays its create.
+			require.NoError(t, source.Database(prefix+"_control").CreateCollection(ctx, "marker"))
+
+			return &mappedFixture{
+				t:      t,
+				source: source,
+				target: connectReplTestClient(ctx, t, targetURI, &event.CommandMonitor{Started: sent.started}),
+				sent:   sent,
+				admin:  admin,
+
+				sourceVer: sourceVer, targetVer: targetVer, resolution: resolution,
+
+				prefix: prefix, a: prefix + "_a", b: prefix + "_b", control: prefix + "_control",
+			}
+		})
+	})
+}
+
+func createOf(db, coll string) wireCommand {
+	return wireCommand{Name: "create", Database: db, Namespaces: []string{db + "." + coll}}
+}
+
+// schemaCommands returns the commands that create, change, rename, shard or
+// drop a collection, an index or a database, in the order sent.
+func schemaCommands(sent []wireCommand) []wireCommand {
+	var found []wireCommand
+
+	for _, cmd := range sent {
+		switch cmd.Name {
+		case "create", "createIndexes", "collMod", "dropIndexes", "renameCollection", "drop", "dropDatabase",
+			"shardCollection":
+			found = append(found, cmd)
+		}
+	}
+
+	return found
+}
+
+func dropOf(db, coll string) wireCommand {
+	return wireCommand{Name: "drop", Database: db, Namespaces: []string{db + "." + coll}}
+}
+
+// probing returns the listDatabases commands that ask the target about
+// database db, in the order sent.
+func probing(sent []wireCommand, db string) []wireCommand {
+	var found []wireCommand
+
+	for _, cmd := range sent {
+		if probes(cmd, db) {
+			found = append(found, cmd)
+		}
+	}
+
+	return found
+}
+
+// probeOf is the listDatabases that asks the target about database db alone.
+func probeOf(db string) wireCommand {
+	return wireCommand{Name: "listDatabases", Database: "admin", Probes: []string{db}}
+}
+
+func renameOf(fromDB, from, toDB, to string) wireCommand {
+	return wireCommand{
+		Name: "renameCollection", Database: "admin",
+		Namespaces: []string{fromDB + "." + from, toDB + "." + to},
+	}
 }

@@ -28,35 +28,6 @@ var collisionResolutions = []catalog.CollisionResolution{ //nolint:gochecknoglob
 	catalog.CollisionDropCollections,
 }
 
-func allDocuments(ctx context.Context, t *testing.T, coll *mongo.Collection) []bson.M {
-	t.Helper()
-
-	cur, err := coll.Find(ctx, bson.D{})
-	require.NoError(t, err)
-
-	var docs []bson.M
-	require.NoError(t, cur.All(ctx, &docs))
-
-	return docs
-}
-
-// indexKeys returns the key of every index of coll by index name.
-func indexKeys(ctx context.Context, t *testing.T, coll *mongo.Collection) map[string]bson.D {
-	t.Helper()
-
-	specs, err := coll.Indexes().ListSpecifications(ctx)
-	require.NoError(t, err)
-
-	keys := make(map[string]bson.D, len(specs))
-	for _, spec := range specs {
-		var key bson.D
-		require.NoError(t, bson.Unmarshal(spec.KeysDocument, &key))
-		keys[spec.Name] = key
-	}
-
-	return keys
-}
-
 // A mapped source database is cloned into the target database it resolves to:
 // the documents and the secondary index land there, and the target's own
 // database of the source's name is never addressed, so its same-named
@@ -127,6 +98,23 @@ func TestClone_MappedDatabaseIsClonedIntoResolvedTarget(t *testing.T) {
 			}
 		})
 	}
+}
+
+// indexKeys returns the key of every index of coll by index name.
+func indexKeys(ctx context.Context, t *testing.T, coll *mongo.Collection) map[string]bson.D {
+	t.Helper()
+
+	specs, err := coll.Indexes().ListSpecifications(ctx)
+	require.NoError(t, err)
+
+	keys := make(map[string]bson.D, len(specs))
+	for _, spec := range specs {
+		var key bson.D
+		require.NoError(t, bson.Unmarshal(spec.KeysDocument, &key))
+		keys[spec.Name] = key
+	}
+
+	return keys
 }
 
 // Two source databases in the clone inventory that resolve to one target
@@ -258,4 +246,16 @@ func TestCloneStart_MappedNamespaceTooLongFailsBeforePreparing(t *testing.T) {
 				"the occupied target database must keep its documents")
 		})
 	}
+}
+
+func allDocuments(ctx context.Context, t *testing.T, coll *mongo.Collection) []bson.M {
+	t.Helper()
+
+	cur, err := coll.Find(ctx, bson.D{})
+	require.NoError(t, err)
+
+	var docs []bson.M
+	require.NoError(t, cur.All(ctx, &docs))
+
+	return docs
 }

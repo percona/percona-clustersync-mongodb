@@ -26,18 +26,6 @@ type mockCloner struct {
 	startCalled chan struct{}   // signaled (non-blocking) on each Start
 }
 
-// signalCalled reports a call on an optional, buffered observation channel.
-func signalCalled(ch chan struct{}) {
-	if ch == nil {
-		return
-	}
-
-	select {
-	case ch <- struct{}{}:
-	default:
-	}
-}
-
 func (m *mockCloner) Start(ctx context.Context) error {
 	if m.startErr != nil {
 		return m.startErr
@@ -151,3 +139,15 @@ func (m *mockReplicator) Recover(context.Context, *repl.Checkpoint) error {
 }
 func (m *mockReplicator) ResetError()          { m.resetErrorCalled = true }
 func (m *mockReplicator) CheckpointHeld() bool { return false }
+
+// signalCalled reports a call on an optional, buffered observation channel.
+func signalCalled(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}

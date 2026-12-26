@@ -12,15 +12,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/errors"
 )
 
-// makeInsertEventWithTS creates a valid routedEvent with an insert ChangeEvent
-// and a specific ClusterTime. Used for checkpoint verification tests.
-func makeInsertEventWithTS(id string, ts bson.Timestamp) *routedEvent {
-	event := makeInsertEvent(id)
-	event.change.ClusterTime = ts
-
-	return event
-}
-
 // TestEnqueueBulk_EmptyBulkIsNoop verifies that enqueueBulk() on an empty bulk is a
 // no-op: returns true without queuing anything to pendingBulkCh.
 func TestEnqueueBulk_EmptyBulkIsNoop(t *testing.T) {
@@ -261,4 +252,13 @@ func TestAsyncPipeline_BarrierResumeProcessesNewEvents(t *testing.T) {
 		"eventsApplied should include events from both phases")
 
 	pool.ReleaseBarrier()
+}
+
+// makeInsertEventWithTS creates a valid routedEvent with an insert ChangeEvent
+// and a specific ClusterTime. Used for checkpoint verification tests.
+func makeInsertEventWithTS(id string, ts bson.Timestamp) *routedEvent {
+	event := makeInsertEvent(id)
+	event.change.ClusterTime = ts
+
+	return event
 }

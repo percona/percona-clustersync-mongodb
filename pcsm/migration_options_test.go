@@ -20,17 +20,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// componentOptions returns the options held by a reconstructed clone or repl,
-// without adding production getters solely for tests.
-func componentOptions(t *testing.T, component any) reflect.Value {
-	t.Helper()
-
-	f := reflect.ValueOf(component).Elem().FieldByName("options")
-	require.True(t, f.IsValid(), "%T has no options field", component)
-
-	return f.Elem()
-}
-
 // A restore keeps the tuning and pauseOnInitialSync the migration was started
 // with.
 func TestRecoverRunOptions(t *testing.T) {
@@ -170,6 +159,25 @@ func TestRunOptionsKeepEveryOption(t *testing.T) {
 	assert.Equal(t, replIn, out.replOptions())
 }
 
+// fillNonZero sets every field but WriteConcern, which the checkpoint stores
+// on its own, to a distinct non-zero value.
+func fillNonZero(t *testing.T, v reflect.Value) {
+	t.Helper()
+
+	for i := range v.NumField() {
+		f, name := v.Field(i), v.Type().Field(i).Name
+		switch {
+		case name == "WriteConcern":
+		case f.Kind() == reflect.Bool:
+			f.SetBool(true)
+		case f.CanInt():
+			f.SetInt(int64(i + 1))
+		default:
+			t.Fatalf("no test value for %s.%s (%s)", v.Type(), name, f.Kind())
+		}
+	}
+}
+
 // A migration's settings keep the checkpoint layout earlier binaries write and
 // read. layout is what Start wrote before the settings were one value, for a
 // request that sets every one of them.
@@ -257,41 +265,6 @@ func TestCheckpointLayoutOfRunSettings(t *testing.T) {
 	})
 }
 
-func requireSameBSON(t *testing.T, want, got []byte) {
-	t.Helper()
-
-	if bytes.Equal(want, got) {
-		return
-	}
-
-	canonical := func(data []byte) string {
-		j, err := bson.MarshalExtJSON(bson.Raw(data), true, false)
-		require.NoError(t, err)
-
-		return string(j)
-	}
-	require.Failf(t, "different BSON", "want %s\ngot  %s", canonical(want), canonical(got))
-}
-
-// fillNonZero sets every field but WriteConcern, which the checkpoint stores
-// on its own, to a distinct non-zero value.
-func fillNonZero(t *testing.T, v reflect.Value) {
-	t.Helper()
-
-	for i := range v.NumField() {
-		f, name := v.Field(i), v.Type().Field(i).Name
-		switch {
-		case name == "WriteConcern":
-		case f.Kind() == reflect.Bool:
-			f.SetBool(true)
-		case f.CanInt():
-			f.SetInt(int64(i + 1))
-		default:
-			t.Fatalf("no test value for %s.%s (%s)", v.Type(), name, f.Kind())
-		}
-	}
-}
-
 // Auto tuning stays auto in the checkpoint: the instance that restores the
 // migration resolves it for its own host instead of inheriting another host's
 // NumCPU.
@@ -316,4 +289,31 @@ func TestCheckpointKeepsAutoTuning(t *testing.T) {
 	require.NoError(t, err, "a checkpoint must record the migration's options, even when all are auto")
 	_, err = raw.LookupErr("options", "repl", "numWorkers")
 	require.ErrorIs(t, err, bsoncore.ErrElementNotFound, "auto workers must not be pinned to this host's NumCPU")
+}
+
+// componentOptions returns the options held by a reconstructed clone or repl,
+// without adding production getters solely for tests.
+func componentOptions(t *testing.T, component any) reflect.Value {
+	t.Helper()
+
+	f := reflect.ValueOf(component).Elem().FieldByName("options")
+	require.True(t, f.IsValid(), "%T has no options field", component)
+
+	return f.Elem()
+}
+
+func requireSameBSON(t *testing.T, want, got []byte) {
+	t.Helper()
+
+	if bytes.Equal(want, got) {
+		return
+	}
+
+	canonical := func(data []byte) string {
+		j, err := bson.MarshalExtJSON(bson.Raw(data), true, false)
+		require.NoError(t, err)
+
+		return string(j)
+	}
+	require.Failf(t, "different BSON", "want %s\ngot  %s", canonical(want), canonical(got))
 }

@@ -75,20 +75,6 @@ func (m mappingTarget) assertNoCollections(t *testing.T, db string) {
 	assert.Empty(t, colls)
 }
 
-func mappingCollisionMessage(owner, claimant, target string) string {
-	return fmt.Sprintf(`mapping collision: source databases %q and %q both resolve to target database %q`,
-		owner, claimant, target)
-}
-
-func assertMappingCollision(t *testing.T, err error, owner, claimant, target string) {
-	t.Helper()
-
-	require.ErrorContains(t, err, "mapping collision")
-	require.EqualError(t, err, mappingCollisionMessage(owner, claimant, target))
-	assert.True(t, IsTargetDatabaseError(err))
-	assert.False(t, mdb.IsTransient(err))
-}
-
 // The inventory holds a mapped source database and the unmapped one its
 // target is named after. No resolution may touch the populated target.
 func TestPrepareDatabasesMappingCollision(t *testing.T) {
@@ -491,12 +477,6 @@ func testDiscardsEarlierMappedRecord(t *testing.T, occupied bool, resolution Col
 	}
 }
 
-// isCollectionUnit reports whether resolution leaves whole target databases
-// unjudged.
-func isCollectionUnit(resolution CollisionResolution) bool {
-	return resolution == CollisionDropCollections || resolution == CollisionFailCollections
-}
-
 // A failed save removes the claim under its target key, so the retry checks
 // and saves again.
 func TestUseDatabaseFailedSaveForgetsMappedRecord(t *testing.T) {
@@ -538,4 +518,24 @@ func TestUseDatabaseFailedSaveForgetsMappedRecord(t *testing.T) {
 	}
 	target.assertSentinel(t, a)
 	target.assertNoCollections(t, b)
+}
+
+func assertMappingCollision(t *testing.T, err error, owner, claimant, target string) {
+	t.Helper()
+
+	require.ErrorContains(t, err, "mapping collision")
+	require.EqualError(t, err, mappingCollisionMessage(owner, claimant, target))
+	assert.True(t, IsTargetDatabaseError(err))
+	assert.False(t, mdb.IsTransient(err))
+}
+
+func mappingCollisionMessage(owner, claimant, target string) string {
+	return fmt.Sprintf(`mapping collision: source databases %q and %q both resolve to target database %q`,
+		owner, claimant, target)
+}
+
+// isCollectionUnit reports whether resolution leaves whole target databases
+// unjudged.
+func isCollectionUnit(resolution CollisionResolution) bool {
+	return resolution == CollisionDropCollections || resolution == CollisionFailCollections
 }

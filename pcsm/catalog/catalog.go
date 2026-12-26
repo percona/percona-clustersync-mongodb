@@ -456,76 +456,6 @@ func (c *Catalog) CreateCollection(
 	return c.doCreateCollection(ctx, db, coll, opts)
 }
 
-// createCollectionOptions returns the options of the create command that are set
-// in opts.
-func createCollectionOptions(opts *CreateCollectionOptions) bson.D {
-	var options bson.D
-
-	add := func(name string, isSet bool, value any) {
-		if isSet {
-			options = append(options, bson.E{name, value})
-		}
-	}
-
-	capped := opts.Capped != nil
-
-	add("clusteredIndex", opts.ClusteredIndex != nil, opts.ClusteredIndex)
-	add("capped", capped, opts.Capped)
-	add("size", capped && opts.Size != nil, opts.Size)
-	add("max", capped && opts.Max != nil, opts.Max)
-	add("collation", opts.Collation != nil, opts.Collation)
-	add("changeStreamPreAndPostImages",
-		opts.ChangeStreamPreAndPostImages != nil, opts.ChangeStreamPreAndPostImages)
-	add("validator", opts.Validator != nil, opts.Validator)
-	add("validationLevel", opts.ValidationLevel != nil, opts.ValidationLevel)
-	add("validationAction", opts.ValidationAction != nil, opts.ValidationAction)
-	add("storageEngine", opts.StorageEngine != nil, opts.StorageEngine)
-	add("indexOptionDefaults", opts.IndexOptionDefaults != nil, opts.IndexOptionDefaults)
-
-	return options
-}
-
-// doCreateCollection creates a new collection in the target MongoDB.
-func (c *Catalog) doCreateCollection(
-	ctx context.Context,
-	db string,
-	coll string,
-	opts *CreateCollectionOptions,
-) error {
-	options := createCollectionOptions(opts)
-	ns := Namespace{Database: db, Collection: coll}
-	if c.ownsCollections() {
-		_, err := c.createOwned(ctx, ns, options)
-		if err != nil {
-			return err
-		}
-	} else {
-		cmd := append(bson.D{
-			{createCommand, coll},
-			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-		}, options...)
-
-		create := func(ctx context.Context, targets []*mongo.Database) error {
-			err := targets[0].RunCommand(ctx, cmd).Err()
-
-			return errors.Wrapf(err, "create collection %s.%s", db, coll)
-		}
-
-		err := c.runAdmitted(ctx, []Namespace{ns}, create)
-		if err != nil && (IsTargetDatabaseError(err) || !mdb.IsNamespaceExists(err)) {
-			return err
-		}
-	}
-
-	log.Ctx(ctx).Debugf("Created collection %s.%s", db, coll)
-
-	c.lock.Lock()
-	c.addCollectionToCatalog(ctx, db, coll, opts.Capped != nil && *opts.Capped)
-	c.lock.Unlock()
-
-	return nil
-}
-
 // doCreateView creates a new view in the target MongoDB.
 func (c *Catalog) doCreateView(
 	ctx context.Context,
@@ -570,6 +500,76 @@ func (c *Catalog) doCreateView(
 	log.Ctx(ctx).Debugf("Created view %s.%s", db, view)
 
 	return nil
+}
+
+// doCreateCollection creates a new collection in the target MongoDB.
+func (c *Catalog) doCreateCollection(
+	ctx context.Context,
+	db string,
+	coll string,
+	opts *CreateCollectionOptions,
+) error {
+	options := createCollectionOptions(opts)
+	ns := Namespace{Database: db, Collection: coll}
+	if c.ownsCollections() {
+		_, err := c.createOwned(ctx, ns, options)
+		if err != nil {
+			return err
+		}
+	} else {
+		cmd := append(bson.D{
+			{createCommand, coll},
+			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
+		}, options...)
+
+		create := func(ctx context.Context, targets []*mongo.Database) error {
+			err := targets[0].RunCommand(ctx, cmd).Err()
+
+			return errors.Wrapf(err, "create collection %s.%s", db, coll)
+		}
+
+		err := c.runAdmitted(ctx, []Namespace{ns}, create)
+		if err != nil && (IsTargetDatabaseError(err) || !mdb.IsNamespaceExists(err)) {
+			return err
+		}
+	}
+
+	log.Ctx(ctx).Debugf("Created collection %s.%s", db, coll)
+
+	c.lock.Lock()
+	c.addCollectionToCatalog(ctx, db, coll, opts.Capped != nil && *opts.Capped)
+	c.lock.Unlock()
+
+	return nil
+}
+
+// createCollectionOptions returns the options of the create command that are set
+// in opts.
+func createCollectionOptions(opts *CreateCollectionOptions) bson.D {
+	var options bson.D
+
+	add := func(name string, isSet bool, value any) {
+		if isSet {
+			options = append(options, bson.E{name, value})
+		}
+	}
+
+	capped := opts.Capped != nil
+
+	add("clusteredIndex", opts.ClusteredIndex != nil, opts.ClusteredIndex)
+	add("capped", capped, opts.Capped)
+	add("size", capped && opts.Size != nil, opts.Size)
+	add("max", capped && opts.Max != nil, opts.Max)
+	add("collation", opts.Collation != nil, opts.Collation)
+	add("changeStreamPreAndPostImages",
+		opts.ChangeStreamPreAndPostImages != nil, opts.ChangeStreamPreAndPostImages)
+	add("validator", opts.Validator != nil, opts.Validator)
+	add("validationLevel", opts.ValidationLevel != nil, opts.ValidationLevel)
+	add("validationAction", opts.ValidationAction != nil, opts.ValidationAction)
+	add("storageEngine", opts.StorageEngine != nil, opts.StorageEngine)
+	add("indexOptionDefaults", opts.IndexOptionDefaults != nil, opts.IndexOptionDefaults)
+
+	return options
 }
 
 // DropCollection drops a collection in the target MongoDB. Under failColls
@@ -655,6 +655,14 @@ func (c *Catalog) dropDatabaseCollections(ctx context.Context, p databasePair) e
 	c.deleteDatabaseFromCatalog(ctx, p.source)
 
 	return nil
+}
+
+func (c *Catalog) deleteDatabaseFromCatalog(ctx context.Context, db string) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	delete(c.Databases, db)
+	log.Ctx(ctx).Debugf("Database deleted from catalog %s", db)
 }
 
 // CreateIndexes creates indexes in the target MongoDB.
@@ -748,10 +756,6 @@ func deferIndexOptions(lg log.Logger, index *mdb.IndexSpecification) (*mdb.Index
 	}
 
 	return &spec, nil
-}
-
-func isSet(option *bool) bool {
-	return option != nil && *option
 }
 
 // sendCreateIndexes creates indexes on the target one by one and returns the
@@ -1264,6 +1268,54 @@ func (c *Catalog) DropIndex(ctx context.Context, db, coll, index string) error {
 	return nil
 }
 
+// removeIndexFromCatalog removes an index from the catalog.
+func (c *Catalog) removeIndexFromCatalog(ctx context.Context, db, coll, index string) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	lg := log.Ctx(ctx)
+
+	databaseEntry, ok := c.Databases[db]
+	if !ok {
+		lg.Warnf("remove index: database %q is not found", db)
+
+		return
+	}
+
+	collectionEntry, ok := databaseEntry.Collections[coll]
+	if !ok {
+		lg.Warnf("remove index: namespace %q is not found", db+"."+coll)
+
+		return
+	}
+
+	if len(collectionEntry.Indexes) == 0 {
+		lg.Warnf("remove index: no indexes for namespace %q", db+"."+coll)
+
+		return
+	}
+
+	i := slices.IndexFunc(collectionEntry.Indexes, func(entry indexCatalogEntry) bool {
+		return entry.Name == index
+	})
+	if i < 0 {
+		lg.Warnf("remove index: index %q not found in namespace %q", index, db+"."+coll)
+
+		return
+	}
+
+	indexes := slices.Delete(collectionEntry.Indexes, i, i+1)
+	if len(indexes) == 0 {
+		indexes = nil
+	}
+
+	collectionEntry.Indexes = indexes
+	databaseEntry.Collections[coll] = collectionEntry
+	c.Databases[db] = databaseEntry
+
+	lg.Debugf("Index %q removed from catalog %s.%s", index, db, coll)
+}
+
 // SetCollectionTimestamp sets the timestamp for a collection in the catalog.
 func (c *Catalog) SetCollectionTimestamp(ctx context.Context, db, coll string, ts bson.Timestamp) {
 	c.lock.Lock()
@@ -1398,32 +1450,6 @@ type finalizeTarget struct {
 	index indexCatalogEntry
 }
 
-// finalizeTargets collects, under the catalog read lock, the indexes finalize
-// acts on. Under failColls only claimed collections are included.
-func (c *Catalog) finalizeTargets() []finalizeTarget {
-	c.lock.RLock()
-	defer c.lock.RUnlock()
-
-	var targets []finalizeTarget
-
-	for db, colls := range c.Databases {
-		for coll, collEntry := range colls.Collections {
-			ns := Namespace{Database: db, Collection: coll}
-			if c.ownsCollections() {
-				if _, ok := c.collectionClaimLocked(ns); !ok {
-					continue
-				}
-			}
-
-			for _, index := range collEntry.Indexes {
-				targets = append(targets, finalizeTarget{ns: ns, index: index})
-			}
-		}
-	}
-
-	return targets
-}
-
 // Finalize finalizes the indexes in the target MongoDB.
 //
 // It returns the list of indexes that did not finalize cleanly. The report is
@@ -1510,6 +1536,32 @@ func (c *Catalog) Finalize(ctx context.Context) ([]UnsuccessfulIndex, error) {
 	return report, nil
 }
 
+// finalizeTargets collects, under the catalog read lock, the indexes finalize
+// acts on. Under failColls only claimed collections are included.
+func (c *Catalog) finalizeTargets() []finalizeTarget {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+
+	var targets []finalizeTarget
+
+	for db, colls := range c.Databases {
+		for coll, collEntry := range colls.Collections {
+			ns := Namespace{Database: db, Collection: coll}
+			if c.ownsCollections() {
+				if _, ok := c.collectionClaimLocked(ns); !ok {
+					continue
+				}
+			}
+
+			for _, index := range collEntry.Indexes {
+				targets = append(targets, finalizeTarget{ns: ns, index: index})
+			}
+		}
+	}
+
+	return targets
+}
+
 // finalizeIndexOptions restores the options an index was created without.
 func (c *Catalog) finalizeIndexOptions(ctx context.Context, lg log.Logger, target finalizeTarget) error {
 	index := target.index
@@ -1571,6 +1623,299 @@ func (c *Catalog) finalizeUniqueIndex(ctx context.Context, lg log.Logger, target
 	}
 
 	return nil
+}
+
+// ShardCollection shards a collection in the target MongoDB.
+func (c *Catalog) ShardCollection(
+	ctx context.Context,
+	db string,
+	coll string,
+	shardKey bson.D,
+	unique bool,
+) error {
+	ns := Namespace{Database: db, Collection: coll}
+
+	// shardCollection creates an absent collection: a failColls migration
+	// makes the name its own first.
+	err := c.ClaimCollection(ctx, ns, false)
+	if err != nil {
+		return err
+	}
+
+	err = c.runAdmitted(ctx, []Namespace{ns}, func(ctx context.Context, targets []*mongo.Database) error {
+		cmd := bson.D{
+			{Key: "shardCollection", Value: targets[0].Name() + "." + coll},
+			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
+			{Key: "key", Value: shardKey},
+			{"collation", bson.D{{"locale", "simple"}}},
+		}
+
+		if unique {
+			cmd = append(
+				cmd,
+				bson.E{Key: "unique", Value: true},
+				bson.E{Key: "enforceUniquenessCheck", Value: false},
+			)
+		}
+
+		//nolint:forbidigo // shardCollection is an admin command; the admitted database is in its payload.
+		result := c.target.Database("admin").RunCommand(ctx, cmd)
+
+		return errors.Wrap(result.Err(), "shard collection")
+	})
+	if err != nil {
+		return err
+	}
+
+	log.Ctx(ctx).Debugf("Sharded collection %s.%s", db, coll)
+
+	c.lock.Lock()
+	databaseEntry := c.Databases[db]
+	// A collection renamed from an excluded name reaches shardCollection with
+	// no create event, so its database may have no entry yet.
+	if databaseEntry.Collections == nil {
+		databaseEntry.Collections = make(map[string]collectionCatalog)
+	}
+	collectionEntry := databaseEntry.Collections[coll]
+	collectionEntry.Sharded = true
+	collectionEntry.ShardKey = shardKey
+	databaseEntry.Collections[coll] = collectionEntry
+	c.Databases[db] = databaseEntry
+	c.lock.Unlock()
+
+	return nil
+}
+
+// targetNSForReport returns the namespace of coll in the target database of
+// p when the source database has another name on the target, "" otherwise. It
+// is what a report shows beside the source namespace: an optional string to
+// read, where [databasePair.targetNS] is the address a command is sent to,
+// set for every database.
+func (p databasePair) targetNSForReport(coll string) string {
+	if !p.mapped() {
+		return ""
+	}
+
+	return p.target + "." + coll
+}
+
+// withTargetNS returns lg with the target namespace of coll in p as targetNs
+// when the source database has another name on the target, lg otherwise.
+func (p databasePair) withTargetNS(lg log.Logger, coll string) log.Logger {
+	if !p.mapped() {
+		return lg
+	}
+
+	return lg.With(log.TargetNS(p.target, coll))
+}
+
+// targetIndexSpec returns spec as it is sent to collection coll of the target
+// database of p. The server ignores the ns of an index specification, but a
+// specification that names its source namespace is sent naming the target
+// one: as a copy, so the catalog entry keeps what the source returned. A
+// specification without a namespace is sent as it is.
+func (p databasePair) targetIndexSpec(spec *mdb.IndexSpecification, coll string) *mdb.IndexSpecification {
+	if spec.Namespace == "" || !p.mapped() {
+		return spec
+	}
+
+	sent := *spec
+	sent.Namespace = p.target + "." + coll
+
+	return &sent
+}
+
+// mapped reports whether the source database of p has another name on the
+// target.
+func (p databasePair) mapped() bool {
+	return p.target != p.source
+}
+
+// addCollectionToCatalog adds a collection to the catalog.
+func (c *Catalog) addCollectionToCatalog(ctx context.Context, db, coll string, capped bool) {
+	lg := log.Ctx(ctx)
+
+	dbCat, ok := c.Databases[db]
+	if !ok {
+		dbCat = databaseCatalog{
+			Collections: make(map[string]collectionCatalog),
+		}
+	}
+
+	if _, ok = dbCat.Collections[coll]; ok {
+		lg.Errorf(nil, "add collection: namespace %q already exists", db+"."+coll)
+
+		return
+	}
+
+	dbCat.Collections[coll] = collectionCatalog{Capped: capped}
+	c.Databases[db] = dbCat
+	lg.Debugf("Collection added to catalog %s.%s", db, coll)
+}
+
+// deleteCollectionFromCatalog deletes a collection entry from the catalog.
+func (c *Catalog) deleteCollectionFromCatalog(ctx context.Context, db, coll string) {
+	databaseEntry, ok := c.Databases[db]
+	if !ok {
+		return
+	}
+
+	delete(databaseEntry.Collections, coll)
+
+	if len(databaseEntry.Collections) == 0 {
+		delete(c.Databases, db)
+	}
+
+	log.Ctx(ctx).Debugf("Collection deleted from catalog %s.%s", db, coll)
+}
+
+// targetHandle returns the handle of the target database of p. It is the only
+// place the catalog builds the handle of an application database, and it
+// takes a pair, so the name is one the resolver returned for a source
+// database. Lint forbids c.target.Database everywhere else, except for
+// commands sent to the literal admin database.
+func (c *Catalog) targetHandle(p databasePair) *mongo.Database {
+	//nolint:forbidigo // The one handle of an application database, named by a resolved pair.
+	return c.target.Database(p.target)
+}
+
+func isSet(option *bool) bool {
+	return option != nil && *option
+}
+
+// addIndexesToCatalog adds indexes to the catalog.
+func (c *Catalog) addIndexesToCatalog(
+	ctx context.Context,
+	db string,
+	coll string,
+	indexes []indexCatalogEntry,
+) {
+	lg := log.Ctx(ctx)
+
+	dbCat, ok := c.Databases[db]
+	if !ok {
+		lg.Errorf(nil, "add indexes: database %q not found", db)
+
+		c.Databases[db] = databaseCatalog{
+			Collections: map[string]collectionCatalog{coll: {Indexes: indexes}},
+		}
+
+		return
+	}
+
+	collCat, ok := dbCat.Collections[coll]
+	if !ok {
+		lg.Errorf(nil, "add indexes: namespace %q not found", db+"."+coll)
+
+		dbCat.Collections[coll] = collectionCatalog{Indexes: indexes}
+		c.Databases[db] = dbCat
+
+		return
+	}
+
+	idxNames := make([]string, 0, len(collCat.Indexes))
+
+	for _, index := range indexes {
+		found := false
+
+		for i, catIndex := range collCat.Indexes {
+			if catIndex.Name == index.Name {
+				collCat.Indexes[i] = index
+				found = true
+
+				break
+			}
+		}
+
+		if !found {
+			collCat.Indexes = append(collCat.Indexes, index)
+			idxNames = append(idxNames, index.Name)
+		}
+	}
+
+	dbCat.Collections[coll] = collCat
+	c.Databases[db] = dbCat
+	lg.Debugf("Indexes added to catalog on %s.%s: , %s", db, coll, strings.Join(idxNames, ", "))
+}
+
+// runModify sends a collMod of source namespace ns to its target database.
+// Under failColls it sends for a claimed collection or a view whose current
+// definition matches its claim. An unclaimed absent name is skipped.
+func (c *Catalog) runModify(
+	ctx context.Context,
+	ns Namespace,
+	send func(ctx context.Context, target *mongo.Database) error,
+) error {
+	if !c.ownsCollections() {
+		return c.runAdmitted(ctx, []Namespace{ns},
+			func(ctx context.Context, targets []*mongo.Database) error { return send(ctx, targets[0]) })
+	}
+
+	_, owned, err := c.requireOwned(ctx, ns)
+	if err != nil || !owned {
+		return err
+	}
+
+	target := c.targetHandle(c.pair(ns.Database))
+
+	return c.send(ctx, func(ctx context.Context) error { return send(ctx, target) })
+}
+
+// getIndexFromCatalog gets an index spec from the catalog.
+func (c *Catalog) getIndexFromCatalog(db, coll, index string) *mdb.IndexSpecification {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+
+	dbCat, ok := c.Databases[db]
+	if !ok || len(dbCat.Collections) == 0 {
+		return nil
+	}
+
+	collCat, ok := dbCat.Collections[coll]
+	if !ok {
+		return nil
+	}
+
+	for _, indexSpec := range collCat.Indexes {
+		if indexSpec.Name == index {
+			return indexSpec.IndexSpecification
+		}
+	}
+
+	return nil
+}
+
+func (c *Catalog) renameCollectionInCatalog(
+	ctx context.Context,
+	db string,
+	coll string,
+	targetDB string,
+	targetColl string,
+) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+
+	lg := log.Ctx(ctx)
+
+	databaseEntry, ok := c.Databases[db]
+	if !ok {
+		lg.Errorf(nil, "rename collection: database %q is not found", db)
+
+		return
+	}
+
+	collectionEntry, ok := databaseEntry.Collections[coll]
+	if !ok {
+		lg.Errorf(nil, "rename collection: namespace %q is not found", db+"."+coll)
+
+		return
+	}
+
+	c.addCollectionToCatalog(ctx, targetDB, targetColl, collectionEntry.Capped)
+	c.Databases[targetDB].Collections[targetColl] = collectionEntry
+	c.deleteCollectionFromCatalog(ctx, db, coll)
+
+	lg.Debugf("Collection renamed in catalog %s.%s to %s.%s", db, coll, targetDB, targetColl)
 }
 
 // doModifyIndexOption modifies an index property in the target MongoDB.
@@ -1683,326 +2028,10 @@ func (c *Catalog) dropAndRecreateIndex(
 	return nil
 }
 
-// getIndexFromCatalog gets an index spec from the catalog.
-func (c *Catalog) getIndexFromCatalog(db, coll, index string) *mdb.IndexSpecification {
-	c.lock.RLock()
-	defer c.lock.RUnlock()
-
-	dbCat, ok := c.Databases[db]
-	if !ok || len(dbCat.Collections) == 0 {
-		return nil
-	}
-
-	collCat, ok := dbCat.Collections[coll]
-	if !ok {
-		return nil
-	}
-
-	for _, indexSpec := range collCat.Indexes {
-		if indexSpec.Name == index {
-			return indexSpec.IndexSpecification
-		}
-	}
-
-	return nil
-}
-
-// addIndexesToCatalog adds indexes to the catalog.
-func (c *Catalog) addIndexesToCatalog(
-	ctx context.Context,
-	db string,
-	coll string,
-	indexes []indexCatalogEntry,
-) {
-	lg := log.Ctx(ctx)
-
-	dbCat, ok := c.Databases[db]
-	if !ok {
-		lg.Errorf(nil, "add indexes: database %q not found", db)
-
-		c.Databases[db] = databaseCatalog{
-			Collections: map[string]collectionCatalog{coll: {Indexes: indexes}},
-		}
-
-		return
-	}
-
-	collCat, ok := dbCat.Collections[coll]
-	if !ok {
-		lg.Errorf(nil, "add indexes: namespace %q not found", db+"."+coll)
-
-		dbCat.Collections[coll] = collectionCatalog{Indexes: indexes}
-		c.Databases[db] = dbCat
-
-		return
-	}
-
-	idxNames := make([]string, 0, len(collCat.Indexes))
-
-	for _, index := range indexes {
-		found := false
-
-		for i, catIndex := range collCat.Indexes {
-			if catIndex.Name == index.Name {
-				collCat.Indexes[i] = index
-				found = true
-
-				break
-			}
-		}
-
-		if !found {
-			collCat.Indexes = append(collCat.Indexes, index)
-			idxNames = append(idxNames, index.Name)
-		}
-	}
-
-	dbCat.Collections[coll] = collCat
-	c.Databases[db] = dbCat
-	lg.Debugf("Indexes added to catalog on %s.%s: , %s", db, coll, strings.Join(idxNames, ", "))
-}
-
-// removeIndexFromCatalog removes an index from the catalog.
-func (c *Catalog) removeIndexFromCatalog(ctx context.Context, db, coll, index string) {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	lg := log.Ctx(ctx)
-
-	databaseEntry, ok := c.Databases[db]
-	if !ok {
-		lg.Warnf("remove index: database %q is not found", db)
-
-		return
-	}
-
-	collectionEntry, ok := databaseEntry.Collections[coll]
-	if !ok {
-		lg.Warnf("remove index: namespace %q is not found", db+"."+coll)
-
-		return
-	}
-
-	if len(collectionEntry.Indexes) == 0 {
-		lg.Warnf("remove index: no indexes for namespace %q", db+"."+coll)
-
-		return
-	}
-
-	i := slices.IndexFunc(collectionEntry.Indexes, func(entry indexCatalogEntry) bool {
-		return entry.Name == index
-	})
-	if i < 0 {
-		lg.Warnf("remove index: index %q not found in namespace %q", index, db+"."+coll)
-
-		return
-	}
-
-	indexes := slices.Delete(collectionEntry.Indexes, i, i+1)
-	if len(indexes) == 0 {
-		indexes = nil
-	}
-
-	collectionEntry.Indexes = indexes
-	databaseEntry.Collections[coll] = collectionEntry
-	c.Databases[db] = databaseEntry
-
-	lg.Debugf("Index %q removed from catalog %s.%s", index, db, coll)
-}
-
-// addCollectionToCatalog adds a collection to the catalog.
-func (c *Catalog) addCollectionToCatalog(ctx context.Context, db, coll string, capped bool) {
-	lg := log.Ctx(ctx)
-
-	dbCat, ok := c.Databases[db]
-	if !ok {
-		dbCat = databaseCatalog{
-			Collections: make(map[string]collectionCatalog),
-		}
-	}
-
-	if _, ok = dbCat.Collections[coll]; ok {
-		lg.Errorf(nil, "add collection: namespace %q already exists", db+"."+coll)
-
-		return
-	}
-
-	dbCat.Collections[coll] = collectionCatalog{Capped: capped}
-	c.Databases[db] = dbCat
-	lg.Debugf("Collection added to catalog %s.%s", db, coll)
-}
-
-// deleteCollectionFromCatalog deletes a collection entry from the catalog.
-func (c *Catalog) deleteCollectionFromCatalog(ctx context.Context, db, coll string) {
-	databaseEntry, ok := c.Databases[db]
-	if !ok {
-		return
-	}
-
-	delete(databaseEntry.Collections, coll)
-
-	if len(databaseEntry.Collections) == 0 {
-		delete(c.Databases, db)
-	}
-
-	log.Ctx(ctx).Debugf("Collection deleted from catalog %s.%s", db, coll)
-}
-
-func (c *Catalog) deleteDatabaseFromCatalog(ctx context.Context, db string) {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	delete(c.Databases, db)
-	log.Ctx(ctx).Debugf("Database deleted from catalog %s", db)
-}
-
-func (c *Catalog) renameCollectionInCatalog(
-	ctx context.Context,
-	db string,
-	coll string,
-	targetDB string,
-	targetColl string,
-) {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	lg := log.Ctx(ctx)
-
-	databaseEntry, ok := c.Databases[db]
-	if !ok {
-		lg.Errorf(nil, "rename collection: database %q is not found", db)
-
-		return
-	}
-
-	collectionEntry, ok := databaseEntry.Collections[coll]
-	if !ok {
-		lg.Errorf(nil, "rename collection: namespace %q is not found", db+"."+coll)
-
-		return
-	}
-
-	c.addCollectionToCatalog(ctx, targetDB, targetColl, collectionEntry.Capped)
-	c.Databases[targetDB].Collections[targetColl] = collectionEntry
-	c.deleteCollectionFromCatalog(ctx, db, coll)
-
-	lg.Debugf("Collection renamed in catalog %s.%s to %s.%s", db, coll, targetDB, targetColl)
-}
-
-// ShardCollection shards a collection in the target MongoDB.
-func (c *Catalog) ShardCollection(
-	ctx context.Context,
-	db string,
-	coll string,
-	shardKey bson.D,
-	unique bool,
-) error {
-	ns := Namespace{Database: db, Collection: coll}
-
-	// shardCollection creates an absent collection: a failColls migration
-	// makes the name its own first.
-	err := c.ClaimCollection(ctx, ns, false)
-	if err != nil {
-		return err
-	}
-
-	err = c.runAdmitted(ctx, []Namespace{ns}, func(ctx context.Context, targets []*mongo.Database) error {
-		cmd := bson.D{
-			{Key: "shardCollection", Value: targets[0].Name() + "." + coll},
-			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-			{Key: "key", Value: shardKey},
-			{"collation", bson.D{{"locale", "simple"}}},
-		}
-
-		if unique {
-			cmd = append(
-				cmd,
-				bson.E{Key: "unique", Value: true},
-				bson.E{Key: "enforceUniquenessCheck", Value: false},
-			)
-		}
-
-		//nolint:forbidigo // shardCollection is an admin command; the admitted database is in its payload.
-		result := c.target.Database("admin").RunCommand(ctx, cmd)
-
-		return errors.Wrap(result.Err(), "shard collection")
-	})
-	if err != nil {
-		return err
-	}
-
-	log.Ctx(ctx).Debugf("Sharded collection %s.%s", db, coll)
-
-	c.lock.Lock()
-	databaseEntry := c.Databases[db]
-	// A collection renamed from an excluded name reaches shardCollection with
-	// no create event, so its database may have no entry yet.
-	if databaseEntry.Collections == nil {
-		databaseEntry.Collections = make(map[string]collectionCatalog)
-	}
-	collectionEntry := databaseEntry.Collections[coll]
-	collectionEntry.Sharded = true
-	collectionEntry.ShardKey = shardKey
-	databaseEntry.Collections[coll] = collectionEntry
-	c.Databases[db] = databaseEntry
-	c.lock.Unlock()
-
-	return nil
-}
-
-// targetHandle returns the handle of the target database of p. It is the only
-// place the catalog builds the handle of an application database, and it
-// takes a pair, so the name is one the resolver returned for a source
-// database. Lint forbids c.target.Database everywhere else, except for
-// commands sent to the literal admin database.
-func (c *Catalog) targetHandle(p databasePair) *mongo.Database {
-	//nolint:forbidigo // The one handle of an application database, named by a resolved pair.
-	return c.target.Database(p.target)
-}
-
-// mapped reports whether the source database of p has another name on the
-// target.
-func (p databasePair) mapped() bool {
-	return p.target != p.source
-}
-
-// targetNSForReport returns the namespace of coll in the target database of
-// p when the source database has another name on the target, "" otherwise. It
-// is what a report shows beside the source namespace: an optional string to
-// read, where [databasePair.targetNS] is the address a command is sent to,
-// set for every database.
-func (p databasePair) targetNSForReport(coll string) string {
-	if !p.mapped() {
-		return ""
-	}
-
-	return p.target + "." + coll
-}
-
-// withTargetNS returns lg with the target namespace of coll in p as targetNs
-// when the source database has another name on the target, lg otherwise.
-func (p databasePair) withTargetNS(lg log.Logger, coll string) log.Logger {
-	if !p.mapped() {
-		return lg
-	}
-
-	return lg.With(log.TargetNS(p.target, coll))
-}
-
-// targetIndexSpec returns spec as it is sent to collection coll of the target
-// database of p. The server ignores the ns of an index specification, but a
-// specification that names its source namespace is sent naming the target
-// one: as a copy, so the catalog entry keeps what the source returned. A
-// specification without a namespace is sent as it is.
-func (p databasePair) targetIndexSpec(spec *mdb.IndexSpecification, coll string) *mdb.IndexSpecification {
-	if spec.Namespace == "" || !p.mapped() {
-		return spec
-	}
-
-	sent := *spec
-	sent.Namespace = p.target + "." + coll
-
-	return &sent
+// send sends an admitted command with retries.
+func (c *Catalog) send(ctx context.Context, fn func(context.Context) error) error {
+	//nolint:forbidigo,wrapcheck // This is the admitted catalog send path; preserve the closure's error.
+	return mdb.RunWithRetry(ctx, fn, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }
 
 // nsLogger returns the context's logger for an operation on collection coll
@@ -2013,33 +2042,4 @@ func (p databasePair) targetIndexSpec(spec *mdb.IndexSpecification, coll string)
 // caller scoped to the namespace once.
 func (c *Catalog) nsLogger(ctx context.Context, db, coll string) log.Logger {
 	return c.pair(db).withTargetNS(log.Ctx(ctx), coll)
-}
-
-// runModify sends a collMod of source namespace ns to its target database.
-// Under failColls it sends for a claimed collection or a view whose current
-// definition matches its claim. An unclaimed absent name is skipped.
-func (c *Catalog) runModify(
-	ctx context.Context,
-	ns Namespace,
-	send func(ctx context.Context, target *mongo.Database) error,
-) error {
-	if !c.ownsCollections() {
-		return c.runAdmitted(ctx, []Namespace{ns},
-			func(ctx context.Context, targets []*mongo.Database) error { return send(ctx, targets[0]) })
-	}
-
-	_, owned, err := c.requireOwned(ctx, ns)
-	if err != nil || !owned {
-		return err
-	}
-
-	target := c.targetHandle(c.pair(ns.Database))
-
-	return c.send(ctx, func(ctx context.Context) error { return send(ctx, target) })
-}
-
-// send sends an admitted command with retries.
-func (c *Catalog) send(ctx context.Context, fn func(context.Context) error) error {
-	//nolint:forbidigo,wrapcheck // This is the admitted catalog send path; preserve the closure's error.
-	return mdb.RunWithRetry(ctx, fn, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 }

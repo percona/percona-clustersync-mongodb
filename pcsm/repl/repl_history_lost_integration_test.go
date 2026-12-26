@@ -35,19 +35,6 @@ func TestRepl_Start_stopsOnHistoryLost(t *testing.T) {
 	}
 }
 
-func connectHistoryLostClient(ctx context.Context, t *testing.T, opts *options.ClientOptions) *mongo.Client {
-	t.Helper()
-
-	client, err := mongo.Connect(opts)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		assert.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), 10*time.Second, client.Disconnect))
-	})
-	require.NoError(t, client.Ping(ctx, nil))
-
-	return client
-}
-
 // historyLostCommands is what a [historyLostRecorder] saw of the change stream.
 type historyLostCommands struct {
 	counts, countsAtFailure                         map[string]int
@@ -67,18 +54,6 @@ type historyLostRecorder struct {
 
 func (r *historyLostRecorder) monitor() *event.CommandMonitor {
 	return &event.CommandMonitor{Started: r.started, Succeeded: r.succeeded, Failed: r.failed}
-}
-
-// take returns a copy of what was recorded so far.
-func (r *historyLostRecorder) take() historyLostCommands {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	seen := r.seen
-	seen.counts = maps.Clone(seen.counts)
-	seen.countsAtFailure = maps.Clone(seen.countsAtFailure)
-
-	return seen
 }
 
 func (r *historyLostRecorder) started(_ context.Context, evt *event.CommandStartedEvent) {
@@ -133,6 +108,18 @@ func (r *historyLostRecorder) failed(_ context.Context, evt *event.CommandFailed
 		r.seen.failedRequest = evt.RequestID
 		r.seen.countsAtFailure = maps.Clone(r.seen.counts)
 	}
+}
+
+// take returns a copy of what was recorded so far.
+func (r *historyLostRecorder) take() historyLostCommands {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	seen := r.seen
+	seen.counts = maps.Clone(seen.counts)
+	seen.countsAtFailure = maps.Clone(seen.countsAtFailure)
+
+	return seen
 }
 
 func testStopsOnHistoryLost(ctx context.Context, t *testing.T, command string) {
@@ -234,4 +221,17 @@ func testStopsOnHistoryLost(ctx context.Context, t *testing.T, command string) {
 		require.Equal(t, seen.aggregateRequest, seen.failedRequest)
 		require.Equal(t, map[string]int{"aggregate": 1, "getMore": 0}, seen.counts)
 	}
+}
+
+func connectHistoryLostClient(ctx context.Context, t *testing.T, opts *options.ClientOptions) *mongo.Client {
+	t.Helper()
+
+	client, err := mongo.Connect(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, util.CtxWithTimeout(context.WithoutCancel(ctx), 10*time.Second, client.Disconnect))
+	})
+	require.NoError(t, client.Ping(ctx, nil))
+
+	return client
 }

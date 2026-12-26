@@ -16,18 +16,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
-// mappedFailCollsCatalog builds a failColls catalog over port for a migration
-// that maps source database a to target database b.
-func mappedFailCollsCatalog(t *testing.T, port *memoryTarget) *Catalog {
-	t.Helper()
-
-	c := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFailCollections,
-		mappedResolver(t, map[string]string{"a": "b"}))
-	c.port = port
-
-	return c
-}
-
 // The claim is kept under the target namespace, and that is the name its
 // failed save reports: the source namespace names the decoy database.
 func TestFailColls_FailedRecordSaveNamesTheTargetNamespace(t *testing.T) {
@@ -241,4 +229,16 @@ func TestFinalizeLogLineNamesTheNamespaceOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+// mappedFailCollsCatalog builds a failColls catalog over port for a migration
+// that maps source database a to target database b.
+func mappedFailCollsCatalog(t *testing.T, port *memoryTarget) *Catalog {
+	t.Helper()
+
+	c := NewCatalog(nil, nil, mdb.ServerVersion{}, CollisionFailCollections,
+		mappedResolver(t, map[string]string{"a": "b"}))
+	c.port = port
+
+	return c
 }

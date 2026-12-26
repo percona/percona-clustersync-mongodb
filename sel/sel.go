@@ -29,13 +29,6 @@ func MakeFilter(include, exclude []string) NSFilter {
 	}
 }
 
-func logFilter(include, exclude []string) {
-	lg := log.New("filter")
-
-	lg.Infof("Include filter: %v", strings.Join(include, ", "))
-	lg.Infof("Exclude filter: %v", strings.Join(exclude, ", "))
-}
-
 // selects reports whether the compiled include and exclude lists select the
 // namespace. Empty lists select everything.
 func selects(include, exclude filterMap, db, coll string) bool {
@@ -95,4 +88,11 @@ func doMakeFilter(filter []string) filterMap {
 	}
 
 	return filterMap
+}
+
+func logFilter(include, exclude []string) {
+	lg := log.New("filter")
+
+	lg.Infof("Include filter: %v", strings.Join(include, ", "))
+	lg.Infof("Exclude filter: %v", strings.Join(exclude, ", "))
 }

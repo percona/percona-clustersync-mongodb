@@ -147,13 +147,6 @@ func (l *snapshotLog) last(keep func(savedRun) bool) (savedRun, bool) {
 	return savedRun{}, false
 }
 
-func (f *collisionFixture) installSaver() {
-	f.t.Helper()
-	if f.snapshots != nil {
-		f.r.SetCheckpointSaver(f.snapshots.saver(f.t, f.cat, f.r))
-	}
-}
-
 func (f *collisionFixture) anchor(ctx context.Context) bson.Timestamp {
 	f.t.Helper()
 	ts, err := mdb.AdvanceClusterTime(ctx, f.source)
@@ -186,15 +179,6 @@ func (f *collisionFixture) record(ctx context.Context) {
 	f.t.Helper()
 	require.NoError(f.t, f.target.Database(f.control).Drop(ctx))
 	require.NoError(f.t, f.cat.PrepareDatabases(ctx, []string{f.control, f.db}))
-}
-
-// runScope builds the scope a migration with resolution and include gets.
-func runScope(resolution catalog.CollisionResolution, include []string) *sel.Scope {
-	if resolution.Fails() {
-		return sel.NewScope(include, nil, sel.WithServerTemporaryCollections())
-	}
-
-	return sel.NewScope(include, nil)
 }
 
 // copyMarker creates the marker collection on the source and copies it the
@@ -375,13 +359,6 @@ func (f *collisionFixture) restore(
 	require.NoError(f.t, r.Resume(runCtx, bson.Timestamp{}))
 }
 
-func collisionResumeCheckpoint(ts bson.Timestamp) *Checkpoint {
-	return &Checkpoint{
-		StartTime: time.Now(), PauseTime: time.Now(),
-		LastReplicatedTime: ts, ResumePoint: ts,
-	}
-}
-
 func (f *collisionFixture) equalOrders(ctx context.Context) {
 	f.t.Helper()
 	var source, target []bson.M
@@ -393,6 +370,49 @@ func (f *collisionFixture) equalOrders(ctx context.Context) {
 	require.NoError(f.t, err)
 	require.NoError(f.t, tc.All(ctx, &target))
 	require.Equal(f.t, source, target)
+}
+
+func (f *collisionFixture) installSaver() {
+	f.t.Helper()
+	if f.snapshots != nil {
+		f.r.SetCheckpointSaver(f.snapshots.saver(f.t, f.cat, f.r))
+	}
+}
+
+//nolint:paralleltest // One source/target container pair shared by serial subtests.
+func TestRepl_CollisionIntegration(t *testing.T) {
+	runReplIntegrationTest(t, func(ctx context.Context) {
+		source := connectReplTestClient(ctx, t, newReplTestReplicaSet(ctx, t), nil)
+		targetURI := newReplTestReplicaSet(ctx, t)
+		ver, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+		sequence := 0
+		newCase := func(t *testing.T, resolution catalog.CollisionResolution) *collisionFixture {
+			t.Helper()
+			sequence++
+			db := fmt.Sprintf("collision_%d", sequence)
+			commands := &collisionCommands{}
+			target := connectReplTestClient(ctx, t, targetURI, commands.monitor())
+			cat := catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{})
+			f := &collisionFixture{
+				t: t, source: source, target: target, cat: cat, ver: ver,
+				db: db, control: db + "_control", commands: commands,
+			}
+			require.NoError(t, cat.PrepareDatabases(ctx, []string{f.control}))
+			f.copyMarker(ctx)
+
+			return f
+		}
+
+		testCollisionCreates(ctx, t, newCase)
+		testCollisionDML(ctx, t, newCase)
+		testCollisionHiddenDrops(ctx, t, newCase)
+		testCollisionCloneWindow(ctx, t, newCase)
+		testCollisionRecovery(ctx, t, newCase)
+		testCollisionRecordSaves(ctx, t, newCase)
+		testCollisionScopeRenames(ctx, t, newCase)
+		testCollisionFailColls(ctx, t, newCase)
+	})
 }
 
 type collisionFactory func(*testing.T, catalog.CollisionResolution) *collisionFixture
@@ -978,40 +998,101 @@ func testCollisionRecordSaves(ctx context.Context, t *testing.T, newCase collisi
 	}
 }
 
-//nolint:paralleltest // One source/target container pair shared by serial subtests.
-func TestRepl_CollisionIntegration(t *testing.T) {
-	runReplIntegrationTest(t, func(ctx context.Context) {
-		source := connectReplTestClient(ctx, t, newReplTestReplicaSet(ctx, t), nil)
-		targetURI := newReplTestReplicaSet(ctx, t)
-		ver, err := mdb.Version(ctx, source)
-		require.NoError(t, err)
-		sequence := 0
-		newCase := func(t *testing.T, resolution catalog.CollisionResolution) *collisionFixture {
-			t.Helper()
-			sequence++
-			db := fmt.Sprintf("collision_%d", sequence)
-			commands := &collisionCommands{}
-			target := connectReplTestClient(ctx, t, targetURI, commands.monitor())
-			cat := catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{})
-			f := &collisionFixture{
-				t: t, source: source, target: target, cat: cat, ver: ver,
-				db: db, control: db + "_control", commands: commands,
+// testCollisionScopeRenames covers renames that cross the migration's scope
+// and the server temporary collections the failing resolutions keep in scope.
+func testCollisionScopeRenames(ctx context.Context, t *testing.T, newCase collisionFactory) {
+	t.Helper()
+
+	resolutions := []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+		catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+	}
+
+	for _, resolution := range resolutions {
+		t.Run("rename_out_of_scope_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			f.record(ctx)
+			f.insert(ctx, f.source, f.db, "orders", "old")
+			f.copyOrders(ctx)
+			f.insert(ctx, f.target, f.db, "orders", "old")
+			start := f.anchor(ctx)
+			f.rename(ctx, f.db, "orders", f.db, "archive")
+			f.start(ctx, start, bson.Timestamp{}, f.db+".orders")
+			f.marker(ctx, "renamed")
+			f.pause(ctx)
+
+			names, err := f.target.Database(f.db).ListCollectionNames(ctx, bson.D{})
+			require.NoError(t, err)
+			if resolution.Fails() {
+				// The migration drops its own copy and writes nothing outside
+				// its scope.
+				assert.Empty(t, names)
+				assert.Zero(t, f.commands.count("admin", "renameCollection"))
+				assert.False(t, f.cat.CollectionExists(f.db, "orders"))
+			} else {
+				assert.Equal(t, []string{"archive"}, names, "the dropping resolutions apply it as before")
 			}
-			require.NoError(t, cat.PrepareDatabases(ctx, []string{f.control}))
-			f.copyMarker(ctx)
+		})
 
-			return f
-		}
+		t.Run("server_temporary_collection_under_exact_include_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			f.record(ctx)
+			f.insert(ctx, f.source, f.db, "src", "doc")
+			start := f.anchor(ctx)
+			cur, err := f.source.Database(f.db).Collection("src").Aggregate(ctx,
+				mongo.Pipeline{{{Key: "$out", Value: "report"}}})
+			require.NoError(t, err)
+			require.NoError(t, cur.Close(ctx))
+			f.start(ctx, start, bson.Timestamp{}, f.db+".report")
+			f.marker(ctx, "out")
+			f.pause(ctx)
 
-		testCollisionCreates(ctx, t, newCase)
-		testCollisionDML(ctx, t, newCase)
-		testCollisionHiddenDrops(ctx, t, newCase)
-		testCollisionCloneWindow(ctx, t, newCase)
-		testCollisionRecovery(ctx, t, newCase)
-		testCollisionRecordSaves(ctx, t, newCase)
-		testCollisionScopeRenames(ctx, t, newCase)
-		testCollisionFailColls(ctx, t, newCase)
-	})
+			if resolution.Fails() {
+				// The temporary collection is in scope, its rename onto
+				// report is inside it: the result reaches the target.
+				f.has(ctx, f.target, f.db, "report", "doc", true)
+			} else {
+				// By name the temporary collection is excluded and its
+				// rename into scope is skipped, as before.
+				f.has(ctx, f.target, f.db, "report", "doc", false)
+			}
+			names, err := f.target.Database(f.db).ListCollectionNames(ctx, bson.D{})
+			require.NoError(t, err)
+			for _, name := range names {
+				assert.False(t, sel.IsServerTemporary(name), "no temporary collection is left: %s", name)
+			}
+		})
+	}
+
+	for _, resolution := range resolutions {
+		t.Run("rename_into_scope_"+string(resolution), func(t *testing.T) {
+			f := newCase(t, resolution)
+			f.record(ctx)
+			f.insert(ctx, f.source, f.db, "staging", "old")
+			start := f.anchor(ctx)
+			f.rename(ctx, f.db, "staging", f.db, "orders")
+			f.insert(ctx, f.source, f.db, "orders", "new")
+			f.start(ctx, start, bson.Timestamp{}, f.db+".orders")
+			if resolution.Fails() {
+				require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
+					awaitSignal(ctx, t, f.r.Done(), "change replication did not fail")
+
+					return nil
+				}))
+				var intoScope RenameIntoScopeError
+				require.ErrorAs(t, f.r.Status().Err, &intoScope)
+				f.has(ctx, f.target, f.db, "orders", "new", false)
+
+				return
+			}
+
+			f.marker(ctx, "into")
+			f.pause(ctx)
+			// Skipped by name as before: only later writes arrive.
+			f.has(ctx, f.target, f.db, "orders", "old", false)
+			f.has(ctx, f.target, f.db, "orders", "new", true)
+		})
+	}
 }
 
 // testCollisionFailColls covers change replication under failColls: the
@@ -1119,99 +1200,18 @@ func testCollisionFailColls(ctx context.Context, t *testing.T, newCase collision
 	})
 }
 
-// testCollisionScopeRenames covers renames that cross the migration's scope
-// and the server temporary collections the failing resolutions keep in scope.
-func testCollisionScopeRenames(ctx context.Context, t *testing.T, newCase collisionFactory) {
-	t.Helper()
-
-	resolutions := []catalog.CollisionResolution{
-		catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
-		catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+// runScope builds the scope a migration with resolution and include gets.
+func runScope(resolution catalog.CollisionResolution, include []string) *sel.Scope {
+	if resolution.Fails() {
+		return sel.NewScope(include, nil, sel.WithServerTemporaryCollections())
 	}
 
-	for _, resolution := range resolutions {
-		t.Run("rename_out_of_scope_"+string(resolution), func(t *testing.T) {
-			f := newCase(t, resolution)
-			f.record(ctx)
-			f.insert(ctx, f.source, f.db, "orders", "old")
-			f.copyOrders(ctx)
-			f.insert(ctx, f.target, f.db, "orders", "old")
-			start := f.anchor(ctx)
-			f.rename(ctx, f.db, "orders", f.db, "archive")
-			f.start(ctx, start, bson.Timestamp{}, f.db+".orders")
-			f.marker(ctx, "renamed")
-			f.pause(ctx)
+	return sel.NewScope(include, nil)
+}
 
-			names, err := f.target.Database(f.db).ListCollectionNames(ctx, bson.D{})
-			require.NoError(t, err)
-			if resolution.Fails() {
-				// The migration drops its own copy and writes nothing outside
-				// its scope.
-				assert.Empty(t, names)
-				assert.Zero(t, f.commands.count("admin", "renameCollection"))
-				assert.False(t, f.cat.CollectionExists(f.db, "orders"))
-			} else {
-				assert.Equal(t, []string{"archive"}, names, "the dropping resolutions apply it as before")
-			}
-		})
-
-		t.Run("server_temporary_collection_under_exact_include_"+string(resolution), func(t *testing.T) {
-			f := newCase(t, resolution)
-			f.record(ctx)
-			f.insert(ctx, f.source, f.db, "src", "doc")
-			start := f.anchor(ctx)
-			cur, err := f.source.Database(f.db).Collection("src").Aggregate(ctx,
-				mongo.Pipeline{{{Key: "$out", Value: "report"}}})
-			require.NoError(t, err)
-			require.NoError(t, cur.Close(ctx))
-			f.start(ctx, start, bson.Timestamp{}, f.db+".report")
-			f.marker(ctx, "out")
-			f.pause(ctx)
-
-			if resolution.Fails() {
-				// The temporary collection is in scope, its rename onto
-				// report is inside it: the result reaches the target.
-				f.has(ctx, f.target, f.db, "report", "doc", true)
-			} else {
-				// By name the temporary collection is excluded and its
-				// rename into scope is skipped, as before.
-				f.has(ctx, f.target, f.db, "report", "doc", false)
-			}
-			names, err := f.target.Database(f.db).ListCollectionNames(ctx, bson.D{})
-			require.NoError(t, err)
-			for _, name := range names {
-				assert.False(t, sel.IsServerTemporary(name), "no temporary collection is left: %s", name)
-			}
-		})
-	}
-
-	for _, resolution := range resolutions {
-		t.Run("rename_into_scope_"+string(resolution), func(t *testing.T) {
-			f := newCase(t, resolution)
-			f.record(ctx)
-			f.insert(ctx, f.source, f.db, "staging", "old")
-			start := f.anchor(ctx)
-			f.rename(ctx, f.db, "staging", f.db, "orders")
-			f.insert(ctx, f.source, f.db, "orders", "new")
-			f.start(ctx, start, bson.Timestamp{}, f.db+".orders")
-			if resolution.Fails() {
-				require.NoError(t, util.CtxWithTimeout(ctx, 15*time.Second, func(ctx context.Context) error {
-					awaitSignal(ctx, t, f.r.Done(), "change replication did not fail")
-
-					return nil
-				}))
-				var intoScope RenameIntoScopeError
-				require.ErrorAs(t, f.r.Status().Err, &intoScope)
-				f.has(ctx, f.target, f.db, "orders", "new", false)
-
-				return
-			}
-
-			f.marker(ctx, "into")
-			f.pause(ctx)
-			// Skipped by name as before: only later writes arrive.
-			f.has(ctx, f.target, f.db, "orders", "old", false)
-			f.has(ctx, f.target, f.db, "orders", "new", true)
-		})
+func collisionResumeCheckpoint(ts bson.Timestamp) *Checkpoint {
+	return &Checkpoint{
+		StartTime: time.Now(), PauseTime: time.Now(),
+		LastReplicatedTime: ts, ResumePoint: ts,
 	}
 }

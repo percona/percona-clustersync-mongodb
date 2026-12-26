@@ -105,8 +105,10 @@ func (t *memoryTarget) dropDatabase(_ context.Context, db string) error {
 	return nil
 }
 
-func commandError(code int32, name string) error {
-	return mongo.CommandError{Code: code, Name: name, Message: name}
+func (t *memoryTarget) newUUID() *bson.Binary {
+	t.nextUUID++
+
+	return uuidOf(t.nextUUID)
 }
 
 // uuidOf returns a UUID unique to n.
@@ -115,12 +117,6 @@ func uuidOf(n byte) *bson.Binary {
 	data[15] = n
 
 	return &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: data}
-}
-
-func (t *memoryTarget) newUUID() *bson.Binary {
-	t.nextUUID++
-
-	return uuidOf(t.nextUUID)
 }
 
 // state and put take the target name as the [Namespace] a test of a migration
@@ -146,10 +142,6 @@ func (t *memoryTarget) putAt(ns targetNamespace, s mdb.NamespaceState) {
 	}
 
 	t.dbs[ns.db][ns.coll] = s
-}
-
-func sameUUID(a, b *bson.Binary) bool {
-	return a != nil && b != nil && bytes.Equal(a.Data, b.Data)
 }
 
 func (t *memoryTarget) createCollection(_ context.Context, ns targetNamespace, opts bson.D) error {
@@ -300,13 +292,6 @@ func (t *memoryTarget) drops() []string {
 	}
 
 	return drops
-}
-
-func newPortCatalog(r CollisionResolution, port *memoryTarget) *Catalog {
-	c := NewCatalog(nil, nil, mdb.ServerVersion{}, r, sel.Resolver{})
-	c.port = port
-
-	return c
 }
 
 func TestAdmit_PolicyByTargetState(t *testing.T) {
@@ -710,4 +695,19 @@ func TestRename_ReplacesDestinationOnlyWhenTheRunsOwn(t *testing.T) {
 			assert.Equal(t, tt.dropTarget, sent[0].Lookup("dropTarget").Boolean())
 		})
 	}
+}
+
+func commandError(code int32, name string) error {
+	return mongo.CommandError{Code: code, Name: name, Message: name}
+}
+
+func sameUUID(a, b *bson.Binary) bool {
+	return a != nil && b != nil && bytes.Equal(a.Data, b.Data)
+}
+
+func newPortCatalog(r CollisionResolution, port *memoryTarget) *Catalog {
+	c := NewCatalog(nil, nil, mdb.ServerVersion{}, r, sel.Resolver{})
+	c.port = port
+
+	return c
 }

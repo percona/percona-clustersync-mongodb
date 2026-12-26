@@ -178,19 +178,6 @@ func (c *Catalog) validSourceIndex(
 	return spec, recorded, ""
 }
 
-func (i indexCatalogEntry) unsuccessfulType() IndexUnsuccessfulType {
-	switch {
-	case i.Failed:
-		return IndexFailed
-	case i.Incomplete:
-		return IndexIncomplete
-	case i.Inconsistent:
-		return IndexInconsistent
-	default:
-		return ""
-	}
-}
-
 func (c *Catalog) sourceIndexInProgress(ctx context.Context, namespace Namespace, name string) (bool, error) {
 	inProgress, err := mdb.ListInProgressIndexBuilds(ctx, c.source, namespace.Database, namespace.Collection)
 	if err != nil {
@@ -210,6 +197,19 @@ func (c *Catalog) sourceIndexInconsistent(ctx context.Context, namespace Namespa
 	}
 
 	return findIndexByName(inconsistent, name) != nil, nil
+}
+
+func (i indexCatalogEntry) unsuccessfulType() IndexUnsuccessfulType {
+	switch {
+	case i.Failed:
+		return IndexFailed
+	case i.Incomplete:
+		return IndexIncomplete
+	case i.Inconsistent:
+		return IndexInconsistent
+	default:
+		return ""
+	}
 }
 
 func findIndexByName(indexes []*mdb.IndexSpecification, name string) *mdb.IndexSpecification {

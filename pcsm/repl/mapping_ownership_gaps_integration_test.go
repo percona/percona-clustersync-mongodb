@@ -34,6 +34,16 @@ func (f *mappedFixture) countSaves() *atomic.Int32 {
 	return &saves
 }
 
+// A namespace too long for the target, met at the first use of its target
+// database by an event that creates nothing.
+func TestRepl_MappedFirstUseTooLongIntegration(t *testing.T) {
+	t.Parallel()
+
+	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
+		testMappedFirstUseTooLong(ctx, t, newCase)
+	})
+}
+
 // Under dropDbs the check before the first use of a target database drops an
 // occupied one. An event that creates nothing on the target still has its
 // database checked before its command is sent. When such an event names a
@@ -124,6 +134,16 @@ func testMappedFirstUseTooLong(ctx context.Context, t *testing.T, newCase mapped
 	}
 }
 
+// A namespace too long for the target, in a database the migration already
+// uses, as the destination of a rename the catalog knows nothing of.
+func TestRepl_MappedWriteCreatedTooLongIntegration(t *testing.T) {
+	t.Parallel()
+
+	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
+		testMappedRenameOfWriteCreatedTooLong(ctx, t, newCase)
+	})
+}
+
 // A collection the migration created by a write alone has no catalog entry.
 // A rename of it onto a name too long for the target is refused like any
 // other event naming one, also in a database the migration already uses: the
@@ -174,6 +194,16 @@ func testMappedRenameOfWriteCreatedTooLong(ctx context.Context, t *testing.T, ne
 		require.Equal(t, []any{"written"}, f.ids(ctx, f.b, "short"))
 		require.Empty(t, addressing(sent, f.a), "a command addressed the decoy")
 		require.Equal(t, decoy, f.data(ctx, f.a))
+	})
+}
+
+// Both databases of a rename checked for a mapping collision before either
+// is checked for occupancy.
+func TestRepl_MappedRenameEndpointsIntegration(t *testing.T) {
+	t.Parallel()
+
+	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
+		testMappedRenameEndpointsCheckedTogether(ctx, t, newCase)
 	})
 }
 
@@ -297,35 +327,5 @@ func testMappedRenameEndpointsCheckedTogether(ctx context.Context, t *testing.T,
 		require.Equal(t, recorded, f.cat.ClaimedDatabases())
 		require.False(t, out.applied)
 		f.requireMappingCollision(out.err, f.a, f.b)
-	})
-}
-
-// A namespace too long for the target, met at the first use of its target
-// database by an event that creates nothing.
-func TestRepl_MappedFirstUseTooLongIntegration(t *testing.T) {
-	t.Parallel()
-
-	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
-		testMappedFirstUseTooLong(ctx, t, newCase)
-	})
-}
-
-// A namespace too long for the target, in a database the migration already
-// uses, as the destination of a rename the catalog knows nothing of.
-func TestRepl_MappedWriteCreatedTooLongIntegration(t *testing.T) {
-	t.Parallel()
-
-	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
-		testMappedRenameOfWriteCreatedTooLong(ctx, t, newCase)
-	})
-}
-
-// Both databases of a rename checked for a mapping collision before either
-// is checked for occupancy.
-func TestRepl_MappedRenameEndpointsIntegration(t *testing.T) {
-	t.Parallel()
-
-	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
-		testMappedRenameEndpointsCheckedTogether(ctx, t, newCase)
 	})
 }

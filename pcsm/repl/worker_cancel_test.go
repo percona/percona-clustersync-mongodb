@@ -76,16 +76,6 @@ func (b *blockingBulkWriter) Update(_ catalog.Namespace, _ *UpdateEvent)   { b.c
 func (b *blockingBulkWriter) Replace(_ catalog.Namespace, _ *ReplaceEvent) { b.count++ }
 func (b *blockingBulkWriter) Delete(_ catalog.Namespace, _ *DeleteEvent)   { b.count++ }
 
-func awaitWorkerExit(t *testing.T, w *worker) {
-	t.Helper()
-
-	select {
-	case <-w.done:
-	case <-time.After(barrierTimeout):
-		require.FailNow(t, "worker did not exit after cancellation")
-	}
-}
-
 // TestCancel_AbandonsParkedAndQueuedBulks pins the data-write cutoff at the pool level:
 // canceling the pool context ends a parked bulk write, never executes the
 // bulk queued behind it, records the abandonment in writerErr, and reports
@@ -293,4 +283,14 @@ func TestRelease_DrainsParkedBulk(t *testing.T) {
 	assert.Equal(t, drained, *committed)
 
 	pool.ReleaseBarrier()
+}
+
+func awaitWorkerExit(t *testing.T, w *worker) {
+	t.Helper()
+
+	select {
+	case <-w.done:
+	case <-time.After(barrierTimeout):
+		require.FailNow(t, "worker did not exit after cancellation")
+	}
 }

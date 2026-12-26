@@ -98,6 +98,16 @@ func TestServerVersion(t *testing.T) {
 	})
 }
 
+func assertAs(t *testing.T, expected any) func(any, error) {
+	t.Helper()
+
+	return func(_ any, err error) {
+		t.Helper()
+
+		require.ErrorAs(t, err, expected)
+	}
+}
+
 func TestCheckVersionCompat(t *testing.T) {
 	t.Parallel()
 
@@ -168,16 +178,6 @@ func TestCheckVersionCompat(t *testing.T) {
 				assert.Equal(t, tt.crossVersion, crossVersion)
 			}
 		})
-	}
-}
-
-func assertAs(t *testing.T, expected any) func(any, error) {
-	t.Helper()
-
-	return func(_ any, err error) {
-		t.Helper()
-
-		require.ErrorAs(t, err, expected)
 	}
 }
 

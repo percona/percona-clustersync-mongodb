@@ -80,6 +80,16 @@ func (f *mappedFixture) listed(ctx context.Context, db, name string) listedNames
 	return listedNamespace{Type: specs[0].Type, Options: specs[0].Options.String()}
 }
 
+// What a dropColls disownment leaves in the target database, and how the next
+// source database of the migration meets it.
+func TestRepl_MappedHandoffIntegration(t *testing.T) {
+	t.Parallel()
+
+	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
+		testMappedHandoffUnderDropColls(ctx, t, newCase)
+	})
+}
+
 // Under dropColls a source dropDatabase the filter hides, after the clone
 // window, disowns the target database once the catalog holds no collection
 // of the dropped source database. The disownment sends nothing, and the catalog
@@ -223,15 +233,5 @@ func testMappedHandoffUnderDropColls(ctx context.Context, t *testing.T, newCase 
 
 		require.Empty(t, addressing(f.window(started, f.commands()), f.a), "a command addressed the decoy")
 		require.Equal(t, decoy, f.data(ctx, f.a))
-	})
-}
-
-// What a dropColls disownment leaves in the target database, and how the next
-// source database of the migration meets it.
-func TestRepl_MappedHandoffIntegration(t *testing.T) {
-	t.Parallel()
-
-	withMappedClusters(t, func(ctx context.Context, newCase mappedFactory) {
-		testMappedHandoffUnderDropColls(ctx, t, newCase)
 	})
 }

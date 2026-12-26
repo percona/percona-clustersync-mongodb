@@ -176,21 +176,6 @@ func (r Resolver) Mapping() map[string]string {
 	return maps.Clone(r.mapping)
 }
 
-func makeResolver(scope *Scope, mapping map[string]string, rules mappingRules) (Resolver, error) {
-	r := Resolver{scope: scope}
-
-	if len(mapping) > 0 {
-		r.mapping = maps.Clone(mapping)
-	}
-
-	err := r.checkMapping(rules)
-	if err != nil {
-		return Resolver{}, err
-	}
-
-	return r, nil
-}
-
 // checkMapping runs the checks rules asks for, one check at a time over the
 // source keys in sorted order, and returns the first failure.
 func (r Resolver) checkMapping(rules mappingRules) error {
@@ -253,35 +238,6 @@ func (r Resolver) checkMappedNames(sources []string, rules mappingRules) error {
 	return nil
 }
 
-// checkDistinctTargets reports the first two source databases that share a
-// target database, or whose target databases differ only in ASCII case.
-func (r Resolver) checkDistinctTargets(sources []string) error {
-	// users maps a target, ASCII lowercased, to the first source key using it.
-	users := make(map[string]string, len(sources))
-
-	for _, source := range sources {
-		target := r.mapping[source]
-		folded := asciiLower(target)
-
-		other, used := users[folded]
-		if !used {
-			users[folded] = source
-
-			continue
-		}
-
-		if otherTarget := r.mapping[other]; otherTarget != target {
-			return errors.Errorf("source databases %q and %q resolve to target databases %q and %q, "+
-				"which differ only in ASCII case", other, source, otherTarget, target)
-		}
-
-		return errors.Errorf("source databases %q and %q resolve to the same target database %q",
-			other, source, target)
-	}
-
-	return nil
-}
-
 // checkDatabaseName reports why name is not one database name: empty, longer
 // than [maxDatabaseNameBytes], or holding one of the forbidden characters,
 // which must all be ASCII.
@@ -311,6 +267,50 @@ func isReservedDatabase(target string) bool {
 	}
 
 	return false
+}
+
+// checkDistinctTargets reports the first two source databases that share a
+// target database, or whose target databases differ only in ASCII case.
+func (r Resolver) checkDistinctTargets(sources []string) error {
+	// users maps a target, ASCII lowercased, to the first source key using it.
+	users := make(map[string]string, len(sources))
+
+	for _, source := range sources {
+		target := r.mapping[source]
+		folded := asciiLower(target)
+
+		other, used := users[folded]
+		if !used {
+			users[folded] = source
+
+			continue
+		}
+
+		if otherTarget := r.mapping[other]; otherTarget != target {
+			return errors.Errorf("source databases %q and %q resolve to target databases %q and %q, "+
+				"which differ only in ASCII case", other, source, otherTarget, target)
+		}
+
+		return errors.Errorf("source databases %q and %q resolve to the same target database %q",
+			other, source, target)
+	}
+
+	return nil
+}
+
+func makeResolver(scope *Scope, mapping map[string]string, rules mappingRules) (Resolver, error) {
+	r := Resolver{scope: scope}
+
+	if len(mapping) > 0 {
+		r.mapping = maps.Clone(mapping)
+	}
+
+	err := r.checkMapping(rules)
+	if err != nil {
+		return Resolver{}, err
+	}
+
+	return r, nil
 }
 
 // asciiLower lowercases the ASCII letters of s and leaves every other byte

@@ -17,48 +17,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
-// makeTestPool creates a worker pool with buffered channels but no running
-// goroutines, so Route() enqueues events that can be inspected without races.
-func makeTestPool(numWorkers int) *workerPool {
-	p := &workerPool{
-		workers:    make([]*worker, numWorkers),
-		numWorkers: numWorkers,
-	}
-
-	for i := range numWorkers {
-		p.workers[i] = &worker{
-			id:            strconv.Itoa(i),
-			routedEventCh: make(chan *routedEvent, 1000),
-		}
-	}
-
-	return p
-}
-
-// makeChangeEvent builds a minimal ChangeEvent whose RawData contains a
-// documentKey field, matching what Route() reads via bson.Raw.Lookup.
-func makeChangeEvent(docKey bson.D, ns catalog.Namespace) *ChangeEvent {
-	raw, err := bson.Marshal(bson.D{{"documentKey", docKey}})
-	if err != nil {
-		panic(fmt.Sprintf("marshal documentKey: %v", err))
-	}
-
-	return &ChangeEvent{
-		Namespace: ns,
-		RawData:   bson.Raw(raw),
-	}
-}
-
-// workerEventCounts returns the number of events queued on each worker's channel.
-func workerEventCounts(p *workerPool) []int {
-	counts := make([]int, p.numWorkers)
-	for i, w := range p.workers {
-		counts[i] = len(w.routedEventCh)
-	}
-
-	return counts
-}
-
 func TestHashDocumentKey_Deterministic(t *testing.T) {
 	t.Parallel()
 
@@ -302,7 +260,7 @@ func TestRoute_NonCappedIgnoresCappedRouting(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Mock bulkWriter and helpers for barrier deadlock tests
+// Barrier deadlock tests and their mock bulkWriter
 // ---------------------------------------------------------------------------
 
 // mockBulkWriter implements bulkWriter with configurable failure behavior.
@@ -333,102 +291,6 @@ func (m *mockBulkWriter) Insert(_ catalog.Namespace, _ *InsertEvent)   { m.count
 func (m *mockBulkWriter) Update(_ catalog.Namespace, _ *UpdateEvent)   { m.count++ }
 func (m *mockBulkWriter) Replace(_ catalog.Namespace, _ *ReplaceEvent) { m.count++ }
 func (m *mockBulkWriter) Delete(_ catalog.Namespace, _ *DeleteEvent)   { m.count++ }
-
-// makeInsertEvent creates a valid routedEvent with an insert ChangeEvent.
-// The RawData contains the minimal BSON that parseDMLEvent can unmarshal.
-func makeInsertEvent(id string) *routedEvent {
-	raw, err := bson.Marshal(bson.D{
-		{"documentKey", bson.D{{"_id", id}}},
-		{"fullDocument", bson.D{{"_id", id}, {"x", 1}}},
-	})
-	if err != nil {
-		panic(fmt.Sprintf("marshal insert event: %v", err))
-	}
-
-	ns := catalog.Namespace{Database: "testdb", Collection: "testcoll"}
-
-	return &routedEvent{
-		ns: ns,
-		change: &ChangeEvent{
-			OperationType: Insert,
-			Namespace:     ns,
-			RawData:       bson.Raw(raw),
-		},
-	}
-}
-
-// makeTestPoolLive creates a worker pool with real running goroutines using
-// the provided bulkWriters. Unlike makeTestPool, workers are actively
-// processing events. The pool is cleaned up when the test finishes.
-func makeTestPoolLive(t *testing.T, bws []bulkWriter) *workerPool {
-	t.Helper()
-
-	return makeTestPoolLiveWithParent(t, context.Background(), bws,
-		func() bulkWriter { return &mockBulkWriter{} })
-}
-
-// makeTestPoolLiveWithParent is makeTestPoolLive with a caller-supplied parent
-// context and bulkWriter factory, so a test can cancel the pool the way the
-// end of a tenure does and observe the bulks sealed after the first one.
-func makeTestPoolLiveWithParent(
-	t *testing.T, parent context.Context, bws []bulkWriter, newBW func() bulkWriter,
-) *workerPool {
-	t.Helper()
-
-	numWorkers := len(bws)
-	ctx, cancel := context.WithCancel(parent)
-	errCh := make(chan error, 1)
-
-	p := &workerPool{
-		workers:    make([]*worker, numWorkers),
-		numWorkers: numWorkers,
-		errCh:      errCh,
-		cancel:     cancel,
-	}
-
-	for i, bw := range bws {
-		w := &worker{
-			id:               strconv.Itoa(i),
-			routedEventCh:    make(chan *routedEvent, 100),
-			currentBulkWrite: bw,
-			flushInterval:    config.WorkerFlushInterval,
-			pendingBulkCh:    make(chan *pendingBulk, config.WorkerBulkQueueSize),
-			writerDone:       make(chan struct{}),
-			bulkQueueSize:    config.WorkerBulkQueueSize,
-			newBulkWriter:    newBW,
-			barrierReq:       make(chan struct{}),
-			barrierDone:      make(chan error),
-			resumeCh:         make(chan struct{}),
-			done:             make(chan struct{}),
-			errCh:            errCh,
-		}
-		p.workers[i] = w
-
-		p.wg.Go(func() {
-			w.run(ctx)
-		})
-	}
-
-	t.Cleanup(func() {
-		cancel()
-
-		for _, w := range p.workers {
-			close(w.routedEventCh)
-		}
-
-		// Drain barrier channels to unblock workers stuck in barrier wait
-		for _, w := range p.workers {
-			select {
-			case w.resumeCh <- struct{}{}:
-			default:
-			}
-		}
-
-		p.wg.Wait()
-	})
-
-	return p
-}
 
 // barrierTimeout is the deadline for barrier operations in tests.
 // Kept short to fail fast on deadlock, but long enough for goroutine scheduling.
@@ -543,4 +405,142 @@ func TestReleaseBarrier_WorkerDead(t *testing.T) {
 		t.Fatal("ReleaseBarrier() deadlocked: dead worker can't receive on resumeCh, " +
 			"ReleaseBarrier blocks forever on send")
 	}
+}
+
+// makeTestPool creates a worker pool with buffered channels but no running
+// goroutines, so Route() enqueues events that can be inspected without races.
+func makeTestPool(numWorkers int) *workerPool {
+	p := &workerPool{
+		workers:    make([]*worker, numWorkers),
+		numWorkers: numWorkers,
+	}
+
+	for i := range numWorkers {
+		p.workers[i] = &worker{
+			id:            strconv.Itoa(i),
+			routedEventCh: make(chan *routedEvent, 1000),
+		}
+	}
+
+	return p
+}
+
+// makeChangeEvent builds a minimal ChangeEvent whose RawData contains a
+// documentKey field, matching what Route() reads via bson.Raw.Lookup.
+func makeChangeEvent(docKey bson.D, ns catalog.Namespace) *ChangeEvent {
+	raw, err := bson.Marshal(bson.D{{"documentKey", docKey}})
+	if err != nil {
+		panic(fmt.Sprintf("marshal documentKey: %v", err))
+	}
+
+	return &ChangeEvent{
+		Namespace: ns,
+		RawData:   bson.Raw(raw),
+	}
+}
+
+// workerEventCounts returns the number of events queued on each worker's channel.
+func workerEventCounts(p *workerPool) []int {
+	counts := make([]int, p.numWorkers)
+	for i, w := range p.workers {
+		counts[i] = len(w.routedEventCh)
+	}
+
+	return counts
+}
+
+// makeTestPoolLive creates a worker pool with real running goroutines using
+// the provided bulkWriters. Unlike makeTestPool, workers are actively
+// processing events. The pool is cleaned up when the test finishes.
+func makeTestPoolLive(t *testing.T, bws []bulkWriter) *workerPool {
+	t.Helper()
+
+	return makeTestPoolLiveWithParent(t, context.Background(), bws,
+		func() bulkWriter { return &mockBulkWriter{} })
+}
+
+// makeInsertEvent creates a valid routedEvent with an insert ChangeEvent.
+// The RawData contains the minimal BSON that parseDMLEvent can unmarshal.
+func makeInsertEvent(id string) *routedEvent {
+	raw, err := bson.Marshal(bson.D{
+		{"documentKey", bson.D{{"_id", id}}},
+		{"fullDocument", bson.D{{"_id", id}, {"x", 1}}},
+	})
+	if err != nil {
+		panic(fmt.Sprintf("marshal insert event: %v", err))
+	}
+
+	ns := catalog.Namespace{Database: "testdb", Collection: "testcoll"}
+
+	return &routedEvent{
+		ns: ns,
+		change: &ChangeEvent{
+			OperationType: Insert,
+			Namespace:     ns,
+			RawData:       bson.Raw(raw),
+		},
+	}
+}
+
+// makeTestPoolLiveWithParent is makeTestPoolLive with a caller-supplied parent
+// context and bulkWriter factory, so a test can cancel the pool the way the
+// end of a tenure does and observe the bulks sealed after the first one.
+func makeTestPoolLiveWithParent(
+	t *testing.T, parent context.Context, bws []bulkWriter, newBW func() bulkWriter,
+) *workerPool {
+	t.Helper()
+
+	numWorkers := len(bws)
+	ctx, cancel := context.WithCancel(parent)
+	errCh := make(chan error, 1)
+
+	p := &workerPool{
+		workers:    make([]*worker, numWorkers),
+		numWorkers: numWorkers,
+		errCh:      errCh,
+		cancel:     cancel,
+	}
+
+	for i, bw := range bws {
+		w := &worker{
+			id:               strconv.Itoa(i),
+			routedEventCh:    make(chan *routedEvent, 100),
+			currentBulkWrite: bw,
+			flushInterval:    config.WorkerFlushInterval,
+			pendingBulkCh:    make(chan *pendingBulk, config.WorkerBulkQueueSize),
+			writerDone:       make(chan struct{}),
+			bulkQueueSize:    config.WorkerBulkQueueSize,
+			newBulkWriter:    newBW,
+			barrierReq:       make(chan struct{}),
+			barrierDone:      make(chan error),
+			resumeCh:         make(chan struct{}),
+			done:             make(chan struct{}),
+			errCh:            errCh,
+		}
+		p.workers[i] = w
+
+		p.wg.Go(func() {
+			w.run(ctx)
+		})
+	}
+
+	t.Cleanup(func() {
+		cancel()
+
+		for _, w := range p.workers {
+			close(w.routedEventCh)
+		}
+
+		// Drain barrier channels to unblock workers stuck in barrier wait
+		for _, w := range p.workers {
+			select {
+			case w.resumeCh <- struct{}{}:
+			default:
+			}
+		}
+
+		p.wg.Wait()
+	})
+
+	return p
 }

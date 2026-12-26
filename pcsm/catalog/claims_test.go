@@ -305,64 +305,6 @@ func (a sourceDropAction) removesEntries() bool {
 	return a == sourceDropCollections || a == sourceDropCollectionsThenRelease || a == sourceDropRelease
 }
 
-// sourceDropCase is a row of [TestApplySourceDropDatabaseAction].
-type sourceDropCase struct {
-	resolution           CollisionResolution
-	class                claimClass
-	selected, afterClone bool
-	// emptied and populated are the actions when the catalog entry of
-	// the source database holds no collection and when it holds one.
-	emptied, populated sourceDropAction
-}
-
-// want returns the action of the row after the two rules that override it.
-func (tt sourceDropCase) want(class claimClass, stale, hasCollections bool) sourceDropAction {
-	switch {
-	case class == claimOther:
-		return sourceDropOtherSource
-	case stale:
-		return sourceDropStale
-	case hasCollections:
-		return tt.populated
-	default:
-		return tt.emptied
-	}
-}
-
-func testSourceDropAction(t *testing.T, tt sourceDropCase, class claimClass, stale, hasCollections bool) {
-	t.Helper()
-
-	pair := databasePair{source: "a", target: "b"}
-	records := map[claimClass]targetClaims{
-		claimNone:  {},
-		claimSame:  {"b": "a"},
-		claimOther: {"b": "x"},
-	}
-	want := tt.want(class, stale, hasCollections)
-
-	// A command beyond the action's own fails the drop.
-	cat, sent := newMockTargetCatalog(t, tt.resolution,
-		mappedResolver(t, map[string]string{pair.source: pair.target}),
-		want.responses(pair.target)...)
-	cat.targetDBs = maps.Clone(records[class])
-	if hasCollections {
-		cat.addCollectionToCatalog(t.Context(), pair.source, "orders", false)
-	}
-
-	require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), pair.source,
-		tt.selected, tt.afterClone, stale))
-
-	wantRecord := maps.Clone(records[class])
-	if want.releases() {
-		delete(wantRecord, pair.target)
-	}
-
-	assert.Equal(t, want.commands(pair.target), sent.all())
-	assert.Equal(t, wantRecord, cat.targetDBs)
-	assert.Equal(t, hasCollections && !want.removesEntries(),
-		cat.CollectionExists(pair.source, "orders"))
-}
-
 // Every combination of resolution, class, selected, afterClone, stale and
 // hasCollections is decided: the rows hold the two classes that can act, for
 // a drop that is not stale, and the loop adds the two overriding rules. The
@@ -424,6 +366,64 @@ func TestApplySourceDropDatabaseAction(t *testing.T) {
 			}
 		}
 	}
+}
+
+// sourceDropCase is a row of [TestApplySourceDropDatabaseAction].
+type sourceDropCase struct {
+	resolution           CollisionResolution
+	class                claimClass
+	selected, afterClone bool
+	// emptied and populated are the actions when the catalog entry of
+	// the source database holds no collection and when it holds one.
+	emptied, populated sourceDropAction
+}
+
+// want returns the action of the row after the two rules that override it.
+func (tt sourceDropCase) want(class claimClass, stale, hasCollections bool) sourceDropAction {
+	switch {
+	case class == claimOther:
+		return sourceDropOtherSource
+	case stale:
+		return sourceDropStale
+	case hasCollections:
+		return tt.populated
+	default:
+		return tt.emptied
+	}
+}
+
+func testSourceDropAction(t *testing.T, tt sourceDropCase, class claimClass, stale, hasCollections bool) {
+	t.Helper()
+
+	pair := databasePair{source: "a", target: "b"}
+	records := map[claimClass]targetClaims{
+		claimNone:  {},
+		claimSame:  {"b": "a"},
+		claimOther: {"b": "x"},
+	}
+	want := tt.want(class, stale, hasCollections)
+
+	// A command beyond the action's own fails the drop.
+	cat, sent := newMockTargetCatalog(t, tt.resolution,
+		mappedResolver(t, map[string]string{pair.source: pair.target}),
+		want.responses(pair.target)...)
+	cat.targetDBs = maps.Clone(records[class])
+	if hasCollections {
+		cat.addCollectionToCatalog(t.Context(), pair.source, "orders", false)
+	}
+
+	require.NoError(t, cat.ApplySourceDropDatabase(t.Context(), pair.source,
+		tt.selected, tt.afterClone, stale))
+
+	wantRecord := maps.Clone(records[class])
+	if want.releases() {
+		delete(wantRecord, pair.target)
+	}
+
+	assert.Equal(t, want.commands(pair.target), sent.all())
+	assert.Equal(t, wantRecord, cat.targetDBs)
+	assert.Equal(t, hasCollections && !want.removesEntries(),
+		cat.CollectionExists(pair.source, "orders"))
 }
 
 // A drop of a source database whose target database is claimed for another

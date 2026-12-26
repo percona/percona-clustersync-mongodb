@@ -77,22 +77,6 @@ type cloneWindowHook struct {
 	inventory  map[string]string // name -> hex UUID
 }
 
-func (h *cloneWindowHook) isPoint(e *event.CommandStartedEvent) bool {
-	switch h.point {
-	case cloneWindowBeforeInventory:
-		return e.CommandName == "listDatabases"
-	case cloneWindowBeforeCopy:
-		if e.CommandName != "listCollections" || e.DatabaseName != h.db {
-			return false
-		}
-		name, ok := e.Command.Lookup("filter", "name").StringValueOK()
-
-		return ok && name == "a"
-	}
-
-	return false
-}
-
 func (h *cloneWindowHook) monitor() *event.CommandMonitor {
 	return &event.CommandMonitor{
 		Started:   h.started,
@@ -134,6 +118,22 @@ func (h *cloneWindowHook) noteInventory(e *event.CommandStartedEvent) {
 	}
 }
 
+func (h *cloneWindowHook) isPoint(e *event.CommandStartedEvent) bool {
+	switch h.point {
+	case cloneWindowBeforeInventory:
+		return e.CommandName == "listDatabases"
+	case cloneWindowBeforeCopy:
+		if e.CommandName != "listCollections" || e.DatabaseName != h.db {
+			return false
+		}
+		name, ok := e.Command.Lookup("filter", "name").StringValueOK()
+
+		return ok && name == "a"
+	}
+
+	return false
+}
+
 func (h *cloneWindowHook) succeeded(_ context.Context, e *event.CommandSucceededEvent) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -161,117 +161,6 @@ func (h *cloneWindowHook) listed() map[string]string {
 	return h.inventory
 }
 
-func cloneWindowUUID(ctx context.Context, t *testing.T, client *mongo.Client, db, coll string) string {
-	t.Helper()
-	spec, err := mdb.GetCollectionSpec(ctx, client, db, coll)
-	require.NoError(t, err)
-	require.NotNil(t, spec.UUID)
-
-	return hex.EncodeToString(spec.UUID.Data)
-}
-
-// cloneWindowState maps every collection of db to its sorted document IDs.
-func cloneWindowState(ctx context.Context, t *testing.T, client *mongo.Client, db string) map[string][]string {
-	t.Helper()
-	names, err := client.Database(db).ListCollectionNames(ctx, bson.D{})
-	require.NoError(t, err)
-	state := make(map[string][]string, len(names))
-	for _, name := range names {
-		cur, err := client.Database(db).Collection(name).Find(ctx, bson.D{})
-		require.NoError(t, err)
-		var docs []struct {
-			ID string `bson:"_id"`
-		}
-		require.NoError(t, cur.All(ctx, &docs))
-		ids := make([]string, 0, len(docs))
-		for _, d := range docs {
-			ids = append(ids, d.ID)
-		}
-		slices.Sort(ids)
-		state[name] = ids
-	}
-
-	return state
-}
-
-func cloneWindowOplogTS(ctx context.Context, t *testing.T, client *mongo.Client, filter bson.D) bson.Timestamp {
-	t.Helper()
-	var entry struct {
-		TS bson.Timestamp `bson:"ts"`
-	}
-	require.NoError(t, client.Database("local").Collection("oplog.rs").
-		FindOne(ctx, filter, options.FindOne().SetSort(bson.D{{Key: "$natural", Value: -1}})).
-		Decode(&entry), "oplog entry %v", filter)
-
-	return entry.TS
-}
-
-// cloneWindowEvents lists the source change events of db from start up to the
-// first marker insert in control, as "op ns uuid".
-func cloneWindowEvents(
-	parent context.Context, t *testing.T, client *mongo.Client, start bson.Timestamp, db, control string,
-) []string {
-	t.Helper()
-	var events []string
-	require.NoError(t, util.CtxWithTimeout(parent, 15*time.Second, func(ctx context.Context) error {
-		stream, err := client.Watch(ctx, mongo.Pipeline{{{Key: "$match", Value: bson.D{
-			{Key: "ns.db", Value: bson.D{{Key: "$in", Value: bson.A{db, control}}}},
-		}}}}, options.ChangeStream().SetStartAtOperationTime(&start).SetShowExpandedEvents(true))
-		require.NoError(t, err)
-		defer func() { require.NoError(t, stream.Close(parent)) }()
-		for stream.Next(ctx) {
-			var change ChangeEvent
-			require.NoError(t, parseChangeEvent(stream.Current, &change))
-			if change.Namespace.Database == control {
-				if change.OperationType == Insert {
-					return nil
-				}
-
-				continue
-			}
-			uuid := "-"
-			if change.CollectionUUID != nil {
-				uuid = hex.EncodeToString(change.CollectionUUID.Data)
-			}
-			events = append(events, fmt.Sprintf("%s %s %s", change.OperationType, change.Namespace, uuid))
-		}
-		require.FailNow(t, "marker event missing", "%v", stream.Err())
-
-		return nil
-	}))
-
-	return events
-}
-
-func cloneWindowDocs(ids []string) []any {
-	docs := make([]any, 0, len(ids))
-	for _, id := range ids {
-		docs = append(docs, bson.D{{Key: "_id", Value: id}})
-	}
-
-	return docs
-}
-
-func cloneWindowRecreate(ctx context.Context, src *mongo.Client, db string) error {
-	err := src.Database(db).CreateCollection(ctx, "a")
-	if err != nil {
-		return errors.Wrap(err, "create new a")
-	}
-
-	_, err = src.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs(cloneWindowU2IDs))
-
-	return errors.Wrap(err, "insert into new a")
-}
-
-func cloneWindowRename(ctx context.Context, src *mongo.Client, db string) error {
-	err := src.Database("admin").RunCommand(ctx, bson.D{
-		{Key: "renameCollection", Value: db + ".a"},
-		{Key: "to", Value: db + ".b"},
-	}).Err()
-
-	return errors.Wrap(err, "rename a to b")
-}
-
 // cloneWindowShape is one rule of matching clone-window events to the
 // generation the clone copied (ADR 0003), named after the rule; window is the
 // source sequence that motivates it.
@@ -294,52 +183,50 @@ type cloneWindowShape struct {
 //nolint:gochecknoglobals // fixed document set shared by the scenario table
 var cloneWindowOtherIDs = []string{"d_0", "d_1", "d_2"}
 
-func cloneWindowRenameColl(ctx context.Context, src *mongo.Client, db, from, to string) error {
-	err := src.Database("admin").RunCommand(ctx, bson.D{
-		{Key: "renameCollection", Value: db + "." + from},
-		{Key: "to", Value: db + "." + to},
-	}).Err()
-
-	return errors.Wrapf(err, "rename %s to %s", from, to)
-}
-
 // cloneWindowStep writes to source database db.
 type cloneWindowStep func(ctx context.Context, src *mongo.Client, db string) error
 
-// cloneWindowSteps runs steps in order and stops at the first error.
-func cloneWindowSteps(steps ...cloneWindowStep) cloneWindowStep {
-	return func(ctx context.Context, src *mongo.Client, db string) error {
-		for _, step := range steps {
-			err := step(ctx, src, db)
-			if err != nil {
-				return err
+// TestCloneThenRepl_GenerationChangeInCloneWindow runs a real clone and the
+// change replication that catches up from its anchor, with source writes
+// landing at an exact point of the clone's command sequence. Each row is one
+// rule of matching a clone-window event to the generation the clone copied,
+// by the event's source UUID (ADR 0003); every row asserts the whole target
+// against the source.
+//
+// The scenario that motivated the rules: after the anchor and before the
+// inventory, db.a (u1, holding pre-anchor documents) is renamed to db.b and a
+// new db.a (u2) is created and written. The inventory lists b(u1) and a(u2)
+// and the clone copies both; catch-up then replayed the rename over the copy
+// of u2.
+//
+// The controls remove one precondition each and must stay green: the same
+// writes after the inventory, a rename without a recreate, or no rename.
+//
+//nolint:paralleltest // One source/target container pair shared by serial subtests.
+func TestCloneThenRepl_GenerationChangeInCloneWindow(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 6*time.Minute, func(ctx context.Context) error {
+		sourceURI := newReplTestReplicaSet(ctx, t)
+		source := connectReplTestClient(ctx, t, sourceURI, nil)
+		targetURI := newReplTestReplicaSet(ctx, t)
+		ver, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+
+		sequence := 0
+		for _, resolution := range []catalog.CollisionResolution{
+			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
+		} {
+			for _, shape := range cloneWindowShapes() {
+				t.Run(fmt.Sprintf("%s/%s", resolution, shape.name), func(t *testing.T) {
+					sequence++
+					testCloneWindowShape(ctx, t, source, sourceURI, targetURI, ver, resolution, shape,
+						fmt.Sprintf("clone_window_%d", sequence))
+				})
 			}
 		}
 
 		return nil
-	}
-}
-
-func cloneWindowInsert(coll string, ids ...string) cloneWindowStep {
-	return func(ctx context.Context, src *mongo.Client, db string) error {
-		_, err := src.Database(db).Collection(coll).InsertMany(ctx, cloneWindowDocs(ids))
-
-		return errors.Wrapf(err, "insert into %s", coll)
-	}
-}
-
-func cloneWindowDrop(coll string) cloneWindowStep {
-	return func(ctx context.Context, src *mongo.Client, db string) error {
-		err := src.Database(db).Collection(coll).Drop(ctx)
-
-		return errors.Wrapf(err, "drop %s", coll)
-	}
-}
-
-func cloneWindowMove(from, to string) cloneWindowStep {
-	return func(ctx context.Context, src *mongo.Client, db string) error {
-		return cloneWindowRenameColl(ctx, src, db, from, to)
-	}
+	}))
 }
 
 func cloneWindowShapes() []cloneWindowShape {
@@ -548,47 +435,60 @@ func cloneWindowShapes() []cloneWindowShape {
 	}
 }
 
-// TestCloneThenRepl_GenerationChangeInCloneWindow runs a real clone and the
-// change replication that catches up from its anchor, with source writes
-// landing at an exact point of the clone's command sequence. Each row is one
-// rule of matching a clone-window event to the generation the clone copied,
-// by the event's source UUID (ADR 0003); every row asserts the whole target
-// against the source.
-//
-// The scenario that motivated the rules: after the anchor and before the
-// inventory, db.a (u1, holding pre-anchor documents) is renamed to db.b and a
-// new db.a (u2) is created and written. The inventory lists b(u1) and a(u2)
-// and the clone copies both; catch-up then replayed the rename over the copy
-// of u2.
-//
-// The controls remove one precondition each and must stay green: the same
-// writes after the inventory, a rename without a recreate, or no rename.
-//
-//nolint:paralleltest // One source/target container pair shared by serial subtests.
-func TestCloneThenRepl_GenerationChangeInCloneWindow(t *testing.T) {
-	require.NoError(t, util.CtxWithTimeout(t.Context(), 6*time.Minute, func(ctx context.Context) error {
-		sourceURI := newReplTestReplicaSet(ctx, t)
-		source := connectReplTestClient(ctx, t, sourceURI, nil)
-		targetURI := newReplTestReplicaSet(ctx, t)
-		ver, err := mdb.Version(ctx, source)
-		require.NoError(t, err)
-
-		sequence := 0
-		for _, resolution := range []catalog.CollisionResolution{
-			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
-			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
-		} {
-			for _, shape := range cloneWindowShapes() {
-				t.Run(fmt.Sprintf("%s/%s", resolution, shape.name), func(t *testing.T) {
-					sequence++
-					testCloneWindowShape(ctx, t, source, sourceURI, targetURI, ver, resolution, shape,
-						fmt.Sprintf("clone_window_%d", sequence))
-				})
+// cloneWindowSteps runs steps in order and stops at the first error.
+func cloneWindowSteps(steps ...cloneWindowStep) cloneWindowStep {
+	return func(ctx context.Context, src *mongo.Client, db string) error {
+		for _, step := range steps {
+			err := step(ctx, src, db)
+			if err != nil {
+				return err
 			}
 		}
 
 		return nil
-	}))
+	}
+}
+
+func cloneWindowRename(ctx context.Context, src *mongo.Client, db string) error {
+	err := src.Database("admin").RunCommand(ctx, bson.D{
+		{Key: "renameCollection", Value: db + ".a"},
+		{Key: "to", Value: db + ".b"},
+	}).Err()
+
+	return errors.Wrap(err, "rename a to b")
+}
+
+func cloneWindowRecreate(ctx context.Context, src *mongo.Client, db string) error {
+	err := src.Database(db).CreateCollection(ctx, "a")
+	if err != nil {
+		return errors.Wrap(err, "create new a")
+	}
+
+	_, err = src.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs(cloneWindowU2IDs))
+
+	return errors.Wrap(err, "insert into new a")
+}
+
+func cloneWindowDrop(coll string) cloneWindowStep {
+	return func(ctx context.Context, src *mongo.Client, db string) error {
+		err := src.Database(db).Collection(coll).Drop(ctx)
+
+		return errors.Wrapf(err, "drop %s", coll)
+	}
+}
+
+func cloneWindowInsert(coll string, ids ...string) cloneWindowStep {
+	return func(ctx context.Context, src *mongo.Client, db string) error {
+		_, err := src.Database(db).Collection(coll).InsertMany(ctx, cloneWindowDocs(ids))
+
+		return errors.Wrapf(err, "insert into %s", coll)
+	}
+}
+
+func cloneWindowMove(from, to string) cloneWindowStep {
+	return func(ctx context.Context, src *mongo.Client, db string) error {
+		return cloneWindowRenameColl(ctx, src, db, from, to)
+	}
 }
 
 func testCloneWindowShape(
@@ -693,6 +593,55 @@ func testCloneWindowShape(
 		"target after catch-up from anchor %v (replay sent %d renameCollection, %d drop)",
 		status.StartTS, commands.count("admin", "renameCollection"), commands.count(db, "drop"))
 	require.NoError(t, f.r.Status().Err)
+}
+
+func cloneWindowOplogTS(ctx context.Context, t *testing.T, client *mongo.Client, filter bson.D) bson.Timestamp {
+	t.Helper()
+	var entry struct {
+		TS bson.Timestamp `bson:"ts"`
+	}
+	require.NoError(t, client.Database("local").Collection("oplog.rs").
+		FindOne(ctx, filter, options.FindOne().SetSort(bson.D{{Key: "$natural", Value: -1}})).
+		Decode(&entry), "oplog entry %v", filter)
+
+	return entry.TS
+}
+
+// cloneWindowEvents lists the source change events of db from start up to the
+// first marker insert in control, as "op ns uuid".
+func cloneWindowEvents(
+	parent context.Context, t *testing.T, client *mongo.Client, start bson.Timestamp, db, control string,
+) []string {
+	t.Helper()
+	var events []string
+	require.NoError(t, util.CtxWithTimeout(parent, 15*time.Second, func(ctx context.Context) error {
+		stream, err := client.Watch(ctx, mongo.Pipeline{{{Key: "$match", Value: bson.D{
+			{Key: "ns.db", Value: bson.D{{Key: "$in", Value: bson.A{db, control}}}},
+		}}}}, options.ChangeStream().SetStartAtOperationTime(&start).SetShowExpandedEvents(true))
+		require.NoError(t, err)
+		defer func() { require.NoError(t, stream.Close(parent)) }()
+		for stream.Next(ctx) {
+			var change ChangeEvent
+			require.NoError(t, parseChangeEvent(stream.Current, &change))
+			if change.Namespace.Database == control {
+				if change.OperationType == Insert {
+					return nil
+				}
+
+				continue
+			}
+			uuid := "-"
+			if change.CollectionUUID != nil {
+				uuid = hex.EncodeToString(change.CollectionUUID.Data)
+			}
+			events = append(events, fmt.Sprintf("%s %s %s", change.OperationType, change.Namespace, uuid))
+		}
+		require.FailNow(t, "marker event missing", "%v", stream.Err())
+
+		return nil
+	}))
+
+	return events
 }
 
 // wantInventory returns what the inventory of db lists: the UUID by collection
@@ -888,4 +837,55 @@ func TestCloneThenRepl_RenameOntoCopiedSibling(t *testing.T) {
 
 		return nil
 	}))
+}
+
+func cloneWindowDocs(ids []string) []any {
+	docs := make([]any, 0, len(ids))
+	for _, id := range ids {
+		docs = append(docs, bson.D{{Key: "_id", Value: id}})
+	}
+
+	return docs
+}
+
+func cloneWindowRenameColl(ctx context.Context, src *mongo.Client, db, from, to string) error {
+	err := src.Database("admin").RunCommand(ctx, bson.D{
+		{Key: "renameCollection", Value: db + "." + from},
+		{Key: "to", Value: db + "." + to},
+	}).Err()
+
+	return errors.Wrapf(err, "rename %s to %s", from, to)
+}
+
+func cloneWindowUUID(ctx context.Context, t *testing.T, client *mongo.Client, db, coll string) string {
+	t.Helper()
+	spec, err := mdb.GetCollectionSpec(ctx, client, db, coll)
+	require.NoError(t, err)
+	require.NotNil(t, spec.UUID)
+
+	return hex.EncodeToString(spec.UUID.Data)
+}
+
+// cloneWindowState maps every collection of db to its sorted document IDs.
+func cloneWindowState(ctx context.Context, t *testing.T, client *mongo.Client, db string) map[string][]string {
+	t.Helper()
+	names, err := client.Database(db).ListCollectionNames(ctx, bson.D{})
+	require.NoError(t, err)
+	state := make(map[string][]string, len(names))
+	for _, name := range names {
+		cur, err := client.Database(db).Collection(name).Find(ctx, bson.D{})
+		require.NoError(t, err)
+		var docs []struct {
+			ID string `bson:"_id"`
+		}
+		require.NoError(t, cur.All(ctx, &docs))
+		ids := make([]string, 0, len(docs))
+		for _, d := range docs {
+			ids = append(ids, d.ID)
+		}
+		slices.Sort(ids)
+		state[name] = ids
+	}
+
+	return state
 }

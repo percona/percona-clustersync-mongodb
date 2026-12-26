@@ -145,15 +145,6 @@ func TestPairShards(t *testing.T) {
 	}
 }
 
-func shardLoads(assignment []string, sizes []int64) map[string]int64 {
-	loads := map[string]int64{}
-	for i, s := range assignment {
-		loads[s] += sizes[i]
-	}
-
-	return loads
-}
-
 func TestAssignLargestFirst(t *testing.T) {
 	t.Parallel()
 
@@ -240,6 +231,15 @@ func TestAssignLargestFirst(t *testing.T) {
 		assignment := newShardSizes().assignLargestFirst([]int64{5, 3, 8}, []string{"only"})
 		assert.Equal(t, []string{"only", "only", "only"}, assignment)
 	})
+}
+
+func shardLoads(assignment []string, sizes []int64) map[string]int64 {
+	loads := map[string]int64{}
+	for i, s := range assignment {
+		loads[s] += sizes[i]
+	}
+
+	return loads
 }
 
 // TestAssignLargestFirstZeroSizeChunks covers chunks whose estimate is zero:

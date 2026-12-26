@@ -110,53 +110,27 @@ func newWireCommand(e *event.CommandStartedEvent) wireCommand {
 	return cmd
 }
 
-func newWireGuard(cmd wireCommand, payload bson.Raw) wireGuard {
-	guard := wireGuard{Command: cmd}
-	if subtype, data, ok := payload.Lookup("collectionUUID").BinaryOK(); ok {
-		guard.UUID = &bson.Binary{Subtype: subtype, Data: slices.Clone(data)}
-	}
-	dropTarget := payload.Lookup("dropTarget")
-	if dropTarget.Type != 0 {
-		guard.DropTarget = bson.RawValue{Type: dropTarget.Type, Value: slices.Clone(dropTarget.Value)}
-	}
-
-	return guard
-}
-
-func (w *wireCommands) all() []wireCommand {
-	w.lock.Lock()
-	defer w.lock.Unlock()
-
-	return slices.Clone(w.sent)
-}
-
-// addressing returns the commands that address database db: sent to it,
-// naming one of its collections in their payload, as a client-level
-// bulkWrite, a renameCollection and a shardCollection do, or asking the
-// target about it, as the listDatabases of an occupancy check does.
-func addressing(sent []wireCommand, db string) []wireCommand {
-	var found []wireCommand
-
-	for _, cmd := range sent {
-		named := slices.ContainsFunc(cmd.Namespaces, func(ns string) bool {
-			return strings.HasPrefix(ns, db+".")
-		})
-		if cmd.Database == db || named || probes(cmd, db) {
-			found = append(found, cmd)
-		}
+// bulkWritePayload returns the namespaces of a client-level bulkWrite's nsInfo
+// payload, in order, and the number of its operations.
+func bulkWritePayload(command bson.Raw) ([]string, int) {
+	var payload struct {
+		Ops    []bson.Raw `bson:"ops"`
+		NSInfo []struct {
+			NS string `bson:"ns"`
+		} `bson:"nsInfo"`
 	}
 
-	return found
-}
+	err := bson.Unmarshal(command, &payload)
+	if err != nil {
+		return []string{"undecodable bulkWrite: " + err.Error()}, 0
+	}
 
-// probes reports whether cmd is a listDatabases that asks the target about
-// database db. It is sent to admin and names the database in its filter only:
-// the check of a target database the migration has not claimed sends one that
-// names it alone. One whose filter names no database asks about every
-// database.
-func probes(cmd wireCommand, db string) bool {
-	return cmd.Name == "listDatabases" &&
-		(slices.Contains(cmd.Probes, db) || slices.Contains(cmd.Probes, everyDatabase))
+	namespaces := make([]string, len(payload.NSInfo))
+	for i, info := range payload.NSInfo {
+		namespaces[i] = info.NS
+	}
+
+	return namespaces, len(payload.Ops)
 }
 
 // filteredNames returns the names a {name: "x"} or {name: {$in: [...]}}
@@ -242,231 +216,24 @@ func probedDatabases(command bson.Raw) []string {
 	return dbs
 }
 
-// bulkWritePayload returns the namespaces of a client-level bulkWrite's nsInfo
-// payload, in order, and the number of its operations.
-func bulkWritePayload(command bson.Raw) ([]string, int) {
-	var payload struct {
-		Ops    []bson.Raw `bson:"ops"`
-		NSInfo []struct {
-			NS string `bson:"ns"`
-		} `bson:"nsInfo"`
+func newWireGuard(cmd wireCommand, payload bson.Raw) wireGuard {
+	guard := wireGuard{Command: cmd}
+	if subtype, data, ok := payload.Lookup("collectionUUID").BinaryOK(); ok {
+		guard.UUID = &bson.Binary{Subtype: subtype, Data: slices.Clone(data)}
+	}
+	dropTarget := payload.Lookup("dropTarget")
+	if dropTarget.Type != 0 {
+		guard.DropTarget = bson.RawValue{Type: dropTarget.Type, Value: slices.Clone(dropTarget.Value)}
 	}
 
-	err := bson.Unmarshal(command, &payload)
-	if err != nil {
-		return []string{"undecodable bulkWrite: " + err.Error()}, 0
-	}
-
-	namespaces := make([]string, len(payload.NSInfo))
-	for i, info := range payload.NSInfo {
-		namespaces[i] = info.NS
-	}
-
-	return namespaces, len(payload.Ops)
+	return guard
 }
 
-// newScriptedClient returns a client on the driver's mock deployment, which
-// answers with responses in order, and the record of every command sent to
-// it. A command beyond the responses fails.
-func newScriptedClient(t *testing.T, responses ...bson.D) (*mongo.Client, *wireCommands) {
-	t.Helper()
+func (w *wireCommands) all() []wireCommand {
+	w.lock.Lock()
+	defer w.lock.Unlock()
 
-	sent := &wireCommands{}
-	opts := options.Client().SetMonitor(&event.CommandMonitor{Started: sent.started})
-	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment",
-		drivertest.NewMockDeployment(responses...)))
-
-	client, err := mongo.Connect(opts)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
-
-	return client, sent
-}
-
-// A scripted run must never wait on the retry loops: a response the script
-// misses fails the test instead of hanging it.
-func scriptedContext(t *testing.T, logs *bytes.Buffer) context.Context {
-	t.Helper()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	t.Cleanup(cancel)
-
-	logger := zerolog.New(logs)
-
-	return logger.WithContext(ctx)
-}
-
-// repairLog is the namespace attributes of one fallback or repair log line.
-type repairLog struct {
-	NS       string `json:"ns"`
-	TargetNS string `json:"targetNs"`
-}
-
-// repairLogs returns the namespace attributes of every logged line that
-// carries a namespace, in order.
-func repairLogs(t *testing.T, logs *bytes.Buffer) []repairLog {
-	t.Helper()
-
-	var lines []repairLog
-
-	for line := range bytes.Lines(logs.Bytes()) {
-		var entry repairLog
-		require.NoError(t, json.Unmarshal(line, &entry))
-
-		if entry.NS != "" || entry.TargetNS != "" {
-			lines = append(lines, entry)
-		}
-	}
-
-	return lines
-}
-
-// clientBulkWriteFailure is the target's answer to a client-level bulkWrite
-// whose operation at index failed with code.
-func clientBulkWriteFailure(index, code int32) bson.D {
-	return bson.D{
-		{"ok", 1},
-		{"cursor", bson.D{
-			{"id", int64(0)},
-			{"ns", "admin.$cmd.bulkWrite"},
-			{"firstBatch", bson.A{bson.D{
-				{"ok", 0}, {"idx", index}, {"code", code}, {"errmsg", "scripted failure"}, {"n", int32(0)},
-			}}},
-		}},
-		{"nErrors", int32(1)},
-		{"nInserted", int32(0)},
-		{"nMatched", int32(0)},
-		{"nModified", int32(0)},
-		{"nUpserted", int32(0)},
-		{"nDeleted", int32(0)},
-	}
-}
-
-// clientBulkWriteSuccess is the target's answer to a client-level bulkWrite
-// that applied every operation.
-func clientBulkWriteSuccess() bson.D {
-	return bson.D{
-		{"ok", 1},
-		{"cursor", bson.D{
-			{"id", int64(0)},
-			{"ns", "admin.$cmd.bulkWrite"},
-			{"firstBatch", bson.A{}},
-		}},
-		{"nErrors", int32(0)},
-		{"nInserted", int32(0)},
-		{"nMatched", int32(0)},
-		{"nModified", int32(0)},
-		{"nUpserted", int32(0)},
-		{"nDeleted", int32(0)},
-	}
-}
-
-// writeCommandFailure is the target's answer to a collection-level write
-// command whose operation at index failed with code.
-func writeCommandFailure(index, code int32) bson.D {
-	return bson.D{
-		{"ok", 1},
-		{"n", int32(0)},
-		{"writeErrors", bson.A{bson.D{
-			{"index", index}, {"code", code}, {"errmsg", "scripted failure"},
-		}}},
-	}
-}
-
-// writeCommandSuccess is the answer to a write command that applied one
-// operation.
-func writeCommandSuccess() bson.D {
-	return bson.D{{"ok", 1}, {"n", int32(1)}, {"nModified", int32(1)}}
-}
-
-// sourceFind is the source's answer to the repair's re-read of ns: the given
-// documents, none when the document is gone.
-func sourceFind(ns string, docs ...bson.D) bson.D {
-	batch := make(bson.A, len(docs))
-	for i, doc := range docs {
-		batch[i] = doc
-	}
-
-	return bson.D{
-		{"ok", 1},
-		{"cursor", bson.D{{"id", int64(0)}, {"ns", ns}, {"firstBatch", batch}}},
-	}
-}
-
-// chainResolver maps a to b and b to c, and src to dst. Under the chain a
-// name resolved twice, or a source namespace taken from a target name, ends
-// in a database the right answer never names.
-func chainResolver(t *testing.T) sel.Resolver {
-	t.Helper()
-
-	resolver, err := sel.NewResolver(nil, nil, map[string]string{"a": "b", "b": "c", "src": "dst"})
-	require.NoError(t, err)
-
-	return resolver
-}
-
-func testInsert(id any) *InsertEvent {
-	raw, err := bson.Marshal(bson.D{{"_id", id}})
-	if err != nil {
-		panic(err)
-	}
-
-	return &InsertEvent{DocumentKey: bson.D{{"_id", id}}, FullDocument: raw}
-}
-
-func testUpdate(id any) *UpdateEvent {
-	return &UpdateEvent{
-		DocumentKey:       bson.D{{"_id", id}},
-		UpdateDescription: UpdateDescription{UpdatedFields: bson.D{{"arr.0.x", 1}}},
-	}
-}
-
-// testUpdateWithFollowUps is an update the writers split into three models:
-// the truncation, and one follow-up each for the conflicting set and unset.
-func testUpdateWithFollowUps(id any) *UpdateEvent {
-	return &UpdateEvent{
-		DocumentKey: bson.D{{"_id", id}},
-		UpdateDescription: UpdateDescription{
-			TruncatedArrays: []struct {
-				Field   string `bson:"field"`
-				NewSize int32  `bson:"newSize"`
-			}{{Field: "arr", NewSize: 4}},
-			UpdatedFields: bson.D{{"arr.0", 1}},
-			RemovedFields: []string{"arr.1.x"},
-		},
-	}
-}
-
-func testDelete(id any) *DeleteEvent {
-	return &DeleteEvent{DocumentKey: bson.D{{"_id", id}}}
-}
-
-func testReplace(t *testing.T, id any) *ReplaceEvent {
-	t.Helper()
-
-	raw, err := bson.Marshal(bson.D{{"_id", id}})
-	require.NoError(t, err)
-
-	return &ReplaceEvent{DocumentKey: raw, FullDocument: raw}
-}
-
-func namespace(db, coll string) catalog.Namespace {
-	return catalog.Namespace{Database: db, Collection: coll}
-}
-
-// requireAligned fails unless the client writer holds exactly one source
-// namespace per model, each model addressing the resolved target database of
-// the source namespace at its index.
-func requireAligned(t *testing.T, cbw *clientBulkWrite, want ...catalog.Namespace) {
-	t.Helper()
-
-	require.Equal(t, want, slices.Clone(cbw.sources))
-	require.Len(t, cbw.writes, len(want))
-
-	for i, source := range want {
-		assert.Equal(t, cbw.resolver.Target(source.Database), cbw.writes[i].Database, "model %d database", i)
-		assert.Equal(t, source.Collection, cbw.writes[i].Collection, "model %d collection", i)
-	}
+	return slices.Clone(w.sent)
 }
 
 // Every model the client writer builds addresses the resolved target
@@ -538,6 +305,15 @@ func TestClientBulkWrite_KeepsSourceNamespacePerModel(t *testing.T) {
 
 		requireAligned(t, cbw, ns)
 	})
+}
+
+func testReplace(t *testing.T, id any) *ReplaceEvent {
+	t.Helper()
+
+	raw, err := bson.Marshal(bson.D{{"_id", id}})
+	require.NoError(t, err)
+
+	return &ReplaceEvent{DocumentKey: raw, FullDocument: raw}
 }
 
 // A successful Do clears the source namespaces with the models, so the next
@@ -819,6 +595,18 @@ func TestCollectionBulkWrite_RepairUsesTheSourceNamespace(t *testing.T) {
 	}
 }
 
+// writeCommandFailure is the target's answer to a collection-level write
+// command whose operation at index failed with code.
+func writeCommandFailure(index, code int32) bson.D {
+	return bson.D{
+		{"ok", 1},
+		{"n", int32(0)},
+		{"writeErrors", bson.A{bson.D{
+			{"index", index}, {"code", code}, {"errmsg", "scripted failure"},
+		}}},
+	}
+}
+
 // The resolver given to the pool reaches every bulk writer its workers
 // build, for both writer kinds.
 func TestWorkerPool_BulkWritersResolveTheTargetDatabase(t *testing.T) {
@@ -935,4 +723,216 @@ func TestAddressingFindsCommandsNamingTheDatabase(t *testing.T) {
 	})
 	assert.Equal(t, []wireCommand{{Name: "listCollections", Database: "b", Namespaces: []string{"b.orders", "b.archive"}}},
 		w.all())
+}
+
+// chainResolver maps a to b and b to c, and src to dst. Under the chain a
+// name resolved twice, or a source namespace taken from a target name, ends
+// in a database the right answer never names.
+func chainResolver(t *testing.T) sel.Resolver {
+	t.Helper()
+
+	resolver, err := sel.NewResolver(nil, nil, map[string]string{"a": "b", "b": "c", "src": "dst"})
+	require.NoError(t, err)
+
+	return resolver
+}
+
+func namespace(db, coll string) catalog.Namespace {
+	return catalog.Namespace{Database: db, Collection: coll}
+}
+
+func testInsert(id any) *InsertEvent {
+	raw, err := bson.Marshal(bson.D{{"_id", id}})
+	if err != nil {
+		panic(err)
+	}
+
+	return &InsertEvent{DocumentKey: bson.D{{"_id", id}}, FullDocument: raw}
+}
+
+// testUpdateWithFollowUps is an update the writers split into three models:
+// the truncation, and one follow-up each for the conflicting set and unset.
+func testUpdateWithFollowUps(id any) *UpdateEvent {
+	return &UpdateEvent{
+		DocumentKey: bson.D{{"_id", id}},
+		UpdateDescription: UpdateDescription{
+			TruncatedArrays: []struct {
+				Field   string `bson:"field"`
+				NewSize int32  `bson:"newSize"`
+			}{{Field: "arr", NewSize: 4}},
+			UpdatedFields: bson.D{{"arr.0", 1}},
+			RemovedFields: []string{"arr.1.x"},
+		},
+	}
+}
+
+func testDelete(id any) *DeleteEvent {
+	return &DeleteEvent{DocumentKey: bson.D{{"_id", id}}}
+}
+
+func testUpdate(id any) *UpdateEvent {
+	return &UpdateEvent{
+		DocumentKey:       bson.D{{"_id", id}},
+		UpdateDescription: UpdateDescription{UpdatedFields: bson.D{{"arr.0.x", 1}}},
+	}
+}
+
+// requireAligned fails unless the client writer holds exactly one source
+// namespace per model, each model addressing the resolved target database of
+// the source namespace at its index.
+func requireAligned(t *testing.T, cbw *clientBulkWrite, want ...catalog.Namespace) {
+	t.Helper()
+
+	require.Equal(t, want, slices.Clone(cbw.sources))
+	require.Len(t, cbw.writes, len(want))
+
+	for i, source := range want {
+		assert.Equal(t, cbw.resolver.Target(source.Database), cbw.writes[i].Database, "model %d database", i)
+		assert.Equal(t, source.Collection, cbw.writes[i].Collection, "model %d collection", i)
+	}
+}
+
+// newScriptedClient returns a client on the driver's mock deployment, which
+// answers with responses in order, and the record of every command sent to
+// it. A command beyond the responses fails.
+func newScriptedClient(t *testing.T, responses ...bson.D) (*mongo.Client, *wireCommands) {
+	t.Helper()
+
+	sent := &wireCommands{}
+	opts := options.Client().SetMonitor(&event.CommandMonitor{Started: sent.started})
+	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment",
+		drivertest.NewMockDeployment(responses...)))
+
+	client, err := mongo.Connect(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
+
+	return client, sent
+}
+
+// clientBulkWriteSuccess is the target's answer to a client-level bulkWrite
+// that applied every operation.
+func clientBulkWriteSuccess() bson.D {
+	return bson.D{
+		{"ok", 1},
+		{"cursor", bson.D{
+			{"id", int64(0)},
+			{"ns", "admin.$cmd.bulkWrite"},
+			{"firstBatch", bson.A{}},
+		}},
+		{"nErrors", int32(0)},
+		{"nInserted", int32(0)},
+		{"nMatched", int32(0)},
+		{"nModified", int32(0)},
+		{"nUpserted", int32(0)},
+		{"nDeleted", int32(0)},
+	}
+}
+
+// A scripted run must never wait on the retry loops: a response the script
+// misses fails the test instead of hanging it.
+func scriptedContext(t *testing.T, logs *bytes.Buffer) context.Context {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	t.Cleanup(cancel)
+
+	logger := zerolog.New(logs)
+
+	return logger.WithContext(ctx)
+}
+
+// clientBulkWriteFailure is the target's answer to a client-level bulkWrite
+// whose operation at index failed with code.
+func clientBulkWriteFailure(index, code int32) bson.D {
+	return bson.D{
+		{"ok", 1},
+		{"cursor", bson.D{
+			{"id", int64(0)},
+			{"ns", "admin.$cmd.bulkWrite"},
+			{"firstBatch", bson.A{bson.D{
+				{"ok", 0}, {"idx", index}, {"code", code}, {"errmsg", "scripted failure"}, {"n", int32(0)},
+			}}},
+		}},
+		{"nErrors", int32(1)},
+		{"nInserted", int32(0)},
+		{"nMatched", int32(0)},
+		{"nModified", int32(0)},
+		{"nUpserted", int32(0)},
+		{"nDeleted", int32(0)},
+	}
+}
+
+// writeCommandSuccess is the answer to a write command that applied one
+// operation.
+func writeCommandSuccess() bson.D {
+	return bson.D{{"ok", 1}, {"n", int32(1)}, {"nModified", int32(1)}}
+}
+
+// sourceFind is the source's answer to the repair's re-read of ns: the given
+// documents, none when the document is gone.
+func sourceFind(ns string, docs ...bson.D) bson.D {
+	batch := make(bson.A, len(docs))
+	for i, doc := range docs {
+		batch[i] = doc
+	}
+
+	return bson.D{
+		{"ok", 1},
+		{"cursor", bson.D{{"id", int64(0)}, {"ns", ns}, {"firstBatch", batch}}},
+	}
+}
+
+// repairLog is the namespace attributes of one fallback or repair log line.
+type repairLog struct {
+	NS       string `json:"ns"`
+	TargetNS string `json:"targetNs"`
+}
+
+// repairLogs returns the namespace attributes of every logged line that
+// carries a namespace, in order.
+func repairLogs(t *testing.T, logs *bytes.Buffer) []repairLog {
+	t.Helper()
+
+	var lines []repairLog
+
+	for line := range bytes.Lines(logs.Bytes()) {
+		var entry repairLog
+		require.NoError(t, json.Unmarshal(line, &entry))
+
+		if entry.NS != "" || entry.TargetNS != "" {
+			lines = append(lines, entry)
+		}
+	}
+
+	return lines
+}
+
+// addressing returns the commands that address database db: sent to it,
+// naming one of its collections in their payload, as a client-level
+// bulkWrite, a renameCollection and a shardCollection do, or asking the
+// target about it, as the listDatabases of an occupancy check does.
+func addressing(sent []wireCommand, db string) []wireCommand {
+	var found []wireCommand
+
+	for _, cmd := range sent {
+		named := slices.ContainsFunc(cmd.Namespaces, func(ns string) bool {
+			return strings.HasPrefix(ns, db+".")
+		})
+		if cmd.Database == db || named || probes(cmd, db) {
+			found = append(found, cmd)
+		}
+	}
+
+	return found
+}
+
+// probes reports whether cmd is a listDatabases that asks the target about
+// database db. It is sent to admin and names the database in its filter only:
+// the check of a target database the migration has not claimed sends one that
+// names it alone. One whose filter names no database asks about every
+// database.
+func probes(cmd wireCommand, db string) bool {
+	return cmd.Name == "listDatabases" &&
+		(slices.Contains(cmd.Probes, db) || slices.Contains(cmd.Probes, everyDatabase))
 }

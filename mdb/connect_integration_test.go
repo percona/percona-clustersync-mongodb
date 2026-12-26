@@ -28,42 +28,6 @@ import (
 // advertised member host is unreachable at the mapped port.
 var integrationURI string //nolint:gochecknoglobals // test fixture set by TestMain
 
-func mongoImage() string {
-	version := os.Getenv("MONGO_VERSION")
-	if version == "" {
-		version = "8.0.29-13"
-	}
-
-	return "percona/percona-server-mongodb:" + version
-}
-
-// startMongod starts a standalone mongod container and returns its URI.
-func startMongod(ctx context.Context, extraArgs ...string) (*testcontainers.DockerContainer, string, error) {
-	cmd := append([]string{"mongod", "--quiet", "--bind_ip_all", "--port", "27017"}, extraArgs...)
-
-	mongod, err := testcontainers.Run(ctx, mongoImage(),
-		testcontainers.WithExposedPorts("27017/tcp"),
-		testcontainers.WithCmd(cmd...),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("Waiting for connections").WithStartupTimeout(60*time.Second),
-		))
-	if err != nil {
-		return nil, "", fmt.Errorf("start mongod container: %w", err)
-	}
-
-	host, err := mongod.Host(ctx)
-	if err != nil {
-		return mongod, "", fmt.Errorf("container host: %w", err)
-	}
-
-	port, err := mongod.MappedPort(ctx, "27017/tcp")
-	if err != nil {
-		return mongod, "", fmt.Errorf("container mapped port: %w", err)
-	}
-
-	return mongod, "mongodb://" + net.JoinHostPort(host, port.Port()), nil
-}
-
 func TestMain(m *testing.M) {
 	ctx := context.Background()
 
@@ -256,4 +220,40 @@ func TestGetFCV_LoweredAndTransition(t *testing.T) {
 
 		return nil
 	}))
+}
+
+// startMongod starts a standalone mongod container and returns its URI.
+func startMongod(ctx context.Context, extraArgs ...string) (*testcontainers.DockerContainer, string, error) {
+	cmd := append([]string{"mongod", "--quiet", "--bind_ip_all", "--port", "27017"}, extraArgs...)
+
+	mongod, err := testcontainers.Run(ctx, mongoImage(),
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(cmd...),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(60*time.Second),
+		))
+	if err != nil {
+		return nil, "", fmt.Errorf("start mongod container: %w", err)
+	}
+
+	host, err := mongod.Host(ctx)
+	if err != nil {
+		return mongod, "", fmt.Errorf("container host: %w", err)
+	}
+
+	port, err := mongod.MappedPort(ctx, "27017/tcp")
+	if err != nil {
+		return mongod, "", fmt.Errorf("container mapped port: %w", err)
+	}
+
+	return mongod, "mongodb://" + net.JoinHostPort(host, port.Port()), nil
+}
+
+func mongoImage() string {
+	version := os.Getenv("MONGO_VERSION")
+	if version == "" {
+		version = "8.0.29-13"
+	}
+
+	return "percona/percona-server-mongodb:" + version
 }

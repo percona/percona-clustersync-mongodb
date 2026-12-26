@@ -73,21 +73,6 @@ func (v *vacateCatalog) Rename(ctx context.Context, db, coll, toDB, toColl strin
 	return nil
 }
 
-// mockCollectionNamed is the source's answer to a lookup of a collection by
-// UUID: the collection's current name, or no collection when name is empty.
-func mockCollectionNamed(name string, uuid *bson.Binary) bson.D {
-	if name == "" {
-		return mockCursor("a.$cmd.listCollections")
-	}
-
-	return mockCursor("a.$cmd.listCollections", bson.D{
-		{"name", name},
-		{"type", "collection"},
-		{"options", bson.D{}},
-		{"info", bson.D{{"readOnly", false}, {"uuid", *uuid}}},
-	})
-}
-
 // A copy that follows its source collection to a new name is moved there only
 // when the target can hold that name under the mapping. The check comes
 // before anything is dropped or moved, the copy in the way at the new name
@@ -180,25 +165,6 @@ func TestVacate_ChecksTheTargetNamespaceOfTheMove(t *testing.T) {
 	}
 }
 
-// captureProcessLog sends the process logger, which log.New scopes, to the
-// returned buffer until the test ends. The test must not run in parallel.
-func captureProcessLog(t *testing.T) *bytes.Buffer {
-	t.Helper()
-
-	var output bytes.Buffer
-
-	base := zerolog.New(&output)
-	previous, previousLevel := zerolog.DefaultContextLogger, zerolog.GlobalLevel()
-	zerolog.DefaultContextLogger = &base
-	zerolog.SetGlobalLevel(zerolog.DebugLevel)
-	t.Cleanup(func() {
-		zerolog.DefaultContextLogger = previous
-		zerolog.SetGlobalLevel(previousLevel)
-	})
-
-	return &output
-}
-
 // The source lookup of a hop logs its retries under that hop's copy too. The
 // second hop's lookup fails with an error PCSM retries and the driver
 // doesn't; the deadline ends the backoff.
@@ -241,13 +207,6 @@ func TestVacate_LookupRetryLogsItsHop(t *testing.T) {
 	assert.Contains(t, retries[0], `"ns":"a.d","targetNs":"b.d"`)
 	assert.Equal(t, 1, strings.Count(retries[0], `"ns"`), retries[0])
 	assert.Equal(t, 1, strings.Count(retries[0], `"targetNs"`), retries[0])
-}
-
-func testUUID(b byte) *bson.Binary {
-	data := make([]byte, 16)
-	data[15] = b
-
-	return &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: data}
 }
 
 // Each hop of a vacate chain logs, and has the catalog log, under the copy it
@@ -304,4 +263,45 @@ func TestVacate_EachHopLogsItsOwnNamespace(t *testing.T) {
 	for message := range want {
 		assert.True(t, found[message], "no line %q in:\n%s", message, output.String())
 	}
+}
+
+func testUUID(b byte) *bson.Binary {
+	data := make([]byte, 16)
+	data[15] = b
+
+	return &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: data}
+}
+
+// mockCollectionNamed is the source's answer to a lookup of a collection by
+// UUID: the collection's current name, or no collection when name is empty.
+func mockCollectionNamed(name string, uuid *bson.Binary) bson.D {
+	if name == "" {
+		return mockCursor("a.$cmd.listCollections")
+	}
+
+	return mockCursor("a.$cmd.listCollections", bson.D{
+		{"name", name},
+		{"type", "collection"},
+		{"options", bson.D{}},
+		{"info", bson.D{{"readOnly", false}, {"uuid", *uuid}}},
+	})
+}
+
+// captureProcessLog sends the process logger, which log.New scopes, to the
+// returned buffer until the test ends. The test must not run in parallel.
+func captureProcessLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+
+	var output bytes.Buffer
+
+	base := zerolog.New(&output)
+	previous, previousLevel := zerolog.DefaultContextLogger, zerolog.GlobalLevel()
+	zerolog.DefaultContextLogger = &base
+	zerolog.SetGlobalLevel(zerolog.DebugLevel)
+	t.Cleanup(func() {
+		zerolog.DefaultContextLogger = previous
+		zerolog.SetGlobalLevel(previousLevel)
+	})
+
+	return &output
 }

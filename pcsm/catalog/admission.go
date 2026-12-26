@@ -68,6 +68,31 @@ func (c *Catalog) admit(ctx context.Context, nss ...Namespace) ([]databasePair, 
 	return c.admitDatabases(ctx, dbs)
 }
 
+// runAdmitted admits every source namespace a target command acts on, once,
+// then sends the command with retries.
+//
+// send receives the target database of each namespace of nss, in their
+// order: the databases a send addresses are the ones this call admitted. send
+// never names a target database itself; a command sent to admin takes the
+// names for its payload from these handles.
+func (c *Catalog) runAdmitted(
+	ctx context.Context,
+	nss []Namespace,
+	send func(ctx context.Context, targets []*mongo.Database) error,
+) error {
+	pairs, err := c.admit(ctx, nss...)
+	if err != nil {
+		return err
+	}
+
+	targets := make([]*mongo.Database, len(pairs))
+	for i, p := range pairs {
+		targets[i] = c.targetHandle(p)
+	}
+
+	return c.send(ctx, func(ctx context.Context) error { return send(ctx, targets) })
+}
+
 // admitDatabases admits every source database one operation uses and returns
 // the pair of each, in their order. The databases are resolved once and
 // classified together first: a mapping collision between them, or with the
@@ -105,31 +130,6 @@ func (c *Catalog) mappingCollision(pairs []databasePair) error {
 	}
 
 	return nil
-}
-
-// runAdmitted admits every source namespace a target command acts on, once,
-// then sends the command with retries.
-//
-// send receives the target database of each namespace of nss, in their
-// order: the databases a send addresses are the ones this call admitted. send
-// never names a target database itself; a command sent to admin takes the
-// names for its payload from these handles.
-func (c *Catalog) runAdmitted(
-	ctx context.Context,
-	nss []Namespace,
-	send func(ctx context.Context, targets []*mongo.Database) error,
-) error {
-	pairs, err := c.admit(ctx, nss...)
-	if err != nil {
-		return err
-	}
-
-	targets := make([]*mongo.Database, len(pairs))
-	for i, p := range pairs {
-		targets[i] = c.targetHandle(p)
-	}
-
-	return c.send(ctx, func(ctx context.Context) error { return send(ctx, targets) })
 }
 
 // databaseUnitPolicy judges whole target databases: failDbs fails on an
@@ -299,10 +299,6 @@ type unknownPolicy struct {
 	resolution CollisionResolution
 }
 
-func (p unknownPolicy) err() error {
-	return &TargetDatabaseError{Err: errors.Errorf("unknown namespace collision resolution %q", p.resolution)}
-}
-
 func (p unknownPolicy) prepare(context.Context, *Catalog, []databasePair) error { return p.err() }
 
 func (p unknownPolicy) admit(context.Context, *Catalog, databasePair) error { return p.err() }
@@ -314,3 +310,7 @@ func (p unknownPolicy) sourceDropDatabase(context.Context, *Catalog, databasePai
 func (unknownPolicy) readsTarget() bool { return true }
 
 func (unknownPolicy) overwritesOnRename(*Catalog, Namespace) bool { return false }
+
+func (p unknownPolicy) err() error {
+	return &TargetDatabaseError{Err: errors.Errorf("unknown namespace collision resolution %q", p.resolution)}
+}

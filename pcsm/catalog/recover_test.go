@@ -13,17 +13,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// populated returns catalog entries with one collection in each of dbs, the
-// source databases.
-func populated(dbs ...string) map[string]databaseCatalog {
-	entries := make(map[string]databaseCatalog, len(dbs))
-	for _, db := range dbs {
-		entries[db] = databaseCatalog{Collections: map[string]collectionCatalog{"orders": {}}}
-	}
-
-	return entries
-}
-
 // The target database claims are read as they were written or not at all:
 // a null or a value of another type must never become "no claims" or a
 // string the migration did not store.
@@ -516,4 +505,15 @@ func TestRecoverChecksClaims(t *testing.T) {
 			require.NoError(t, cat.Recover(&sound))
 		})
 	}
+}
+
+// populated returns catalog entries with one collection in each of dbs, the
+// source databases.
+func populated(dbs ...string) map[string]databaseCatalog {
+	entries := make(map[string]databaseCatalog, len(dbs))
+	for _, db := range dbs {
+		entries[db] = databaseCatalog{Collections: map[string]collectionCatalog{"orders": {}}}
+	}
+
+	return entries
 }

@@ -29,147 +29,6 @@ import (
 // launches an execution.
 const mappingStopTimeout = 10 * time.Second
 
-// silentClient returns a client on the driver's mock deployment, which
-// answers no command, and the count of the commands sent to it. An execution
-// launched on it by mistake fails instead of dereferencing a nil client.
-func silentClient(t *testing.T) (*mongo.Client, *atomic.Int32) {
-	t.Helper()
-
-	sent := &atomic.Int32{}
-	opts := options.Client().SetMonitor(&event.CommandMonitor{
-		Started: func(context.Context, *event.CommandStartedEvent) { sent.Add(1) },
-	})
-	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", drivertest.NewMockDeployment()))
-	client, err := mongo.Connect(opts)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
-
-	return client, sent
-}
-
-// storedCatalog returns a catalog checkpoint document: one collection in
-// each of populated, the source databases, and records as its
-// targetDatabases field, which is left out when records is nil.
-func storedCatalog(records any, populated ...string) bson.D {
-	entries := make(bson.D, len(populated))
-	for i, db := range populated {
-		entries[i] = bson.E{Key: db, Value: bson.D{{"collections", bson.D{{"orders", bson.D{}}}}}}
-	}
-
-	doc := bson.D{{"catalog", entries}}
-	if records != nil {
-		doc = append(doc, bson.E{Key: "targetDatabases", Value: records})
-	}
-
-	return doc
-}
-
-// checkpointDocument returns the checkpoint of a migration in state with the given
-// fields.
-func checkpointDocument(t *testing.T, state State, fields ...bson.E) []byte {
-	t.Helper()
-
-	data, err := bson.Marshal(append(bson.D{{"nsCollisionResolution", "failDbs"}, {"state", state}}, fields...))
-	require.NoError(t, err)
-
-	return data
-}
-
-// requireRecoverRefused checks that restoring a running migration fails
-// without changing the existing failed migration, launching an execution,
-// or sending commands to either cluster. It returns the restore error.
-func requireRecoverRefused(t *testing.T, wantErr string, fields ...bson.E) error {
-	t.Helper()
-
-	source, sourceSent := silentClient(t)
-	target, targetSent := silentClient(t)
-	cln := &mockCloner{}
-	rpl := &mockReplicator{}
-	oldErr := errors.New("previous migration error")
-
-	p := New(t.Context(), source, target, mdb.ServerVersion{}, false, false)
-	p.state = StateFailed
-	p.clone = cln
-	p.repl = rpl
-	p.err = oldErr
-	p.settings = migrationSettings{nsCollisionResolution: catalog.CollisionDropCollections}
-	var stateChanges atomic.Int32
-	p.SetOnStateChanged(func(State) { stateChanges.Add(1) })
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), mappingStopTimeout)
-		defer cancel()
-		assert.NoError(t, p.Stop(ctx))
-	})
-
-	err := p.Recover(t.Context(), checkpointDocument(t, StateRunning, fields...))
-
-	require.ErrorContains(t, err, wantErr)
-	assert.Equal(t, State(StateFailed), p.state)
-	assert.Same(t, cln, p.clone)
-	assert.Same(t, rpl, p.repl)
-	assert.Same(t, oldErr, p.err)
-	assert.Nil(t, p.catalog)
-	assert.Equal(t, catalog.CollisionDropCollections, p.settings.nsCollisionResolution)
-	assert.Nil(t, p.settings.resolver.Mapping())
-	assert.Nil(t, p.runExec, "an execution was admitted")
-	assert.Nil(t, p.runDone, "an execution was launched")
-	assert.Zero(t, stateChanges.Load(), "a state change was published")
-	assert.Zero(t, sourceSent.Load(), "the source received a command")
-	assert.Zero(t, targetSent.Load(), "the target received a command")
-
-	return err
-}
-
-// requireSameMappingAndRecords requires two checkpoints to hold the same
-// namespace mapping, byte for byte, the same target database claims and
-// collections in the same source databases.
-func requireSameMappingAndRecords(t *testing.T, want, got []byte) {
-	t.Helper()
-
-	type stored struct {
-		Catalog struct {
-			Catalog map[string]struct {
-				Collections map[string]bson.Raw `bson:"collections"`
-			} `bson:"catalog"`
-			TargetDatabases map[string]string `bson:"targetDatabases"`
-		} `bson:"catalog"`
-	}
-
-	summary := func(data []byte) (map[string]string, map[string][]string) {
-		var cp stored
-		require.NoError(t, bson.Unmarshal(data, &cp))
-
-		records := map[string]string{}
-		maps.Copy(records, cp.Catalog.TargetDatabases)
-
-		collections := map[string][]string{}
-		for db, entry := range cp.Catalog.Catalog {
-			collections[db] = slices.Sorted(maps.Keys(entry.Collections))
-		}
-
-		return records, collections
-	}
-
-	assert.Equal(t, bson.Raw(want).Lookup("nsMapping"), bson.Raw(got).Lookup("nsMapping"))
-
-	wantRecords, wantCollections := summary(want)
-	gotRecords, gotCollections := summary(got)
-	assert.Equal(t, wantRecords, gotRecords)
-	assert.Equal(t, wantCollections, gotCollections)
-}
-
-// requireRecovered restores the checkpoint of a paused migration with the given
-// fields into a new pipeline and returns it.
-func requireRecovered(t *testing.T, fields ...bson.E) *PCSM {
-	t.Helper()
-
-	p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
-	require.NoError(t, p.Recover(t.Context(), checkpointDocument(t, StatePaused, fields...)))
-	require.Equal(t, State(StatePaused), p.state)
-
-	return p
-}
-
 // A mapping that breaks a start check is refused before the start checkpoint
 // exists: nothing is saved and the pipeline stays idle.
 func TestStartRefusesNamespaceMappingBeforeSaving(t *testing.T) {
@@ -396,24 +255,6 @@ func TestRecoverRefusesNamespaceMapping(t *testing.T) {
 	}
 }
 
-// requireFieldCount requires doc to hold key count times at its top level: a
-// repeated field must reach the decoder as it was stored.
-func requireFieldCount(t *testing.T, doc bson.Raw, key string, count int) {
-	t.Helper()
-
-	elems, err := doc.Elements()
-	require.NoError(t, err)
-
-	found := 0
-	for _, elem := range elems {
-		if elem.Key() == key {
-			found++
-		}
-	}
-
-	require.Equal(t, count, found, "field %q", key)
-}
-
 // A document can hold a key twice, and a decoder keeps one of the two values.
 // A checkpoint that stores the mapping, the catalog, the target database
 // claims or one of them twice is refused: the restored migration would be
@@ -557,25 +398,6 @@ func TestRecoverRefusesRepeatedRoutingState(t *testing.T) {
 	}
 }
 
-// requireSpellings requires the keys of doc that spell field in any case to
-// be spellings, in that order: a field repeated under another spelling must
-// reach the decoder as it was stored.
-func requireSpellings(t *testing.T, doc bson.Raw, field string, spellings ...string) {
-	t.Helper()
-
-	elems, err := doc.Elements()
-	require.NoError(t, err)
-
-	var found []string
-	for _, elem := range elems {
-		if strings.EqualFold(elem.Key(), field) {
-			found = append(found, elem.Key())
-		}
-	}
-
-	require.Equal(t, spellings, found, "field %q", field)
-}
-
 // The driver reads a field whose key is lowercase from every key that
 // lowercases to it, so "Catalog" after "catalog" is the catalog stored twice
 // and would replace it. Such a checkpoint is refused like one that repeats
@@ -700,6 +522,25 @@ func TestRecoverRefusesRoutingStateUnderAnotherSpelling(t *testing.T) {
 			}
 		})
 	}
+}
+
+// requireSpellings requires the keys of doc that spell field in any case to
+// be spellings, in that order: a field repeated under another spelling must
+// reach the decoder as it was stored.
+func requireSpellings(t *testing.T, doc bson.Raw, field string, spellings ...string) {
+	t.Helper()
+
+	elems, err := doc.Elements()
+	require.NoError(t, err)
+
+	var found []string
+	for _, elem := range elems {
+		if strings.EqualFold(elem.Key(), field) {
+			found = append(found, elem.Key())
+		}
+	}
+
+	require.Equal(t, spellings, found, "field %q", field)
 }
 
 // The driver reads a field whose key holds an uppercase letter from that
@@ -1057,4 +898,163 @@ func TestRecoverChecksTargetDatabaseRecords(t *testing.T) {
 			requireSameMappingAndRecords(t, checkpointDocument(t, StatePaused, fields...), got)
 		})
 	}
+}
+
+// storedCatalog returns a catalog checkpoint document: one collection in
+// each of populated, the source databases, and records as its
+// targetDatabases field, which is left out when records is nil.
+func storedCatalog(records any, populated ...string) bson.D {
+	entries := make(bson.D, len(populated))
+	for i, db := range populated {
+		entries[i] = bson.E{Key: db, Value: bson.D{{"collections", bson.D{{"orders", bson.D{}}}}}}
+	}
+
+	doc := bson.D{{"catalog", entries}}
+	if records != nil {
+		doc = append(doc, bson.E{Key: "targetDatabases", Value: records})
+	}
+
+	return doc
+}
+
+// requireRecovered restores the checkpoint of a paused migration with the given
+// fields into a new pipeline and returns it.
+func requireRecovered(t *testing.T, fields ...bson.E) *PCSM {
+	t.Helper()
+
+	p := New(t.Context(), nil, nil, mdb.ServerVersion{}, false, false)
+	require.NoError(t, p.Recover(t.Context(), checkpointDocument(t, StatePaused, fields...)))
+	require.Equal(t, State(StatePaused), p.state)
+
+	return p
+}
+
+// requireSameMappingAndRecords requires two checkpoints to hold the same
+// namespace mapping, byte for byte, the same target database claims and
+// collections in the same source databases.
+func requireSameMappingAndRecords(t *testing.T, want, got []byte) {
+	t.Helper()
+
+	type stored struct {
+		Catalog struct {
+			Catalog map[string]struct {
+				Collections map[string]bson.Raw `bson:"collections"`
+			} `bson:"catalog"`
+			TargetDatabases map[string]string `bson:"targetDatabases"`
+		} `bson:"catalog"`
+	}
+
+	summary := func(data []byte) (map[string]string, map[string][]string) {
+		var cp stored
+		require.NoError(t, bson.Unmarshal(data, &cp))
+
+		records := map[string]string{}
+		maps.Copy(records, cp.Catalog.TargetDatabases)
+
+		collections := map[string][]string{}
+		for db, entry := range cp.Catalog.Catalog {
+			collections[db] = slices.Sorted(maps.Keys(entry.Collections))
+		}
+
+		return records, collections
+	}
+
+	assert.Equal(t, bson.Raw(want).Lookup("nsMapping"), bson.Raw(got).Lookup("nsMapping"))
+
+	wantRecords, wantCollections := summary(want)
+	gotRecords, gotCollections := summary(got)
+	assert.Equal(t, wantRecords, gotRecords)
+	assert.Equal(t, wantCollections, gotCollections)
+}
+
+// checkpointDocument returns the checkpoint of a migration in state with the given
+// fields.
+func checkpointDocument(t *testing.T, state State, fields ...bson.E) []byte {
+	t.Helper()
+
+	data, err := bson.Marshal(append(bson.D{{"nsCollisionResolution", "failDbs"}, {"state", state}}, fields...))
+	require.NoError(t, err)
+
+	return data
+}
+
+// requireRecoverRefused checks that restoring a running migration fails
+// without changing the existing failed migration, launching an execution,
+// or sending commands to either cluster. It returns the restore error.
+func requireRecoverRefused(t *testing.T, wantErr string, fields ...bson.E) error {
+	t.Helper()
+
+	source, sourceSent := silentClient(t)
+	target, targetSent := silentClient(t)
+	cln := &mockCloner{}
+	rpl := &mockReplicator{}
+	oldErr := errors.New("previous migration error")
+
+	p := New(t.Context(), source, target, mdb.ServerVersion{}, false, false)
+	p.state = StateFailed
+	p.clone = cln
+	p.repl = rpl
+	p.err = oldErr
+	p.settings = migrationSettings{nsCollisionResolution: catalog.CollisionDropCollections}
+	var stateChanges atomic.Int32
+	p.SetOnStateChanged(func(State) { stateChanges.Add(1) })
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), mappingStopTimeout)
+		defer cancel()
+		assert.NoError(t, p.Stop(ctx))
+	})
+
+	err := p.Recover(t.Context(), checkpointDocument(t, StateRunning, fields...))
+
+	require.ErrorContains(t, err, wantErr)
+	assert.Equal(t, State(StateFailed), p.state)
+	assert.Same(t, cln, p.clone)
+	assert.Same(t, rpl, p.repl)
+	assert.Same(t, oldErr, p.err)
+	assert.Nil(t, p.catalog)
+	assert.Equal(t, catalog.CollisionDropCollections, p.settings.nsCollisionResolution)
+	assert.Nil(t, p.settings.resolver.Mapping())
+	assert.Nil(t, p.runExec, "an execution was admitted")
+	assert.Nil(t, p.runDone, "an execution was launched")
+	assert.Zero(t, stateChanges.Load(), "a state change was published")
+	assert.Zero(t, sourceSent.Load(), "the source received a command")
+	assert.Zero(t, targetSent.Load(), "the target received a command")
+
+	return err
+}
+
+// requireFieldCount requires doc to hold key count times at its top level: a
+// repeated field must reach the decoder as it was stored.
+func requireFieldCount(t *testing.T, doc bson.Raw, key string, count int) {
+	t.Helper()
+
+	elems, err := doc.Elements()
+	require.NoError(t, err)
+
+	found := 0
+	for _, elem := range elems {
+		if elem.Key() == key {
+			found++
+		}
+	}
+
+	require.Equal(t, count, found, "field %q", key)
+}
+
+// silentClient returns a client on the driver's mock deployment, which
+// answers no command, and the count of the commands sent to it. An execution
+// launched on it by mistake fails instead of dereferencing a nil client.
+func silentClient(t *testing.T) (*mongo.Client, *atomic.Int32) {
+	t.Helper()
+
+	sent := &atomic.Int32{}
+	opts := options.Client().SetMonitor(&event.CommandMonitor{
+		Started: func(context.Context, *event.CommandStartedEvent) { sent.Add(1) },
+	})
+	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", drivertest.NewMockDeployment()))
+	client, err := mongo.Connect(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
+
+	return client, sent
 }

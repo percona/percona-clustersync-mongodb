@@ -15,62 +15,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-func newWireMockCatalog(t *testing.T, responses ...bson.D) *Catalog {
-	t.Helper()
-
-	deployment := drivertest.NewMockDeployment(responses...)
-	opts := options.Client()
-	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", deployment))
-	client, err := mongo.Connect(opts)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Disconnect(t.Context())) })
-
-	return NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
-}
-
-func listingOf(db string, names ...string) bson.D {
-	batch := make(bson.A, 0, len(names))
-	for _, name := range names {
-		batch = append(batch, bson.D{{"name", name}, {"type", "collection"}})
-	}
-
-	return bson.D{
-		{"ok", 1},
-		{"cursor", bson.D{{"id", int64(0)}, {"ns", db + ".$cmd.listCollections"}, {"firstBatch", batch}}},
-	}
-}
-
-func indexNames(c *Catalog, db, coll string) []string {
-	c.lock.RLock()
-	defer c.lock.RUnlock()
-
-	indexes := c.Databases[db].Collections[coll].Indexes
-	if len(indexes) == 0 {
-		return nil
-	}
-
-	names := make([]string, 0, len(indexes))
-	for _, index := range indexes {
-		names = append(names, index.Name)
-	}
-
-	return names
-}
-
-func withIndexes(t *testing.T, c *Catalog, db, coll string, names ...string) {
-	t.Helper()
-
-	entries := make([]indexCatalogEntry, 0, len(names))
-	for _, name := range names {
-		entries = append(entries, indexCatalogEntry{IndexSpecification: &mdb.IndexSpecification{Name: name}})
-	}
-
-	c.lock.Lock()
-	defer c.lock.Unlock()
-	c.addCollectionToCatalog(t.Context(), db, coll, false)
-	c.addIndexesToCatalog(t.Context(), db, coll, entries)
-}
-
 // A source dropDatabase replayed as per-collection drops keeps the database's
 // catalog entries until every drop succeeded: a retry must still know them.
 func TestDropDatabase_KeepsEntriesUntilEveryDropSucceeded(t *testing.T) {
@@ -100,6 +44,18 @@ func TestDropDatabase_KeepsEntriesUntilEveryDropSucceeded(t *testing.T) {
 	})
 }
 
+func listingOf(db string, names ...string) bson.D {
+	batch := make(bson.A, 0, len(names))
+	for _, name := range names {
+		batch = append(batch, bson.D{{"name", name}, {"type", "collection"}})
+	}
+
+	return bson.D{
+		{"ok", 1},
+		{"cursor", bson.D{{"id", int64(0)}, {"ns", db + ".$cmd.listCollections"}, {"firstBatch", batch}}},
+	}
+}
+
 // A replicated dropIndexes removes the index from the catalog, which
 // finalize reads, and keeps every other index.
 func TestDropIndex_RemovesOnlyThatIndexFromCatalog(t *testing.T) {
@@ -127,4 +83,48 @@ func TestDropIndex_RemovesOnlyThatIndexFromCatalog(t *testing.T) {
 			assert.Equal(t, tt.want, indexNames(c, "shop", "orders"))
 		})
 	}
+}
+
+func indexNames(c *Catalog, db, coll string) []string {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+
+	indexes := c.Databases[db].Collections[coll].Indexes
+	if len(indexes) == 0 {
+		return nil
+	}
+
+	names := make([]string, 0, len(indexes))
+	for _, index := range indexes {
+		names = append(names, index.Name)
+	}
+
+	return names
+}
+
+func newWireMockCatalog(t *testing.T, responses ...bson.D) *Catalog {
+	t.Helper()
+
+	deployment := drivertest.NewMockDeployment(responses...)
+	opts := options.Client()
+	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", deployment))
+	client, err := mongo.Connect(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Disconnect(t.Context())) })
+
+	return NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+}
+
+func withIndexes(t *testing.T, c *Catalog, db, coll string, names ...string) {
+	t.Helper()
+
+	entries := make([]indexCatalogEntry, 0, len(names))
+	for _, name := range names {
+		entries = append(entries, indexCatalogEntry{IndexSpecification: &mdb.IndexSpecification{Name: name}})
+	}
+
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.addCollectionToCatalog(t.Context(), db, coll, false)
+	c.addIndexesToCatalog(t.Context(), db, coll, entries)
 }

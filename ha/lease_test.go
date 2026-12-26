@@ -19,24 +19,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/log"
 )
 
-func testLogger() log.Logger {
-	return log.New("ha:lease:test")
-}
-
-// newTestLeaseInstance builds an in-memory Instance for lease logic. It does
-// not touch MongoDB and never starts the loop.
-func newTestLeaseInstance() *Instance {
-	m := newTestInstance()
-	m.instanceID = "pcsm-test"
-	m.group = "group-a"
-	m.leaseTTL = config.LeaseTTL
-	m.acquire = func(context.Context) (leaseAttempt, error) {
-		return leaseAttempt{}, nil
-	}
-
-	return m
-}
-
 // recorder collects the holding a lease attempt reported.
 type recorder struct {
 	reports []Holding
@@ -290,4 +272,22 @@ func TestInstanceInfoDefaultRole(t *testing.T) {
 	role, term := m.CurrentRole()
 	assert.Equal(t, RoleStandby, role, "default role should be STANDBY")
 	assert.Equal(t, LeaseTerm(0), term, "default lease term should be 0")
+}
+
+// newTestLeaseInstance builds an in-memory Instance for lease logic. It does
+// not touch MongoDB and never starts the loop.
+func newTestLeaseInstance() *Instance {
+	m := newTestInstance()
+	m.instanceID = "pcsm-test"
+	m.group = "group-a"
+	m.leaseTTL = config.LeaseTTL
+	m.acquire = func(context.Context) (leaseAttempt, error) {
+		return leaseAttempt{}, nil
+	}
+
+	return m
+}
+
+func testLogger() log.Logger {
+	return log.New("ha:lease:test")
 }

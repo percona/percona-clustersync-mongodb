@@ -30,85 +30,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 )
 
-// checkpointFaultMongo owns a separate replica set: retryable writes require
-// sessions, and failCommand must never affect another test's MongoDB.
-func checkpointFaultMongo(t *testing.T) (string, *mongo.Client) {
-	t.Helper()
-
-	ctx, cancel := context.WithTimeout(t.Context(), mongodStartupTimeout)
-	defer cancel()
-	version := os.Getenv("MONGO_VERSION")
-	if version == "" {
-		version = "8.0.29-13"
-	}
-
-	container, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+version,
-		testcontainers.WithExposedPorts("27017/tcp"),
-		testcontainers.WithCmd(
-			"mongod", "--quiet", "--bind_ip_all", "--replSet", "rs0",
-			"--wiredTigerCacheSizeGB", "0.5", "--setParameter", "enableTestCommands=1",
-		),
-		testcontainers.WithWaitStrategy(
-			wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
-		))
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		require.NoError(t, container.Terminate(cleanup))
-	})
-	host, err := container.Host(ctx)
-	require.NoError(t, err)
-	port, err := container.MappedPort(ctx, "27017/tcp")
-	require.NoError(t, err)
-	uri := "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true"
-
-	primary := make(chan struct{})
-	notifyPrimary := sync.OnceFunc(func() { close(primary) })
-	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetServerMonitor(&event.ServerMonitor{
-		ServerDescriptionChanged: func(e *event.ServerDescriptionChangedEvent) {
-			if e.NewDescription.Kind == "RSPrimary" {
-				notifyPrimary()
-			}
-		},
-	}))
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		require.NoError(t, client.Disconnect(cleanup))
-	})
-	exitCode, _, err := container.Exec(ctx, []string{
-		"mongosh", "--quiet", "--eval",
-		"rs.initiate({_id:'rs0', members:[{_id:0, host:'localhost:27017'}]})",
-	})
-	require.NoError(t, err)
-	require.Zero(t, exitCode)
-	awaitCheckpointSignal(t, ctx, primary)
-
-	return uri, client
-}
-
-func awaitCheckpointSignal(t *testing.T, ctx context.Context, signal <-chan struct{}) {
-	t.Helper()
-
-	select {
-	case <-signal:
-	case <-ctx.Done():
-		require.FailNow(t, "checkpoint signal did not arrive", "%v", ctx.Err())
-	}
-}
-
-func checkpointFailCommand(t *testing.T, ctx context.Context, target *mongo.Client, data bson.D) {
-	t.Helper()
-
-	require.NoError(t, target.Database("admin").RunCommand(ctx, bson.D{
-		{"configureFailPoint", "failCommand"},
-		{"mode", bson.D{{"times", 1}}},
-		{"data", append(bson.D{{"failCommands", bson.A{"findAndModify"}}}, data...)},
-	}).Err())
-}
-
 func TestCheckpointDriverRetryKeepsTenure(t *testing.T) {
 	t.Parallel()
 
@@ -378,4 +299,83 @@ func TestLostFenceResponseDoesNotRestoreAndHigherTermRecovers(t *testing.T) {
 	require.True(t, admitted)
 	require.Same(t, recovered.pipeline, pipeline)
 	require.Equal(t, int64(3), readCheckpoint(t, ctx, target).Term)
+}
+
+// checkpointFaultMongo owns a separate replica set: retryable writes require
+// sessions, and failCommand must never affect another test's MongoDB.
+func checkpointFaultMongo(t *testing.T) (string, *mongo.Client) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), mongodStartupTimeout)
+	defer cancel()
+	version := os.Getenv("MONGO_VERSION")
+	if version == "" {
+		version = "8.0.29-13"
+	}
+
+	container, err := testcontainers.Run(ctx, "percona/percona-server-mongodb:"+version,
+		testcontainers.WithExposedPorts("27017/tcp"),
+		testcontainers.WithCmd(
+			"mongod", "--quiet", "--bind_ip_all", "--replSet", "rs0",
+			"--wiredTigerCacheSizeGB", "0.5", "--setParameter", "enableTestCommands=1",
+		),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Waiting for connections").WithStartupTimeout(mongodStartupTimeout),
+		))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, container.Terminate(cleanup))
+	})
+	host, err := container.Host(ctx)
+	require.NoError(t, err)
+	port, err := container.MappedPort(ctx, "27017/tcp")
+	require.NoError(t, err)
+	uri := "mongodb://" + net.JoinHostPort(host, port.Port()) + "/?directConnection=true"
+
+	primary := make(chan struct{})
+	notifyPrimary := sync.OnceFunc(func() { close(primary) })
+	client, err := mongo.Connect(options.Client().ApplyURI(uri).SetServerMonitor(&event.ServerMonitor{
+		ServerDescriptionChanged: func(e *event.ServerDescriptionChangedEvent) {
+			if e.NewDescription.Kind == "RSPrimary" {
+				notifyPrimary()
+			}
+		},
+	}))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, client.Disconnect(cleanup))
+	})
+	exitCode, _, err := container.Exec(ctx, []string{
+		"mongosh", "--quiet", "--eval",
+		"rs.initiate({_id:'rs0', members:[{_id:0, host:'localhost:27017'}]})",
+	})
+	require.NoError(t, err)
+	require.Zero(t, exitCode)
+	awaitCheckpointSignal(t, ctx, primary)
+
+	return uri, client
+}
+
+func awaitCheckpointSignal(t *testing.T, ctx context.Context, signal <-chan struct{}) {
+	t.Helper()
+
+	select {
+	case <-signal:
+	case <-ctx.Done():
+		require.FailNow(t, "checkpoint signal did not arrive", "%v", ctx.Err())
+	}
+}
+
+func checkpointFailCommand(t *testing.T, ctx context.Context, target *mongo.Client, data bson.D) {
+	t.Helper()
+
+	require.NoError(t, target.Database("admin").RunCommand(ctx, bson.D{
+		{"configureFailPoint", "failCommand"},
+		{"mode", bson.D{{"times", 1}}},
+		{"data", append(bson.D{{"failCommands", bson.A{"findAndModify"}}}, data...)},
+	}).Err())
 }

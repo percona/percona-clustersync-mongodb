@@ -14,67 +14,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
-// failCollsSent returns the commands the catalog sent since the last call. It
-// fails when one addresses target database forbidden, by $db or by a
-// namespace it names, and when the decoy changed.
-func failCollsSent(t *testing.T, a *addressing, forbidden, step string) []bson.Raw {
-	t.Helper()
-
-	commands := a.target.monitor.take()
-	for _, command := range commands {
-		require.NotEqual(t, forbidden, command.Lookup("$db").StringValue(), "%s: %s", step, command)
-
-		elements, err := command.Elements()
-		require.NoError(t, err)
-
-		for _, element := range elements {
-			name, ok := element.Value().StringValueOK()
-			require.False(t, ok && strings.HasPrefix(name, forbidden+"."), "%s: %s", step, command)
-		}
-	}
-
-	a.assertUntouched(t, step)
-
-	return commands
-}
-
-// commandNamed returns the one command of commands named name.
-func commandNamed(t *testing.T, commands []bson.Raw, name string) bson.Raw {
-	t.Helper()
-
-	var found []bson.Raw
-
-	for _, command := range commands {
-		elements, err := command.Elements()
-		require.NoError(t, err)
-
-		if elements[0].Key() == name {
-			found = append(found, command)
-		}
-	}
-
-	require.Len(t, found, 1, "%s in %v", name, commands)
-
-	return found[0]
-}
-
-// commandNames returns the name of every command, in order.
-func commandNames(t *testing.T, commands []bson.Raw) []string {
-	t.Helper()
-
-	return collisionCommandNames(t, commands)
-}
-
-// requireGuard requires command to carry uuid as its collectionUUID.
-func requireGuard(t *testing.T, command bson.Raw, uuid *bson.Binary) {
-	t.Helper()
-
-	subtype, data, ok := command.Lookup(collectionUUIDOption).BinaryOK()
-	require.True(t, ok, "unguarded: %s", command)
-	assert.Equal(t, uuid.Subtype, subtype)
-	assert.Equal(t, uuid.Data, data)
-}
-
 // Under failColls with mapping src=dst, the claim on a source collection is
 // kept under its target namespace with the target collection's UUID. The
 // start check, the guarded commands and finalize address dst, and nothing
@@ -188,4 +127,65 @@ func TestFailColls_MappedCommandsAddressResolvedTarget(t *testing.T) {
 	assert.Equal(t, []string{"foreign"}, a.collections(t, dst))
 	assert.False(t, cat.IsDatabaseClaimed(src))
 	assert.Empty(t, records())
+}
+
+// commandNamed returns the one command of commands named name.
+func commandNamed(t *testing.T, commands []bson.Raw, name string) bson.Raw {
+	t.Helper()
+
+	var found []bson.Raw
+
+	for _, command := range commands {
+		elements, err := command.Elements()
+		require.NoError(t, err)
+
+		if elements[0].Key() == name {
+			found = append(found, command)
+		}
+	}
+
+	require.Len(t, found, 1, "%s in %v", name, commands)
+
+	return found[0]
+}
+
+// failCollsSent returns the commands the catalog sent since the last call. It
+// fails when one addresses target database forbidden, by $db or by a
+// namespace it names, and when the decoy changed.
+func failCollsSent(t *testing.T, a *addressing, forbidden, step string) []bson.Raw {
+	t.Helper()
+
+	commands := a.target.monitor.take()
+	for _, command := range commands {
+		require.NotEqual(t, forbidden, command.Lookup("$db").StringValue(), "%s: %s", step, command)
+
+		elements, err := command.Elements()
+		require.NoError(t, err)
+
+		for _, element := range elements {
+			name, ok := element.Value().StringValueOK()
+			require.False(t, ok && strings.HasPrefix(name, forbidden+"."), "%s: %s", step, command)
+		}
+	}
+
+	a.assertUntouched(t, step)
+
+	return commands
+}
+
+// requireGuard requires command to carry uuid as its collectionUUID.
+func requireGuard(t *testing.T, command bson.Raw, uuid *bson.Binary) {
+	t.Helper()
+
+	subtype, data, ok := command.Lookup(collectionUUIDOption).BinaryOK()
+	require.True(t, ok, "unguarded: %s", command)
+	assert.Equal(t, uuid.Subtype, subtype)
+	assert.Equal(t, uuid.Data, data)
+}
+
+// commandNames returns the name of every command, in order.
+func commandNames(t *testing.T, commands []bson.Raw) []string {
+	t.Helper()
+
+	return collisionCommandNames(t, commands)
 }

@@ -22,29 +22,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-// updateMonitor sends each update command and its success to the channels,
-// dropping what does not fit.
-func updateMonitor(commands chan<- bson.Raw, completed chan<- struct{}) *event.CommandMonitor {
-	return &event.CommandMonitor{
-		Started: func(_ context.Context, e *event.CommandStartedEvent) {
-			if e.CommandName == "update" {
-				select {
-				case commands <- append(bson.Raw(nil), e.Command...):
-				default:
-				}
-			}
-		},
-		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
-			if e.CommandName == "update" {
-				select {
-				case completed <- struct{}{}:
-				default:
-				}
-			}
-		},
-	}
-}
-
 func TestInstancePeriodicHeartbeatWithoutSetRole(t *testing.T) {
 	t.Parallel()
 
@@ -127,6 +104,29 @@ func TestInstancePeriodicHeartbeatWithoutSetRole(t *testing.T) {
 	})
 }
 
+// updateMonitor sends each update command and its success to the channels,
+// dropping what does not fit.
+func updateMonitor(commands chan<- bson.Raw, completed chan<- struct{}) *event.CommandMonitor {
+	return &event.CommandMonitor{
+		Started: func(_ context.Context, e *event.CommandStartedEvent) {
+			if e.CommandName == "update" {
+				select {
+				case commands <- append(bson.Raw(nil), e.Command...):
+				default:
+				}
+			}
+		},
+		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
+			if e.CommandName == "update" {
+				select {
+				case completed <- struct{}{}:
+				default:
+				}
+			}
+		},
+	}
+}
+
 // receiveNow returns what is ready in ch, and fails the test with message when
 // nothing is.
 func receiveNow[T any](t *testing.T, ch <-chan T, message string) T {
@@ -140,16 +140,6 @@ func receiveNow[T any](t *testing.T, ch <-chan T, message string) T {
 	}
 
 	return v
-}
-
-// newTestInstance builds an Instance with only the in-memory fields needed
-// for role/signal logic. It does not touch MongoDB and never starts the loop.
-func newTestInstance() *Instance {
-	return &Instance{
-		role:    RoleStandby,
-		term:    0,
-		beatNow: make(chan struct{}, 1),
-	}
 }
 
 func TestNewInstanceID(t *testing.T) {
@@ -280,4 +270,14 @@ func TestSetRoleConcurrent(t *testing.T) {
 	// Every concurrent writer advertises ACTIVE, so the final advertised role is ACTIVE.
 	role, _ := m.currentRole()
 	assert.Equal(t, RoleActive, role)
+}
+
+// newTestInstance builds an Instance with only the in-memory fields needed
+// for role/signal logic. It does not touch MongoDB and never starts the loop.
+func newTestInstance() *Instance {
+	return &Instance{
+		role:    RoleStandby,
+		term:    0,
+		beatNow: make(chan struct{}, 1),
+	}
 }

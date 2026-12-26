@@ -27,45 +27,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-// runStartCommand executes the start command against a recording HTTP server
-// and returns the body of every request the server received.
-func runStartCommand(t *testing.T, args ...string) ([][]byte, error) {
-	t.Helper()
-
-	var (
-		mu     sync.Mutex
-		bodies [][]byte
-	)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		assert.NoError(t, err, "read start request")
-
-		mu.Lock()
-		bodies = append(bodies, body)
-		mu.Unlock()
-
-		w.Header().Set("Content-Type", "application/json")
-		assert.NoError(t, json.NewEncoder(w).Encode(startResponse{Ok: true}), "encode start response")
-	}))
-	defer srv.Close()
-
-	addr, ok := srv.Listener.Addr().(*net.TCPAddr)
-	require.True(t, ok)
-
-	// The loaded default write concern, so the body holds only what the flags set.
-	cmd := newStartCmd(&config.Config{Port: addr.Port, TargetWriteConcern: "majority"})
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-	cmd.SetArgs(args)
-	err := util.CtxWithTimeout(t.Context(), 5*time.Second, cmd.ExecuteContext)
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	return bodies, err //nolint:wrapcheck // Tests assert the command's own error text.
-}
-
 func TestStartCommandSendsNamespaceMapping(t *testing.T) {
 	t.Parallel()
 
@@ -460,94 +421,6 @@ func TestStartRequestRefusesNamespaceMappingNameItCannotRepresent(t *testing.T) 
 	}
 }
 
-// startOutcome is what one POST /start left behind on a fresh ACTIVE tenure.
-type startOutcome struct {
-	// code and response are the /start answer.
-	code     int
-	response []byte
-	// checkpoints are the checkpoints sent to the target: the start
-	// checkpoint and any the launched migration saved after it.
-	checkpoints []bson.Raw
-	// launched reports whether the clone began.
-	launched bool
-	// state and mapping are the pipeline's own view after the request.
-	state   pcsm.State
-	mapping map[string]string
-	// status is the /status answer after the request.
-	status []byte
-}
-
-// postStart sends body to /start through the handler of a server whose tenure
-// is open, then reads /status. The clusters are mocked: the target records and
-// acknowledges every checkpoint, the source holds the clone at its first
-// command.
-func postStart(t *testing.T, body string) startOutcome {
-	t.Helper()
-
-	var out startOutcome
-
-	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-
-		issued := make(chan bson.Raw, 4)
-		release := make(chan struct{})
-		close(release) // Acknowledge the start checkpoint at once.
-		cloneCalled := make(chan struct{}, 1)
-		target := gatedStartTarget(t, ctx, issued, release, false)
-		source := mockedTarget(t, &event.CommandMonitor{Started: func(ctx context.Context, e *event.CommandStartedEvent) {
-			if e.CommandName == "appendOplogNote" {
-				cloneCalled <- struct{}{}
-				<-ctx.Done()
-			}
-		}}, bson.D{{"ok", 0}, {"errmsg", "end test clone"}})
-		t.Cleanup(func() { require.NoError(t, source.Disconnect(t.Context())) })
-
-		s := &server{
-			cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
-			sourceCluster: source,
-			targetCluster: target,
-			instance:      &ha.Instance{},
-		}
-		s.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
-		synctest.Wait()
-		tn := currentTenure(s)
-		require.NotNil(t, tn)
-		require.True(t, tn.isReady())
-		require.Empty(t, issued, "no checkpoint before the request")
-
-		// The mock deployment's response queue is not safe for concurrent
-		// operations. Instance reads use a separate mock connection.
-		emptyInstances := emptyCursor(config.PCSMDatabase + "." + config.InstancesCollection)
-		instances := mockedTarget(t, nil, emptyInstances, emptyInstances)
-		t.Cleanup(func() { require.NoError(t, instances.Disconnect(t.Context())) })
-		api := &server{cfg: s.cfg, tenure: tn, targetCluster: instances, instance: s.instance}
-
-		rec := httptest.NewRecorder()
-		api.HandleStart(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/start", strings.NewReader(body)))
-		synctest.Wait()
-		out.code = rec.Code
-		out.response = rec.Body.Bytes()
-		for len(issued) != 0 {
-			out.checkpoints = append(out.checkpoints, <-issued)
-		}
-		out.launched = len(cloneCalled) != 0
-
-		pipelineStatus := tn.pipeline.Status(ctx)
-		out.state = pipelineStatus.State
-		out.mapping = pipelineStatus.NamespaceMapping
-
-		rec = httptest.NewRecorder()
-		api.HandleStatus(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/status", nil))
-		require.Equal(t, http.StatusOK, rec.Code)
-		out.status = rec.Body.Bytes()
-
-		s.observeHolding(ctx, ha.Holding{})
-	})
-
-	return out
-}
-
 func TestHandleStartRefusesMalformedNamespaceMapping(t *testing.T) {
 	t.Parallel()
 
@@ -781,4 +654,131 @@ func TestFinalizationResponseTargetNamespace(t *testing.T) {
 	assert.Equal(t, "x.c", mapped["targetNamespace"])
 	assert.Equal(t, "b.c", same["namespace"])
 	assert.NotContains(t, same, "targetNamespace")
+}
+
+// runStartCommand executes the start command against a recording HTTP server
+// and returns the body of every request the server received.
+func runStartCommand(t *testing.T, args ...string) ([][]byte, error) {
+	t.Helper()
+
+	var (
+		mu     sync.Mutex
+		bodies [][]byte
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err, "read start request")
+
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		assert.NoError(t, json.NewEncoder(w).Encode(startResponse{Ok: true}), "encode start response")
+	}))
+	defer srv.Close()
+
+	addr, ok := srv.Listener.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+
+	// The loaded default write concern, so the body holds only what the flags set.
+	cmd := newStartCmd(&config.Config{Port: addr.Port, TargetWriteConcern: "majority"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs(args)
+	err := util.CtxWithTimeout(t.Context(), 5*time.Second, cmd.ExecuteContext)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	return bodies, err //nolint:wrapcheck // Tests assert the command's own error text.
+}
+
+// startOutcome is what one POST /start left behind on a fresh ACTIVE tenure.
+type startOutcome struct {
+	// code and response are the /start answer.
+	code     int
+	response []byte
+	// checkpoints are the checkpoints sent to the target: the start
+	// checkpoint and any the launched migration saved after it.
+	checkpoints []bson.Raw
+	// launched reports whether the clone began.
+	launched bool
+	// state and mapping are the pipeline's own view after the request.
+	state   pcsm.State
+	mapping map[string]string
+	// status is the /status answer after the request.
+	status []byte
+}
+
+// postStart sends body to /start through the handler of a server whose tenure
+// is open, then reads /status. The clusters are mocked: the target records and
+// acknowledges every checkpoint, the source holds the clone at its first
+// command.
+func postStart(t *testing.T, body string) startOutcome {
+	t.Helper()
+
+	var out startOutcome
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		issued := make(chan bson.Raw, 4)
+		release := make(chan struct{})
+		close(release) // Acknowledge the start checkpoint at once.
+		cloneCalled := make(chan struct{}, 1)
+		target := gatedStartTarget(t, ctx, issued, release, false)
+		source := mockedTarget(t, &event.CommandMonitor{Started: func(ctx context.Context, e *event.CommandStartedEvent) {
+			if e.CommandName == "appendOplogNote" {
+				cloneCalled <- struct{}{}
+				<-ctx.Done()
+			}
+		}}, bson.D{{"ok", 0}, {"errmsg", "end test clone"}})
+		t.Cleanup(func() { require.NoError(t, source.Disconnect(t.Context())) })
+
+		s := &server{
+			cfg:           &config.Config{RecoveryCheckpointInterval: time.Hour},
+			sourceCluster: source,
+			targetCluster: target,
+			instance:      &ha.Instance{},
+		}
+		s.observeHolding(ctx, ha.Holding{Held: true, Term: 2})
+		synctest.Wait()
+		tn := currentTenure(s)
+		require.NotNil(t, tn)
+		require.True(t, tn.isReady())
+		require.Empty(t, issued, "no checkpoint before the request")
+
+		// The mock deployment's response queue is not safe for concurrent
+		// operations. Instance reads use a separate mock connection.
+		emptyInstances := emptyCursor(config.PCSMDatabase + "." + config.InstancesCollection)
+		instances := mockedTarget(t, nil, emptyInstances, emptyInstances)
+		t.Cleanup(func() { require.NoError(t, instances.Disconnect(t.Context())) })
+		api := &server{cfg: s.cfg, tenure: tn, targetCluster: instances, instance: s.instance}
+
+		rec := httptest.NewRecorder()
+		api.HandleStart(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/start", strings.NewReader(body)))
+		synctest.Wait()
+		out.code = rec.Code
+		out.response = rec.Body.Bytes()
+		for len(issued) != 0 {
+			out.checkpoints = append(out.checkpoints, <-issued)
+		}
+		out.launched = len(cloneCalled) != 0
+
+		pipelineStatus := tn.pipeline.Status(ctx)
+		out.state = pipelineStatus.State
+		out.mapping = pipelineStatus.NamespaceMapping
+
+		rec = httptest.NewRecorder()
+		api.HandleStatus(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/status", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		out.status = rec.Body.Bytes()
+
+		s.observeHolding(ctx, ha.Holding{})
+	})
+
+	return out
 }

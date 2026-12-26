@@ -11,19 +11,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 )
 
-// storedCheckpoint decodes a catalog checkpoint as a restore reads it.
-func storedCheckpoint(t *testing.T, doc bson.D) *Checkpoint {
-	t.Helper()
-
-	stored, err := bson.Marshal(doc)
-	require.NoError(t, err)
-
-	var cp Checkpoint
-	require.NoError(t, bson.Unmarshal(stored, &cp))
-
-	return &cp
-}
-
 // A failColls claim is the guard of every destructive command on its
 // collection: the UUID it holds, or for a view the definition it holds. A
 // stored claim that holds neither, or both, must not be restored: a drop of
@@ -149,4 +136,17 @@ func TestFailColls_CreateMeetingNoIdentityIsNotRetriedAsOwn(t *testing.T) {
 	port.put(shopOrders, mdb.NamespaceState{Exists: true, UUID: port.newUUID()})
 	requireCollision(t, c.CreateCollection(t.Context(), "shop", "orders", &CreateCollectionOptions{}), shopOrders)
 	assert.False(t, c.CollectionClaimed("shop", "orders"), "a retry adopted the occupant")
+}
+
+// storedCheckpoint decodes a catalog checkpoint as a restore reads it.
+func storedCheckpoint(t *testing.T, doc bson.D) *Checkpoint {
+	t.Helper()
+
+	stored, err := bson.Marshal(doc)
+	require.NoError(t, err)
+
+	var cp Checkpoint
+	require.NoError(t, bson.Unmarshal(stored, &cp))
+
+	return &cp
 }

@@ -149,24 +149,6 @@ func Load(cmd *cobra.Command, cfg *Config) error {
 	return nil
 }
 
-// WarnDeprecatedEnvVars logs warnings for any deprecated environment variables that are set.
-// Expects the logger to be initialized.
-func WarnDeprecatedEnvVars(ctx context.Context) {
-	deprecated := map[string]string{
-		"PLM_MONGODB_CLI_OPERATION_TIMEOUT": "PCSM_MONGODB_OPERATION_TIMEOUT",
-		"PCSM_NO_COLOR":                     "PCSM_LOG_NO_COLOR",
-	}
-
-	for old, replacement := range deprecated {
-		if _, ok := os.LookupEnv(old); ok {
-			log.Ctx(ctx).Warnf(
-				"Environment variable %s is deprecated; use %s instead",
-				old, replacement,
-			)
-		}
-	}
-}
-
 func bindEnvVars() {
 	_ = viper.BindEnv("port", "PCSM_PORT")
 	_ = viper.BindEnv("listen-host", "PCSM_LISTEN_HOST")
@@ -233,6 +215,24 @@ func filterCompressors(compressors []string) []string {
 	}
 
 	return filtered
+}
+
+// WarnDeprecatedEnvVars logs warnings for any deprecated environment variables that are set.
+// Expects the logger to be initialized.
+func WarnDeprecatedEnvVars(ctx context.Context) {
+	deprecated := map[string]string{
+		"PLM_MONGODB_CLI_OPERATION_TIMEOUT": "PCSM_MONGODB_OPERATION_TIMEOUT",
+		"PCSM_NO_COLOR":                     "PCSM_LOG_NO_COLOR",
+	}
+
+	for old, replacement := range deprecated {
+		if _, ok := os.LookupEnv(old); ok {
+			log.Ctx(ctx).Warnf(
+				"Environment variable %s is deprecated; use %s instead",
+				old, replacement,
+			)
+		}
+	}
 }
 
 // ParseAndValidateCloneSegmentSize parses a byte size string and validates it.

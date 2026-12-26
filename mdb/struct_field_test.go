@@ -106,17 +106,6 @@ func TestRepeatedStructField(t *testing.T) {
 	require.Error(t, err, "a document that cannot be read")
 }
 
-// rawDoc builds a document from elements given as raw bytes, so that a test
-// stores exactly the value types and the repeated keys it names.
-func rawDoc(elems ...[]byte) bson.Raw {
-	return bsoncore.BuildDocumentFromElements(nil, elems...)
-}
-
-// stringMapValue is a document as the value of a raw struct field.
-func stringMapValue(elems ...[]byte) bson.RawValue {
-	return bson.RawValue{Type: bson.TypeEmbeddedDocument, Value: rawDoc(elems...)}
-}
-
 func TestDecodeStringMap(t *testing.T) {
 	t.Parallel()
 
@@ -233,4 +222,15 @@ func TestDecodeStringMap(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+// stringMapValue is a document as the value of a raw struct field.
+func stringMapValue(elems ...[]byte) bson.RawValue {
+	return bson.RawValue{Type: bson.TypeEmbeddedDocument, Value: rawDoc(elems...)}
+}
+
+// rawDoc builds a document from elements given as raw bytes, so that a test
+// stores exactly the value types and the repeated keys it names.
+func rawDoc(elems ...[]byte) bson.Raw {
+	return bsoncore.BuildDocumentFromElements(nil, elems...)
 }

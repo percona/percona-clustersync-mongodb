@@ -119,6 +119,158 @@ func (r *Repl) newPendingDDL(ctx context.Context, change *ChangeEvent) (*Pending
 	return pending, nil
 }
 
+// renamedInto reports whether the destination, now in state, holds what the
+// rename moved. A rename within a database keeps the collection; one across
+// databases makes a new collection, so the destination must only have changed.
+func (p *PendingDDL) renamedInto(state mdb.NamespaceState) bool {
+	if !state.Exists {
+		return false
+	}
+
+	if p.DB == p.ToDB {
+		return state.SameAs(p.Pre[0].State)
+	}
+
+	return !state.SameAs(p.Pre[1].State)
+}
+
+// ddlTargetDatabases returns the source database names whose resolved target
+// databases a parsed DDL event may send a command to, and whether it may send
+// anything at all. A command's databases are checked before the event is saved,
+// so no claim save runs while the event is being applied. The names mean nothing
+// when nothing is sent. A source dropDatabase follows its own disownment rules and
+// gates nothing.
+func (r *Repl) ddlTargetDatabases(change *ChangeEvent) ([]string, bool) {
+	db := change.Namespace.Database
+
+	switch change.OperationType { //nolint:exhaustive // The other events send nothing to the target.
+	case Create:
+		event := change.Event.(CreateEvent) //nolint:forcetypeassert // DDL parsing supplied the create body.
+
+		// A create leaked by a movePrimary is catalog bookkeeping only.
+		return []string{db}, !event.IsTimeseries() && !r.isMovePrimaryCreate(change)
+
+	case Drop:
+		return []string{db}, !r.isMovePrimaryDrop(change)
+
+	case DropDatabase:
+		return nil, true
+
+	case CreateIndexes:
+		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert // DDL parsing supplied the createIndexes body.
+
+		return []string{db}, slices.ContainsFunc(event.OperationDescription.Indexes,
+			func(index *mdb.IndexSpecification) bool { return index.Name != catalog.IDIndex })
+
+	case DropIndexes:
+		return []string{db}, true
+
+	case Modify:
+		event := change.Event.(ModifyEvent) //nolint:forcetypeassert // DDL parsing supplied the modify body.
+
+		return []string{db}, modifySends(&event.OperationDescription)
+
+	case Rename:
+		return r.renameTargetDatabases(change), true
+
+	case ShardCollection:
+		return []string{db}, r.targetIsSharded
+	}
+
+	return nil, false
+}
+
+// modifySends reports whether doModify sends a command for opts.
+// An index change sends collMod only for its TTL; the other index options are
+// recorded in the catalog and applied at finalize.
+func modifySends(opts *modifyOpDesc) bool {
+	if opts.ChangeStreamPreAndPostImages != nil ||
+		opts.Validator != nil || opts.ValidationLevel != nil || opts.ValidationAction != nil {
+		return true
+	}
+
+	switch {
+	case opts.Index != nil:
+		return opts.Index.ExpireAfterSeconds != nil
+	case opts.CappedSize != nil || opts.CappedMax != nil:
+		return true
+	case opts.ViewOn != "":
+		return !strings.HasPrefix(opts.ViewOn, catalog.TimeseriesPrefix)
+	}
+
+	return false
+}
+
+// renameTargetDatabases returns the database of the old name and, when the
+// rename moves the collection to another database in scope, that one.
+func (r *Repl) renameTargetDatabases(change *ChangeEvent) []string {
+	db := change.Namespace.Database
+
+	//nolint:forcetypeassert // DDL parsing supplied the rename body.
+	to := change.Event.(RenameEvent).OperationDescription.To.Database
+	if to == db || r.leavesScope(change) {
+		return []string{db}
+	}
+
+	return []string{db, to}
+}
+
+// saveCheckpoint has the migration's checkpoint saved and returns once the
+// save is acknowledged. Without a saver (unit tests) nothing is saved.
+func (r *Repl) saveCheckpoint(ctx context.Context) error {
+	r.lock.Lock()
+	save := r.saver
+	r.lock.Unlock()
+
+	if save == nil {
+		return nil
+	}
+
+	err := save(ctx)
+
+	return errors.Wrap(err, "save checkpoint")
+}
+
+// cloneRaw copies a resume token out of a buffer the stream reuses.
+func cloneRaw(raw bson.Raw) bson.Raw {
+	if raw == nil {
+		return nil
+	}
+
+	return append(bson.Raw(nil), raw...)
+}
+
+// renameReflected judges a replayed rename against the target. One the target
+// already reflects only moves its catalog entry and reports true; on a first
+// delivery, or one not started, the rename is to be sent.
+func (r *Repl) renameReflected(ctx context.Context, change *ChangeEvent, replay *PendingDDL) (bool, error) {
+	if replay == nil {
+		return false, nil
+	}
+
+	outcome, err := r.judgeRename(ctx, replay)
+	if err != nil {
+		return false, errors.Wrap(err, string(change.OperationType))
+	}
+
+	if outcome != renameApplied {
+		return false, nil
+	}
+
+	event := change.Event.(RenameEvent) //nolint:forcetypeassert // DDL parsing supplied the rename body.
+
+	err = r.catalog.ReconcileRename(ctx, change.Namespace.Database, change.Namespace.Collection,
+		event.OperationDescription.To.Database, event.OperationDescription.To.Collection)
+	if err != nil {
+		return false, errors.Wrap(err, string(change.OperationType))
+	}
+
+	log.Ctx(ctx).Infof("Replayed rename of %q to %q already reflected on the target",
+		change.Namespace, event.OperationDescription.To)
+
+	return true, nil
+}
+
 // renameStates reads what the target lists under both names of a rename, in
 // one listing when they share a database.
 func (r *Repl) renameStates(ctx context.Context, p *PendingDDL) (mdb.NamespaceState, mdb.NamespaceState, error) {
@@ -192,21 +344,6 @@ func (r *Repl) judgeRename(ctx context.Context, pending *PendingDDL) (renameOutc
 		"%s: before %s, now %s", pending, describeStates(preOld, preNew), describeStates(oldNow, newNow))
 }
 
-// renamedInto reports whether the destination, now in state, holds what the
-// rename moved. A rename within a database keeps the collection; one across
-// databases makes a new collection, so the destination must only have changed.
-func (p *PendingDDL) renamedInto(state mdb.NamespaceState) bool {
-	if !state.Exists {
-		return false
-	}
-
-	if p.DB == p.ToDB {
-		return state.SameAs(p.Pre[0].State)
-	}
-
-	return !state.SameAs(p.Pre[1].State)
-}
-
 func describeStates(oldName, newName mdb.NamespaceState) string {
 	return "old " + describeState(oldName) + ", destination " + describeState(newName)
 }
@@ -222,141 +359,4 @@ func describeState(s mdb.NamespaceState) string {
 	default:
 		return "uuid " + hex.EncodeToString(s.UUID.Data)
 	}
-}
-
-// ddlTargetDatabases returns the source database names whose resolved target
-// databases a parsed DDL event may send a command to, and whether it may send
-// anything at all. A command's databases are checked before the event is saved,
-// so no claim save runs while the event is being applied. The names mean nothing
-// when nothing is sent. A source dropDatabase follows its own disownment rules and
-// gates nothing.
-func (r *Repl) ddlTargetDatabases(change *ChangeEvent) ([]string, bool) {
-	db := change.Namespace.Database
-
-	switch change.OperationType { //nolint:exhaustive // The other events send nothing to the target.
-	case Create:
-		event := change.Event.(CreateEvent) //nolint:forcetypeassert // DDL parsing supplied the create body.
-
-		// A create leaked by a movePrimary is catalog bookkeeping only.
-		return []string{db}, !event.IsTimeseries() && !r.isMovePrimaryCreate(change)
-
-	case Drop:
-		return []string{db}, !r.isMovePrimaryDrop(change)
-
-	case DropDatabase:
-		return nil, true
-
-	case CreateIndexes:
-		event := change.Event.(CreateIndexesEvent) //nolint:forcetypeassert // DDL parsing supplied the createIndexes body.
-
-		return []string{db}, slices.ContainsFunc(event.OperationDescription.Indexes,
-			func(index *mdb.IndexSpecification) bool { return index.Name != catalog.IDIndex })
-
-	case DropIndexes:
-		return []string{db}, true
-
-	case Modify:
-		event := change.Event.(ModifyEvent) //nolint:forcetypeassert // DDL parsing supplied the modify body.
-
-		return []string{db}, modifySends(&event.OperationDescription)
-
-	case Rename:
-		return r.renameTargetDatabases(change), true
-
-	case ShardCollection:
-		return []string{db}, r.targetIsSharded
-	}
-
-	return nil, false
-}
-
-// renameTargetDatabases returns the database of the old name and, when the
-// rename moves the collection to another database in scope, that one.
-func (r *Repl) renameTargetDatabases(change *ChangeEvent) []string {
-	db := change.Namespace.Database
-
-	//nolint:forcetypeassert // DDL parsing supplied the rename body.
-	to := change.Event.(RenameEvent).OperationDescription.To.Database
-	if to == db || r.leavesScope(change) {
-		return []string{db}
-	}
-
-	return []string{db, to}
-}
-
-// modifySends reports whether doModify sends a command for opts.
-// An index change sends collMod only for its TTL; the other index options are
-// recorded in the catalog and applied at finalize.
-func modifySends(opts *modifyOpDesc) bool {
-	if opts.ChangeStreamPreAndPostImages != nil ||
-		opts.Validator != nil || opts.ValidationLevel != nil || opts.ValidationAction != nil {
-		return true
-	}
-
-	switch {
-	case opts.Index != nil:
-		return opts.Index.ExpireAfterSeconds != nil
-	case opts.CappedSize != nil || opts.CappedMax != nil:
-		return true
-	case opts.ViewOn != "":
-		return !strings.HasPrefix(opts.ViewOn, catalog.TimeseriesPrefix)
-	}
-
-	return false
-}
-
-// saveCheckpoint has the migration's checkpoint saved and returns once the
-// save is acknowledged. Without a saver (unit tests) nothing is saved.
-func (r *Repl) saveCheckpoint(ctx context.Context) error {
-	r.lock.Lock()
-	save := r.saver
-	r.lock.Unlock()
-
-	if save == nil {
-		return nil
-	}
-
-	err := save(ctx)
-
-	return errors.Wrap(err, "save checkpoint")
-}
-
-// cloneRaw copies a resume token out of a buffer the stream reuses.
-func cloneRaw(raw bson.Raw) bson.Raw {
-	if raw == nil {
-		return nil
-	}
-
-	return append(bson.Raw(nil), raw...)
-}
-
-// renameReflected judges a replayed rename against the target. One the target
-// already reflects only moves its catalog entry and reports true; on a first
-// delivery, or one not started, the rename is to be sent.
-func (r *Repl) renameReflected(ctx context.Context, change *ChangeEvent, replay *PendingDDL) (bool, error) {
-	if replay == nil {
-		return false, nil
-	}
-
-	outcome, err := r.judgeRename(ctx, replay)
-	if err != nil {
-		return false, errors.Wrap(err, string(change.OperationType))
-	}
-
-	if outcome != renameApplied {
-		return false, nil
-	}
-
-	event := change.Event.(RenameEvent) //nolint:forcetypeassert // DDL parsing supplied the rename body.
-
-	err = r.catalog.ReconcileRename(ctx, change.Namespace.Database, change.Namespace.Collection,
-		event.OperationDescription.To.Database, event.OperationDescription.To.Collection)
-	if err != nil {
-		return false, errors.Wrap(err, string(change.OperationType))
-	}
-
-	log.Ctx(ctx).Infof("Replayed rename of %q to %q already reflected on the target",
-		change.Namespace, event.OperationDescription.To)
-
-	return true, nil
 }

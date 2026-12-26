@@ -209,13 +209,6 @@ func (m *Instance) RelinquishLease(ctx context.Context) error {
 	return m.releaseLease(ctx)
 }
 
-func (m *Instance) currentRole() (Role, LeaseTerm) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	return m.role, m.term
-}
-
 func (m *Instance) run(ctx context.Context) {
 	lg := log.New("ha:instance")
 
@@ -327,10 +320,6 @@ func Instances(ctx context.Context, target *mongo.Client) ([]InstanceInfo, error
 	return instances, errors.Wrap(err, "list instances")
 }
 
-func instancesColl(target *mongo.Client) *mongo.Collection {
-	return target.Database(config.PCSMDatabase).Collection(config.InstancesCollection)
-}
-
 // DeleteInstances removes all liveness documents and drops the collection an
 // earlier version kept them in (config.LegacyMembersCollection). Used by
 // reset.
@@ -350,4 +339,15 @@ func DeleteInstances(ctx context.Context, target *mongo.Client) error {
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 
 	return errors.Wrap(err, "drop legacy members collection")
+}
+
+func (m *Instance) currentRole() (Role, LeaseTerm) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.role, m.term
+}
+
+func instancesColl(target *mongo.Client) *mongo.Collection {
+	return target.Database(config.PCSMDatabase).Collection(config.InstancesCollection)
 }

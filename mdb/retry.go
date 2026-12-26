@@ -31,52 +31,6 @@ func RunWithRetry(
 	return runWithRetry(ctx, fn, retryInterval, maxRetries, IsTransient)
 }
 
-func runWithRetry(
-	ctx context.Context,
-	fn func(context.Context) error,
-	retryInterval time.Duration,
-	maxRetries int,
-	shouldRetry func(error) bool,
-) error {
-	if retryInterval <= 0 || maxRetries <= 0 {
-		return errors.New("retryInterval and maxRetries must be greater than zero")
-	}
-
-	var err error
-
-	currentInterval := retryInterval
-
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		err = fn(ctx)
-		if err == nil {
-			return nil
-		}
-
-		if ctx.Err() != nil {
-			return err
-		}
-
-		if !shouldRetry(err) {
-			return err
-		}
-
-		if attempt < maxRetries {
-			log.Ctx(ctx).Warnf("Transient error: %v, retry attempt %d retrying in %s",
-				err, attempt, currentInterval)
-
-			select {
-			case <-time.After(currentInterval):
-			case <-ctx.Done():
-				return errors.Wrap(ctx.Err(), "retry wait")
-			}
-
-			currentInterval *= backoffFactor
-		}
-	}
-
-	return err
-}
-
 // RunWithRetryVal is the value-returning variant of RunWithRetry. It runs fn
 // under the same transient-error retry logic and returns fn's value on success.
 func RunWithRetryVal[T any](
@@ -153,4 +107,50 @@ func waitRetry(ctx context.Context, delay time.Duration) error {
 	case <-ctx.Done():
 		return errors.Wrap(ctx.Err(), "retry wait")
 	}
+}
+
+func runWithRetry(
+	ctx context.Context,
+	fn func(context.Context) error,
+	retryInterval time.Duration,
+	maxRetries int,
+	shouldRetry func(error) bool,
+) error {
+	if retryInterval <= 0 || maxRetries <= 0 {
+		return errors.New("retryInterval and maxRetries must be greater than zero")
+	}
+
+	var err error
+
+	currentInterval := retryInterval
+
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		err = fn(ctx)
+		if err == nil {
+			return nil
+		}
+
+		if ctx.Err() != nil {
+			return err
+		}
+
+		if !shouldRetry(err) {
+			return err
+		}
+
+		if attempt < maxRetries {
+			log.Ctx(ctx).Warnf("Transient error: %v, retry attempt %d retrying in %s",
+				err, attempt, currentInterval)
+
+			select {
+			case <-time.After(currentInterval):
+			case <-ctx.Done():
+				return errors.Wrap(ctx.Err(), "retry wait")
+			}
+
+			currentInterval *= backoffFactor
+		}
+	}
+
+	return err
 }

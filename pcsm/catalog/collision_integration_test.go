@@ -47,56 +47,6 @@ func (c *collisionCommands) take() []bson.Raw {
 	return raw
 }
 
-func collisionClient(t *testing.T, uri string) (*mongo.Client, *collisionCommands) {
-	t.Helper()
-	commands := &collisionCommands{}
-	client, err := mongo.Connect(options.Client().ApplyURI(uri).
-		SetServerSelectionTimeout(5 * time.Second).
-		SetTimeout(10 * time.Second).
-		SetMonitor(&event.CommandMonitor{Started: commands.started}))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
-	require.NoError(t, client.Ping(t.Context(), nil))
-	commands.take()
-
-	return client, commands
-}
-
-func collisionCommandNames(t *testing.T, commands []bson.Raw) []string {
-	t.Helper()
-	names := make([]string, 0, len(commands))
-	for _, command := range commands {
-		elements, err := command.Elements()
-		require.NoError(t, err)
-		names = append(names, elements[0].Key())
-	}
-
-	return names
-}
-
-// assertCollisionListing checks a complete-or-fail database listing that asks
-// for exactly dbs.
-func assertCollisionListing(t *testing.T, command bson.Raw, dbs ...string) {
-	t.Helper()
-	assert.True(t, command.Lookup("nameOnly").Boolean())
-	assert.False(t, command.Lookup("authorizedDatabases").Boolean())
-	values, err := command.Lookup("filter", "name", "$in").Array().Values()
-	require.NoError(t, err)
-	names := make([]string, 0, len(values))
-	for _, v := range values {
-		names = append(names, v.StringValue())
-	}
-	assert.ElementsMatch(t, dbs, names)
-}
-
-func collisionDatabase(t *testing.T, client *mongo.Client) string {
-	t.Helper()
-	db := "collision_" + bson.NewObjectID().Hex()
-	t.Cleanup(func() { require.NoError(t, client.Database(db).Drop(context.Background())) })
-
-	return db
-}
-
 func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 	t.Parallel()
 
@@ -151,35 +101,6 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 	}
 }
 
-// assertDatabaseCollision checks that err names the occupied target databases dbs.
-func assertDatabaseCollision(t *testing.T, err error, dbs ...string) {
-	t.Helper()
-
-	assert.True(t, IsTargetDatabaseError(err))
-	var collision NamespaceCollisionError
-	require.ErrorAs(t, err, &collision)
-	assert.ElementsMatch(t, dbs, collision.Databases)
-}
-
-// assertDatabasesDropped checks that commands are the dropDatabase of each of
-// dbs, and that they are gone.
-func assertDatabasesDropped(t *testing.T, admin *mongo.Client, commands []bson.Raw, dbs []string) {
-	t.Helper()
-
-	dropped := make([]string, 0, len(dbs))
-	for _, command := range commands {
-		dropped = append(dropped, command.Lookup("$db").StringValue())
-		assert.Equal(t, "majority", command.Lookup("writeConcern", "w").StringValue())
-	}
-	assert.ElementsMatch(t, dbs, dropped)
-
-	for _, db := range dbs {
-		colls, err := admin.Database(db).ListCollectionNames(t.Context(), bson.D{})
-		require.NoError(t, err)
-		assert.Empty(t, colls)
-	}
-}
-
 // seedOccupiedShape creates a target database that holds collection foreign in
 // the given shape and returns its name.
 func seedOccupiedShape(t *testing.T, admin *mongo.Client, shape string) string {
@@ -209,6 +130,25 @@ func seedOccupiedShape(t *testing.T, admin *mongo.Client, shape string) string {
 	assert.ElementsMatch(t, want, colls)
 
 	return name
+}
+
+// assertDatabasesDropped checks that commands are the dropDatabase of each of
+// dbs, and that they are gone.
+func assertDatabasesDropped(t *testing.T, admin *mongo.Client, commands []bson.Raw, dbs []string) {
+	t.Helper()
+
+	dropped := make([]string, 0, len(dbs))
+	for _, command := range commands {
+		dropped = append(dropped, command.Lookup("$db").StringValue())
+		assert.Equal(t, "majority", command.Lookup("writeConcern", "w").StringValue())
+	}
+	assert.ElementsMatch(t, dbs, dropped)
+
+	for _, db := range dbs {
+		colls, err := admin.Database(db).ListCollectionNames(t.Context(), bson.D{})
+		require.NoError(t, err)
+		assert.Empty(t, colls)
+	}
 }
 
 func TestUseDatabaseRuntimeListing(t *testing.T) {
@@ -257,20 +197,6 @@ func TestPrepareDatabasesProtectsPCSMDatabase(t *testing.T) {
 	assert.Empty(t, cat.ClaimedDatabases())
 }
 
-func collisionFailCommand(t *testing.T, client *mongo.Client, command string, code int32) {
-	t.Helper()
-	require.NoError(t, client.Database("admin").RunCommand(t.Context(), bson.D{
-		{"configureFailPoint", "failCommand"},
-		{"mode", bson.D{{"times", 1}}},
-		{"data", bson.D{{"failCommands", bson.A{command}}, {"errorCode", code}}},
-	}).Err(), "failpoint setup must succeed")
-	t.Cleanup(func() {
-		require.NoError(t, client.Database("admin").RunCommand(context.Background(), bson.D{
-			{"configureFailPoint", "failCommand"}, {"mode", "off"},
-		}).Err())
-	})
-}
-
 //nolint:paralleltest // failCommand is shared by every client of the target process.
 func TestDatabaseListingFailureRecordsNothing(t *testing.T) {
 	for _, prepare := range []bool{false, true} {
@@ -290,15 +216,6 @@ func TestDatabaseListingFailureRecordsNothing(t *testing.T) {
 			assert.Nil(t, collisionCheckpoint(t, cat))
 		})
 	}
-}
-
-func assertTargetCommandError(t *testing.T, err error, code int32) {
-	t.Helper()
-	require.Error(t, err)
-	assert.True(t, IsTargetDatabaseError(err))
-	var commandErr mongo.CommandError
-	require.ErrorAs(t, err, &commandErr)
-	assert.Equal(t, code, commandErr.Code)
 }
 
 //nolint:paralleltest // failCommand is shared by every client of the target process.
@@ -607,4 +524,87 @@ func TestDatabaseDropRequiresExplicitPrivilege(t *testing.T) {
 		require.NoError(t, listErr)
 		assert.Empty(t, colls)
 	}
+}
+
+func collisionClient(t *testing.T, uri string) (*mongo.Client, *collisionCommands) {
+	t.Helper()
+	commands := &collisionCommands{}
+	client, err := mongo.Connect(options.Client().ApplyURI(uri).
+		SetServerSelectionTimeout(5 * time.Second).
+		SetTimeout(10 * time.Second).
+		SetMonitor(&event.CommandMonitor{Started: commands.started}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
+	require.NoError(t, client.Ping(t.Context(), nil))
+	commands.take()
+
+	return client, commands
+}
+
+func collisionCommandNames(t *testing.T, commands []bson.Raw) []string {
+	t.Helper()
+	names := make([]string, 0, len(commands))
+	for _, command := range commands {
+		elements, err := command.Elements()
+		require.NoError(t, err)
+		names = append(names, elements[0].Key())
+	}
+
+	return names
+}
+
+// assertDatabaseCollision checks that err names the occupied target databases dbs.
+func assertDatabaseCollision(t *testing.T, err error, dbs ...string) {
+	t.Helper()
+
+	assert.True(t, IsTargetDatabaseError(err))
+	var collision NamespaceCollisionError
+	require.ErrorAs(t, err, &collision)
+	assert.ElementsMatch(t, dbs, collision.Databases)
+}
+
+// assertCollisionListing checks a complete-or-fail database listing that asks
+// for exactly dbs.
+func assertCollisionListing(t *testing.T, command bson.Raw, dbs ...string) {
+	t.Helper()
+	assert.True(t, command.Lookup("nameOnly").Boolean())
+	assert.False(t, command.Lookup("authorizedDatabases").Boolean())
+	values, err := command.Lookup("filter", "name", "$in").Array().Values()
+	require.NoError(t, err)
+	names := make([]string, 0, len(values))
+	for _, v := range values {
+		names = append(names, v.StringValue())
+	}
+	assert.ElementsMatch(t, dbs, names)
+}
+
+func collisionDatabase(t *testing.T, client *mongo.Client) string {
+	t.Helper()
+	db := "collision_" + bson.NewObjectID().Hex()
+	t.Cleanup(func() { require.NoError(t, client.Database(db).Drop(context.Background())) })
+
+	return db
+}
+
+func collisionFailCommand(t *testing.T, client *mongo.Client, command string, code int32) {
+	t.Helper()
+	require.NoError(t, client.Database("admin").RunCommand(t.Context(), bson.D{
+		{"configureFailPoint", "failCommand"},
+		{"mode", bson.D{{"times", 1}}},
+		{"data", bson.D{{"failCommands", bson.A{command}}, {"errorCode", code}}},
+	}).Err(), "failpoint setup must succeed")
+	t.Cleanup(func() {
+		require.NoError(t, client.Database("admin").RunCommand(context.Background(), bson.D{
+			{"configureFailPoint", "failCommand"}, {"mode", "off"},
+		}).Err())
+	})
+}
+
+func assertTargetCommandError(t *testing.T, err error, code int32) {
+	t.Helper()
+	require.Error(t, err)
+	assert.True(t, IsTargetDatabaseError(err))
+	var commandErr mongo.CommandError
+	require.ErrorAs(t, err, &commandErr)
+	assert.Equal(t, code, commandErr.Code)
 }

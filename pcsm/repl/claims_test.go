@@ -20,40 +20,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// Count full copies of the database claims at the catalog boundary to guard
-// DDL's O(1) reconciliation contract.
-type snapshotCountingCatalog struct {
-	*catalog.Catalog
-
-	snapshots int
-}
-
-func (c *snapshotCountingCatalog) ClaimedDatabases() map[string]struct{} {
-	c.snapshots++
-
-	return c.Catalog.ClaimedDatabases()
-}
-
-func newRecordTestRepl(t *testing.T, responses ...bson.D) (*Repl, *snapshotCountingCatalog) {
-	t.Helper()
-
-	deployment := drivertest.NewMockDeployment(responses...)
-	opts := options.Client()
-	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", deployment))
-	client, err := mongo.Connect(opts)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Disconnect(t.Context())) })
-	cat := &snapshotCountingCatalog{
-		Catalog: catalog.NewCatalog(nil, client, mdb.ServerVersion{}, catalog.CollisionDropCollections, sel.Resolver{}),
-	}
-	r := &Repl{
-		catalog: cat, resolver: sel.Resolver{}, claimedAt: make(map[string]bson.Timestamp),
-		pool: makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
-	}
-
-	return r, cat
-}
-
 func TestRecordedDatabaseReleaseAndReuse(t *testing.T) {
 	t.Parallel()
 
@@ -145,6 +111,13 @@ func TestRecordedDatabasesCrossDatabaseRename(t *testing.T) {
 	}
 }
 
+func emptyListing(db string) bson.D {
+	return bson.D{
+		{"ok", 1},
+		{"cursor", bson.D{{"id", int64(0)}, {"ns", db + ".$cmd.listCollections"}, {"firstBatch", bson.A{}}}},
+	}
+}
+
 // Under mapping a=b with target b used for source a, a dropDatabase of source
 // b resolves to target b as well. Replaying it before, at and after the clone
 // finish timestamp must send nothing to the target, keep the claim and the
@@ -220,9 +193,36 @@ func TestDropDatabaseOfOtherSourceSendsNothing(t *testing.T) {
 	}
 }
 
-func emptyListing(db string) bson.D {
-	return bson.D{
-		{"ok", 1},
-		{"cursor", bson.D{{"id", int64(0)}, {"ns", db + ".$cmd.listCollections"}, {"firstBatch", bson.A{}}}},
+// Count full copies of the database claims at the catalog boundary to guard
+// DDL's O(1) reconciliation contract.
+type snapshotCountingCatalog struct {
+	*catalog.Catalog
+
+	snapshots int
+}
+
+func (c *snapshotCountingCatalog) ClaimedDatabases() map[string]struct{} {
+	c.snapshots++
+
+	return c.Catalog.ClaimedDatabases()
+}
+
+func newRecordTestRepl(t *testing.T, responses ...bson.D) (*Repl, *snapshotCountingCatalog) {
+	t.Helper()
+
+	deployment := drivertest.NewMockDeployment(responses...)
+	opts := options.Client()
+	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", deployment))
+	client, err := mongo.Connect(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Disconnect(t.Context())) })
+	cat := &snapshotCountingCatalog{
+		Catalog: catalog.NewCatalog(nil, client, mdb.ServerVersion{}, catalog.CollisionDropCollections, sel.Resolver{}),
 	}
+	r := &Repl{
+		catalog: cat, resolver: sel.Resolver{}, claimedAt: make(map[string]bson.Timestamp),
+		pool: makeTestPoolLive(t, []bulkWriter{&mockBulkWriter{}}),
+	}
+
+	return r, cat
 }

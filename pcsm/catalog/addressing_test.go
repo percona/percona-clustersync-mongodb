@@ -23,47 +23,6 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
-// sentDocuments records the full document of every command a client sends.
-type sentDocuments struct {
-	lock sync.Mutex
-	raw  []bson.Raw
-}
-
-func (s *sentDocuments) started(_ context.Context, e *event.CommandStartedEvent) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	s.raw = append(s.raw, append(bson.Raw(nil), e.Command...))
-}
-
-func (s *sentDocuments) all() []bson.Raw {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	return append([]bson.Raw(nil), s.raw...)
-}
-
-// newMockDocumentCatalog returns a catalog under [CollisionDropCollections],
-// which checks no database, whose target is the driver's mock deployment
-// answering ok to commands commands, and the record of the documents sent.
-func newMockDocumentCatalog(t *testing.T, resolver sel.Resolver, commands int) (*Catalog, *sentDocuments) {
-	t.Helper()
-
-	responses := make([]bson.D, commands)
-	for i := range responses {
-		responses[i] = bson.D{{"ok", 1}}
-	}
-
-	sent := &sentDocuments{}
-	opts := options.Client().SetMonitor(&event.CommandMonitor{Started: sent.started})
-	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", drivertest.NewMockDeployment(responses...)))
-	client, err := mongo.Connect(opts)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
-
-	return NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropCollections, resolver), sent
-}
-
 // shardCollection and renameCollection are sent to admin: the target database
 // is only in their payload.
 func TestAdminCommandsNameResolvedTarget(t *testing.T) {
@@ -118,15 +77,6 @@ func TestAdminCommandsNameResolvedTarget(t *testing.T) {
 			assert.Equal(t, map[string]string{tt.wantA: "a", tt.wantB: "b"}, collisionCheckpoint(t, cat).TargetDatabases)
 		})
 	}
-}
-
-func mustMarshalDocument(t *testing.T, v any) []byte {
-	t.Helper()
-
-	raw, err := bson.Marshal(v)
-	require.NoError(t, err)
-
-	return raw
 }
 
 // Every database command of a gated method addresses the target database its
@@ -342,4 +292,54 @@ func TestCatalogLogLineNamesTargetNamespace(t *testing.T) {
 			assert.Equal(t, tt.want, entry["targetNs"])
 		})
 	}
+}
+
+// sentDocuments records the full document of every command a client sends.
+type sentDocuments struct {
+	lock sync.Mutex
+	raw  []bson.Raw
+}
+
+func (s *sentDocuments) started(_ context.Context, e *event.CommandStartedEvent) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	s.raw = append(s.raw, append(bson.Raw(nil), e.Command...))
+}
+
+func (s *sentDocuments) all() []bson.Raw {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	return append([]bson.Raw(nil), s.raw...)
+}
+
+// newMockDocumentCatalog returns a catalog under [CollisionDropCollections],
+// which checks no database, whose target is the driver's mock deployment
+// answering ok to commands commands, and the record of the documents sent.
+func newMockDocumentCatalog(t *testing.T, resolver sel.Resolver, commands int) (*Catalog, *sentDocuments) {
+	t.Helper()
+
+	responses := make([]bson.D, commands)
+	for i := range responses {
+		responses[i] = bson.D{{"ok", 1}}
+	}
+
+	sent := &sentDocuments{}
+	opts := options.Client().SetMonitor(&event.CommandMonitor{Started: sent.started})
+	require.NoError(t, xoptions.SetInternalClientOptions(opts, "deployment", drivertest.NewMockDeployment(responses...)))
+	client, err := mongo.Connect(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Disconnect(context.Background())) })
+
+	return NewCatalog(nil, client, mdb.ServerVersion{}, CollisionDropCollections, resolver), sent
+}
+
+func mustMarshalDocument(t *testing.T, v any) []byte {
+	t.Helper()
+
+	raw, err := bson.Marshal(v)
+	require.NoError(t, err)
+
+	return raw
 }

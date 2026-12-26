@@ -70,32 +70,6 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func connectToMongoDB(t *testing.T) *mongo.Client {
-	t.Helper()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
-	client, err := mongo.Connect(options.Client().ApplyURI(mongoURI).SetServerSelectionTimeout(5 * time.Second))
-	require.NoError(t, err, "MongoDB connection should succeed")
-
-	err = client.Ping(ctx, nil)
-	require.NoError(t, err, "MongoDB ping should succeed")
-
-	return client
-}
-
-func instancesCollection(client *mongo.Client) *mongo.Collection {
-	return client.Database(config.PCSMDatabase).Collection(config.InstancesCollection)
-}
-
-// cleanState drops the instances collection so each test starts from a known baseline.
-func cleanState(t *testing.T, ctx context.Context, client *mongo.Client) {
-	t.Helper()
-
-	require.NoError(t, instancesCollection(client).Drop(ctx))
-}
-
 func TestJoinGroupWritesInstanceDoc(t *testing.T) {
 	ctx := t.Context()
 	client := connectToMongoDB(t)
@@ -243,4 +217,30 @@ func TestDeleteInstances(t *testing.T) {
 
 	// Nothing left to drop is not an error.
 	require.NoError(t, DeleteInstances(ctx, client))
+}
+
+func connectToMongoDB(t *testing.T) *mongo.Client {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	client, err := mongo.Connect(options.Client().ApplyURI(mongoURI).SetServerSelectionTimeout(5 * time.Second))
+	require.NoError(t, err, "MongoDB connection should succeed")
+
+	err = client.Ping(ctx, nil)
+	require.NoError(t, err, "MongoDB ping should succeed")
+
+	return client
+}
+
+// cleanState drops the instances collection so each test starts from a known baseline.
+func cleanState(t *testing.T, ctx context.Context, client *mongo.Client) {
+	t.Helper()
+
+	require.NoError(t, instancesCollection(client).Drop(ctx))
+}
+
+func instancesCollection(client *mongo.Client) *mongo.Collection {
+	return client.Database(config.PCSMDatabase).Collection(config.InstancesCollection)
 }
