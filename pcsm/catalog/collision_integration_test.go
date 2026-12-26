@@ -50,9 +50,7 @@ func (c *collisionCommands) take() []bson.Raw {
 func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 	t.Parallel()
 
-	for _, resolution := range []CollisionResolution{
-		CollisionFailDatabases, CollisionDropDatabases, CollisionDropCollections,
-	} {
+	for _, resolution := range allResolutions {
 		t.Run(string(resolution), func(t *testing.T) {
 			t.Parallel()
 
@@ -81,14 +79,13 @@ func TestPrepareDatabasesOccupiedShapes(t *testing.T) {
 				assert.Equal(t, []string{"listDatabases", "dropDatabase", "dropDatabase", "dropDatabase", "dropDatabase"}, names)
 				assertDatabasesDropped(t, admin, commands[1:], dbs)
 				assert.Len(t, cat.ClaimedDatabases(), len(dbs))
-			case CollisionFailCollections:
-				// Not among the cases.
-			case CollisionDropCollections:
+			case CollisionFailCollections, CollisionDropCollections:
+				// Neither judges a database occupied.
 				require.NoError(t, err)
 				assert.Empty(t, names)
 				assert.Len(t, cat.ClaimedDatabases(), len(dbs))
 			}
-			if resolution != CollisionDropCollections {
+			if resolution == CollisionFailDatabases || resolution == CollisionDropDatabases {
 				require.NotEmpty(t, commands)
 				assertCollisionListing(t, commands[0], dbs...)
 			}
