@@ -55,6 +55,10 @@ func AdvanceClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, e
 // A majority acknowledges an oplog note only once every write before it is
 // committed. The write concern is explicit: a cluster can default to w: 1,
 // which waits for nothing.
+//
+// MongoDB 6.0 adds a created collection to its in-memory catalog only after the
+// commit, so a listing right after the wait can still miss one if the server
+// stalls in between. 7.0 and 8.0 list every committed collection.
 func WaitForOpenWrites(ctx context.Context, m *mongo.Client) error {
 	err := m.Database("admin").RunCommand(ctx, bson.D{
 		{"appendOplogNote", 1},
