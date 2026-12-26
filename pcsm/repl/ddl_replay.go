@@ -231,7 +231,7 @@ func (r *Repl) saveCheckpoint(ctx context.Context) error {
 	return errors.Wrap(err, "save checkpoint")
 }
 
-// cloneRaw copies a resume token out of a buffer the stream reuses.
+// cloneRaw copies a resume token out of a buffer that is written again.
 func cloneRaw(raw bson.Raw) bson.Raw {
 	if raw == nil {
 		return nil

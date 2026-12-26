@@ -145,6 +145,40 @@ def test_demo_writer_rejects_document_smaller_than_base():
     assert result.returncode == 2
 
 
+@pytest.mark.parametrize(
+    ("args", "cleaned"),
+    [
+        ((), ["source", "target"]),
+        (("-s",), ["source"]),
+        (("-t",), ["target"]),
+        (("-s", "-t"), ["source", "target"]),
+    ],
+)
+def test_drop_all_keeps_system_and_pcsm_databases(tmp_path: Path, args, cleaned):
+    (tmp_path / "sitecustomize.py").write_text(
+        "import pymongo\n"
+        "class FakeClient:\n"
+        "    def __init__(self, uri):\n"
+        "        self.uri = uri\n"
+        "    def list_database_names(self):\n"
+        "        return ['admin', 'config', 'local', 'percona_clustersync_mongodb',\n"
+        "                'percona_mongolink', 'shop']\n"
+        "    def drop_database(self, name):\n"
+        "        print('drop', self.uri, name)\n"
+        "pymongo.MongoClient = FakeClient\n"
+    )
+
+    result = run_script(
+        "drop-all.py",
+        *args,
+        env={"SRC_URI": "source", "TGT_URI": "target", "PYTHONPATH": str(tmp_path)},
+    )
+
+    assert result.returncode == 0, result.stderr
+    drops = [line for line in result.stdout.splitlines() if line.startswith("drop ")]
+    assert drops == [f"drop {cluster} shop" for cluster in cleaned]
+
+
 def test_loader_prints_redacted_configuration_before_drop(monkeypatch, capsys):
     loader = load_script("loader.py")
     uri = "mongodb://user:secret@localhost:27017"

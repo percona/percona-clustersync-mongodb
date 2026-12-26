@@ -176,9 +176,8 @@ func TestOccupiedTargetUnderMapping(t *testing.T) {
 					assert.Equal(t, b, commands[1].Lookup("$db").StringValue())
 					assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases)
 					target.assertNoCollections(t, b)
-				case CollisionFailCollections:
-					// Only the check after the switch applies.
-				case CollisionDropCollections:
+				case CollisionFailCollections, CollisionDropCollections:
+					// Neither judges a database occupied.
 					require.NoError(t, err)
 					assert.Empty(t, names)
 					assert.Equal(t, map[string]string{b: a}, collisionCheckpoint(t, cat).TargetDatabases)

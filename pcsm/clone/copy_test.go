@@ -140,12 +140,7 @@ func BenchmarkInsert(b *testing.B) {
 
 	b.ResetTimer()
 
-	var next *list.Element
-	for el := all.Front(); el != nil; el = next {
-		docCh <- el.Value.([]any) //nolint:forcetypeassert // readInsertBatches stores only []any.
-		next = el.Next()
-		all.Remove(el)
-	}
+	sendBatches(grpCtx, all, docCh)
 	close(docCh)
 
 	err = grp.Wait()
@@ -164,7 +159,7 @@ func getTargetURI() string {
 }
 
 // readInsertBatches splits the BSON documents of r into batches within the
-// server's write limits. Documents after the last full batch are left out.
+// server's write limits.
 func readInsertBatches(r io.Reader, batchSize int) (*list.List, error) {
 	batches := list.New()
 	size := 0
@@ -189,6 +184,10 @@ func readInsertBatches(r io.Reader, batchSize int) (*list.List, error) {
 
 		docs = append(docs, raw)
 		size += len(raw)
+	}
+
+	if len(docs) != 0 {
+		batches.PushBack(docs)
 	}
 
 	return batches, nil
@@ -230,6 +229,20 @@ func insertBatches(
 	}
 
 	return nil
+}
+
+// sendBatches moves batches to docCh until none is left or ctx ends, which
+// happens when a worker fails: nobody may read docCh anymore.
+func sendBatches(ctx context.Context, batches *list.List, docCh chan<- []any) {
+	for el := batches.Front(); el != nil; el = batches.Front() {
+		docs := batches.Remove(el).([]any) //nolint:forcetypeassert // readInsertBatches stores only []any.
+
+		select {
+		case docCh <- docs:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func getNamespace() catalog.Namespace {

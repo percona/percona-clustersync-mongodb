@@ -688,10 +688,8 @@ func (p *PCSM) Finalize(ctx context.Context) error {
 		return err
 	}
 
-	// p.err is nil when the checkpoint held no error text: the call then
-	// returns nil without starting finalization.
 	if p.state == StateFailed {
-		return errors.Wrap(p.err, "failed state")
+		return failedStateError(p.err)
 	}
 
 	err = p.checkFinalizePreconditions()
@@ -711,7 +709,7 @@ func (p *PCSM) Finalize(ctx context.Context) error {
 
 	// The execution can have failed while it was joined.
 	if p.state == StateFailed {
-		return errors.Wrap(p.err, "failed state")
+		return failedStateError(p.err)
 	}
 
 	err = p.checkStoppedForFinalize()
@@ -745,6 +743,16 @@ func (p *PCSM) checkFinalizeAdmission() error {
 	}
 
 	return nil
+}
+
+// failedStateError returns why a failed pipeline cannot be finalized. cause is
+// nil when the pipeline was restored from a checkpoint without error text.
+func failedStateError(cause error) error {
+	if cause == nil {
+		return errors.New("failed state")
+	}
+
+	return errors.Wrap(cause, "failed state")
 }
 
 // checkFinalizePreconditions reports why the pipeline cannot start finalization.

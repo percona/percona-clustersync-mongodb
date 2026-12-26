@@ -2,7 +2,9 @@
 """
 Drop all user databases from MongoDB clusters.
 
-Drops all databases except system databases (admin, config, local, percona_mongolink).
+Keeps the system databases (admin, config, local) and PCSM's own database
+(percona_clustersync_mongodb, formerly percona_mongolink). To clear PCSM's state,
+stop PCSM and run `pcsm reset`.
 
 Usage:
     hack/drop-all.py           # Drop from both source and target
@@ -23,6 +25,10 @@ import pymongo
 SRC_URI = os.environ.get("SRC_URI", "mongodb://src-mongos:27017")
 TGT_URI = os.environ.get("TGT_URI", "mongodb://tgt-mongos:29017")
 
+INTERNAL_DBS = frozenset(
+    ("admin", "config", "local", "percona_clustersync_mongodb", "percona_mongolink")
+)
+
 src = pymongo.MongoClient(SRC_URI)
 tgt = pymongo.MongoClient(TGT_URI)
 
@@ -30,14 +36,14 @@ tgt = pymongo.MongoClient(TGT_URI)
 def drop_from_source():
     """Drop all databases from source MongoDB."""
     for db in src.list_database_names():
-        if db not in ("admin", "config", "local", "percona_mongolink"):
+        if db not in INTERNAL_DBS:
             src.drop_database(db)
 
 
 def drop_from_target():
     """Drop all databases from target MongoDB."""
     for db in tgt.list_database_names():
-        if db not in ("admin", "config", "local", "percona_mongolink"):
+        if db not in INTERNAL_DBS:
             tgt.drop_database(db)
 
 

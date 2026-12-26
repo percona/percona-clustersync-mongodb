@@ -1238,9 +1238,10 @@ type copyProgress struct {
 	count int64
 	size  uint64
 
-	// Bytes since the last log line.
-	pendingSize uint64
-	loggedAt    time.Time
+	// Progress since the last log line.
+	pendingCount int64
+	pendingSize  uint64
+	loggedAt     time.Time
 
 	// After the first fatal error the attempt is aborted and the channel is
 	// drained to closure: a producer parked on a send would otherwise pin the
@@ -1268,6 +1269,7 @@ func (p *copyProgress) add(update CopyProgressUpdate) bool {
 
 	p.count += int64(update.Count)
 	p.size += update.SizeBytes
+	p.pendingCount += int64(update.Count)
 	p.pendingSize += update.SizeBytes
 
 	if p.pendingSize >= humanize.GByte {
@@ -1317,8 +1319,7 @@ func (p *copyProgress) settle(update CopyProgressUpdate) {
 	}
 }
 
-// logPending logs the bytes copied since the last log line, if there are any,
-// and the documents copied so far.
+// logPending logs the progress since the last log line, if there is any.
 func (p *copyProgress) logPending() {
 	if p.pendingSize == 0 {
 		return
@@ -1327,12 +1328,13 @@ func (p *copyProgress) logPending() {
 	now := time.Now()
 	p.lg.With(
 		log.Size(p.pendingSize),
-		log.Count(p.count),
+		log.Count(p.pendingCount),
 		log.Elapsed(now.Sub(p.loggedAt)),
 	).Debugf("copied %s (%d documents processed) for %q",
-		humanize.Bytes(p.pendingSize), p.count, p.ns)
+		humanize.Bytes(p.pendingSize), p.pendingCount, p.ns)
 
 	p.pendingSize = 0
+	p.pendingCount = 0
 	p.loggedAt = now
 }
 
