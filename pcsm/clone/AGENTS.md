@@ -32,6 +32,7 @@ Score 14; distinct clone domain. Owns sizing, segmentation, parallel reads/inser
 - Unequal shard counts place largest chunks on the lightest target; failed placement reconciles reservations to last-known owners.
 - Collection workers run under an error group so one failure cancels the clone operation.
 - Clone takes its start timestamp from `mdb.AdvanceClusterTime`, then calls `mdb.WaitForOpenWrites` before collecting the namespace inventory. The order matters: a write open at an older cluster time is in neither the inventory nor the change stream. An earlier timestamp replays changes that finished before the start, and a rename into scope among them fails the migration.
+- `doCollectionClone` captures the collection's cluster time (`SetCollectionTimestamp`), calls `mdb.WaitForOpenWrites`, then reads the spec and the indexes. The order matters here too: catch-up skips a DDL up to the captured time (`repl/generation.go`), so the copy must include one still open at that moment.
 - A non-cancellation presplit error is logged and cloning continues with native chunks.
 - `config.Clone*` sizes accept human-readable units; zero means auto (validation in `config/validate.go`).
 

@@ -56,17 +56,17 @@ func AdvanceClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, e
 // committed. The write concern is explicit: a cluster can default to w: 1,
 // which waits for nothing.
 //
-// MongoDB 6.0 adds a created collection to its in-memory catalog only after the
-// commit, so a listing right after the wait can still miss one if the server
-// stalls in between. 7.0 and 8.0 list every committed collection.
+// MongoDB 6.0 updates its in-memory catalog only after the commit, so a listing
+// right after the wait can still miss a DDL if the server stalls in between. 7.0
+// and 8.0 list every committed one.
 func WaitForOpenWrites(ctx context.Context, m *mongo.Client) error {
-	err := m.Database("admin").RunCommand(ctx, bson.D{
-		{"appendOplogNote", 1},
-		{"data", bson.D{{"msg", "pcsm:wait"}}},
-		{"writeConcern", bson.D{{"w", "majority"}}},
-	}).Err()
-
-	return err //nolint:wrapcheck // The callers add what they wait for.
+	return RunWithRetry(ctx, func(ctx context.Context) error {
+		return m.Database("admin").RunCommand(ctx, bson.D{
+			{"appendOplogNote", 1},
+			{"data", bson.D{{"msg", "pcsm:wait"}}},
+			{"writeConcern", bson.D{{"w", "majority"}}},
+		}).Err()
+	}, DefaultRetryInterval, DefaultMaxRetries)
 }
 
 // Hello represents the result of the db.hello() command. Returns by [SayHello].

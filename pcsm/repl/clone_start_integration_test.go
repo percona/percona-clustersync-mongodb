@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,9 @@ const (
 	// openCreateFailpoint holds a create that took its cluster time and has
 	// not committed.
 	openCreateFailpoint = "hangBeforeLoggingCreateCollection"
+	// openDDLFailpoint holds a DDL on an existing collection the same way.
+	// MongoDB 6.0 doesn't have it.
+	openDDLFailpoint = "hangAfterPreCommittingCatalogUpdates"
 )
 
 // TestCloneThenRepl_CreateOpenAtCloneStart holds a create open while the clone
@@ -121,8 +125,8 @@ func TestCloneThenRepl_CreateOpenAtCloneStart(t *testing.T) {
 				f.marker(ctx, "caught_up")
 				f.pause(ctx)
 
-				assert.Equal(t, readCloneStartCollection(ctx, t, source, f.db),
-					readCloneStartCollection(ctx, t, f.target, f.db))
+				assert.Equal(t, readCloneStartDatabase(ctx, t, source, f.db),
+					readCloneStartDatabase(ctx, t, f.target, f.db))
 			})
 		}
 
@@ -161,6 +165,108 @@ func TestCloneThenRepl_RenameIntoScopeBeforeCloneStart(t *testing.T) {
 				f.marker(ctx, "caught_up")
 				f.pause(ctx)
 				f.has(ctx, f.target, f.db, "b", "d_0", true)
+			})
+		}
+
+		return nil
+	}))
+}
+
+// TestCloneThenRepl_DDLOpenAtCollectionCopy holds a DDL open while the clone
+// starts to copy its collection (PCSM-408): the DDL takes a cluster time before
+// the one the clone captures for the copy and commits after it. Catch-up takes
+// a DDL up to the captured time for part of the copy and skips it, so the copy
+// must wait for it. Without the wait the target never gets the DDL.
+//
+//nolint:paralleltest // Server-wide failpoint on one source shared by serial subtests.
+func TestCloneThenRepl_DDLOpenAtCollectionCopy(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 3*time.Minute, func(ctx context.Context) error {
+		sourceURI := newReplTestReplicaSet(ctx, t)
+		source := connectReplTestClient(ctx, t, sourceURI, nil)
+		ver, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+		if ver.Major() < 7 {
+			t.Skipf("MongoDB %s has no failpoint %s", ver, openDDLFailpoint)
+		}
+		targetURI := newReplTestReplicaSet(ctx, t)
+
+		for i, tc := range []struct {
+			name string // of the oplog entry
+			run  func(ctx context.Context, db *mongo.Database) error
+		}{
+			{name: "collMod", run: func(ctx context.Context, db *mongo.Database) error {
+				return db.RunCommand(ctx, bson.D{
+					{Key: "collMod", Value: "a"},
+					{Key: "validator", Value: bson.D{{Key: "x", Value: bson.D{{Key: "$ne", Value: 7}}}}},
+				}).Err()
+			}},
+			{name: "createIndexes", run: func(ctx context.Context, db *mongo.Database) error {
+				_, err := db.Collection("a").Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "y", Value: 1}}})
+
+				return err //nolint:wrapcheck // Only asserted.
+			}},
+			{name: "dropIndexes", run: func(ctx context.Context, db *mongo.Database) error {
+				return db.Collection("a").Indexes().DropOne(ctx, "x_1")
+			}},
+			{name: "renameCollection", run: func(ctx context.Context, db *mongo.Database) error {
+				return cloneWindowRenameColl(ctx, db.Client(), db.Name(), "a", "b")
+			}},
+			{name: "drop", run: func(ctx context.Context, db *mongo.Database) error {
+				return db.Collection("a").Drop(ctx)
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newCloneStartFixture(ctx, t, source, targetURI, ver, catalog.CollisionFailDatabases, i)
+				// Empty, so that createIndexes builds the index in one step.
+				require.NoError(t, createCloneStartCollection(ctx, source, f.db, "fr", "x"))
+
+				// Each copy captures its cluster time with a ping. All of them wait
+				// here until the DDL is held.
+				capturing := make(chan struct{})
+				reached := sync.OnceFunc(func() { close(capturing) })
+				held := make(chan struct{})
+				var armed atomic.Bool
+				cloneSource := connectReplTestClient(ctx, t, sourceURI, &event.CommandMonitor{
+					Started: func(ctx context.Context, e *event.CommandStartedEvent) {
+						if !armed.Load() || e.CommandName != "ping" {
+							return
+						}
+						reached()
+						select {
+						case <-held:
+						case <-ctx.Done():
+						}
+					},
+				})
+				c := newCloneStartClone(cloneSource, f, f.db+".*")
+				awaitDDL, releaseDDL := holdAtFailpoint(ctx, t, source, openDDLFailpoint,
+					bson.D{{Key: "collectionNS", Value: f.db + ".a"}})
+
+				armed.Store(true)
+				require.NoError(t, c.Start(ctx))
+				awaitSignal(ctx, t, capturing, "the clone did not capture a cluster time")
+				done := make(chan error, 1)
+				go func() { done <- tc.run(ctx, source.Database(f.db)) }()
+				awaitDDL()
+				close(held)
+
+				// A clone that doesn't wait for the DDL finishes the copy now.
+				select {
+				case <-c.Done():
+				case <-time.After(time.Second):
+				}
+				releaseDDL()
+				require.NoError(t, awaitSignal(ctx, t, done, "the held DDL did not finish"))
+				awaitSignal(ctx, t, c.Done(), "clone did not finish")
+				status := c.Status()
+				require.NoError(t, status.Err)
+
+				f.start(ctx, status.StartTS, status.FinishTS, f.db+".*")
+				f.marker(ctx, "caught_up")
+				f.pause(ctx)
+
+				assert.Equal(t, readCloneStartDatabase(ctx, t, source, f.db),
+					readCloneStartDatabase(ctx, t, f.target, f.db))
 			})
 		}
 
@@ -241,36 +347,43 @@ func createCloneStartCollection(
 		return errors.Wrap(err, "index a")
 	}
 
+	if len(ids) == 0 {
+		return nil
+	}
+
 	_, err = coll.InsertMany(ctx, cloneWindowDocs(ids))
 
 	return errors.Wrap(err, "insert into a")
 }
 
-// cloneStartCollection is what createCloneStartCollection made of a collection.
+// cloneStartCollection is what a clone and its catch-up must keep of a collection.
 type cloneStartCollection struct {
-	Locale  string
+	Options string
 	Indexes []string
 	IDs     []string
 }
 
-func readCloneStartCollection(ctx context.Context, t *testing.T, client *mongo.Client, db string) cloneStartCollection {
+// readCloneStartDatabase returns the collections of db by name.
+func readCloneStartDatabase(
+	ctx context.Context, t *testing.T, client *mongo.Client, db string,
+) map[string]cloneStartCollection {
 	t.Helper()
 
-	specs, err := client.Database(db).ListCollectionSpecifications(ctx, bson.D{{Key: "name", Value: "a"}})
+	specs, err := client.Database(db).ListCollectionSpecifications(ctx, bson.D{})
 	require.NoError(t, err)
-	if len(specs) == 0 {
-		return cloneStartCollection{}
-	}
+	ids := cloneWindowState(ctx, t, client, db)
+	got := make(map[string]cloneStartCollection, len(specs))
+	for _, spec := range specs {
+		indexes, err := client.Database(db).Collection(spec.Name).Indexes().ListSpecifications(ctx)
+		require.NoError(t, err)
 
-	got := cloneStartCollection{IDs: cloneWindowState(ctx, t, client, db)["a"]}
-	got.Locale, _ = specs[0].Options.Lookup("collation", "locale").StringValueOK()
-
-	indexes, err := client.Database(db).Collection("a").Indexes().ListSpecifications(ctx)
-	require.NoError(t, err)
-	for _, index := range indexes {
-		got.Indexes = append(got.Indexes, index.Name)
+		coll := cloneStartCollection{Options: spec.Options.String(), IDs: ids[spec.Name]}
+		for _, index := range indexes {
+			coll.Indexes = append(coll.Indexes, index.Name)
+		}
+		slices.Sort(coll.Indexes)
+		got[spec.Name] = coll
 	}
-	slices.Sort(got.Indexes)
 
 	return got
 }

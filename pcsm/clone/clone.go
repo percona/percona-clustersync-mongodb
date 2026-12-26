@@ -850,6 +850,14 @@ func (c *Clone) doCollectionClone(
 		return 0, errors.Wrap(err, "get source cluster time")
 	}
 
+	// Catch-up skips a DDL up to capturedAt as part of the copy. One can take a
+	// cluster time before capturedAt and still be open, so the copy must wait for
+	// it. See PCSM-408.
+	err = mdb.WaitForOpenWrites(ctx, c.source)
+	if err != nil {
+		return 0, errors.Wrap(err, "wait for open source writes")
+	}
+
 	spec, err := c.taskCollectionSpec(ctx, task)
 	if err != nil {
 		return 0, err
