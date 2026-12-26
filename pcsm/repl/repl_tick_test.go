@@ -140,6 +140,38 @@ func TestDrainChangeStream_ReturnsOnCancelWhileQueueFull(t *testing.T) {
 	assert.Len(t, changeCh, 1, "only the first event was ever queued")
 }
 
+// The dispatcher parses a DDL event into the struct it receives, over the bytes
+// of the token parsed before, while the watch can reopen its stream from that
+// token. Only -race sees the bytes being shared, both parses write the same.
+func TestForwardEvents_TokenIsNotSharedWithDispatcher(t *testing.T) {
+	t.Parallel()
+
+	ts := bson.Timestamp{T: 101, I: 1}
+	token := testToken(ts, 1)
+	raw, err := bson.Marshal(bson.D{
+		{"_id", token},
+		{"operationType", "drop"},
+		{"clusterTime", ts},
+		{"ns", bson.D{{"db", "test"}, {"coll", "documents"}}},
+	})
+	require.NoError(t, err)
+
+	changeCh := make(chan *ChangeEvent, 1)
+	parsed := make(chan error, 1)
+
+	go func() {
+		change := <-changeCh
+		parsed <- parseChangeEvent(change.RawData, change)
+	}()
+
+	pos := &readPosition{}
+	cur := &scriptedChangeCursor{drains: []scriptedDrain{{events: []bson.Raw{raw}}}}
+	_, err = (&Repl{}).forwardEvents(t.Context(), cur, changeCh, pos)
+	require.NoError(t, err)
+	assert.Equal(t, token, cloneRaw(pos.token))
+	require.NoError(t, <-parsed)
+}
+
 func TestDrainChangeStream_TicksFollowScannedFrontier(t *testing.T) {
 	t.Parallel()
 

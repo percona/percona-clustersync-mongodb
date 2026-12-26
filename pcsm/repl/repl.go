@@ -857,9 +857,9 @@ func (p *readPosition) options() *options.ChangeStreamOptionsBuilder {
 	return p.start.options()
 }
 
-// queued records token, the _id of an event just queued. The caller reads it
-// before the send: the dispatcher parses a DDL event's body into the same
-// header once it has the event.
+// queued records token, the _id of an event just queued. It keeps token, which
+// must not share its bytes with the event: the dispatcher owns those once it has
+// the event.
 func (p *readPosition) queued(token bson.Raw, invalidate bool) {
 	if p == nil || len(token) == 0 {
 		return
@@ -1044,14 +1044,14 @@ func (r *Repl) forwardEvents(
 		}
 
 		// The dispatcher parses a DDL event's body into this same struct
-		// after receiving it, so everything this loop needs is read before
-		// the send.
-		token, isInvalidate := change.ID, change.OperationType == Invalidate
+		// after receiving it, over the bytes of its token too, so everything
+		// this loop needs is copied before the send.
+		token, isInvalidate := cloneRaw(change.ID), change.OperationType == Invalidate
 
 		var invalidateErr *changeStreamInvalidateError
 		if isInvalidate {
 			invalidateErr = &changeStreamInvalidateError{
-				invalidEventID: append(bson.Raw(nil), change.ID...),
+				invalidEventID: token,
 				clusterTime:    change.ClusterTime,
 			}
 		}
