@@ -14,6 +14,7 @@ import (
 
 	"github.com/percona/percona-clustersync-mongodb/config"
 	"github.com/percona/percona-clustersync-mongodb/errors"
+	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 )
 
@@ -296,6 +297,29 @@ func (m *mockBulkWriter) Delete(_ catalog.Namespace, _ *DeleteEvent)   { m.count
 // Kept short to fail fast on deadlock, but long enough for goroutine scheduling.
 const barrierTimeout = 3 * time.Second
 
+// TestBarrier_ParseFailureDuringDrain verifies that a barrier does not report
+// success when an event it drains cannot be parsed: the caller would apply its
+// DDL and save a resume point past the lost event. The worker is not started:
+// it could take the event before the barrier.
+func TestBarrier_ParseFailureDuringDrain(t *testing.T) {
+	t.Parallel()
+
+	w := &worker{
+		currentBulkWrite: &mockBulkWriter{},
+		routedEventCh:    make(chan *routedEvent, 1),
+		barrierDone:      make(chan error, 1),
+	}
+
+	event := makeInsertEvent("doc")
+	event.change.RawData = bson.Raw("not a document")
+	w.routedEventCh <- event
+
+	require.False(t, w.completeBarrier(t.Context(), log.New("test")), "the worker must stop")
+
+	var parseErr ParsingError
+	require.ErrorAs(t, <-w.barrierDone, &parseErr)
+}
+
 // TestBarrier_WorkerDiesDuringFlush verifies that Barrier() does not deadlock
 // when a worker's write fails while the barrier drains it (Race 1).
 // It checks that Barrier returns; the separate release test checks the error.
@@ -449,16 +473,6 @@ func workerEventCounts(p *workerPool) []int {
 	return counts
 }
 
-// makeTestPoolLive creates a worker pool with real running goroutines using
-// the provided bulkWriters. Unlike makeTestPool, workers are actively
-// processing events. The pool is cleaned up when the test finishes.
-func makeTestPoolLive(t *testing.T, bws []bulkWriter) *workerPool {
-	t.Helper()
-
-	return makeTestPoolLiveWithParent(t, context.Background(), bws,
-		func() bulkWriter { return &mockBulkWriter{} })
-}
-
 // makeInsertEvent creates a valid routedEvent with an insert ChangeEvent.
 // The RawData contains the minimal BSON that parseDMLEvent can unmarshal.
 func makeInsertEvent(id string) *routedEvent {
@@ -480,6 +494,16 @@ func makeInsertEvent(id string) *routedEvent {
 			RawData:       bson.Raw(raw),
 		},
 	}
+}
+
+// makeTestPoolLive creates a worker pool with real running goroutines using
+// the provided bulkWriters. Unlike makeTestPool, workers are actively
+// processing events. The pool is cleaned up when the test finishes.
+func makeTestPoolLive(t *testing.T, bws []bulkWriter) *workerPool {
+	t.Helper()
+
+	return makeTestPoolLiveWithParent(t, context.Background(), bws,
+		func() bulkWriter { return &mockBulkWriter{} })
 }
 
 // makeTestPoolLiveWithParent is makeTestPoolLive with a caller-supplied parent
