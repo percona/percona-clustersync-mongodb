@@ -13,6 +13,14 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
+const (
+	// lockRetryInterval is the first delay before an oplog note that didn't get
+	// its lock is written again.
+	lockRetryInterval = 100 * time.Millisecond
+	// maxLockRetryInterval is the longest such delay.
+	maxLockRetryInterval = time.Second
+)
+
 // errMissingClusterTime is returned when the cluster time is missing.
 var errMissingClusterTime = errors.New("missig clusterTime")
 
@@ -47,6 +55,44 @@ func AdvanceClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, e
 	}
 
 	return bson.Timestamp{T: t, I: i}, nil
+}
+
+// WaitForOpenWrites waits for every write that took its cluster time before the
+// call to commit, on every shard. A write takes its cluster time first and
+// commits later, so the cluster time alone can be past one no reader sees yet.
+// A majority acknowledges an oplog note only once every write before it is
+// committed. The write concern is explicit: a cluster can default to w: 1,
+// which waits for nothing.
+//
+// The majority also settles what was read before the call: the source can't roll
+// it back anymore, or has done so and the next read shows it.
+//
+// MongoDB 6.0 updates its in-memory catalog only after the commit, so a listing
+// right after the wait can still miss a DDL if the server stalls in between. 7.0
+// and 8.0 list every committed one.
+//
+// The server gives the note 1ms to take its lock, then fails it with LockFailed.
+// An fsyncLock causes that, and on 6.0 a source that runs out of write tickets,
+// which is common under load. Reads still work then, so it is retried until it
+// clears or ctx ends.
+//
+// mongos writes the note to every shard and answers FailedToSatisfyReadPreference
+// when one has no primary for 20s. That is retried as well: the caller's
+// collection can be on another shard.
+func WaitForOpenWrites(ctx context.Context, m *mongo.Client) error {
+	return runWithRetry(ctx, func(ctx context.Context) error {
+		return RetryWithBackoff(ctx, func() error {
+			return m.Database("admin").RunCommand(ctx, bson.D{
+				{"appendOplogNote", 1},
+				{"data", bson.D{{"msg", "pcsm:wait"}}},
+				{"writeConcern", bson.D{{"w", "majority"}}},
+			}).Err()
+		}, func(err error) bool {
+			return !isMongoCommandError(err, "LockFailed")
+		}, lockRetryInterval, maxLockRetryInterval, 0)
+	}, DefaultRetryInterval, DefaultMaxRetries, func(err error) bool {
+		return IsTransient(err) || isMongoCommandError(err, "FailedToSatisfyReadPreference")
+	})
 }
 
 // Hello represents the result of the db.hello() command. Returns by [SayHello].
