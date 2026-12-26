@@ -2487,10 +2487,13 @@ func (r *Repl) applyShardCollection(ctx context.Context, change *ChangeEvent) er
 		change.Namespace.Collection,
 		event.OperationDescription.ShardKey,
 		event.OperationDescription.Unique)
+	if err != nil {
+		return err //nolint:wrapcheck // Classified and wrapped by applyDDLChange.
+	}
 
 	lg.Infof("Collection %q has been sharded", change.Namespace)
 
-	return err //nolint:wrapcheck // Classified and wrapped by applyDDLChange.
+	return nil
 }
 
 // isMovePrimaryCreate reports whether a create event is of a collection the
