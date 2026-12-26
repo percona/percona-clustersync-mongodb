@@ -275,6 +275,124 @@ func TestApplyDDL_PendingEventMustComeFirst(t *testing.T) {
 	assert.Zero(t, cat.renames)
 }
 
+// Every shard emits its own event for a DDL on a sharded collection. Copies
+// that share a cluster time share their resume position too, so startAfter the
+// first one skips the others: a save must never hold such a copy as pending
+// behind its own position.
+func TestDispatchEvents_ShardCopyOfDDL(t *testing.T) {
+	t.Parallel()
+
+	predTS, ddlTS := bson.Timestamp{T: 20, I: 1}, bson.Timestamp{T: 20, I: 2}
+	predecessor, own := testToken(predTS, 1), testToken(ddlTS, 2)
+	laterTS := bson.Timestamp{T: 20, I: 3}
+
+	// Each event follows a dropIndexes on shop.a at ddlTS with the token own.
+	tests := []struct {
+		name string
+		ts   bson.Timestamp
+		id   bson.Raw
+		coll string
+		// restored makes the first event the redelivery of a pending one.
+		restored    bool
+		wantDropped int
+		wantSaves   int
+	}{
+		{name: "copy", ts: ddlTS, id: own, coll: "a", wantDropped: 1, wantSaves: 2},
+		{name: "copy with other type bits", ts: ddlTS, id: withTypeBits(t, own), coll: "a", wantDropped: 1, wantSaves: 2},
+		{name: "copy after a restore", ts: ddlTS, id: own, coll: "a", restored: true, wantDropped: 1, wantSaves: 1},
+		{
+			name: "copy with other type bits after a restore",
+			ts:   ddlTS, id: withTypeBits(t, own), coll: "a", restored: true, wantDropped: 1, wantSaves: 1,
+		},
+		{
+			name: "copy at another cluster time",
+			ts:   laterTS, id: testToken(laterTS, 2), coll: "a", wantDropped: 2, wantSaves: 4,
+		},
+		{
+			name: "other event at the same cluster time",
+			ts:   ddlTS, id: testToken(ddlTS, 3), coll: "a", wantDropped: 2, wantSaves: 4,
+		},
+		{name: "same token in another namespace", ts: ddlTS, id: own, coll: "b", wantDropped: 2, wantSaves: 4},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cat := &mockCatalog{}
+			r := newDDLTestRepl(t, cat)
+			r.resumePoint = bson.Timestamp{T: 10}
+			r.seedDispatcher(streamStart{token: predecessor})
+
+			if tt.restored {
+				r.pending = &PendingDDL{Op: DropIndexes, ClusterTime: ddlTS, DB: "shop", Coll: "a"}
+				r.resumeToken, r.resumeTokenTS = predecessor, predTS
+			}
+
+			var saves []*Checkpoint
+			r.SetCheckpointSaver(func(context.Context) error {
+				saves = append(saves, r.Checkpoint())
+
+				return nil
+			})
+
+			events := make(chan *ChangeEvent, 2)
+			events <- dropIndexesChange(t, ddlTS, own, "a")
+			events <- dropIndexesChange(t, tt.ts, tt.id, tt.coll)
+			close(events)
+
+			r.dispatchEvents(t.Context(), events, r.pending)
+
+			require.NoError(t, r.Status().Err)
+			assert.Len(t, cat.droppedIndexes, tt.wantDropped)
+			require.Len(t, saves, tt.wantSaves)
+
+			got := r.Checkpoint()
+			assert.Nil(t, got.PendingDDL)
+			assert.True(t, mdb.SameResumePosition(tt.id, got.ResumeToken))
+			assert.Equal(t, tt.ts, got.ResumePoint)
+			assert.EqualValues(t, 2, got.EventsApplied, "a copy passed over counts as applied")
+		})
+	}
+}
+
+// withTypeBits returns token as the server writes it when a value in it has
+// another numeric type: the position stays, only "_typeBits" is added.
+func withTypeBits(t *testing.T, token bson.Raw) bson.Raw {
+	t.Helper()
+
+	raw, err := bson.Marshal(bson.D{
+		{Key: "_data", Value: token.Lookup("_data")},
+		{Key: "_typeBits", Value: bson.Binary{Data: []byte{0x82, 0x00, 0x04}}},
+	})
+	require.NoError(t, err)
+
+	return raw
+}
+
+// dropIndexesChange builds the source event of a dropIndexes on shop.coll.
+func dropIndexesChange(t *testing.T, ts bson.Timestamp, id bson.Raw, coll string) *ChangeEvent {
+	t.Helper()
+
+	raw, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: id},
+		{Key: "operationType", Value: DropIndexes},
+		{Key: "clusterTime", Value: ts},
+		{Key: "ns", Value: bson.D{{Key: "db", Value: "shop"}, {Key: "coll", Value: coll}}},
+		{Key: "operationDescription", Value: bson.D{
+			{Key: "indexes", Value: bson.A{bson.D{
+				{Key: "v", Value: 2}, {Key: "key", Value: bson.D{{Key: "x", Value: 1}}}, {Key: "name", Value: "x_1"},
+			}}},
+		}},
+	})
+	require.NoError(t, err)
+
+	change := &ChangeEvent{RawData: raw}
+	require.NoError(t, parseEventHeader(raw, &change.EventHeader))
+
+	return change
+}
+
 func TestAdvanceCheckpoint_RetiresTokenOnlyPastIt(t *testing.T) {
 	t.Parallel()
 

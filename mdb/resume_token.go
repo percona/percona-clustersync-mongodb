@@ -53,3 +53,14 @@ func ResumeTokenTimestamp(token bson.Raw) (bson.Timestamp, error) {
 		I: binary.BigEndian.Uint32(keyString[5:9]),
 	}, nil
 }
+
+// SameResumePosition reports whether a stream resumed after a and one resumed
+// after b continue at the same event. Like the server, it compares only
+// "_data": "_typeBits" tells apart numeric types that sort alike, such as an
+// index key that one shard holds as an int and another as a long.
+func SameResumePosition(a, b bson.Raw) bool {
+	x, okX := a.Lookup("_data").StringValueOK()
+	y, okY := b.Lookup("_data").StringValueOK()
+
+	return okX && okY && x != "" && x == y
+}
