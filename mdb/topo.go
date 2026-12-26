@@ -49,6 +49,22 @@ func AdvanceClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, e
 	return bson.Timestamp{T: t, I: i}, nil
 }
 
+// WaitForOpenWrites waits for every write that took its cluster time before the
+// call to commit, on every shard. A write takes its cluster time first and
+// commits later, so the cluster time alone can be past one no reader sees yet.
+// A majority acknowledges an oplog note only once every write before it is
+// committed. The write concern is explicit: a cluster can default to w: 1,
+// which waits for nothing.
+func WaitForOpenWrites(ctx context.Context, m *mongo.Client) error {
+	err := m.Database("admin").RunCommand(ctx, bson.D{
+		{"appendOplogNote", 1},
+		{"data", bson.D{{"msg", "pcsm:wait"}}},
+		{"writeConcern", bson.D{{"w", "majority"}}},
+	}).Err()
+
+	return err //nolint:wrapcheck // The callers add what they wait for.
+}
+
 // Hello represents the result of the db.hello() command. Returns by [SayHello].
 type Hello struct {
 	// IsWritablePrimary indicates if the node is writable primary.

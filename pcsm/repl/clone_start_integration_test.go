@@ -1,0 +1,276 @@
+//go:build integration
+
+package repl //nolint:testpackage // Drives the real clone, dispatcher and catalog together.
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/percona/percona-clustersync-mongodb/errors"
+	"github.com/percona/percona-clustersync-mongodb/mdb"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
+	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
+	"github.com/percona/percona-clustersync-mongodb/sel"
+	"github.com/percona/percona-clustersync-mongodb/util"
+)
+
+const (
+	// noteReplyFailpoint holds the reply of a command that has already run.
+	noteReplyFailpoint = "waitAfterCommandFinishesExecution"
+	// openCreateFailpoint holds a create that took its cluster time and has
+	// not committed.
+	openCreateFailpoint = "hangBeforeLoggingCreateCollection"
+)
+
+// TestCloneThenRepl_CreateOpenAtCloneStart holds a create open while the clone
+// starts (PCSM-408): the create takes a cluster time before the clone's start
+// timestamp and commits after it. The change stream never delivers it, so the
+// clone inventory must wait for it. Without the wait the collection is lost,
+// and the first write after the clone fails the migration under the failing
+// resolutions.
+//
+// The source defaults to w: 1, where a write is acknowledged with an earlier
+// one still open.
+//
+//nolint:paralleltest // Server-wide failpoints on one source shared by serial subtests.
+func TestCloneThenRepl_CreateOpenAtCloneStart(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 4*time.Minute, func(ctx context.Context) error {
+		sourceURI := newReplTestReplicaSet(ctx, t)
+		source := connectReplTestClient(ctx, t, sourceURI, nil)
+		targetURI := newReplTestReplicaSet(ctx, t)
+		ver, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+		require.NoError(t, source.Database("admin").RunCommand(ctx, bson.D{
+			{Key: "setDefaultRWConcern", Value: 1},
+			{Key: "defaultWriteConcern", Value: bson.D{{Key: "w", Value: 1}}},
+		}).Err())
+
+		for i, tc := range []struct {
+			resolution catalog.CollisionResolution
+			occupied   bool // the target holds the collection with other options
+		}{
+			{resolution: catalog.CollisionFailDatabases},
+			{resolution: catalog.CollisionFailCollections},
+			{resolution: catalog.CollisionDropDatabases},
+			{resolution: catalog.CollisionDropDatabases, occupied: true},
+			{resolution: catalog.CollisionDropCollections},
+			{resolution: catalog.CollisionDropCollections, occupied: true},
+		} {
+			t.Run(fmt.Sprintf("%s/occupied=%t", tc.resolution, tc.occupied), func(t *testing.T) {
+				f := newCloneStartFixture(ctx, t, source, targetURI, ver, tc.resolution, i)
+				if tc.occupied {
+					require.NoError(t, createCloneStartCollection(ctx, f.target, f.db, "en", "old", "stale"))
+				}
+
+				inventory := make(chan struct{})
+				listed := sync.OnceFunc(func() { close(inventory) })
+				cloneSource := connectReplTestClient(ctx, t, sourceURI, &event.CommandMonitor{
+					Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
+						if e.CommandName == "listDatabases" {
+							listed()
+						}
+					},
+				})
+				c := newCloneStartClone(cloneSource, f, f.db+".*")
+
+				// The note behind the start timestamp is written, its reply held.
+				awaitNote, releaseNote := holdAtFailpoint(ctx, t, source, noteReplyFailpoint,
+					bson.D{{Key: "commands", Value: bson.A{"appendOplogNote"}}})
+				started := make(chan error, 1)
+				go func() { started <- c.Start(ctx) }()
+				awaitNote()
+
+				awaitCreate, releaseCreate := holdAtFailpoint(ctx, t, source, openCreateFailpoint, bson.D{})
+				created := make(chan error, 1)
+				go func() { created <- createCloneStartCollection(ctx, source, f.db, "fr", "x", "d_0", "d_1") }()
+				awaitCreate()
+
+				// Another write moves the clock the reply carries past the create.
+				f.insert(ctx, source, f.control, "marker", "clock")
+				releaseNote()
+
+				// A clone that doesn't wait for the create lists its inventory now.
+				select {
+				case <-inventory:
+				case <-time.After(time.Second):
+				}
+				releaseCreate()
+				require.NoError(t, awaitSignal(ctx, t, created, "the held create did not finish"))
+				require.NoError(t, awaitSignal(ctx, t, started, "the clone did not start"))
+				awaitSignal(ctx, t, c.Done(), "clone did not finish")
+				status := c.Status()
+				require.NoError(t, status.Err)
+				createTS := cloneWindowOplogTS(ctx, t, source,
+					bson.D{{Key: "ns", Value: f.db + ".$cmd"}, {Key: "o.create", Value: "a"}})
+				require.True(t, createTS.Before(status.StartTS),
+					"the create at %v must precede the start timestamp %v", createTS, status.StartTS)
+
+				f.insert(ctx, source, f.db, "a", "late")
+				f.start(ctx, status.StartTS, status.FinishTS, f.db+".*")
+				f.marker(ctx, "caught_up")
+				f.pause(ctx)
+
+				assert.Equal(t, readCloneStartCollection(ctx, t, source, f.db),
+					readCloneStartCollection(ctx, t, f.target, f.db))
+			})
+		}
+
+		return nil
+	}))
+}
+
+// TestCloneThenRepl_RenameIntoScopeBeforeCloneStart renames an excluded
+// collection to a selected name right before the clone starts. The clone copies
+// it under that name. Replaying the rename would fail the migration, so the
+// start timestamp must lie after everything that finished before the start.
+//
+//nolint:paralleltest // One source/target container pair shared by serial subtests.
+func TestCloneThenRepl_RenameIntoScopeBeforeCloneStart(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 2*time.Minute, func(ctx context.Context) error {
+		source := connectReplTestClient(ctx, t, newReplTestReplicaSet(ctx, t), nil)
+		targetURI := newReplTestReplicaSet(ctx, t)
+		ver, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+
+		for i, resolution := range []catalog.CollisionResolution{
+			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+		} {
+			t.Run(string(resolution), func(t *testing.T) {
+				f := newCloneStartFixture(ctx, t, source, targetURI, ver, resolution, i)
+				require.NoError(t, createCloneStartCollection(ctx, source, f.db, "fr", "x", "d_0"))
+				f.rename(ctx, f.db, "a", f.db, "b")
+
+				c := newCloneStartClone(source, f, f.db+".b")
+				require.NoError(t, c.Start(ctx))
+				awaitSignal(ctx, t, c.Done(), "clone did not finish")
+				status := c.Status()
+				require.NoError(t, status.Err)
+
+				f.start(ctx, status.StartTS, status.FinishTS, f.db+".b")
+				f.marker(ctx, "caught_up")
+				f.pause(ctx)
+				f.has(ctx, f.target, f.db, "b", "d_0", true)
+			})
+		}
+
+		return nil
+	}))
+}
+
+func newCloneStartFixture(
+	ctx context.Context, t *testing.T, source *mongo.Client, targetURI string, ver mdb.ServerVersion,
+	resolution catalog.CollisionResolution, n int,
+) *collisionFixture {
+	t.Helper()
+
+	db := fmt.Sprintf("clone_start_%d", n)
+	commands := &collisionCommands{}
+	target := connectReplTestClient(ctx, t, targetURI, commands.monitor())
+	require.NoError(t, source.Database(db+"_control").CreateCollection(ctx, "marker"))
+
+	return &collisionFixture{
+		t: t, source: source, target: target,
+		cat: catalog.NewCatalog(source, target, ver, resolution, sel.Resolver{}), ver: ver,
+		db: db, control: db + "_control", commands: commands,
+	}
+}
+
+func newCloneStartClone(source *mongo.Client, f *collisionFixture, include string) *clone.Clone {
+	return clone.NewClone(source, f.target, f.cat,
+		sel.Unmapped(sel.NewScope([]string{include, f.control + ".marker"}, nil)), &clone.Options{}, false)
+}
+
+// holdAtFailpoint arms failpoint name. await returns once a command is held at
+// it, release lets the command go.
+func holdAtFailpoint(
+	ctx context.Context, t *testing.T, client *mongo.Client, name string, data bson.D,
+) (func(), func()) {
+	t.Helper()
+
+	admin := client.Database("admin")
+	armed, err := admin.RunCommand(ctx, bson.D{
+		{Key: "configureFailPoint", Value: name}, {Key: "mode", Value: "alwaysOn"}, {Key: "data", Value: data},
+	}).Raw()
+	require.NoError(t, err)
+
+	disarm := func(ctx context.Context) error {
+		return admin.RunCommand(ctx, bson.D{
+			{Key: "configureFailPoint", Value: name}, {Key: "mode", Value: "off"},
+		}).Err()
+	}
+	t.Cleanup(func() { assert.NoError(t, disarm(context.WithoutCancel(ctx))) })
+
+	await := func() {
+		require.NoError(t, util.CtxWithTimeout(ctx, 20*time.Second, func(ctx context.Context) error {
+			// The server counts the commands held since it started.
+			return admin.RunCommand(ctx, bson.D{
+				{Key: "waitForFailPoint", Value: name},
+				{Key: "timesEntered", Value: armed.Lookup("count").AsInt64() + 1},
+			}).Err()
+		}), "no command reached %s", name)
+	}
+
+	return await, func() { require.NoError(t, disarm(ctx)) }
+}
+
+// createCloneStartCollection creates collection a of db with a collation, an
+// index and documents.
+func createCloneStartCollection(
+	ctx context.Context, client *mongo.Client, db, locale, index string, ids ...string,
+) error {
+	err := client.Database(db).CreateCollection(ctx, "a",
+		options.CreateCollection().SetCollation(&options.Collation{Locale: locale}))
+	if err != nil {
+		return errors.Wrap(err, "create a")
+	}
+
+	coll := client.Database(db).Collection("a")
+	_, err = coll.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: index, Value: 1}}})
+	if err != nil {
+		return errors.Wrap(err, "index a")
+	}
+
+	_, err = coll.InsertMany(ctx, cloneWindowDocs(ids))
+
+	return errors.Wrap(err, "insert into a")
+}
+
+// cloneStartCollection is what createCloneStartCollection made of a collection.
+type cloneStartCollection struct {
+	Locale  string
+	Indexes []string
+	IDs     []string
+}
+
+func readCloneStartCollection(ctx context.Context, t *testing.T, client *mongo.Client, db string) cloneStartCollection {
+	t.Helper()
+
+	specs, err := client.Database(db).ListCollectionSpecifications(ctx, bson.D{{Key: "name", Value: "a"}})
+	require.NoError(t, err)
+	if len(specs) == 0 {
+		return cloneStartCollection{}
+	}
+
+	got := cloneStartCollection{IDs: cloneWindowState(ctx, t, client, db)["a"]}
+	got.Locale, _ = specs[0].Options.Lookup("collation", "locale").StringValueOK()
+
+	indexes, err := client.Database(db).Collection("a").Indexes().ListSpecifications(ctx)
+	require.NoError(t, err)
+	for _, index := range indexes {
+		got.Indexes = append(got.Indexes, index.Name)
+	}
+	slices.Sort(got.Indexes)
+
+	return got
+}

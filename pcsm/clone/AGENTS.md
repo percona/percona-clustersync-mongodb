@@ -31,7 +31,7 @@ Score 14; distinct clone domain. Owns sizing, segmentation, parallel reads/inser
 - Any hashed shard-key field disables ranged presplitting; equal shard counts mirror sorted source/target pairing.
 - Unequal shard counts place largest chunks on the lightest target; failed placement reconciles reservations to last-known owners.
 - Collection workers run under an error group so one failure cancels the clone operation.
-- Clone anchors its scan with `mdb.AdvanceClusterTime` before collecting the namespace inventory.
+- Clone takes its start timestamp from `mdb.AdvanceClusterTime`, then calls `mdb.WaitForOpenWrites` before collecting the namespace inventory. The order matters: a write open at an older cluster time is in neither the inventory nor the change stream. An earlier timestamp replays changes that finished before the start, and a rename into scope among them fails the migration.
 - A non-cancellation presplit error is logged and cloning continues with native chunks.
 - `config.Clone*` sizes accept human-readable units; zero means auto (validation in `config/validate.go`).
 

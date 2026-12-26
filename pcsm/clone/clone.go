@@ -347,13 +347,20 @@ func (c *Clone) checkStartableLocked() error {
 func (c *Clone) prepare(ctx context.Context) ([]namespaceInfo, error) {
 	lg := log.Ctx(ctx)
 
-	// Use appendOplogNote, not ping: it waits until all in-flight writes are
-	// durable so startTS anchors to a real oplog event. ping would return before
-	// those writes commit, so an earlier write could be missed by both the clone
-	// scan and the change stream that starts at startTS. See PCSM-241.
+	// Use appendOplogNote, not ping: the note is newer than every change that
+	// finished before the start, on every shard. ping can return the time of the
+	// last one, and replaying it can fail the migration: a rename into scope does.
 	startTS, err := mdb.AdvanceClusterTime(ctx, c.source)
 	if err != nil {
 		return nil, errors.Wrap(err, "startTS: advance source cluster time")
+	}
+
+	// A write can take a cluster time before startTS and still be open. The change
+	// stream that starts at startTS never delivers it, so the inventory and the
+	// scan must see it. See PCSM-241 and PCSM-408.
+	err = mdb.WaitForOpenWrites(ctx, c.source)
+	if err != nil {
+		return nil, errors.Wrap(err, "startTS: wait for open source writes")
 	}
 
 	c.lock.Lock()

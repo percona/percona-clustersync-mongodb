@@ -152,8 +152,8 @@ func containerURI(ctx context.Context, container testcontainers.Container) (stri
 
 // TestClone_DoesNotLoseInflightWrite is the clone-path regression gate for
 // PCSM-241. It runs the real clone, so startTS is captured by clone.go itself:
-// the test FAILS with ping (mdb.ClusterTime) and PASSES with appendOplogNote
-// (mdb.AdvanceClusterTime).
+// the test FAILS with ping (mdb.ClusterTime) alone and PASSES when an
+// appendOplogNote (mdb.WaitForOpenWrites) follows the capture.
 //
 // A write must be seen by the clone scan or by the change stream that starts at
 // startTS; startTS is inclusive, so any write with oplog ts < startTS that the
@@ -262,8 +262,8 @@ func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 
 	require.Containsf(t, replicated, "lostDoc",
 		"DATA LOSS (PCSM-241): in-flight write lostDoc was neither cloned nor replicated "+
-			"(its oplog ts < startTS %v); clone.go must capture startTS with appendOplogNote, "+
-			"not ping", startTS)
+			"(its oplog ts < startTS %v); clone.go must wait for open writes after it "+
+			"captures startTS", startTS)
 }
 
 const (
