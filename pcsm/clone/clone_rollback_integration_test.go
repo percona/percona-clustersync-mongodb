@@ -4,6 +4,8 @@ package clone_test
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -46,8 +48,9 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 		require.NoError(t, err)
 
 		for _, tc := range []struct {
-			name  string
-			steps []sourceStep
+			name    string
+			readers int // of one collection's documents; 0 is the default
+			steps   []sourceStep
 		}{
 			{name: "drop before the options are read", steps: []sourceStep{
 				{before: readsOptionsOf("a"), do: drop("a")},
@@ -71,6 +74,10 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 			}},
 			{name: "drop while the documents are read", steps: []sourceStep{
 				{before: getMoreOf("a"), do: drop("a")},
+				{before: waitsForOpenWrites, do: restore("a")},
+			}},
+			{name: "drop while two readers read the documents", readers: 2, steps: []sourceStep{
+				{before: getMoreBesideReader(t, target, "a"), do: drop("a")},
 				{before: waitsForOpenWrites, do: restore("a")},
 			}},
 			// The copy met the rename, so only the lookup meets the drop.
@@ -112,7 +119,7 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				src := &rollbackSource{db: admin.Database(uniqueDB("rollback"))}
+				src := &rollbackSource{db: admin.Database(uniqueDB("rollback")), mixedIDs: tc.readers > 1}
 				dropAfter(t, []*mongo.Client{admin, target}, src.db.Name()) //nolint:contextcheck // Cleanup outlives ctx.
 
 				require.NoError(t, src.seed(ctx, "a"))
@@ -151,7 +158,7 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 				c := clone.NewClone(source, target,
 					catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases, sel.Resolver{}),
 					includeResolver(t, src.db.Name()+".a", src.db.Name()+".b", src.db.Name()+".v"),
-					&clone.Options{Parallelism: 1}, false)
+					&clone.Options{Parallelism: 1, ReadWorkers: tc.readers}, false)
 				require.NoError(t, c.Start(ctx))
 				awaitClone(ctx, t, c.Done(), "clone did not finish")
 				status := c.Status()
@@ -193,18 +200,26 @@ type sourceChange func(ctx context.Context, src *rollbackSource) error
 type rollbackSource struct {
 	db   *mongo.Database
 	uuid *bson.Binary // of the collection the steps are about
+	// mixedIDs makes the clone read the collection in several segments, one for
+	// each type of _id.
+	mixedIDs bool
 }
 
-// seed gives coll an index and documents, more than one 16 MB cursor batch.
+// seed gives coll an index and documents, more than one 16 MB cursor batch for
+// each type of _id.
 func (s *rollbackSource) seed(ctx context.Context, coll string) error {
 	_, err := s.db.Collection(coll).Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{"x", 1}}})
 	if err != nil {
 		return errors.Wrap(err, "create index")
 	}
 
-	docs := make([]any, 0, 20)
+	docs := make([]any, 0, 60)
 	for i := range 20 {
-		docs = append(docs, bson.D{{"_id", i}, {"pad", strings.Repeat("x", 1<<20)}})
+		pad := bson.E{"pad", strings.Repeat("x", 1<<20)}
+		docs = append(docs, bson.D{{"_id", i}, pad})
+		if s.mixedIDs {
+			docs = append(docs, bson.D{{"_id", strconv.Itoa(i)}, pad}, bson.D{{"_id", bson.NewObjectID()}, pad})
+		}
 	}
 	_, err = s.db.Collection(coll).InsertMany(ctx, docs)
 
@@ -276,5 +291,54 @@ func readsA(name string) commandMatcher {
 func getMoreOf(coll string) commandMatcher {
 	return func(_ context.Context, cmd *event.CommandStartedEvent) bool {
 		return cmd.CommandName == "getMore" && cmd.Command.Lookup("collection").StringValue() == coll
+	}
+}
+
+// getMoreBesideReader matches a getMore on coll while another of its readers is
+// between two batches and a part of coll is on the target. The other one goes
+// on only once its copy is canceled, so it never meets the drop itself.
+func getMoreBesideReader(t *testing.T, target *mongo.Client, coll string) commandMatcher {
+	t.Helper()
+
+	var (
+		lock    sync.Mutex
+		cursors []int64
+	)
+	isGetMore := getMoreOf(coll)
+	waiting := make(chan struct{})
+
+	return func(ctx context.Context, cmd *event.CommandStartedEvent) bool {
+		if !isGetMore(ctx, cmd) {
+			return false
+		}
+
+		id := cmd.Command.Lookup("getMore").AsInt64()
+		lock.Lock()
+		if !slices.Contains(cursors, id) {
+			cursors = append(cursors, id)
+		}
+		reader := slices.Index(cursors, id)
+		lock.Unlock()
+
+		switch reader {
+		case 0: // meets the drop
+			select {
+			case <-waiting:
+			case <-ctx.Done():
+			}
+
+			return true
+		case 1: // reads its segment to the end, which puts it on the target
+		case 2:
+			assert.Eventually(t, func() bool {
+				n, err := target.Database(cmd.DatabaseName).Collection(coll).CountDocuments(ctx, bson.D{})
+
+				return err == nil && n > 0
+			}, 20*time.Second, 20*time.Millisecond)
+			close(waiting)
+			<-ctx.Done()
+		}
+
+		return false
 	}
 }

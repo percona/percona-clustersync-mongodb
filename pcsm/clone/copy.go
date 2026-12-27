@@ -447,6 +447,10 @@ func (cm *CopyManager) runReadWorker(
 	}()
 
 	err := session.readSegment(ctx, cursor)
+	if errors.Is(err, context.Canceled) && session.ctx.Err() != nil {
+		return // Another reader reported why it stopped the session, or copyCollection reports the cancel.
+	}
+
 	if err != nil {
 		progressUpdateCh <- CopyProgressUpdate{Err: errors.Wrap(err, "read worker")}
 
