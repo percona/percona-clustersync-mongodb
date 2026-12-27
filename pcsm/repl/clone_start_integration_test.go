@@ -275,10 +275,10 @@ func TestCloneThenRepl_DDLOpenAtCollectionCopy(t *testing.T) {
 }
 
 // TestCloneThenRepl_CollectionTakesViewName drops a view of the inventory
-// before it is copied and renames a new collection to its name. Catch-up
-// replays the drop by name, because a view has no UUID, and would drop a copy
-// of the collection with it. So the clone must leave the collection to
-// catch-up.
+// before it is copied and renames a collection to its name. The view's task
+// must leave the collection alone. Catch-up replays the drop by name, because a
+// view has no UUID, and must not drop the copy that the collection's own task
+// made under that name.
 //
 //nolint:paralleltest // One source/target container pair shared by serial subtests.
 func TestCloneThenRepl_CollectionTakesViewName(t *testing.T) {
@@ -291,42 +291,27 @@ func TestCloneThenRepl_CollectionTakesViewName(t *testing.T) {
 
 		for i, tc := range []struct {
 			name    string
+			listed  bool // the collection is in the clone inventory, not created later
 			waiting bool // the clone found the view gone and waits for open writes
 		}{
 			{name: "before the view is looked up"},
 			{name: "while the clone waits for the drop", waiting: true},
+			{name: "before the collection is copied", listed: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newCloneStartFixture(ctx, t, source, targetURI, ver, catalog.CollisionFailDatabases, i)
 				require.NoError(t, source.Database(f.db).CreateView(ctx, "v", "base", mongo.Pipeline{}))
-
-				var (
-					lock             sync.Mutex // Collections are copied in parallel.
-					dropped, renamed bool
-				)
-				cloneSource := connectReplTestClient(ctx, t, sourceURI, &event.CommandMonitor{
-					Started: func(_ context.Context, e *event.CommandStartedEvent) {
-						lock.Lock()
-						defer lock.Unlock()
-
-						lookup, _ := e.Command.Lookup("filter", "name").StringValueOK()
-						if !dropped && e.CommandName == "listCollections" && lookup == "v" {
-							dropped = true
-							assert.NoError(t, createCloneStartCollection(ctx, source, f.db, "fr", "x", "d_0", "d_1"))
-							assert.NoError(t, source.Database(f.db).Collection("v").Drop(ctx))
-						}
-						if dropped && !renamed && (!tc.waiting || e.CommandName == "appendOplogNote") {
-							renamed = true
-							assert.NoError(t, cloneWindowRenameColl(ctx, source, f.db, "a", "v"))
-						}
-					},
-				})
+				if tc.listed {
+					require.NoError(t, createCloneStartCollection(ctx, source, f.db, "fr", "x", "d_0", "d_1"))
+				}
+				monitor, renamed := takeViewName(ctx, t, f, tc.listed, tc.waiting)
+				cloneSource := connectReplTestClient(ctx, t, sourceURI, monitor)
 				c := newCloneStartClone(cloneSource, f, f.db+".*")
 				require.NoError(t, c.Start(ctx))
 				awaitSignal(ctx, t, c.Done(), "clone did not finish")
 				status := c.Status()
 				require.NoError(t, status.Err)
-				require.True(t, renamed, "the clone finished before the rename")
+				require.True(t, renamed(), "the clone finished before the rename")
 
 				f.start(ctx, status.StartTS, status.FinishTS, f.db+".*")
 				f.marker(ctx, "caught_up")
@@ -340,6 +325,53 @@ func TestCloneThenRepl_CollectionTakesViewName(t *testing.T) {
 
 		return nil
 	}))
+}
+
+// takeViewName returns a monitor for the clone's source client that drops view v
+// and renames collection a to v. It acts right before the clone looks a up when
+// the clone lists it, otherwise right before it looks v up, and creates a then.
+// With waiting the rename comes with the clone's next wait for open writes. The
+// returned func reports whether the rename was sent.
+func takeViewName(
+	ctx context.Context, t *testing.T, f *collisionFixture, listed, waiting bool,
+) (*event.CommandMonitor, func() bool) {
+	t.Helper()
+
+	var (
+		lock             sync.Mutex // Collections are copied in parallel.
+		dropped, renamed bool
+	)
+	lookedUp := "v"
+	if listed {
+		lookedUp = "a"
+	}
+
+	monitor := &event.CommandMonitor{Started: func(_ context.Context, e *event.CommandStartedEvent) {
+		lock.Lock()
+		defer lock.Unlock()
+
+		var err error
+		name, _ := e.Command.Lookup("filter", "name").StringValueOK()
+		if !dropped && e.CommandName == "listCollections" && name == lookedUp {
+			dropped = true
+			if !listed {
+				err = createCloneStartCollection(ctx, f.source, f.db, "fr", "x", "d_0", "d_1")
+			}
+			err = errors.Join(err, f.source.Database(f.db).Collection("v").Drop(ctx))
+		}
+		if dropped && !renamed && (!waiting || e.CommandName == "appendOplogNote") {
+			renamed = true
+			err = errors.Join(err, cloneWindowRenameColl(ctx, f.source, f.db, "a", "v"))
+		}
+		assert.NoError(t, err)
+	}}
+
+	return monitor, func() bool {
+		lock.Lock()
+		defer lock.Unlock()
+
+		return renamed
+	}
 }
 
 func newCloneStartFixture(

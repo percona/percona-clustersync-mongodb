@@ -237,12 +237,14 @@ During the catch-up after the clone, an event is matched to the collection the
 clone copied by its source UUID: a create the clone already copied is skipped,
 an event of a collection gone before the clone's inventory is skipped, and a
 rename the clone already reflects renames nothing. Views, which have no UUID,
-replay by name. After the clone window an event of a collection whose source
-UUID the migration never saw stops the migration under `failDbs` and `failColls`, with one
-exception: `movePrimary` gives each moved unsharded collection a new UUID, and
-MongoDB 8.3 emits no event for it. On a sharded source whose database was last
-placed on a primary shard after the clone window, the migration takes the new UUID
-for the collection it holds under the event's name.
+replay by name, except an event older than the copy of a collection that has
+taken the view's name since: it is skipped. After the clone window an event of
+a collection whose source UUID the migration never saw stops the migration under
+`failDbs` and `failColls`, with one exception: `movePrimary` gives each moved
+unsharded collection a new UUID, and MongoDB 8.3 emits no event for it. On a
+sharded source whose database was last placed on a primary shard after the clone
+window, the migration takes the new UUID for the collection it holds under the
+event's name.
 
 Known limitation: a rename skipped because the clone copied a newer collection
 at its destination leaves the renamed collection's copy under its old name.

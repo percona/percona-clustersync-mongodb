@@ -927,8 +927,8 @@ func (c *Clone) taskCollectionSpec(ctx context.Context, task namespaceInfo) (*md
 		return nil, catalog.ErrTimeseriesUnsupported
 	}
 
-	// The same for a collection that took a view's name. Catch-up replays the
-	// drop of the view by name, and would drop a copy of the collection with it.
+	// The same for a collection that took a view's name. A view has no UUID, so
+	// this task could not follow the collection if it is renamed again.
 	if task.UUID == nil && spec.Type != mdb.TypeView {
 		return nil, NamespaceNotFoundError{ns.Database, ns.Collection}
 	}

@@ -44,6 +44,8 @@ const (
 // matchDDLGeneration matches a parsed DDL event to the generation the target
 // holds (ADR 0003). An event without a source UUID (a view, dropDatabase) is
 // replayed by name. Inside the clone window:
+//   - an event of a view whose name the clone copied a collection under later
+//     is skipped;
 //   - a create whose UUID the catalog holds under any name was copied by the
 //     clone and is skipped, and so is one of a name the clone copied a later
 //     generation under;
@@ -61,12 +63,17 @@ const (
 // by name. A drop that meets the event's name under another UUID is left to
 // the stale phantom drop check.
 func (r *Repl) matchDDLGeneration(uuidMap catalog.UUIDMap, change *ChangeEvent) generation {
-	if change.CollectionUUID == nil || change.OperationType == DropDatabase {
+	if change.OperationType == DropDatabase {
 		return generationActs
 	}
 
-	current, known := lookupGeneration(uuidMap, change)
 	inside := r.inCloneWindow(change)
+
+	if change.CollectionUUID == nil {
+		return r.matchView(change, inside)
+	}
+
+	current, known := lookupGeneration(uuidMap, change)
 
 	switch {
 	case change.OperationType == Create:
@@ -106,6 +113,21 @@ func (r *Repl) createSuperseded(change *ChangeEvent) bool {
 	return !change.ClusterTime.After(
 		r.catalog.CollectionAddedAt(change.Namespace.Database, change.Namespace.Collection),
 	)
+}
+
+// matchView skips an event of a view inside the clone window when the clone
+// copied a collection under its name after the event: the collection took the
+// name since, and the event must not reach its copy.
+func (r *Repl) matchView(change *ChangeEvent, inside bool) generation {
+	ns := change.Namespace
+
+	occupant, ok := r.catalog.CollectionUUID(ns.Database, ns.Collection)
+	if inside && ok && occupant != nil &&
+		!change.ClusterTime.After(r.catalog.CollectionAddedAt(ns.Database, ns.Collection)) {
+		return generationSkipped
+	}
+
+	return generationActs
 }
 
 // matchCopiedGeneration matches an event inside the clone window to the
