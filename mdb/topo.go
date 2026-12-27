@@ -2,7 +2,6 @@ package mdb
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -79,8 +78,8 @@ func AdvanceClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, e
 //
 // mongos writes the note to every shard and answers FailedToSatisfyReadPreference
 // when one has no primary for 20s. That is retried as well: the caller's
-// collection can be on another shard. So is a server that shuts down, which the
-// driver retries for its own reads only.
+// collection can be on another shard. So is what the driver retries for its own
+// reads: the note is safe to repeat.
 func WaitForOpenWrites(ctx context.Context, m *mongo.Client) error {
 	return runWithRetry(ctx, func(ctx context.Context) error {
 		return RetryWithBackoff(ctx, func() error {
@@ -93,14 +92,8 @@ func WaitForOpenWrites(ctx context.Context, m *mongo.Client) error {
 			return !isMongoCommandError(err, "LockFailed")
 		}, lockRetryInterval, maxLockRetryInterval, 0)
 	}, DefaultRetryInterval, DefaultMaxRetries, func(err error) bool {
-		codes := []int{
-			133,   // FailedToSatisfyReadPreference
-			11600, // InterruptedAtShutdown
-		}
-
-		var srvErr mongo.ServerError
-
-		return IsTransient(err) || errors.As(err, &srvErr) && slices.ContainsFunc(codes, srvErr.HasErrorCode)
+		return IsTransient(err) || isRetryableRead(err) ||
+			isMongoCommandError(err, "FailedToSatisfyReadPreference")
 	})
 }
 

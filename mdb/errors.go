@@ -147,6 +147,15 @@ func isRetryable(err error) bool {
 	return errors.As(err, &re) && re.Retryable()
 }
 
+// isRetryableRead reports whether the driver would retry err in one of its own
+// reads. It doesn't retry a command that it runs as is, so a caller whose command
+// is safe to repeat does. An InterruptedAtShutdown is one that IsTransient lacks.
+func isRetryableRead(err error) bool {
+	var drvErr driver.Error
+
+	return errors.As(err, &drvErr) && drvErr.RetryableRead()
+}
+
 // hasTransientCode reports whether err holds a server error code that is
 // expected to clear on retry.
 func hasTransientCode(err error) bool {

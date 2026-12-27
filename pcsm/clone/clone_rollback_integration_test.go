@@ -62,6 +62,13 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 				{before: readsA("listIndexes"), do: drop("a")},
 				{before: either(waitsForOpenWrites, readsA("aggregate")), do: restore("a")},
 			}},
+			// Clients of the old name go on with the view.
+			{name: "rename before the indexes are read, a view takes the name", steps: []sourceStep{
+				{before: readsA("listIndexes"), do: func(ctx context.Context, src *rollbackSource) error {
+					return errors.Join(rename("a", "b")(ctx, src), src.db.CreateView(ctx, "a", "b", mongo.Pipeline{}))
+				}},
+				{before: looksUpUUID, do: drop("a")},
+			}},
 			{name: "drop before the documents are read", steps: []sourceStep{
 				{before: readsA("listIndexes")},
 				{before: readsA("aggregate"), do: drop("a")},

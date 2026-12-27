@@ -113,6 +113,10 @@ func TestListIndexes_MissingCollection(t *testing.T) {
 		require.Len(t, indexes, 1)
 		assert.Equal(t, "_id_", indexes[0].Name)
 
+		require.NoError(t, db.CreateView(ctx, "v", "a", mongo.Pipeline{}))
+		_, err = ListIndexes(ctx, client, db.Name(), "v")
+		require.ErrorIs(t, err, ErrNotFound, "a view took the name")
+
 		return nil
 	}))
 }
