@@ -27,6 +27,7 @@ Score 11; distinct driver-policy boundary. Owns URI sanitization, topology/versi
 - `maxPoolSize` survives URI sanitization: omitted means the driver's 100-connection default; explicit zero means unlimited.
 - Ping failure triggers a bounded disconnect before returning the connection error.
 - `RunWithRetry` retries only transient errors and stops on context cancellation.
+- `RunRepeatable` is for a raw command that is safe to repeat, such as an oplog note: the driver doesn't retry it. It waits out `LockFailed` without bound and retries what the driver retries for its own reads a few times. The replication tick calls `AdvanceClusterTime` without it: that note is best effort.
 - `RetryWithBackoff` supports bounded attempts or context-bounded unlimited retries.
 - Version compatibility compares major versions only; source major greater than target is a downgrade error. The returned bool marks lower-to-higher migrations; `Support.ClientBulkWrite` gates on major 8+.
 - FCV compatibility reads `featureCompatibilityVersion` via `getParameter` (replica sets) or `admin.system.version` (every mongos: it has no FCV of its own), compares `MAJOR.MINOR` numerically, and rejects source FCV higher than target FCV with `FCVDowngradeError`. An in-progress FCV change is `FCVTransitionError` and rejected. A source FCV lower than the target FCV is allowed but `createServer` logs a warning, since a migration in the opposite direction would be rejected.

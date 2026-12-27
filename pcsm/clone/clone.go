@@ -350,7 +350,7 @@ func (c *Clone) prepare(ctx context.Context) ([]namespaceInfo, error) {
 	// Use appendOplogNote, not ping: the note is newer than every change that
 	// finished before the start, on every shard. ping can return the time of the
 	// last one, and replaying it can fail the migration: a rename into scope does.
-	startTS, err := mdb.AdvanceClusterTime(ctx, c.source)
+	startTS, err := c.sourceTime(ctx, mdb.AdvanceClusterTime)
 	if err != nil {
 		return nil, errors.Wrap(err, "startTS: advance source cluster time")
 	}
@@ -390,6 +390,24 @@ func (c *Clone) prepare(ctx context.Context) ([]namespaceInfo, error) {
 	}
 
 	return namespaces, nil
+}
+
+// sourceTime returns the source's cluster time as read takes it. The clone can't
+// go on without it, so a source that is locked or out of reach for a moment is
+// asked again.
+func (c *Clone) sourceTime(
+	ctx context.Context, read func(context.Context, *mongo.Client) (bson.Timestamp, error),
+) (bson.Timestamp, error) {
+	var ts bson.Timestamp
+
+	err := mdb.RunRepeatable(ctx, func(ctx context.Context) error {
+		var err error
+		ts, err = read(ctx, c.source)
+
+		return err
+	})
+
+	return ts, err //nolint:wrapcheck // The callers add which time they take.
 }
 
 // sizeCollector gathers the inventory of the source collections from
@@ -658,7 +676,7 @@ func (c *Clone) run(ctx context.Context) error {
 		lg.Warn("No collection to clone")
 	}
 
-	finishTS, err := mdb.ClusterTime(ctx, c.source)
+	finishTS, err := c.sourceTime(ctx, mdb.ClusterTime)
 	if err != nil {
 		return errors.Wrap(err, "finishTS: get source cluster time")
 	}
@@ -852,7 +870,7 @@ func (c *Clone) doCollectionClone(
 
 	startedAt := time.Now()
 
-	capturedAt, err := mdb.ClusterTime(ctx, c.source)
+	capturedAt, err := c.sourceTime(ctx, mdb.ClusterTime)
 	if err != nil {
 		return 0, errors.Wrap(err, "get source cluster time")
 	}

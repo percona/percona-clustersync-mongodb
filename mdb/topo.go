@@ -71,23 +71,34 @@ func AdvanceClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, e
 // right after the wait can still miss a DDL if the server stalls in between. 7.0
 // and 8.0 list every committed one.
 //
-// The server gives the note 1ms to take its lock, then fails it with LockFailed.
-// An fsyncLock causes that, and on 6.0 a source that runs out of write tickets,
-// which is common under load. Reads still work then, so it is retried until it
-// clears or ctx ends.
+// The note is sent through [RunRepeatable].
+func WaitForOpenWrites(ctx context.Context, m *mongo.Client) error {
+	return RunRepeatable(ctx, func(ctx context.Context) error {
+		return m.Database("admin").RunCommand(ctx, bson.D{
+			{"appendOplogNote", 1},
+			{"data", bson.D{{"msg", "pcsm:wait"}}},
+			{"writeConcern", bson.D{{"w", "majority"}}},
+		}).Err()
+	})
+}
+
+// RunRepeatable runs fn, which sends a command that is safe to repeat, until the
+// server takes it. [ClusterTime] and [AdvanceClusterTime] make one attempt: a
+// caller that can't go on without their time runs them with it.
+//
+// The server gives an oplog note 1ms to take its lock, then fails it with
+// LockFailed. An fsyncLock causes that, and on 6.0 a source that runs out of
+// write tickets, which is common under load. Reads still work then, so it is
+// retried until it clears or ctx ends.
 //
 // mongos writes the note to every shard and answers FailedToSatisfyReadPreference
-// when one has no primary for 20s. That is retried as well: the caller's
-// collection can be on another shard. So is what the driver retries for its own
-// reads: the note is safe to repeat.
-func WaitForOpenWrites(ctx context.Context, m *mongo.Client) error {
+// when one has no primary for 20s. That is retried as well, a few times: the
+// caller's collection can be on another shard. So is what the driver retries for
+// its own reads, but not for a command it runs as is.
+func RunRepeatable(ctx context.Context, fn func(context.Context) error) error {
 	return runWithRetry(ctx, func(ctx context.Context) error {
 		return RetryWithBackoff(ctx, func() error {
-			return m.Database("admin").RunCommand(ctx, bson.D{
-				{"appendOplogNote", 1},
-				{"data", bson.D{{"msg", "pcsm:wait"}}},
-				{"writeConcern", bson.D{{"w", "majority"}}},
-			}).Err()
+			return fn(ctx)
 		}, func(err error) bool {
 			return !isMongoCommandError(err, "LockFailed")
 		}, lockRetryInterval, maxLockRetryInterval, 0)
