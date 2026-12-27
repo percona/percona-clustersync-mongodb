@@ -945,9 +945,11 @@ func (c *Clone) taskCollectionSpec(ctx context.Context, task namespaceInfo) (*md
 		return nil, catalog.ErrTimeseriesUnsupported
 	}
 
-	// The same for a collection that took a view's name. A view has no UUID, so
-	// this task could not follow the collection if it is renamed again.
-	if task.UUID == nil && spec.Type != mdb.TypeView {
+	// The same for a collection that took a view's name, and for a view that took
+	// a collection's. A view has no UUID, so a view's task could not follow the
+	// collection if it is renamed again. A collection's task would copy a view,
+	// which has no documents, and be done if its collection is back by then.
+	if (task.UUID == nil) != (spec.Type == mdb.TypeView) {
 		return nil, NamespaceNotFoundError{ns.Database, ns.Collection}
 	}
 
@@ -1089,10 +1091,11 @@ func (c *Clone) vacate(ctx context.Context, ns catalog.Namespace, uuid *bson.Bin
 }
 
 // foreignCopy returns the source UUID of the copy under ns when it is of
-// another collection than the one with uuid.
+// another collection than the one with uuid. uuid is nil for a view, which has
+// none: a copy with one is of a collection.
 func (c *Clone) foreignCopy(ns catalog.Namespace, uuid *bson.Binary) (*bson.Binary, bool) {
 	other, ok := c.catalog.CollectionUUID(ns.Database, ns.Collection)
-	if !ok || other == nil || uuid == nil || bytes.Equal(other.Data, uuid.Data) {
+	if !ok || other == nil || uuid != nil && bytes.Equal(other.Data, uuid.Data) {
 		return nil, false
 	}
 
@@ -1101,23 +1104,30 @@ func (c *Clone) foreignCopy(ns catalog.Namespace, uuid *bson.Binary) (*bson.Bina
 
 // copyDestination returns the name that the collection with uuid, copied under
 // ns, has on the source now. When there is none to move the copy to, it drops
-// the copy and returns false.
+// the copy and returns false. The copy's own task is done and won't look again,
+// so the name is settled first (see settledSourceName).
 func (c *Clone) copyDestination(
 	ctx context.Context, ns catalog.Namespace, uuid bson.Binary,
 ) (catalog.Namespace, bool, error) {
 	lg := log.Ctx(ctx)
 
-	name, err := mdb.GetCollectionNameByUUID(ctx, c.source, ns.Database, uuid)
-	if errors.Is(err, mdb.ErrNotFound) {
+	copied := namespaceInfo{Namespace: ns, UUID: &uuid}
+
+	name, err := c.currentSourceName(ctx, copied)
+	if err == nil {
+		name, err = c.settledSourceName(ctx, copied, name)
+	}
+
+	if err != nil {
+		return catalog.Namespace{}, false, errors.Wrapf(err, "find the collection copied under %q", ns)
+	}
+
+	if name == "" {
 		lg.Infof("Copy of a collection dropped on the source is removed from %q", ns)
 
 		err = c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
 
 		return catalog.Namespace{}, false, errors.Wrapf(err, "drop copy of a dropped collection under %q", ns)
-	}
-
-	if err != nil {
-		return catalog.Namespace{}, false, errors.Wrapf(err, "find the collection copied under %q", ns)
 	}
 
 	dest := catalog.Namespace{Database: ns.Database, Collection: name}

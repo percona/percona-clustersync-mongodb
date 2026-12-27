@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,6 +133,16 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 				{before: looksUpUUID, do: rename("a", "out")},
 				{before: waitsForOpenWrites, do: rename("out", "a")},
 			}},
+			// The view must not pass for the collection, whose name is right again
+			// by the time it is looked up.
+			{name: "rename before the options are read, a view takes the name", steps: []sourceStep{
+				{before: readsOptionsOf("a"), do: func(ctx context.Context, src *rollbackSource) error {
+					return errors.Join(rename("a", "b")(ctx, src), src.db.CreateView(ctx, "a", "b", mongo.Pipeline{}))
+				}},
+				{before: looksUpUUID, do: func(ctx context.Context, src *rollbackSource) error {
+					return errors.Join(drop("a")(ctx, src), rename("b", "a")(ctx, src))
+				}},
+			}},
 			{name: "drop of a view", steps: []sourceStep{
 				{before: readsOptionsOf("v"), do: drop("v")},
 				{before: waitsForOpenWrites, do: func(ctx context.Context, src *rollbackSource) error {
@@ -149,31 +160,8 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 				require.NoError(t, err)
 				src.uuid = spec.UUID
 
-				var (
-					lock sync.Mutex
-					done int // steps
-				)
-				source := connectWithMonitor(ctx, t, sourceURI, &event.CommandMonitor{
-					Started: func(cmdCtx context.Context, cmd *event.CommandStartedEvent) {
-						lock.Lock()
-						n := done
-						lock.Unlock()
-						// Not under the lock: a matcher can wait for another command.
-						if n == len(tc.steps) || !tc.steps[n].before(cmdCtx, cmd) {
-							return
-						}
-
-						lock.Lock()
-						defer lock.Unlock()
-						if n != done {
-							return
-						}
-						if do := tc.steps[n].do; do != nil {
-							assert.NoError(t, do(ctx, src))
-						}
-						done++
-					},
-				})
+				monitor, taken := src.takeSteps(ctx, t, tc.steps)
+				source := connectWithMonitor(ctx, t, sourceURI, monitor)
 				defer func() { _ = source.Disconnect(ctx) }()
 
 				c := clone.NewClone(source, target,
@@ -184,7 +172,7 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 				awaitClone(ctx, t, c.Done(), "clone did not finish")
 				status := c.Status()
 				require.NoError(t, status.Err)
-				assert.Len(t, tc.steps, done, "the clone finished before every step was taken")
+				assert.Len(t, tc.steps, taken(), "the clone finished before every step was taken")
 
 				userColls := bson.D{{"name", bson.D{{"$ne", "system.views"}}}}
 				names, err := src.db.ListCollectionNames(ctx, userColls)
@@ -209,6 +197,100 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 	}))
 }
 
+// TestClone_VacatedCopySurvives copies a's collection and then lets another
+// task need the name it was copied under. The copy is the only one there will
+// be, so it must follow its collection to the name that has now (PCSM-408).
+//
+//nolint:paralleltest // Drives the shared containers with a command monitor.
+func TestClone_VacatedCopySurvives(t *testing.T) {
+	// p's task follows its collection to a, whose copy is of b by then.
+	takeNameOfCopy := sourceStep{before: readsOptionsOf("p"), do: func(ctx context.Context, src *rollbackSource) error {
+		return errors.Join(rename("a", "b")(ctx, src), rename("p", "a")(ctx, src))
+	}}
+	// a's collection is copied as v and moves on, and v is a view again for the
+	// view's own task.
+	viewIsBack := []sourceStep{
+		{before: readsOptionsOf("a"), do: func(ctx context.Context, src *rollbackSource) error {
+			return errors.Join(drop("v")(ctx, src), rename("a", "v")(ctx, src))
+		}},
+		{before: readsOptionsOf("v")},
+		{before: readsOptionsOf("v"), do: func(ctx context.Context, src *rollbackSource) error {
+			return errors.Join(rename("v", "b")(ctx, src), src.db.CreateView(ctx, "v", "base", mongo.Pipeline{}))
+		}},
+	}
+
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 2*time.Minute, func(ctx context.Context) error {
+		admin := connect(ctx, t, sourceURI)
+		defer func() { _ = admin.Disconnect(ctx) }()
+
+		target := connect(ctx, t, targetURI)
+		defer func() { _ = target.Disconnect(ctx) }()
+
+		sourceVer, err := mdb.Version(ctx, admin)
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name  string
+			steps []sourceStep
+			want  map[string]int64 // documents by collection
+		}{
+			{"its collection was renamed", []sourceStep{takeNameOfCopy}, map[string]int64{"a": 10, "b": 20, "base": 0}},
+			{
+				"its collection was dropped",
+				[]sourceStep{takeNameOfCopy, {before: vacates("a"), do: drop("b")}},
+				map[string]int64{"a": 10, "base": 0},
+			},
+			{
+				"the source rolls back the drop",
+				[]sourceStep{
+					takeNameOfCopy,
+					{before: vacates("a"), do: drop("b")},
+					{before: either(waitsForOpenWrites, readsA("listIndexes")), do: restore("b")},
+				},
+				map[string]int64{"a": 10, "b": 20, "base": 0},
+			},
+			{"for a view", viewIsBack, map[string]int64{"b": 20, "base": 0, "p": 10}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				src := &rollbackSource{db: admin.Database(uniqueDB("vacate"))}
+				dropAfter(t, []*mongo.Client{admin, target}, src.db.Name()) //nolint:contextcheck // Cleanup outlives ctx.
+
+				require.NoError(t, src.seed(ctx, "a"))
+				seedPadded(ctx, t, src.db.Collection("p"), 10, 64)
+				require.NoError(t, src.db.CreateCollection(ctx, "base"))
+				require.NoError(t, src.db.CreateView(ctx, "v", "base", mongo.Pipeline{}))
+				spec, err := mdb.GetCollectionSpec(ctx, admin, src.db.Name(), "a")
+				require.NoError(t, err)
+				src.uuid = spec.UUID
+
+				monitor, taken := src.takeSteps(ctx, t, tc.steps)
+				source := connectWithMonitor(ctx, t, sourceURI, monitor)
+				defer func() { _ = source.Disconnect(ctx) }()
+
+				c := clone.NewClone(source, target,
+					catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases, sel.Resolver{}),
+					includeResolver(t, src.db.Name()+".*"), &clone.Options{Parallelism: 1}, false)
+				require.NoError(t, c.Start(ctx))
+				awaitClone(ctx, t, c.Done(), "clone did not finish")
+				require.NoError(t, c.Status().Err)
+				assert.Len(t, tc.steps, taken(), "the clone finished before every step was taken")
+
+				copied := map[string]int64{}
+				names, err := target.Database(src.db.Name()).ListCollectionNames(ctx, bson.D{{"type", "collection"}})
+				require.NoError(t, err)
+				for _, name := range names {
+					if name != "system.views" {
+						copied[name] = countDocs(ctx, t, target.Database(src.db.Name()).Collection(name))
+					}
+				}
+				assert.Equal(t, tc.want, copied)
+			})
+		}
+
+		return nil
+	}))
+}
+
 // sourceStep changes the source right before the clone sends a command.
 type sourceStep struct {
 	before commandMatcher
@@ -224,6 +306,45 @@ type rollbackSource struct {
 	// mixedIDs makes the clone read the collection in several segments, one for
 	// each type of _id.
 	mixedIDs bool
+}
+
+// takeSteps returns a monitor that takes steps in order, and a func that
+// reports how many it took.
+func (s *rollbackSource) takeSteps(
+	ctx context.Context, t *testing.T, steps []sourceStep,
+) (*event.CommandMonitor, func() int) {
+	t.Helper()
+
+	var (
+		lock sync.Mutex
+		done int
+	)
+	taken := func() int {
+		lock.Lock()
+		defer lock.Unlock()
+
+		return done
+	}
+
+	return &event.CommandMonitor{
+		Started: func(cmdCtx context.Context, cmd *event.CommandStartedEvent) {
+			n := taken()
+			// Not under the lock: a matcher can wait for another command.
+			if n == len(steps) || !steps[n].before(cmdCtx, cmd) {
+				return
+			}
+
+			lock.Lock()
+			defer lock.Unlock()
+			if n != done {
+				return
+			}
+			if do := steps[n].do; do != nil {
+				assert.NoError(t, do(ctx, s))
+			}
+			done++
+		},
+	}, taken
 }
 
 // seed gives coll an index and documents, more than one 16 MB cursor batch for
@@ -298,6 +419,21 @@ func readsOptionsOf(coll string) commandMatcher {
 // looksUpUUID matches the lookup of a collection's name by its UUID.
 func looksUpUUID(_ context.Context, cmd *event.CommandStartedEvent) bool {
 	return cmd.CommandName == "listCollections" && !cmd.Command.Lookup("filter", "info.uuid").IsZero()
+}
+
+// vacates matches the lookup of the collection copied under coll that begins
+// once another task has read coll's options.
+func vacates(coll string) commandMatcher {
+	var optionsRead atomic.Bool
+	readsOptions := readsOptionsOf(coll)
+
+	return func(ctx context.Context, cmd *event.CommandStartedEvent) bool {
+		if readsOptions(ctx, cmd) {
+			optionsRead.Store(true)
+		}
+
+		return optionsRead.Load() && looksUpUUID(ctx, cmd)
+	}
 }
 
 // readsA matches command name on collection a.
