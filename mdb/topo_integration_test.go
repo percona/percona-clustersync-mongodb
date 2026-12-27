@@ -68,16 +68,62 @@ func TestWaitForOpenWrites_SourceRefusesNote(t *testing.T) {
 			require.NoError(t, <-waited)
 		})
 
-		// mongos answers this when a shard has no primary.
-		t.Run("shard without a primary", func(t *testing.T) { //nolint:paralleltest // Shares the server.
-			require.NoError(t, admin.RunCommand(ctx, bson.D{
-				{"configureFailPoint", "failCommand"},
-				{"mode", bson.D{{"times", 1}}},
-				{"data", bson.D{{"failCommands", bson.A{"appendOplogNote"}}, {"errorCode", 133}}},
-			}).Err())
-			require.NoError(t, WaitForOpenWrites(ctx, client))
-		})
+		for _, tc := range []struct {
+			name string
+			code int
+		}{
+			{name: "shard without a primary", code: 133}, // what mongos answers then
+			{name: "server shuts down", code: 11600},
+		} {
+			t.Run(tc.name, func(t *testing.T) { //nolint:paralleltest // Shares the server.
+				failCommandOnce(ctx, t, client, "appendOplogNote", tc.code)
+				require.NoError(t, WaitForOpenWrites(ctx, client))
+			})
+		}
 
 		return nil
 	}))
+}
+
+// TestListIndexes_MissingCollection tells a missing collection, which the driver
+// lists no indexes for, from one that is there. The clone would otherwise copy
+// one that is back after a source rollback without its indexes (PCSM-408).
+//
+//nolint:paralleltest // Server-wide failpoint on the shared server.
+func TestListIndexes_MissingCollection(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), time.Minute, func(ctx context.Context) error {
+		client, err := mongo.Connect(options.Client().ApplyURI(integrationURI))
+		require.NoError(t, err)
+
+		defer func() {
+			_ = client.Disconnect(ctx)
+		}()
+
+		db := client.Database("pcsm_list_indexes")
+		defer func() { _ = db.Drop(ctx) }()
+
+		_, err = ListIndexes(ctx, client, db.Name(), "a")
+		require.ErrorIs(t, err, ErrNotFound)
+
+		require.NoError(t, db.CreateCollection(ctx, "a"))
+		failCommandOnce(ctx, t, client, "listIndexes", 11600)
+
+		indexes, err := ListIndexes(ctx, client, db.Name(), "a")
+		require.NoError(t, err, "a server that shuts down is retried")
+		require.Len(t, indexes, 1)
+		assert.Equal(t, "_id_", indexes[0].Name)
+
+		return nil
+	}))
+}
+
+// failCommandOnce makes the server answer the next command with error code.
+func failCommandOnce(ctx context.Context, t *testing.T, client *mongo.Client, command string, code int) {
+	t.Helper()
+
+	require.NoError(t, client.Database("admin").RunCommand(ctx, bson.D{
+		{"configureFailPoint", "failCommand"},
+		{"mode", bson.D{{"times", 1}}},
+		{"data", bson.D{{"failCommands", bson.A{command}}, {"errorCode", code}}},
+	}).Err())
 }
