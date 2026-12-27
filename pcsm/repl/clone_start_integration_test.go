@@ -274,6 +274,74 @@ func TestCloneThenRepl_DDLOpenAtCollectionCopy(t *testing.T) {
 	}))
 }
 
+// TestCloneThenRepl_CollectionTakesViewName drops a view of the inventory
+// before it is copied and renames a new collection to its name. Catch-up
+// replays the drop by name, because a view has no UUID, and would drop a copy
+// of the collection with it. So the clone must leave the collection to
+// catch-up.
+//
+//nolint:paralleltest // One source/target container pair shared by serial subtests.
+func TestCloneThenRepl_CollectionTakesViewName(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), 2*time.Minute, func(ctx context.Context) error {
+		sourceURI := newReplTestReplicaSet(ctx, t)
+		source := connectReplTestClient(ctx, t, sourceURI, nil)
+		targetURI := newReplTestReplicaSet(ctx, t)
+		ver, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+
+		for i, tc := range []struct {
+			name    string
+			waiting bool // the clone found the view gone and waits for open writes
+		}{
+			{name: "before the view is looked up"},
+			{name: "while the clone waits for the drop", waiting: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newCloneStartFixture(ctx, t, source, targetURI, ver, catalog.CollisionFailDatabases, i)
+				require.NoError(t, source.Database(f.db).CreateView(ctx, "v", "base", mongo.Pipeline{}))
+
+				var (
+					lock             sync.Mutex // Collections are copied in parallel.
+					dropped, renamed bool
+				)
+				cloneSource := connectReplTestClient(ctx, t, sourceURI, &event.CommandMonitor{
+					Started: func(_ context.Context, e *event.CommandStartedEvent) {
+						lock.Lock()
+						defer lock.Unlock()
+
+						lookup, _ := e.Command.Lookup("filter", "name").StringValueOK()
+						if !dropped && e.CommandName == "listCollections" && lookup == "v" {
+							dropped = true
+							assert.NoError(t, createCloneStartCollection(ctx, source, f.db, "fr", "x", "d_0", "d_1"))
+							assert.NoError(t, source.Database(f.db).Collection("v").Drop(ctx))
+						}
+						if dropped && !renamed && (!tc.waiting || e.CommandName == "appendOplogNote") {
+							renamed = true
+							assert.NoError(t, cloneWindowRenameColl(ctx, source, f.db, "a", "v"))
+						}
+					},
+				})
+				c := newCloneStartClone(cloneSource, f, f.db+".*")
+				require.NoError(t, c.Start(ctx))
+				awaitSignal(ctx, t, c.Done(), "clone did not finish")
+				status := c.Status()
+				require.NoError(t, status.Err)
+				require.True(t, renamed, "the clone finished before the rename")
+
+				f.start(ctx, status.StartTS, status.FinishTS, f.db+".*")
+				f.marker(ctx, "caught_up")
+				f.pause(ctx)
+
+				want := readCloneStartDatabase(ctx, t, source, f.db)["v"]
+				require.Equal(t, []string{"d_0", "d_1"}, want.IDs)
+				assert.Equal(t, want, readCloneStartDatabase(ctx, t, f.target, f.db)["v"])
+			})
+		}
+
+		return nil
+	}))
+}
+
 func newCloneStartFixture(
 	ctx context.Context, t *testing.T, source *mongo.Client, targetURI string, ver mdb.ServerVersion,
 	resolution catalog.CollisionResolution, n int,

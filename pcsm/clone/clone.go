@@ -927,6 +927,12 @@ func (c *Clone) taskCollectionSpec(ctx context.Context, task namespaceInfo) (*md
 		return nil, catalog.ErrTimeseriesUnsupported
 	}
 
+	// The same for a collection that took a view's name. Catch-up replays the
+	// drop of the view by name, and would drop a copy of the collection with it.
+	if task.UUID == nil && spec.Type != mdb.TypeView {
+		return nil, NamespaceNotFoundError{ns.Database, ns.Collection}
+	}
+
 	return spec, nil
 }
 
@@ -1474,8 +1480,8 @@ func (c *Clone) settledSourceName(ctx context.Context, ns namespaceInfo, name st
 // when there is none.
 func (c *Clone) currentSourceName(ctx context.Context, ns namespaceInfo) (string, error) {
 	if ns.UUID == nil {
-		_, err := mdb.GetCollectionSpec(ctx, c.source, ns.Database, ns.Collection)
-		if errors.Is(err, mdb.ErrNotFound) {
+		spec, err := mdb.GetCollectionSpec(ctx, c.source, ns.Database, ns.Collection)
+		if errors.Is(err, mdb.ErrNotFound) || err == nil && spec.Type != mdb.TypeView {
 			return "", nil
 		}
 
