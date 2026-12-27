@@ -272,32 +272,18 @@ func ListIndexes(
 ) ([]*IndexSpecification, error) {
 	var indexes []*IndexSpecification
 
-	err := runWithRetry(ctx, func(ctx context.Context) error {
+	err := RunWithRetry(ctx, func(ctx context.Context) error {
 		cur, err := m.Database(db).Collection(coll).Indexes().List(ctx)
 		if err != nil {
 			return err //nolint:wrapcheck // Checked and wrapped below, after the retries.
 		}
 
-		err = cur.All(ctx, &indexes)
-		if err != nil || len(indexes) != 0 {
-			return err //nolint:wrapcheck // Checked and wrapped below, after the retries.
-		}
+		return cur.All(ctx, &indexes)
+	}, DefaultRetryInterval, DefaultMaxRetries)
+	if err == nil && len(indexes) == 0 {
+		err = checkHasNoIndexes(ctx, m, db, coll)
+	}
 
-		// The driver lists no indexes for a missing collection too. The command
-		// itself fails then, but the driver doesn't retry it.
-		cur, err = m.Database(db).RunCommandCursor(ctx, bson.D{{"listIndexes", coll}})
-		if err != nil {
-			return err //nolint:wrapcheck // Checked and wrapped below, after the retries.
-		}
-
-		// Indexes now mean that the collection was missing before. It can be
-		// another one that took the name.
-		if cur.Next(ctx) {
-			return errors.Join(ErrNotFound, cur.Close(ctx))
-		}
-
-		return cur.Err()
-	}, DefaultRetryInterval, DefaultMaxRetries, isRepeatableCommandTransient)
 	if errors.Is(err, ErrNotFound) || IsNamespaceNotFound(err) ||
 		isMongoCommandError(err, "CommandNotSupportedOnView") {
 		return nil, ErrNotFound
@@ -308,6 +294,25 @@ func ListIndexes(
 	}
 
 	return indexes, nil
+}
+
+// checkHasNoIndexes returns an error when the collection the driver listed no
+// indexes for was missing. The driver lists none then too, but the command itself
+// fails. Indexes now also mean that it was missing before: another collection can
+// have taken the name. So a retry must not list them through the driver again.
+func checkHasNoIndexes(ctx context.Context, m *mongo.Client, db, coll string) error {
+	return runWithRetry(ctx, func(ctx context.Context) error {
+		cur, err := m.Database(db).RunCommandCursor(ctx, bson.D{{"listIndexes", coll}})
+		if err != nil {
+			return err //nolint:wrapcheck // The caller checks and wraps it.
+		}
+
+		if cur.Next(ctx) {
+			return errors.Join(ErrNotFound, cur.Close(ctx))
+		}
+
+		return cur.Err()
+	}, DefaultRetryInterval, DefaultMaxRetries, isRepeatableCommandTransient)
 }
 
 // ListInProgressIndexBuilds returns names from matching in-flight createIndexes

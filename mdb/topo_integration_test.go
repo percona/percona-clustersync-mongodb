@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
@@ -123,6 +124,45 @@ func TestListIndexes_MissingCollection(t *testing.T) {
 		require.NoError(t, db.CreateView(ctx, "v", "a", mongo.Pipeline{}))
 		_, err = ListIndexes(ctx, client, db.Name(), "v")
 		require.ErrorIs(t, err, ErrNotFound, "a view took the name")
+
+		return nil
+	}))
+}
+
+// TestListIndexes_NameTakenAfterMissing lists a missing collection whose name
+// another one takes right after. The check that tells of it fails once, and its
+// retry must not return the indexes of the other collection.
+//
+//nolint:paralleltest // Server-wide failpoint on the shared server.
+func TestListIndexes_NameTakenAfterMissing(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), time.Minute, func(ctx context.Context) error {
+		admin, err := mongo.Connect(options.Client().ApplyURI(integrationURI))
+		require.NoError(t, err)
+		defer func() { _ = admin.Disconnect(ctx) }()
+
+		db := admin.Database("pcsm_list_indexes_taken")
+		defer func() { _ = db.Drop(ctx) }()
+
+		listings := 0
+		failed := func() int { return 0 }
+		client, err := mongo.Connect(options.Client().ApplyURI(integrationURI).SetMonitor(&event.CommandMonitor{
+			Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
+				if cmd.CommandName != "listIndexes" {
+					return
+				}
+				listings++
+				if listings == 2 {
+					assert.NoError(t, db.CreateCollection(ctx, "a"))
+					failed = failCommand(ctx, t, admin, "listIndexes", 1, bson.E{"errorCode", 6})
+				}
+			},
+		}))
+		require.NoError(t, err)
+		defer func() { _ = client.Disconnect(ctx) }()
+
+		_, err = ListIndexes(ctx, client, db.Name(), "a")
+		require.ErrorIs(t, err, ErrNotFound)
+		assert.Equal(t, 1, failed(), "times failed")
 
 		return nil
 	}))
