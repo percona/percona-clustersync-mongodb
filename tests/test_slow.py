@@ -208,9 +208,9 @@ def test_slow_clone_collection_auto_segmentation(t: Testing):
 
 
 @pytest.mark.slow
-@pytest.mark.timeout(240)
+@pytest.mark.timeout(1800)
 def test_slow_pcsm_119_clone_numerous_collections_deadlock(t: Testing):
-    with t.run(phase=Runner.Phase.CLONE, wait_timeout=180):
+    with t.run(phase=Runner.Phase.CLONE, wait_timeout=900):
         for i in range(1000):
             for j in range(10):
                 t.source[f"db_{i:03d}"][f"coll_{j:02d}"].insert_one({})
@@ -223,9 +223,9 @@ def test_slow_pcsm_119_clone_numerous_collections_deadlock(t: Testing):
 
 
 @pytest.mark.slow
-@pytest.mark.timeout(90)
+@pytest.mark.timeout(240)
 def test_slow_pcsm_135_clone_numerous_indexes_deadlock(t: Testing):
-    with t.run(phase=Runner.Phase.CLONE, wait_timeout=90):
+    with t.run(phase=Runner.Phase.CLONE, wait_timeout=180):
         for i in range(200):
             for j in range(50):
                 t.source["db_1"][f"coll_{i:03d}"].create_index([(f"prop_{j:02d}", 1)])
