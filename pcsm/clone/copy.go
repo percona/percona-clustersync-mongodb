@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -355,7 +354,7 @@ func (cm *CopyManager) copyCollection(
 
 		session.activeSegmentsWg.Add(1)
 
-		go segmenter.handleNanIDDoc(session)
+		go segmenter.sendNaNIDDocs(session)
 	}
 
 	log.Ctx(ctx).Infof("Copying collection %s.%s", namespace.Database, namespace.Collection)
@@ -654,7 +653,7 @@ type Segmenter struct {
 	batchSize   int32
 	keyRanges   []keyRange
 	currIDRange keyRange
-	nanDoc      bson.Raw // document with NaN _id, if any
+	nanDocs     []bson.Raw // the documents with a numeric NaN _id, which no key range matches
 }
 
 type keyRange struct {
@@ -710,40 +709,54 @@ func NewSegmenter(
 	segmentSize, batchSize := segmentSizes(ctx, ns, stats, opts)
 	mcoll := m.Database(ns.Database).Collection(ns.Collection)
 
-	idKeyRange, nanDoc, err := getIDKeyRange(ctx, mcoll)
+	nanDocs, err := getNaNIDDocs(ctx, mcoll)
 	if err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return nil, errEOC // empty collection
-		}
+		return nil, errors.Wrap(err, "get documents with NaN _id")
+	}
 
-		return nil, errors.Wrap(err, "get ID key range")
+	keyRanges, err := getKeyRanges(ctx, mcoll)
+	if err != nil {
+		return nil, err
 	}
 
 	segmenter := &Segmenter{
 		mcoll:       mcoll,
 		segmentSize: segmentSize,
 		batchSize:   batchSize,
-		currIDRange: idKeyRange,
-		nanDoc:      *nanDoc,
+		nanDocs:     nanDocs,
 	}
 
-	if idKeyRange.Min.Type == idKeyRange.Max.Type {
-		return segmenter, nil
-	}
-
-	multiTypeIDkeyRanges, err := getMultiTypeIDKeyRanges(ctx, mcoll)
-	if err != nil {
-		return nil, errors.Wrap(err, "get ID key range by type")
-	}
-
-	if len(multiTypeIDkeyRanges) == 0 {
+	switch {
+	case len(keyRanges) != 0:
+		segmenter.currIDRange = keyRanges[0]
+		segmenter.keyRanges = keyRanges[1:]
+	case len(nanDocs) == 0:
 		return nil, errEOC // empty collection
 	}
 
-	segmenter.currIDRange = multiTypeIDkeyRanges[0]
-	segmenter.keyRanges = multiTypeIDkeyRanges[1:]
-
 	return segmenter, nil
+}
+
+// getKeyRanges returns the _id ranges that cover every document of mcoll but
+// those with a NaN _id: one, or one for each BSON type when there are several.
+// There is none when mcoll has no such document.
+func getKeyRanges(ctx context.Context, mcoll *mongo.Collection) ([]keyRange, error) {
+	idKeyRange, err := getIDKeyRange(ctx, mcoll)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, errors.Wrap(err, "get ID key range")
+	}
+
+	if idKeyRange.Min.Type == idKeyRange.Max.Type {
+		return []keyRange{idKeyRange}, nil
+	}
+
+	keyRanges, err := getMultiTypeIDKeyRanges(ctx, mcoll)
+
+	return keyRanges, errors.Wrap(err, "get ID key range by type")
 }
 
 // segmentSizes returns the number of documents in a segment and in a read batch
@@ -791,59 +804,55 @@ func segmentSizes(
 	return segmentSize, batchSize
 }
 
-// getIDKeyRange returns the minimum and maximum _id values in the collection.
+// getNaNIDDocs returns the documents of mcoll whose _id is a numeric NaN. The
+// unique index on _id allows one. A sharded collection has that index on each
+// shard, so it can hold more.
+func getNaNIDDocs(ctx context.Context, mcoll *mongo.Collection) ([]bson.Raw, error) {
+	var docs []bson.Raw
+
+	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
+		cur, err := mcoll.Find(ctx, bson.D{{"_id", math.NaN()}})
+		if err != nil {
+			return err //nolint:wrapcheck // Wrapped below, after the retries.
+		}
+
+		return cur.All(ctx, &docs)
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+
+	return docs, errors.Wrap(err, "query")
+}
+
+// getIDKeyRange returns the minimum and maximum _id values in the collection,
+// apart from a numeric NaN.
 // It uses two FindOne operations with sort directions of 1 (ascending) and -1 (descending)
 // to determine the full _id range. This is used to define the collection boundaries
 // when the _id type is uniform across all documents.
-func getIDKeyRange(ctx context.Context, mcoll *mongo.Collection) (keyRange, *bson.Raw, error) {
-	minIDOptions := options.FindOne().SetSort(bson.D{{"_id", 1}}).SetProjection(bson.D{{"_id", 1}})
-
-	minRaw, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-		return mcoll.FindOne(ctx, bson.D{}, minIDOptions).Raw()
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-	if err != nil {
-		return keyRange{}, nil, errors.Wrap(err, "min _id")
-	}
-
-	nanDoc := bson.Raw{}
-
-	if strings.Contains(minRaw.Lookup("_id").DebugString(), "NaN") {
-		nanDoc = minRaw
-
-		minRaw, err = mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-			return mcoll.FindOne(ctx, bson.D{}, minIDOptions.SetSkip(1)).Raw()
+func getIDKeyRange(ctx context.Context, mcoll *mongo.Collection) (keyRange, error) {
+	boundary := func(order int) (segmentKey, error) {
+		raw, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
+			return mcoll.FindOne(ctx,
+				bson.D{{"_id", bson.D{{"$ne", math.NaN()}}}},
+				options.FindOne().SetSort(bson.D{{"_id", order}}).SetProjection(bson.D{{"_id", 1}}),
+			).Raw()
 		}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
 		if err != nil {
-			return keyRange{}, nil, errors.Wrap(err, "min _id (skip NaN)")
+			return nilSegmentID, err //nolint:wrapcheck // Wrapped below.
 		}
+
+		return raw.Lookup("_id"), nil
 	}
 
-	maxIDOptions := options.FindOne().SetSort(bson.D{{"_id", -1}}).SetProjection(bson.D{{"_id", 1}})
-
-	maxRaw, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-		return mcoll.FindOne(ctx, bson.D{}, maxIDOptions).Raw()
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	minKey, err := boundary(1)
 	if err != nil {
-		return keyRange{}, nil, errors.Wrap(err, "max _id")
+		return keyRange{}, errors.Wrap(err, "min _id")
 	}
 
-	if strings.Contains(maxRaw.Lookup("_id").DebugString(), "NaN") {
-		nanDoc = maxRaw
-
-		maxRaw, err = mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-			return mcoll.FindOne(ctx, bson.D{}, maxIDOptions.SetSkip(1)).Raw()
-		}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-		if err != nil {
-			return keyRange{}, nil, errors.Wrap(err, "max _id (skip NaN)")
-		}
+	maxKey, err := boundary(-1)
+	if err != nil {
+		return keyRange{}, errors.Wrap(err, "max _id")
 	}
 
-	ret := keyRange{
-		Min: minRaw.Lookup("_id"),
-		Max: maxRaw.Lookup("_id"),
-	}
-
-	return ret, &nanDoc, nil
+	return keyRange{Min: minKey, Max: maxKey}, nil
 }
 
 // getMultiTypeIDKeyRanges returns a slice of keyRange grouped by the BSON type of the _id field.
@@ -1005,22 +1014,22 @@ func (seg *Segmenter) findSegmentMaxKey(
 	return raw.Lookup("_id"), nil
 }
 
-// handleNanIDDoc sends a document with NaN _id to the readBatchCh channel if
-// it exists. It is a tracked producer like a segment reader: the caller adds
-// it to activeSegmentsWg so cleanup cannot close readBatchCh under its send.
-func (seg *Segmenter) handleNanIDDoc(
+// sendNaNIDDocs sends the documents with a NaN _id to the readBatchCh channel
+// if there are any. It is a tracked producer like a segment reader: the caller
+// adds it to activeSegmentsWg so cleanup cannot close readBatchCh under its send.
+func (seg *Segmenter) sendNaNIDDocs(
 	session *collectionCopySession,
 ) {
 	defer session.activeSegmentsWg.Done()
 
-	if len(seg.nanDoc) == 0 {
+	if len(seg.nanDocs) == 0 {
 		return
 	}
 
-	batch := readBatch{
-		ID:        session.nextBatchID(),
-		Documents: []any{seg.nanDoc},
-		SizeBytes: len(seg.nanDoc),
+	batch := readBatch{ID: session.nextBatchID()}
+	for _, doc := range seg.nanDocs {
+		batch.Documents = append(batch.Documents, doc)
+		batch.SizeBytes += len(doc)
 	}
 
 	select {

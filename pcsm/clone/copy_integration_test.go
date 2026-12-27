@@ -4,6 +4,7 @@ package clone_test
 
 import (
 	"context"
+	"math"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -131,6 +132,77 @@ func TestCopyCountsProcessedDocuments(t *testing.T) {
 			onTarget, err := admin.Database(ns.Database).Collection(ns.Collection).CountDocuments(ctx, bson.D{})
 			require.NoError(t, err)
 			require.Equal(t, int64(numDocs), onTarget)
+		})
+	}
+}
+
+// TestCopy_NaNInID copies whole documents whatever NaN their _id holds. A range
+// of numbers doesn't match a numeric NaN, so the copy reads that document apart
+// from the others. NaN in a string or in a subdocument is a value like any other.
+//
+//nolint:paralleltest // Shares the source and target containers.
+func TestCopy_NaNInID(t *testing.T) {
+	decimalNaN, err := bson.ParseDecimal128("NaN")
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name string
+		ids  []any
+	}{
+		{"a number, first", []any{math.NaN(), 1, 2}},
+		{"a number, after null", []any{nil, math.NaN(), 1}},
+		{"a number, before other types", []any{math.NaN(), 1.5, "a", bson.NewObjectID()}},
+		{"a number, alone", []any{math.NaN()}},
+		{"a decimal", []any{decimalNaN, 1, 2.5}},
+		{"a string, first", []any{"NaN", "b", "c"}},
+		{"a string, last", []any{"A", "B", "NaN"}},
+		{"a string, alone", []any{"NaN"}},
+		{"in a subdocument", []any{bson.D{{"a", math.NaN()}}, bson.D{{"a", 1}}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+
+			source := connect(ctx, t, sourceURI)
+			defer func() { require.NoError(t, source.Disconnect(ctx)) }()
+			target := connect(ctx, t, targetURI)
+			defer func() { require.NoError(t, target.Disconnect(ctx)) }()
+
+			ns := catalog.Namespace{Database: "nan_" + bson.NewObjectID().Hex(), Collection: "data"}
+			defer func() { require.NoError(t, source.Database(ns.Database).Drop(ctx)) }()
+			defer func() { require.NoError(t, target.Database(ns.Database).Drop(ctx)) }()
+
+			docs := make([]any, len(tt.ids))
+			for i, id := range tt.ids {
+				docs[i] = bson.D{{"_id", id}, {"i", i}}
+			}
+			_, err := source.Database(ns.Database).Collection(ns.Collection).InsertMany(ctx, docs)
+			require.NoError(t, err)
+
+			spec, err := mdb.GetCollectionSpec(ctx, source, ns.Database, ns.Collection)
+			require.NoError(t, err)
+
+			cm := clone.NewCopyManager(ctx, source, target, sel.Resolver{}, clone.CopyManagerOptions{})
+			defer cm.Close()
+
+			for update := range cm.Start(ctx, ns, spec) {
+				require.NoError(t, update.Err)
+			}
+
+			contents := func(m *mongo.Client) []string {
+				cur, err := m.Database(ns.Database).Collection(ns.Collection).Find(ctx, bson.D{})
+				require.NoError(t, err)
+				var docs []bson.Raw
+				require.NoError(t, cur.All(ctx, &docs))
+
+				got := make([]string, len(docs))
+				for i, doc := range docs {
+					got[i] = doc.String()
+				}
+
+				return got
+			}
+			require.ElementsMatch(t, contents(source), contents(target))
 		})
 	}
 }
