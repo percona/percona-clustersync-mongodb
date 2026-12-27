@@ -62,6 +62,20 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 				{before: readsA("listIndexes"), do: drop("a")},
 				{before: either(waitsForOpenWrites, readsA("aggregate")), do: restore("a")},
 			}},
+			// The driver lists no indexes for a missing collection, so it is
+			// listed twice. The second time finds those of another collection.
+			{name: "another collection takes the name between two index listings", steps: []sourceStep{
+				{before: readsA("listIndexes"), do: rename("a", "b")},
+				{before: readsA("listIndexes"), do: func(ctx context.Context, src *rollbackSource) error {
+					return src.db.CreateCollection(ctx, "a")
+				}},
+				{
+					before: either(looksUpUUID, readsA("aggregate")),
+					do: func(ctx context.Context, src *rollbackSource) error {
+						return errors.Join(drop("a")(ctx, src), rename("b", "a")(ctx, src))
+					},
+				},
+			}},
 			// Clients of the old name go on with the view.
 			{name: "rename before the indexes are read, a view takes the name", steps: []sourceStep{
 				{before: readsA("listIndexes"), do: func(ctx context.Context, src *rollbackSource) error {

@@ -147,15 +147,6 @@ func isRetryable(err error) bool {
 	return errors.As(err, &re) && re.Retryable()
 }
 
-// isRetryableRead reports whether the driver would retry err in one of its own
-// reads. It doesn't retry a command that it runs as is, so a caller whose command
-// is safe to repeat does. An InterruptedAtShutdown is one that IsTransient lacks.
-func isRetryableRead(err error) bool {
-	var drvErr driver.Error
-
-	return errors.As(err, &drvErr) && drvErr.RetryableRead()
-}
-
 // hasTransientCode reports whether err holds a server error code that is
 // expected to clear on retry.
 func hasTransientCode(err error) bool {
@@ -230,6 +221,27 @@ func IsChunkMigrationTransient(err error) bool {
 	}
 
 	return isMongoCommandError(err, "Interrupted")
+}
+
+// isRepeatableCommandTransient extends IsTransient with the other codes the driver
+// retries for its own reads. It doesn't retry a command that it runs as is, so
+// the caller does when the command is safe to repeat. The code can also be the one
+// of a write concern error.
+func isRepeatableCommandTransient(err error) bool {
+	codes := []int{
+		6,     // HostUnreachable
+		7,     // HostNotFound
+		89,    // NetworkTimeout
+		133,   // FailedToSatisfyReadPreference (mongos: a shard has no primary for 20s)
+		134,   // ReadConcernMajorityNotAvailableYet
+		9001,  // SocketException
+		11600, // InterruptedAtShutdown
+		13436, // NotPrimaryOrSecondary
+	}
+
+	var srvErr mongo.ServerError
+
+	return IsTransient(err) || errors.As(err, &srvErr) && slices.ContainsFunc(codes, srvErr.HasErrorCode)
 }
 
 func isMongoCommandError(err error, name string) bool {

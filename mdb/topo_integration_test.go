@@ -70,14 +70,19 @@ func TestWaitForOpenWrites_SourceRefusesNote(t *testing.T) {
 
 		for _, tc := range []struct {
 			name string
-			code int
+			with bson.E
 		}{
-			{name: "shard without a primary", code: 133}, // what mongos answers then
-			{name: "server shuts down", code: 11600},
+			// What mongos answers then.
+			{name: "shard without a primary", with: bson.E{"errorCode", 133}},
+			{name: "server shuts down", with: bson.E{"errorCode", 11600}},
+			{name: "server shuts down while it waits for the majority", with: bson.E{
+				"writeConcernError", bson.D{{"code", 11600}, {"errmsg", "shutdown"}},
+			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) { //nolint:paralleltest // Shares the server.
-				failCommandOnce(ctx, t, client, "appendOplogNote", tc.code)
+				sent := failCommand(ctx, t, client, "appendOplogNote", 1, tc.with)
 				require.NoError(t, WaitForOpenWrites(ctx, client))
+				assert.Equal(t, 1, sent(), "times failed")
 			})
 		}
 
@@ -92,7 +97,8 @@ func TestWaitForOpenWrites_SourceRefusesNote(t *testing.T) {
 //nolint:paralleltest // Server-wide failpoint on the shared server.
 func TestListIndexes_MissingCollection(t *testing.T) {
 	require.NoError(t, util.CtxWithTimeout(t.Context(), time.Minute, func(ctx context.Context) error {
-		client, err := mongo.Connect(options.Client().ApplyURI(integrationURI))
+		// With a timeout, as PCSM connects, the driver retries a read until then.
+		client, err := mongo.Connect(options.Client().ApplyURI(integrationURI).SetTimeout(time.Minute))
 		require.NoError(t, err)
 
 		defer func() {
@@ -106,10 +112,11 @@ func TestListIndexes_MissingCollection(t *testing.T) {
 		require.ErrorIs(t, err, ErrNotFound)
 
 		require.NoError(t, db.CreateCollection(ctx, "a"))
-		failCommandOnce(ctx, t, client, "listIndexes", 11600)
+		failed := failCommand(ctx, t, client, "listIndexes", 5, bson.E{"errorCode", 6})
 
 		indexes, err := ListIndexes(ctx, client, db.Name(), "a")
-		require.NoError(t, err, "a server that shuts down is retried")
+		require.NoError(t, err, "HostUnreachable is retried")
+		assert.Equal(t, 5, failed(), "times failed")
 		require.Len(t, indexes, 1)
 		assert.Equal(t, "_id_", indexes[0].Name)
 
@@ -121,13 +128,26 @@ func TestListIndexes_MissingCollection(t *testing.T) {
 	}))
 }
 
-// failCommandOnce makes the server answer the next command with error code.
-func failCommandOnce(ctx context.Context, t *testing.T, client *mongo.Client, command string, code int) {
+// failCommand makes the server fail the next times commands with an error. The
+// returned func reports how many it failed and stops it.
+func failCommand(
+	ctx context.Context, t *testing.T, client *mongo.Client, command string, times int, with bson.E,
+) func() int {
 	t.Helper()
 
-	require.NoError(t, client.Database("admin").RunCommand(ctx, bson.D{
-		{"configureFailPoint", "failCommand"},
-		{"mode", bson.D{{"times", 1}}},
-		{"data", bson.D{{"failCommands", bson.A{command}}, {"errorCode", code}}},
-	}).Err())
+	configure := func(mode any) int {
+		var res struct {
+			Count int `bson:"count"` // of the times the fail point was hit before
+		}
+		require.NoError(t, client.Database("admin").RunCommand(ctx, bson.D{
+			{"configureFailPoint", "failCommand"},
+			{"mode", mode},
+			{"data", bson.D{{"failCommands", bson.A{command}}, with}},
+		}).Decode(&res))
+
+		return res.Count
+	}
+	before := configure(bson.D{{"times", times}})
+
+	return func() int { return configure("off") - before }
 }

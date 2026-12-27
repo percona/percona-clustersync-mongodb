@@ -272,19 +272,34 @@ func ListIndexes(
 ) ([]*IndexSpecification, error) {
 	var indexes []*IndexSpecification
 
-	// The driver's own listing finds no indexes for a missing collection. The
-	// command itself fails then.
 	err := runWithRetry(ctx, func(ctx context.Context) error {
-		cur, err := m.Database(db).RunCommandCursor(ctx, bson.D{{"listIndexes", coll}})
+		cur, err := m.Database(db).Collection(coll).Indexes().List(ctx)
 		if err != nil {
 			return err //nolint:wrapcheck // Checked and wrapped below, after the retries.
 		}
 
-		return cur.All(ctx, &indexes)
-	}, DefaultRetryInterval, DefaultMaxRetries, func(err error) bool {
-		return IsTransient(err) || isRetryableRead(err)
-	})
-	if IsNamespaceNotFound(err) || isMongoCommandError(err, "CommandNotSupportedOnView") {
+		err = cur.All(ctx, &indexes)
+		if err != nil || len(indexes) != 0 {
+			return err //nolint:wrapcheck // Checked and wrapped below, after the retries.
+		}
+
+		// The driver lists no indexes for a missing collection too. The command
+		// itself fails then, but the driver doesn't retry it.
+		cur, err = m.Database(db).RunCommandCursor(ctx, bson.D{{"listIndexes", coll}})
+		if err != nil {
+			return err //nolint:wrapcheck // Checked and wrapped below, after the retries.
+		}
+
+		// Indexes now mean that the collection was missing before. It can be
+		// another one that took the name.
+		if cur.Next(ctx) {
+			return errors.Join(ErrNotFound, cur.Close(ctx))
+		}
+
+		return cur.Err()
+	}, DefaultRetryInterval, DefaultMaxRetries, isRepeatableCommandTransient)
+	if errors.Is(err, ErrNotFound) || IsNamespaceNotFound(err) ||
+		isMongoCommandError(err, "CommandNotSupportedOnView") {
 		return nil, ErrNotFound
 	}
 

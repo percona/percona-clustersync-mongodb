@@ -91,10 +91,7 @@ func WaitForOpenWrites(ctx context.Context, m *mongo.Client) error {
 		}, func(err error) bool {
 			return !isMongoCommandError(err, "LockFailed")
 		}, lockRetryInterval, maxLockRetryInterval, 0)
-	}, DefaultRetryInterval, DefaultMaxRetries, func(err error) bool {
-		return IsTransient(err) || isRetryableRead(err) ||
-			isMongoCommandError(err, "FailedToSatisfyReadPreference")
-	})
+	}, DefaultRetryInterval, DefaultMaxRetries, isRepeatableCommandTransient)
 }
 
 // Hello represents the result of the db.hello() command. Returns by [SayHello].
