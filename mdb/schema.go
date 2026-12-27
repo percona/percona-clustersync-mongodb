@@ -261,7 +261,9 @@ func GetCollectionNameByUUID(
 	return specs[0].Name, nil
 }
 
-// ListIndexes retrieves the specifications of indexes for a collection.
+// ListIndexes retrieves the specifications of indexes for a collection. It
+// returns [ErrNotFound] when there is no such collection, which the driver's own
+// listing reports as one without indexes.
 func ListIndexes(
 	ctx context.Context,
 	m *mongo.Client,
@@ -271,13 +273,17 @@ func ListIndexes(
 	var indexes []*IndexSpecification
 
 	err := RunWithRetry(ctx, func(ctx context.Context) error {
-		cur, err := m.Database(db).Collection(coll).Indexes().List(ctx)
+		cur, err := m.Database(db).RunCommandCursor(ctx, bson.D{{"listIndexes", coll}})
 		if err != nil {
 			return err //nolint:wrapcheck // Wrapped below, after the retries.
 		}
 
 		return cur.All(ctx, &indexes)
 	}, DefaultRetryInterval, DefaultMaxRetries)
+	if IsNamespaceNotFound(err) {
+		return nil, ErrNotFound
+	}
+
 	if err != nil {
 		return nil, errors.Wrap(err, "list indexes")
 	}

@@ -5,7 +5,7 @@ package clone_test
 import (
 	"context"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
+	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
@@ -22,17 +23,18 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
-// TestClone_SourceRollsBackDrop drops a collection where its copy meets the
-// drop, then takes the drop back, as a source failover does with a drop the
+// TestClone_SourceRollsBackDDL drops or renames a collection where its copy
+// meets it, then takes that back, as a source failover does with a DDL the
 // secondaries never got (PCSM-408). No change event tells of either, so the
-// clone must copy the collection: it waits until the drop is final before it
-// takes the collection for gone.
+// clone must copy the whole collection itself. It takes a collection for gone,
+// or for renamed, only when a lookup says so before and after a wait that makes
+// the DDL final.
 //
-// One node can't roll back. The test puts the collection back under its UUID
-// once the clone sends that wait, where a real rollback would end.
+// One node can't roll back. The test puts a dropped collection back under its
+// UUID once the clone sends that wait, where a real rollback would end.
 //
 //nolint:paralleltest // Drives the shared containers with a command monitor.
-func TestClone_SourceRollsBackDrop(t *testing.T) {
+func TestClone_SourceRollsBackDDL(t *testing.T) {
 	require.NoError(t, util.CtxWithTimeout(t.Context(), 2*time.Minute, func(ctx context.Context) error {
 		admin := connect(ctx, t, sourceURI)
 		defer func() { _ = admin.Disconnect(ctx) }()
@@ -44,70 +46,134 @@ func TestClone_SourceRollsBackDrop(t *testing.T) {
 		require.NoError(t, err)
 
 		for _, tc := range []struct {
-			name string
-			coll string // that is dropped
-			// drops reports the copy's command the drop comes right before.
-			drops func(cmd *event.CommandStartedEvent) bool
+			name  string
+			steps []sourceStep
 		}{
-			{name: "before its options are read", coll: "a", drops: readsOptionsOf("a")},
-			{name: "before its documents are read", coll: "a", drops: secondCollStatsOf("a")},
-			{name: "while its documents are read", coll: "a", drops: func(cmd *event.CommandStartedEvent) bool {
-				return cmd.CommandName == "getMore" && cmd.Command.Lookup("collection").StringValue() == "a"
+			{name: "drop before the options are read", steps: []sourceStep{
+				{before: readsOptionsOf("a"), do: drop("a")},
+				{before: waitsForOpenWrites, do: restore("a")},
 			}},
-			{name: "view", coll: "v", drops: readsOptionsOf("v")},
+			// The rollback ends before the clone reads the documents, which it
+			// then finds: nothing but the missing indexes tells of the drop.
+			{name: "drop before the indexes are read", steps: []sourceStep{
+				{before: readsA("listIndexes"), do: drop("a")},
+				{before: either(waitsForOpenWrites, readsA("aggregate")), do: restore("a")},
+			}},
+			{name: "drop before the documents are read", steps: []sourceStep{
+				{before: readsA("listIndexes")},
+				{before: readsA("aggregate"), do: drop("a")},
+				{before: waitsForOpenWrites, do: restore("a")},
+			}},
+			// The read finds no document, as in an empty collection.
+			{name: "drop before the first document is read", steps: []sourceStep{
+				{before: readsA("find"), do: drop("a")},
+				{before: waitsForOpenWrites, do: restore("a")},
+			}},
+			{name: "drop while the documents are read", steps: []sourceStep{
+				{before: getMoreOf("a"), do: drop("a")},
+				{before: waitsForOpenWrites, do: restore("a")},
+			}},
+			// The copy met the rename, so only the lookup meets the drop.
+			{name: "drop after a rename, before the first lookup", steps: []sourceStep{
+				{before: readsOptionsOf("a"), do: rename("a", "b")},
+				{before: looksUpUUID, do: drop("b")},
+				{before: waitsForOpenWrites, do: restore("b")},
+			}},
+			{name: "drop after a rename, before the second lookup", steps: []sourceStep{
+				{before: readsOptionsOf("a"), do: rename("a", "b")},
+				{before: looksUpUUID},
+				{before: looksUpUUID, do: drop("b")},
+				{before: waitsForOpenWrites, do: restore("b")},
+			}},
+			{name: "rename before the options are read", steps: []sourceStep{
+				{before: readsOptionsOf("a"), do: rename("a", "b")},
+				{before: looksUpUUID},
+				{before: waitsForOpenWrites, do: rename("b", "a")},
+			}},
+			{name: "rename while the documents are read", steps: []sourceStep{
+				{before: getMoreOf("a"), do: rename("a", "b")},
+				{before: looksUpUUID, do: rename("b", "a")},
+			}},
+			// Outside the scope the collection is not copied under its new name.
+			{name: "rename out of scope before the options are read", steps: []sourceStep{
+				{before: readsOptionsOf("a"), do: rename("a", "out")},
+				{before: looksUpUUID},
+				{before: waitsForOpenWrites, do: rename("out", "a")},
+			}},
+			{name: "rename out of scope after the copy", steps: []sourceStep{
+				{before: looksUpUUID, do: rename("a", "out")},
+				{before: waitsForOpenWrites, do: rename("out", "a")},
+			}},
+			{name: "drop of a view", steps: []sourceStep{
+				{before: readsOptionsOf("v"), do: drop("v")},
+				{before: waitsForOpenWrites, do: func(ctx context.Context, src *rollbackSource) error {
+					return src.db.CreateView(ctx, "v", "a", mongo.Pipeline{})
+				}},
+			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				db := admin.Database(uniqueDB("rollback"))
-				dropAfter(t, []*mongo.Client{admin, target}, db.Name()) //nolint:contextcheck // Cleanup outlives ctx.
+				src := &rollbackSource{db: admin.Database(uniqueDB("rollback"))}
+				dropAfter(t, []*mongo.Client{admin, target}, src.db.Name()) //nolint:contextcheck // Cleanup outlives ctx.
 
-				// More than one 16 MB cursor batch.
-				seed := func() { seedPadded(ctx, t, db.Collection("a"), 20, 1<<20) }
-				seed()
-				require.NoError(t, db.CreateView(ctx, "v", "a", mongo.Pipeline{}))
-				spec, err := mdb.GetCollectionSpec(ctx, admin, db.Name(), "a")
+				require.NoError(t, src.seed(ctx, "a"))
+				require.NoError(t, src.db.CreateView(ctx, "v", "a", mongo.Pipeline{}))
+				spec, err := mdb.GetCollectionSpec(ctx, admin, src.db.Name(), "a")
 				require.NoError(t, err)
+				src.uuid = spec.UUID
 
-				restore := func() {
-					if tc.coll == "v" {
-						assert.NoError(t, db.CreateView(ctx, "v", "a", mongo.Pipeline{}))
-
-						return
-					}
-					assert.NoError(t, admin.Database("admin").RunCommand(ctx, bson.D{{"applyOps", bson.A{bson.D{
-						{"op", "c"}, {"ns", db.Name() + ".$cmd"}, {"ui", spec.UUID}, {"o", bson.D{{"create", "a"}}},
-					}}}}).Err())
-					seed()
-				}
-
-				var dropped, restored atomic.Bool
+				var (
+					lock sync.Mutex
+					done int // steps
+				)
 				source := connectWithMonitor(ctx, t, sourceURI, &event.CommandMonitor{
-					Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
-						switch {
-						case cmd.CommandName == "appendOplogNote" && dropped.Load():
-							if restored.CompareAndSwap(false, true) {
-								restore()
-							}
-						case cmd.DatabaseName == db.Name() && !dropped.Load() && tc.drops(cmd):
-							assert.NoError(t, db.Collection(tc.coll).Drop(ctx))
-							dropped.Store(true)
+					Started: func(cmdCtx context.Context, cmd *event.CommandStartedEvent) {
+						lock.Lock()
+						n := done
+						lock.Unlock()
+						// Not under the lock: a matcher can wait for another command.
+						if n == len(tc.steps) || !tc.steps[n].before(cmdCtx, cmd) {
+							return
 						}
+
+						lock.Lock()
+						defer lock.Unlock()
+						if n != done {
+							return
+						}
+						if do := tc.steps[n].do; do != nil {
+							assert.NoError(t, do(ctx, src))
+						}
+						done++
 					},
 				})
 				defer func() { _ = source.Disconnect(ctx) }()
 
 				c := clone.NewClone(source, target,
 					catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases, sel.Resolver{}),
-					includeResolver(t, db.Name()+".*"), &clone.Options{Parallelism: 1}, false)
+					includeResolver(t, src.db.Name()+".a", src.db.Name()+".b", src.db.Name()+".v"),
+					&clone.Options{Parallelism: 1}, false)
 				require.NoError(t, c.Start(ctx))
 				awaitClone(ctx, t, c.Done(), "clone did not finish")
-				require.NoError(t, c.Status().Err)
-				require.True(t, dropped.Load(), "the drop was never injected")
+				status := c.Status()
+				require.NoError(t, status.Err)
+				assert.Len(t, tc.steps, done, "the clone finished before every step was taken")
 
-				assert.True(t, restored.Load(), "the clone took the collection for gone without a wait")
-				names, err := target.Database(db.Name()).ListCollectionNames(ctx, bson.D{{"name", tc.coll}})
+				userColls := bson.D{{"name", bson.D{{"$ne", "system.views"}}}}
+				names, err := src.db.ListCollectionNames(ctx, userColls)
 				require.NoError(t, err)
-				assert.Equal(t, []string{tc.coll}, names)
-				assert.Equal(t, int64(20), countDocs(ctx, t, target.Database(db.Name()).Collection("a")))
+				copied, err := target.Database(src.db.Name()).ListCollectionNames(ctx, userColls)
+				require.NoError(t, err)
+				assert.ElementsMatch(t, names, copied)
+				assert.Contains(t, copied, "v")
+				for _, name := range copied {
+					if name == "v" {
+						continue
+					}
+					coll := target.Database(src.db.Name()).Collection(name)
+					assert.Equal(t, countDocs(ctx, t, src.db.Collection(name)), countDocs(ctx, t, coll))
+					assert.Contains(t, indexKeys(ctx, t, coll), "x_1")
+				}
+				assert.Equal(t, status.EstimatedTotalSizeBytes, status.CopiedSizeBytes, "a removed copy still counts")
 			})
 		}
 
@@ -115,23 +181,100 @@ func TestClone_SourceRollsBackDrop(t *testing.T) {
 	}))
 }
 
+// sourceStep changes the source right before the clone sends a command.
+type sourceStep struct {
+	before commandMatcher
+	do     sourceChange
+}
+
+type sourceChange func(ctx context.Context, src *rollbackSource) error
+
+// rollbackSource is the source database of a rollback test.
+type rollbackSource struct {
+	db   *mongo.Database
+	uuid *bson.Binary // of the collection the steps are about
+}
+
+// seed gives coll an index and documents, more than one 16 MB cursor batch.
+func (s *rollbackSource) seed(ctx context.Context, coll string) error {
+	_, err := s.db.Collection(coll).Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{"x", 1}}})
+	if err != nil {
+		return errors.Wrap(err, "create index")
+	}
+
+	docs := make([]any, 0, 20)
+	for i := range 20 {
+		docs = append(docs, bson.D{{"_id", i}, {"pad", strings.Repeat("x", 1<<20)}})
+	}
+	_, err = s.db.Collection(coll).InsertMany(ctx, docs)
+
+	return errors.Wrap(err, "insert documents")
+}
+
+func drop(coll string) sourceChange {
+	return func(ctx context.Context, src *rollbackSource) error {
+		return errors.Wrap(src.db.Collection(coll).Drop(ctx), "drop")
+	}
+}
+
+func rename(from, to string) sourceChange {
+	return func(ctx context.Context, src *rollbackSource) error {
+		return errors.Wrap(src.db.Client().Database("admin").RunCommand(ctx, bson.D{
+			{"renameCollection", src.db.Name() + "." + from}, {"to", src.db.Name() + "." + to},
+		}).Err(), "rename")
+	}
+}
+
+// restore puts the dropped collection coll back under its UUID.
+func restore(coll string) sourceChange {
+	return func(ctx context.Context, src *rollbackSource) error {
+		err := src.db.Client().Database("admin").RunCommand(ctx, bson.D{{"applyOps", bson.A{bson.D{
+			{"op", "c"}, {"ns", src.db.Name() + ".$cmd"}, {"ui", src.uuid}, {"o", bson.D{{"create", coll}}},
+		}}}}).Err()
+		if err != nil {
+			return errors.Wrap(err, "create under the old UUID")
+		}
+
+		return src.seed(ctx, coll)
+	}
+}
+
+// commandMatcher reports whether cmd, sent with ctx, is the one a test acts on.
+type commandMatcher func(ctx context.Context, cmd *event.CommandStartedEvent) bool
+
+func either(a, b commandMatcher) commandMatcher {
+	return func(ctx context.Context, cmd *event.CommandStartedEvent) bool { return a(ctx, cmd) || b(ctx, cmd) }
+}
+
+func waitsForOpenWrites(_ context.Context, cmd *event.CommandStartedEvent) bool {
+	return cmd.CommandName == "appendOplogNote"
+}
+
 // readsOptionsOf matches the lookup of coll's options that begins its copy.
-func readsOptionsOf(coll string) func(cmd *event.CommandStartedEvent) bool {
-	return func(cmd *event.CommandStartedEvent) bool {
+func readsOptionsOf(coll string) commandMatcher {
+	return func(_ context.Context, cmd *event.CommandStartedEvent) bool {
 		name, _ := cmd.Command.Lookup("filter", "name").StringValueOK()
 
 		return cmd.CommandName == "listCollections" && name == coll
 	}
 }
 
-// secondCollStatsOf matches the $collStats that begins the read of coll's
-// documents. The first one sizes the inventory.
-func secondCollStatsOf(coll string) func(cmd *event.CommandStartedEvent) bool {
-	var seen atomic.Int32
+// looksUpUUID matches the lookup of a collection's name by its UUID.
+func looksUpUUID(_ context.Context, cmd *event.CommandStartedEvent) bool {
+	return cmd.CommandName == "listCollections" && !cmd.Command.Lookup("filter", "info.uuid").IsZero()
+}
 
-	return func(cmd *event.CommandStartedEvent) bool {
-		name, _ := cmd.Command.Lookup("aggregate").StringValueOK()
+// readsA matches command name on collection a.
+func readsA(name string) commandMatcher {
+	return func(_ context.Context, cmd *event.CommandStartedEvent) bool {
+		on, _ := cmd.Command.Lookup(name).StringValueOK()
 
-		return name == coll && strings.Contains(cmd.Command.Lookup("pipeline").String(), "$collStats") && seen.Add(1) == 2
+		return cmd.CommandName == name && on == "a"
+	}
+}
+
+func getMoreOf(coll string) commandMatcher {
+	return func(_ context.Context, cmd *event.CommandStartedEvent) bool {
+		return cmd.CommandName == "getMore" && cmd.Command.Lookup("collection").StringValue() == coll
 	}
 }

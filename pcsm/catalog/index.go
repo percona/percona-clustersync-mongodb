@@ -166,7 +166,7 @@ func (c *Catalog) validSourceIndex(
 	}
 
 	sourceIndexes, err := mdb.ListIndexes(ctx, c.source, ns.Database, ns.Collection)
-	if err != nil {
+	if err != nil && !errors.Is(err, mdb.ErrNotFound) {
 		return nil, recorded, errors.Wrap(err, "list source indexes").Error()
 	}
 
