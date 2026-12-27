@@ -1,4 +1,10 @@
 # Local test clusters run without authentication; publish ports on loopback only.
+
+# Containers can start with a soft limit of 1024 open files. mongod aborts when
+# it reaches it, for example with thousands of collections.
+x-ulimits: &ulimits
+  nofile: 65536
+
 services:
 
   # ----------------- Source -----------------
@@ -8,6 +14,7 @@ services:
     hostname: src-mongos
     mem_limit: 512m
     memswap_limit: 4g
+    ulimits: *ulimits
     environment:
       # MongoDB 8.0+ on AMD Zen 5 (Shadow Stacks / user_shstk): mongod SIGSEGV at ~30s
       # due to C++ coroutine stack pivoting triggering hardware CET trap (MongoDB BugID 3392546).
@@ -30,6 +37,7 @@ services:
     hostname: src-cfg0
     mem_limit: 2g
     memswap_limit: 4g
+    ulimits: *ulimits
     environment:
       - GLIBC_TUNABLES=glibc.cpu.hwcaps=-SHSTK
       - PERCONA_TELEMETRY_DISABLE=1
@@ -52,6 +60,7 @@ services:
     hostname: src-rs00
     mem_limit: 2g
     memswap_limit: 4g
+    ulimits: *ulimits
     environment:
       - GLIBC_TUNABLES=glibc.cpu.hwcaps=-SHSTK
       - PERCONA_TELEMETRY_DISABLE=1
@@ -74,6 +83,7 @@ services:
     hostname: src-rs10
     mem_limit: 2g
     memswap_limit: 4g
+    ulimits: *ulimits
     environment:
       - GLIBC_TUNABLES=glibc.cpu.hwcaps=-SHSTK
       - PERCONA_TELEMETRY_DISABLE=1
@@ -96,6 +106,7 @@ services:
     hostname: src-rs20
     mem_limit: 2g
     memswap_limit: 4g
+    ulimits: *ulimits
     environment:
       - GLIBC_TUNABLES=glibc.cpu.hwcaps=-SHSTK
       - PERCONA_TELEMETRY_DISABLE=1
@@ -119,6 +130,7 @@ services:
     hostname: tgt-mongos
     mem_limit: 2g
     memswap_limit: 4g
+    ulimits: *ulimits
     environment:
       - GLIBC_TUNABLES=glibc.cpu.hwcaps=-SHSTK
       - PERCONA_TELEMETRY_DISABLE=1
@@ -139,6 +151,7 @@ services:
     hostname: tgt-cfg0
     mem_limit: 2g
     memswap_limit: 4g
+    ulimits: *ulimits
     environment:
       - GLIBC_TUNABLES=glibc.cpu.hwcaps=-SHSTK
       - PERCONA_TELEMETRY_DISABLE=1
@@ -161,6 +174,7 @@ services:
     hostname: tgt-rs00
     mem_limit: 2g
     memswap_limit: 4g
+    ulimits: *ulimits
     environment:
       - GLIBC_TUNABLES=glibc.cpu.hwcaps=-SHSTK
       - PERCONA_TELEMETRY_DISABLE=1
@@ -183,6 +197,7 @@ services:
     hostname: tgt-rs10
     mem_limit: 2g
     memswap_limit: 4g
+    ulimits: *ulimits
     environment:
       - GLIBC_TUNABLES=glibc.cpu.hwcaps=-SHSTK
       - PERCONA_TELEMETRY_DISABLE=1
@@ -205,6 +220,7 @@ services:
     hostname: tgt-rs20
     mem_limit: 2g
     memswap_limit: 4g
+    ulimits: *ulimits
     environment:
       - GLIBC_TUNABLES=glibc.cpu.hwcaps=-SHSTK
       - PERCONA_TELEMETRY_DISABLE=1
