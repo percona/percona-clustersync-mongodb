@@ -91,12 +91,46 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 			}},
 			// The read finds no document, as in an empty collection.
 			{name: "drop before the first document is read", steps: []sourceStep{
-				{before: readsA("find"), do: drop("a")},
+				{before: readsDocuments, do: drop("a")},
 				{before: waitsForOpenWrites, do: restore("a")},
+			}},
+			// Two ordinary renames. The lookup finds the name right again.
+			{name: "rename before the first document is read, back before the lookup", steps: []sourceStep{
+				{before: readsDocuments, do: rename("a", "b")},
+				{before: looksUpUUID, do: rename("b", "a")},
+			}},
+			{name: "drop before the first document is read, back before the lookup", steps: []sourceStep{
+				{before: readsDocuments, do: drop("a")},
+				{before: looksUpUUID, do: restore("a")},
+			}},
+			{name: "rename between two reads, back before the lookup", readers: 2, steps: []sourceStep{
+				{before: readsDocuments},
+				{before: readsDocuments},
+				{before: readsDocuments, do: rename("a", "b")},
+				{before: looksUpUUID, do: rename("b", "a")},
+			}},
+			{name: "another collection has the name for one read", steps: []sourceStep{
+				{before: readsDocuments, do: func(ctx context.Context, src *rollbackSource) error {
+					err := errors.Join(rename("a", "b")(ctx, src), src.db.CreateCollection(ctx, "a"))
+					if err != nil {
+						return err
+					}
+					_, err = src.db.Collection("a").InsertOne(ctx, bson.D{{"_id", 1}})
+
+					return errors.Wrap(err, "insert")
+				}},
+				{before: looksUpUUID, do: func(ctx context.Context, src *rollbackSource) error {
+					return errors.Join(drop("a")(ctx, src), rename("b", "a")(ctx, src))
+				}},
 			}},
 			{name: "drop while the documents are read", steps: []sourceStep{
 				{before: getMoreOf("a"), do: drop("a")},
 				{before: waitsForOpenWrites, do: restore("a")},
+			}},
+			// The copy has a part of the collection by then, and no read meets the
+			// drop: the next one finds the name without a collection.
+			{name: "drop between two reads", readers: 2, steps: []sourceStep{
+				{before: readsDocumentsAfterInsert(t, target, "a"), do: drop("a")},
 			}},
 			{name: "drop while two readers read the documents", readers: 2, steps: []sourceStep{
 				{before: getMoreBesideReader(t, target, "a"), do: drop("a")},
@@ -192,6 +226,53 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 				assert.Equal(t, status.EstimatedTotalSizeBytes, status.CopiedSizeBytes, "a removed copy still counts")
 			})
 		}
+
+		return nil
+	}))
+}
+
+// TestClone_ShardKeyOfItsOwn has another, sharded collection under a's name when
+// the clone reads the sharding of a, as two renames can leave it for a moment. A
+// unique key of it on the target would refuse documents of a as duplicates, which
+// counts as copied before (PCSM-408).
+//
+// Neither side is sharded here. The entry in config.collections stands for the
+// other collection, and the target refuses to shard anything.
+//
+//nolint:paralleltest // Writes to the shared source's config database.
+func TestClone_ShardKeyOfItsOwn(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), time.Minute, func(ctx context.Context) error {
+		source := connect(ctx, t, sourceURI)
+		t.Cleanup(func() { _ = source.Disconnect(context.Background()) }) //nolint:contextcheck // Outlives ctx.
+
+		target := connect(ctx, t, targetURI)
+		t.Cleanup(func() { _ = target.Disconnect(context.Background()) }) //nolint:contextcheck // Outlives ctx.
+
+		sourceVer, err := mdb.Version(ctx, source)
+		require.NoError(t, err)
+
+		db := uniqueDB("shardkey")
+		dropAfter(t, []*mongo.Client{source, target}, db) //nolint:contextcheck // Cleanup outlives ctx.
+		seedPadded(ctx, t, source.Database(db).Collection("a"), 10, 64)
+
+		sharded := source.Database("config").Collection("collections")
+		other := bson.NewObjectID()
+		_, err = sharded.InsertOne(ctx, bson.D{
+			{"_id", db + ".a"},
+			{"uuid", bson.Binary{Subtype: bson.TypeBinaryUUID, Data: append(other[:], 0, 0, 0, 0)}},
+			{"key", bson.D{{"k", 1}}},
+			{"unique", true},
+		})
+		require.NoError(t, err)
+		defer func() { _, _ = sharded.DeleteOne(ctx, bson.D{{"_id", db + ".a"}}) }()
+
+		c := clone.NewClone(source, target,
+			catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases, sel.Resolver{}),
+			includeResolver(t, db+".*"), &clone.Options{}, true)
+		require.NoError(t, c.Start(ctx))
+		awaitClone(ctx, t, c.Done(), "clone did not finish")
+		require.NoError(t, c.Status().Err)
+		assert.Equal(t, int64(10), countDocs(ctx, t, target.Database(db).Collection("a")))
 
 		return nil
 	}))
@@ -442,6 +523,39 @@ func readsA(name string) commandMatcher {
 		on, _ := cmd.Command.Lookup(name).StringValueOK()
 
 		return cmd.CommandName == name && on == "a"
+	}
+}
+
+// readsDocuments matches a command that opens a cursor on the documents of a.
+func readsDocuments(ctx context.Context, cmd *event.CommandStartedEvent) bool {
+	if readsA("find")(ctx, cmd) {
+		return true
+	}
+
+	first, _ := cmd.Command.Lookup("pipeline", "0").DocumentOK()
+
+	return readsA("aggregate")(ctx, cmd) && first.Lookup("$collStats").IsZero() &&
+		first.Lookup("$indexStats").IsZero()
+}
+
+// readsDocumentsAfterInsert matches a command that opens a cursor on a segment of
+// a other than the first, and waits until a part of coll is on the target.
+func readsDocumentsAfterInsert(t *testing.T, target *mongo.Client, coll string) commandMatcher {
+	t.Helper()
+
+	var segments atomic.Int32
+
+	return func(ctx context.Context, cmd *event.CommandStartedEvent) bool {
+		from := cmd.Command.Lookup("pipeline", "0", "$match", "_id", "$gte")
+		if !readsDocuments(ctx, cmd) || from.IsZero() || segments.Add(1) == 1 {
+			return false
+		}
+
+		return assert.Eventually(t, func() bool {
+			n, err := target.Database(cmd.DatabaseName).Collection(coll).CountDocuments(ctx, bson.D{})
+
+			return err == nil && n > 0
+		}, 20*time.Second, 20*time.Millisecond)
 	}
 }
 

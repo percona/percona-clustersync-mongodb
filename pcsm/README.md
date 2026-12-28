@@ -246,6 +246,12 @@ sharded source whose database was last placed on a primary shard after the clone
 window, the migration takes the new UUID for the collection it holds under the
 event's name.
 
+A `movePrimary` during the clone fails the clone when an unsharded collection of
+that database isn't copied whole by then, or when its copy is in the way of another
+collection's: the new UUID can't be told from that of a replacement. The copy of a
+collection doesn't begin while a `movePrimary` of its database runs, it waits for
+the end of the move.
+
 Known limitation: a rename skipped because the clone copied a newer collection
 at its destination leaves the renamed collection's copy under its old name.
 Later renames during the clone window that reuse that name can overwrite the
@@ -414,6 +420,7 @@ The target user's roles are listed in
 | `failColls`: collision on the migration's own empty collection after a crash between its create and the next checkpoint | Drop that collection, then `pcsm resume --from-failure` |
 | Rename into scope | A new migration: stop every PCSM instance, run `pcsm reset`, clean the target, then `pcsm start`. `/start` is rejected for a migration whose clone finished, and a resume replays the rename |
 | Replayed rename with a partial or vanished outcome | The same as a rename into scope |
+| `movePrimary` on the source during the clone | The same as a rename into scope |
 | Mapping collision at the start, before the clone | A new `/start` with a namespace filter or mapping that separates the two source databases |
 | Mapping collision during change replication | The migration can't continue: `pcsm resume --from-failure` replays the same event and fails again, and a new `/start` is refused for a migration whose clone finished. Stop every PCSM instance and run the full reset ([Resets and upgrades](../ha/README.md#resets-and-upgrades)), then start with a namespace filter or mapping that separates the two source databases. Handle the data the first migration left on the target as for any fresh start: clean it up, or start with `dropDbs` or `dropColls` |
 | Target namespace too long, before the clone | A new `/start` with a namespace filter that excludes the collection, or a shorter target name |

@@ -293,10 +293,12 @@ func TestCloneThenRepl_CollectionTakesViewName(t *testing.T) {
 			name    string
 			listed  bool // the collection is in the clone inventory, not created later
 			waiting bool // the clone found the view gone and waits for open writes
+			serial  bool // the view's task runs once the collection's is done
 		}{
 			{name: "before the view is looked up"},
 			{name: "while the clone waits for the drop", waiting: true},
 			{name: "before the collection is copied", listed: true},
+			{name: "before the collection is copied, one after the other", listed: true, serial: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newCloneStartFixture(ctx, t, source, targetURI, ver, catalog.CollisionFailDatabases, i)
@@ -306,7 +308,11 @@ func TestCloneThenRepl_CollectionTakesViewName(t *testing.T) {
 				}
 				monitor, renamed := takeViewName(ctx, t, f, tc.listed, tc.waiting)
 				cloneSource := connectReplTestClient(ctx, t, sourceURI, monitor)
-				c := newCloneStartClone(cloneSource, f, f.db+".*")
+				opts := &clone.Options{}
+				if tc.serial {
+					opts.Parallelism = 1 // The largest goes first, and a view has no size.
+				}
+				c := newCloneStartCloneWithOptions(cloneSource, f, f.db+".*", opts)
 				require.NoError(t, c.Start(ctx))
 				awaitSignal(ctx, t, c.Done(), "clone did not finish")
 				status := c.Status()
@@ -393,8 +399,14 @@ func newCloneStartFixture(
 }
 
 func newCloneStartClone(source *mongo.Client, f *collisionFixture, include string) *clone.Clone {
+	return newCloneStartCloneWithOptions(source, f, include, &clone.Options{})
+}
+
+func newCloneStartCloneWithOptions(
+	source *mongo.Client, f *collisionFixture, include string, opts *clone.Options,
+) *clone.Clone {
 	return clone.NewClone(source, f.target, f.cat,
-		sel.Unmapped(sel.NewScope([]string{include, f.control + ".marker"}, nil)), &clone.Options{}, false)
+		sel.Unmapped(sel.NewScope([]string{include, f.control + ".marker"}, nil)), opts, false)
 }
 
 // holdAtFailpoint arms failpoint name. await returns once a command is held at

@@ -3,12 +3,17 @@ package mdb
 import (
 	"context"
 	"slices"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
+	"github.com/percona/percona-clustersync-mongodb/log"
 )
+
+// movePrimaryPollInterval is the delay between two looks for a running movePrimary.
+const movePrimaryPollInterval = time.Second
 
 // DatabasePlacementTime returns the cluster time database db was last placed
 // on a primary shard: config.databases keeps it as the database version's
@@ -16,11 +21,74 @@ import (
 // database config.databases does not list returns ErrNotFound. It must be run
 // against a mongos.
 func DatabasePlacementTime(ctx context.Context, m *mongo.Client, db string) (bson.Timestamp, error) {
-	ts, err := RunWithRetryVal(ctx, func(ctx context.Context) (bson.Timestamp, error) {
+	version, err := getDatabaseVersion(ctx, m, db)
+
+	return version.Timestamp, err
+}
+
+// PrimaryMovedSince reports whether movePrimary ran on database db after since.
+// It is false for a replica set, which has no config.databases, and for a database
+// that was dropped, or dropped and created again and not moved.
+func PrimaryMovedSince(ctx context.Context, m *mongo.Client, db string, since bson.Timestamp) (bool, error) {
+	version, err := getDatabaseVersion(ctx, m, db)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+
+	return version.LastMod > 1 && version.Timestamp.After(since), err
+}
+
+// WaitForMovePrimary waits until no movePrimary runs on database db. A replica
+// set never runs one. A move whose old primary shard has just stepped down is
+// missed until the new primary of that shard has recovered it.
+func WaitForMovePrimary(ctx context.Context, m *mongo.Client, db string) error {
+	for waiting := false; ; waiting = true {
+		running, err := isMovePrimaryRunning(ctx, m, db)
+		if err != nil || !running {
+			return err
+		}
+
+		if !waiting {
+			log.Ctx(ctx).Warnf("movePrimary is running on database %s; waiting for its end", db)
+		}
+
+		err = waitRetry(ctx, movePrimaryPollInterval)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// isMovePrimaryRunning looks for the operation the old primary shard lists from
+// before it copies the first collection until the move is over or undone.
+func isMovePrimaryRunning(ctx context.Context, m *mongo.Client, db string) (bool, error) {
+	var moves []bson.Raw
+
+	err := RunWithRetry(ctx, func(ctx context.Context) error {
+		cur, err := currentOpDatabase(m).Aggregate(ctx, mongo.Pipeline{
+			{{"$currentOp", bson.D{{"allUsers", true}}}},
+			{{"$match", bson.D{{"desc", "MovePrimaryCoordinator"}, {"ns", db}}}},
+		})
+		if err != nil {
+			return err //nolint:wrapcheck // Wrapped below.
+		}
+
+		return cur.All(ctx, &moves)
+	}, DefaultRetryInterval, DefaultMaxRetries)
+
+	return len(moves) > 0, errors.Wrapf(err, "look for a movePrimary of %s", db)
+}
+
+// databaseVersion is the version config.databases keeps of a database.
+type databaseVersion struct {
+	Timestamp bson.Timestamp `bson:"timestamp"`
+	LastMod   int64          `bson:"lastMod"` // 1 when the database is created, counted up by movePrimary
+}
+
+func getDatabaseVersion(ctx context.Context, m *mongo.Client, db string) (databaseVersion, error) {
+	version, err := RunWithRetryVal(ctx, func(ctx context.Context) (databaseVersion, error) {
 		var entry struct {
-			Version struct {
-				Timestamp bson.Timestamp `bson:"timestamp"`
-			} `bson:"version"`
+			Version databaseVersion `bson:"version"`
 		}
 
 		err := m.Database("config").
@@ -28,17 +96,17 @@ func DatabasePlacementTime(ctx context.Context, m *mongo.Client, db string) (bso
 			FindOne(ctx, bson.D{{"_id", db}}).
 			Decode(&entry)
 
-		return entry.Version.Timestamp, err //nolint:wrapcheck // ErrNoDocuments is checked below, the rest wrapped.
+		return entry.Version, err //nolint:wrapcheck // ErrNoDocuments is checked below, the rest wrapped.
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
 		if errors.Is(err, mongo.ErrNoDocuments) {
-			return bson.Timestamp{}, ErrNotFound
+			return databaseVersion{}, ErrNotFound
 		}
 
-		return bson.Timestamp{}, errors.Wrapf(err, "find database %s in config.databases", db)
+		return databaseVersion{}, errors.Wrapf(err, "find database %s in config.databases", db)
 	}
 
-	return ts, nil
+	return version, nil
 }
 
 // ListShards returns the shard IDs of the sharded cluster, sorted.

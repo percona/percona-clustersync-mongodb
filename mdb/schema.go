@@ -324,9 +324,6 @@ func ListInProgressIndexBuilds(
 	db string,
 	coll string,
 ) ([]string, error) {
-	opts := options.Database().
-		SetReadPreference(readpref.Primary()).
-		SetReadConcern(readconcern.Local())
 	var indexBuilds []struct {
 		Name string `bson:"name"`
 	}
@@ -340,7 +337,7 @@ func ListInProgressIndexBuilds(
 	err := RunWithRetry(ctx, func(ctx context.Context) error {
 		indexBuildsStage = currentOpStage
 
-		cur, err := m.Database("admin", opts).Aggregate(ctx, mongo.Pipeline{
+		cur, err := currentOpDatabase(m).Aggregate(ctx, mongo.Pipeline{
 			{{currentOpStage, bson.D{{"allUsers", true}, {"idleConnections", true}}}},
 			{{"$match", bson.D{
 				{"op", "command"},
@@ -372,6 +369,14 @@ func ListInProgressIndexBuilds(
 	}
 
 	return names, nil
+}
+
+// currentOpDatabase returns the admin database to run $currentOp on: it takes no
+// other read concern than local, and [Connect] sets majority for the client.
+func currentOpDatabase(m *mongo.Client) *mongo.Database {
+	return m.Database("admin", options.Database().
+		SetReadPreference(readpref.Primary()).
+		SetReadConcern(readconcern.Local()))
 }
 
 // ListInconsistentIndexes returns specs of indexes that are inconsistent across
@@ -507,18 +512,28 @@ func (s ShardingInfo) IsSharded() bool {
 	return s.ShardKey != nil && !s.Unsplittable
 }
 
+// GetCollectionShardingInfo returns the sharding of the collection that has the
+// name now. A collection config.collections does not list returns [ErrNotFound].
 func GetCollectionShardingInfo(
 	ctx context.Context,
 	m *mongo.Client,
 	dbName, collName string,
 ) (*ShardingInfo, error) {
-	collNS := dbName + "." + collName
+	return findShardingInfo(ctx, m, bson.E{"_id", dbName + "." + collName})
+}
 
+// GetShardingInfoByUUID is [GetCollectionShardingInfo] for the collection with
+// uuid, whatever its name is by now.
+func GetShardingInfoByUUID(ctx context.Context, m *mongo.Client, uuid *bson.Binary) (*ShardingInfo, error) {
+	return findShardingInfo(ctx, m, bson.E{"uuid", uuid})
+}
+
+func findShardingInfo(ctx context.Context, m *mongo.Client, key bson.E) (*ShardingInfo, error) {
 	info, err := RunWithRetryVal(ctx, func(ctx context.Context) (*ShardingInfo, error) {
 		info := &ShardingInfo{}
 		err := m.Database("config").
 			Collection("collections").
-			FindOne(ctx, bson.M{"_id": collNS, "dropped": bson.M{"$ne": true}}).
+			FindOne(ctx, bson.D{key, {"dropped", bson.D{{"$ne", true}}}}).
 			Decode(info)
 
 		return info, err //nolint:wrapcheck // ErrNoDocuments is checked below, the rest wrapped.
@@ -528,7 +543,7 @@ func GetCollectionShardingInfo(
 			return nil, ErrNotFound
 		}
 
-		return nil, errors.Wrapf(err, "find collection %s in config.collections", collNS)
+		return nil, errors.Wrapf(err, "find collection %v in config.collections", key.Value)
 	}
 
 	if !info.IsSharded() {
@@ -537,7 +552,7 @@ func GetCollectionShardingInfo(
 
 	chunks, err := GetChunks(ctx, m, info.UUID)
 	if err != nil {
-		return nil, errors.Wrapf(err, "get chunks for %s", collNS)
+		return nil, errors.Wrapf(err, "get chunks for %s", info.NS)
 	}
 	info.Chunks = chunks
 

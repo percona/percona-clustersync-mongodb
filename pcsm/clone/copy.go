@@ -326,7 +326,7 @@ func (cm *CopyManager) copyCollection(
 
 	if isCapped { //nolint:nestif // Each branch creates its segmenter; both stop at an empty collection.
 		segmenter, err := NewCappedSegmenter(ctx,
-			cm.source, namespace, cm.options.ReadBatchSizeBytes)
+			cm.source, namespace, spec.UUID, cm.options.ReadBatchSizeBytes)
 		if err != nil {
 			if errors.Is(err, errEOC) {
 				return nil
@@ -337,7 +337,7 @@ func (cm *CopyManager) copyCollection(
 
 		nextSegment = segmenter.Next
 	} else {
-		segmenter, err := NewSegmenter(ctx, cm.source, namespace, SegmentOptions{
+		segmenter, err := NewSegmenter(ctx, cm.source, namespace, spec.UUID, SegmentOptions{
 			SegmentSizeBytes: cm.options.SegmentSizeBytes,
 			BatchSizeBytes:   cm.options.ReadBatchSizeBytes,
 			AutoSegmentCount: cm.options.NumReadWorkers,
@@ -648,7 +648,7 @@ var insertOptions = options.InsertMany().SetOrdered(false).SetBypassDocumentVali
 // types.
 type Segmenter struct {
 	lock        sync.Mutex
-	mcoll       *mongo.Collection
+	source      sourceCollection
 	segmentSize int64
 	batchSize   int32
 	keyRanges   []keyRange
@@ -681,6 +681,81 @@ type SegmentOptions struct {
 	AutoSegmentCount int
 }
 
+// sourceCollection reads the documents of one generation of a source collection:
+// the one with uuid, while it has the name of coll. Each read returns
+// [NamespaceNotFoundError] when the name holds another generation or none, which
+// a read by name takes for an empty collection.
+type sourceCollection struct {
+	coll *mongo.Collection
+	uuid *bson.Binary
+}
+
+// read opens a cursor on what pipeline returns.
+func (s sourceCollection) read(
+	ctx context.Context, pipeline mongo.Pipeline, opts *options.AggregateOptionsBuilder,
+) (*mongo.Cursor, error) {
+	cur, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) (*mongo.Cursor, error) {
+		return s.coll.Aggregate(ctx, pipeline, opts, mdb.GuardUUID(s.uuid))
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+
+	return cur, s.notFound(err)
+}
+
+// all decodes everything pipeline returns into results.
+func (s sourceCollection) all(ctx context.Context, pipeline mongo.Pipeline, results any) error {
+	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
+		cur, err := s.coll.Aggregate(ctx, pipeline, mdb.GuardUUID(s.uuid))
+		if err != nil {
+			return err //nolint:wrapcheck // The callers wrap it, after the retries.
+		}
+
+		return cur.All(ctx, results)
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+
+	return s.notFound(err)
+}
+
+// idAt returns the _id of the document after the first skip ones that match
+// filter, by _id in order. There is [mongo.ErrNoDocuments] when they are fewer.
+func (s sourceCollection) idAt(ctx context.Context, filter bson.D, order int, skip int64) (segmentKey, error) {
+	var docs []bson.Raw
+
+	err := s.all(ctx, mongo.Pipeline{
+		matchStage(filter),
+		sortByIDStage(order),
+		{{"$skip", skip}},
+		{{"$limit", 1}},
+		{{"$project", bson.D{{"_id", 1}}}},
+	}, &docs)
+	if err != nil {
+		return nilSegmentID, err
+	}
+
+	if len(docs) == 0 {
+		return nilSegmentID, mongo.ErrNoDocuments
+	}
+
+	return docs[0].Lookup("_id"), nil
+}
+
+// notFound returns the error of a read, [NamespaceNotFoundError] when the name
+// held another generation or none.
+func (s sourceCollection) notFound(err error) error {
+	if mdb.IsCollectionUUIDMismatch(err) {
+		return NamespaceNotFoundError{s.coll.Database().Name(), s.coll.Name()}
+	}
+
+	return err
+}
+
+func matchStage(filter bson.D) bson.D {
+	return bson.D{{"$match", filter}}
+}
+
+func sortByIDStage(order int) bson.D {
+	return bson.D{{"$sort", bson.D{{"_id", order}}}}
+}
+
 // NewSegmenter initializes a Segmenter for a given MongoDB namespace.
 // It uses collection statistics to compute the segment size and read batch size.
 // Based on the _id value distribution, it creates one or more key ranges:
@@ -691,9 +766,10 @@ func NewSegmenter(
 	ctx context.Context,
 	m *mongo.Client,
 	ns catalog.Namespace,
+	uuid *bson.Binary,
 	opts SegmentOptions,
 ) (*Segmenter, error) {
-	stats, err := mdb.GetCollStats(ctx, m, ns.Database, ns.Collection)
+	stats, err := mdb.GetCollStats(ctx, m, ns.Database, ns.Collection, uuid)
 	if err != nil {
 		if errors.Is(err, mdb.ErrNotFound) {
 			return nil, NamespaceNotFoundError{ns.Database, ns.Collection}
@@ -707,20 +783,20 @@ func NewSegmenter(
 	}
 
 	segmentSize, batchSize := segmentSizes(ctx, ns, stats, opts)
-	mcoll := m.Database(ns.Database).Collection(ns.Collection)
+	source := sourceCollection{m.Database(ns.Database).Collection(ns.Collection), uuid}
 
-	nanDocs, err := getNaNIDDocs(ctx, mcoll)
+	nanDocs, err := getNaNIDDocs(ctx, source)
 	if err != nil {
 		return nil, errors.Wrap(err, "get documents with NaN _id")
 	}
 
-	keyRanges, err := getKeyRanges(ctx, mcoll)
+	keyRanges, err := getKeyRanges(ctx, source)
 	if err != nil {
 		return nil, err
 	}
 
 	segmenter := &Segmenter{
-		mcoll:       mcoll,
+		source:      source,
 		segmentSize: segmentSize,
 		batchSize:   batchSize,
 		nanDocs:     nanDocs,
@@ -737,11 +813,11 @@ func NewSegmenter(
 	return segmenter, nil
 }
 
-// getKeyRanges returns the _id ranges that cover every document of mcoll but
+// getKeyRanges returns the _id ranges that cover every document of source but
 // those with a NaN _id: one, or one for each BSON type when there are several.
-// There is none when mcoll has no such document.
-func getKeyRanges(ctx context.Context, mcoll *mongo.Collection) ([]keyRange, error) {
-	idKeyRange, err := getIDKeyRange(ctx, mcoll)
+// There is none when source has no such document.
+func getKeyRanges(ctx context.Context, source sourceCollection) ([]keyRange, error) {
+	idKeyRange, err := getIDKeyRange(ctx, source)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return nil, nil
 	}
@@ -754,7 +830,7 @@ func getKeyRanges(ctx context.Context, mcoll *mongo.Collection) ([]keyRange, err
 		return []keyRange{idKeyRange}, nil
 	}
 
-	keyRanges, err := getMultiTypeIDKeyRanges(ctx, mcoll)
+	keyRanges, err := getMultiTypeIDKeyRanges(ctx, source)
 
 	return keyRanges, errors.Wrap(err, "get ID key range by type")
 }
@@ -804,50 +880,31 @@ func segmentSizes(
 	return segmentSize, batchSize
 }
 
-// getNaNIDDocs returns the documents of mcoll whose _id is a numeric NaN. The
+// getNaNIDDocs returns the documents of source whose _id is a numeric NaN. The
 // unique index on _id allows one. A sharded collection has that index on each
 // shard, so it can hold more.
-func getNaNIDDocs(ctx context.Context, mcoll *mongo.Collection) ([]bson.Raw, error) {
+func getNaNIDDocs(ctx context.Context, source sourceCollection) ([]bson.Raw, error) {
 	var docs []bson.Raw
 
-	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		cur, err := mcoll.Find(ctx, bson.D{{"_id", math.NaN()}})
-		if err != nil {
-			return err //nolint:wrapcheck // Wrapped below, after the retries.
-		}
-
-		return cur.All(ctx, &docs)
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	err := source.all(ctx, mongo.Pipeline{matchStage(bson.D{{"_id", math.NaN()}})}, &docs)
 
 	return docs, errors.Wrap(err, "query")
 }
 
 // getIDKeyRange returns the minimum and maximum _id values in the collection,
 // apart from a numeric NaN.
-// It uses two FindOne operations with sort directions of 1 (ascending) and -1 (descending)
+// It reads the first _id with sort directions of 1 (ascending) and -1 (descending)
 // to determine the full _id range. This is used to define the collection boundaries
 // when the _id type is uniform across all documents.
-func getIDKeyRange(ctx context.Context, mcoll *mongo.Collection) (keyRange, error) {
-	boundary := func(order int) (segmentKey, error) {
-		raw, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-			return mcoll.FindOne(ctx,
-				bson.D{{"_id", bson.D{{"$ne", math.NaN()}}}},
-				options.FindOne().SetSort(bson.D{{"_id", order}}).SetProjection(bson.D{{"_id", 1}}),
-			).Raw()
-		}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-		if err != nil {
-			return nilSegmentID, err //nolint:wrapcheck // Wrapped below.
-		}
+func getIDKeyRange(ctx context.Context, source sourceCollection) (keyRange, error) {
+	notNaN := bson.D{{"_id", bson.D{{"$ne", math.NaN()}}}}
 
-		return raw.Lookup("_id"), nil
-	}
-
-	minKey, err := boundary(1)
+	minKey, err := source.idAt(ctx, notNaN, 1, 0)
 	if err != nil {
 		return keyRange{}, errors.Wrap(err, "min _id")
 	}
 
-	maxKey, err := boundary(-1)
+	maxKey, err := source.idAt(ctx, notNaN, -1, 0)
 	if err != nil {
 		return keyRange{}, errors.Wrap(err, "max _id")
 	}
@@ -859,32 +916,23 @@ func getIDKeyRange(ctx context.Context, mcoll *mongo.Collection) (keyRange, erro
 // It performs an aggregation that groups documents by _id type, computing the min and max _id
 // for each group. This allows the Segmenter to handle collections with heterogeneous _id types
 // by processing each type range sequentially.
-func getMultiTypeIDKeyRanges(ctx context.Context, mcoll *mongo.Collection) ([]keyRange, error) {
+func getMultiTypeIDKeyRanges(ctx context.Context, source sourceCollection) ([]keyRange, error) {
 	var keyRanges []keyRange
 
-	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		cur, err := mcoll.Aggregate(ctx,
-			mongo.Pipeline{
-				// Match only numeric types that are not NaN
-				bson.D{{"$match", bson.D{
-					{"$expr", bson.D{
-						// Only allow if _id is not NaN
-						{"$ne", bson.A{"$_id", bson.D{{"$literal", math.NaN()}}}},
-					}},
-				}}},
-				// Group by type and find min/max
-				bson.D{{"$group", bson.D{
-					{"_id", bson.D{{"type", bson.D{{"$type", "$_id"}}}}},
-					{"minKey", bson.D{{"$min", "$_id"}}},
-					{"maxKey", bson.D{{"$max", "$_id"}}},
-				}}},
-			})
-		if err != nil {
-			return err //nolint:wrapcheck // Wrapped below, after the retries.
-		}
-
-		return cur.All(ctx, &keyRanges)
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	err := source.all(ctx, mongo.Pipeline{
+		matchStage(bson.D{
+			{"$expr", bson.D{
+				// Only allow if _id is not NaN
+				{"$ne", bson.A{"$_id", bson.D{{"$literal", math.NaN()}}}},
+			}},
+		}),
+		// Group by type and find min/max
+		bson.D{{"$group", bson.D{
+			{"_id", bson.D{{"type", bson.D{{"$type", "$_id"}}}}},
+			{"minKey", bson.D{{"$min", "$_id"}}},
+			{"maxKey", bson.D{{"$max", "$_id"}}},
+		}}},
+	}, &keyRanges)
 	if err != nil {
 		return nil, errors.Wrap(err, "query")
 	}
@@ -937,7 +985,7 @@ func (seg *Segmenter) Next(ctx context.Context) (*mongo.Cursor, error) {
 
 // doNext executes a query for the next logical segment within the current key range.
 // It determines the upper bound of the segment using findSegmentMaxKey,
-// and issues a Find for [_id >= Min, _id <= Max]. It updates the current range
+// and reads [_id >= Min, _id <= Max]. It updates the current range
 // so that the next call progresses to the next segment.
 //
 // Returns:
@@ -953,19 +1001,13 @@ func (seg *Segmenter) doNext(ctx context.Context) (*mongo.Cursor, error) {
 		return nil, errors.Wrap(err, "find segment max _id")
 	}
 
-	log.New("seg").With(log.NS(seg.mcoll.Database().Name(), seg.mcoll.Name())).
+	log.New("seg").With(log.NS(seg.source.coll.Database().Name(), seg.source.coll.Name())).
 		Tracef("[%v <=> %v]", seg.currIDRange.Min, maxKey)
 
-	var cur *mongo.Cursor
-
-	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		var inner error
-		cur, inner = seg.mcoll.Find(ctx,
-			bson.D{{"_id", bson.D{{"$gte", seg.currIDRange.Min}, {"$lte", maxKey}}}},
-			options.Find().SetSort(bson.D{{"_id", 1}}).SetBatchSize(seg.batchSize))
-
-		return inner //nolint:wrapcheck // Wrapped below, after the retries.
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	cur, err := seg.source.read(ctx, mongo.Pipeline{
+		matchStage(bson.D{{"_id", bson.D{{"$gte", seg.currIDRange.Min}, {"$lte", maxKey}}}}),
+		sortByIDStage(1),
+	}, options.Aggregate().SetBatchSize(seg.batchSize))
 	if err != nil {
 		return nil, errors.Wrap(err, "query")
 	}
@@ -988,30 +1030,12 @@ func (seg *Segmenter) findSegmentMaxKey(
 	minKey segmentKey,
 	maxKey segmentKey,
 ) (segmentKey, error) {
-	var raw bson.Raw
-
-	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		var inner error
-		raw, inner = seg.mcoll.FindOne(
-			ctx,
-			bson.D{{"_id", bson.D{{"$gt", minKey}, {"$lte", maxKey}}}},
-			options.FindOne().
-				SetSort(bson.D{{"_id", 1}}).
-				SetSkip(seg.segmentSize).
-				SetProjection(bson.D{{"_id", 1}}),
-		).Raw()
-
-		return inner //nolint:wrapcheck // ErrNoDocuments is checked below; doNext wraps the rest.
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-	if err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return maxKey, nil
-		}
-
-		return nilSegmentID, err //nolint:wrapcheck // doNext wraps it.
+	key, err := seg.source.idAt(ctx, bson.D{{"_id", bson.D{{"$gt", minKey}, {"$lte", maxKey}}}}, 1, seg.segmentSize)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return maxKey, nil
 	}
 
-	return raw.Lookup("_id"), nil
+	return key, err
 }
 
 // sendNaNIDDocs sends the documents with a NaN _id to the readBatchCh channel
@@ -1043,7 +1067,7 @@ func (seg *Segmenter) sendNaNIDDocs(
 // It returns a single forward-only cursor over the entire collection ordered by $natural.
 type CappedSegmenter struct {
 	lock      sync.Mutex
-	mcoll     *mongo.Collection
+	source    sourceCollection
 	batchSize int32
 	endOfColl bool
 }
@@ -1056,9 +1080,10 @@ func NewCappedSegmenter(
 	ctx context.Context,
 	m *mongo.Client,
 	ns catalog.Namespace,
+	uuid *bson.Binary,
 	batchSizeBytes int32,
 ) (*CappedSegmenter, error) {
-	stats, err := mdb.GetCollStats(ctx, m, ns.Database, ns.Collection)
+	stats, err := mdb.GetCollStats(ctx, m, ns.Database, ns.Collection, uuid)
 	if err != nil {
 		if errors.Is(err, mdb.ErrNotFound) {
 			return nil, NamespaceNotFoundError{ns.Database, ns.Collection}
@@ -1084,10 +1109,9 @@ func NewCappedSegmenter(
 
 	//nolint:gosec // At most batchSizeBytes, an int32.
 	batchSize := int32(min(int64(batchSizeBytes)/stats.AvgObjSize, math.MaxInt32))
-	mcoll := m.Database(ns.Database).Collection(ns.Collection)
 
 	cs := &CappedSegmenter{
-		mcoll:     mcoll,
+		source:    sourceCollection{m.Database(ns.Database).Collection(ns.Collection), uuid},
 		batchSize: batchSize,
 	}
 
@@ -1102,15 +1126,8 @@ func (cs *CappedSegmenter) Next(ctx context.Context) (*mongo.Cursor, error) {
 		return nil, errEOC
 	}
 
-	var cur *mongo.Cursor
-
-	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		var inner error
-		cur, inner = cs.mcoll.Find(ctx, bson.D{},
-			options.Find().SetHint(bson.D{{"$natural", 1}}).SetBatchSize(cs.batchSize))
-
-		return inner //nolint:wrapcheck // Wrapped below, after the retries.
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	cur, err := cs.source.read(ctx, mongo.Pipeline{},
+		options.Aggregate().SetHint(bson.D{{"$natural", 1}}).SetBatchSize(cs.batchSize))
 	if err != nil {
 		return nil, errors.Wrap(err, "query")
 	}

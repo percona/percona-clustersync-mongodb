@@ -655,7 +655,7 @@ def test_id_type(t: Testing, phase: Runner.Phase):
 
 
 def test_clone_auto_segment_size_not_byte_count(t: Testing):
-    """Auto-mode segmenter must pass doc counts, not byte counts, to find().skip()."""
+    """Auto-mode segmenter must pass doc counts, not byte counts, to $skip."""
     db, coll = "db_1", "coll_1"
     doc_count = 50_000
 
@@ -667,13 +667,15 @@ def test_clone_auto_segment_size_not_byte_count(t: Testing):
         with t.run(phase=Runner.Phase.CLONE, wait_timeout=60):
             pass
         entries = testing.find_profile_entries(
-            profile_clients, db, {"ns": f"{db}.{coll}", "command.find": coll}
+            profile_clients, db, {"ns": f"{db}.{coll}", "command.aggregate": coll}
         )
 
-    skips = [e["command"]["skip"] for e in entries if "skip" in e.get("command", {})]
+    # The reads of the first and the last _id skip 0 documents.
+    stages = [stage for e in entries for stage in e["command"].get("pipeline", [])]
+    skips = [stage["$skip"] for stage in stages if stage.get("$skip")]
     assert skips, (
-        f"expected segmenter boundary find() with skip in system.profile; "
-        f"got {len(entries)} entries without skip"
+        f"expected segmenter boundary aggregate with $skip in system.profile; "
+        f"got {len(entries)} entries without one"
     )
 
     # The bug passes MinCloneSegmentSizeBytes (~480MB, in bytes) as the skip
@@ -684,7 +686,7 @@ def test_clone_auto_segment_size_not_byte_count(t: Testing):
     byte_floor = 479_994_880  # config.MinCloneSegmentSizeBytes
     buggy = [s for s in skips if s >= byte_floor]
     assert not buggy, (
-        f"segmenter passed byte count to find().skip(): {buggy}; "
+        f"segmenter passed byte count to $skip: {buggy}; "
         f"expected doc count strictly below the byte floor ({byte_floor})"
     )
 

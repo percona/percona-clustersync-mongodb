@@ -14,6 +14,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/percona/percona-clustersync-mongodb/config"
 	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
@@ -163,6 +164,26 @@ func TestListIndexes_NameTakenAfterMissing(t *testing.T) {
 		_, err = ListIndexes(ctx, client, db.Name(), "a")
 		require.ErrorIs(t, err, ErrNotFound)
 		assert.Equal(t, 1, failed(), "times failed")
+
+		return nil
+	}))
+}
+
+// TestWaitForMovePrimary_NoneRuns looks for a movePrimary with a client of
+// [Connect], whose read concern the lookup must not take over.
+func TestWaitForMovePrimary_NoneRuns(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, util.CtxWithTimeout(t.Context(), time.Minute, func(ctx context.Context) error {
+		cfg := &config.Config{Source: integrationURI}
+		cfg.MongoDB.OperationTimeout = 10 * time.Second
+
+		client, err := Connect(ctx, integrationURI, cfg)
+		require.NoError(t, err)
+
+		defer func() { _ = client.Disconnect(ctx) }()
+
+		require.NoError(t, WaitForMovePrimary(ctx, client, "db"))
 
 		return nil
 	}))

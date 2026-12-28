@@ -223,7 +223,8 @@ func TestVacate_EachHopLogsItsOwnNamespace(t *testing.T) {
 	require.NoError(t, err)
 
 	task, moved, inTheWay := testUUID(1), testUUID(2), testUUID(3)
-	source, _ := newWireMockClient(t, append(mockSettledName("d", moved), mockSettledName("", nil)...)...)
+	source, _ := newWireMockClient(t, append(append(mockSettledName("d", moved), mockSettledName("", nil)...),
+		mockCursor("config.databases"))...) // a.d is gone, and no movePrimary ran
 	cat := &vacateCatalog{
 		uuids:   map[string]*bson.Binary{"a.c": moved, "a.d": inTheWay},
 		sharded: map[string]bool{},

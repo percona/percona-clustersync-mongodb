@@ -522,7 +522,7 @@ func (c *Clone) collectCollectionSize(
 		return nil
 	}
 
-	stats, err := mdb.GetCollStats(ctx, c.source, db, spec.Name)
+	stats, err := mdb.GetCollStats(ctx, c.source, db, spec.Name, nil)
 	if err != nil {
 		if errors.Is(err, mdb.ErrNotFound) {
 			return nil
@@ -796,6 +796,10 @@ func (c *Clone) cloneUnderName(
 
 		switch name {
 		case "":
+			if missing {
+				return ns, false, c.forgetGoneCollection(ctx, ns, copied)
+			}
+
 			c.commitTask(ctx, ns, copied)
 
 			return ns, false, nil
@@ -812,29 +816,12 @@ func (c *Clone) cloneUnderName(
 }
 
 // copyOnce copies ns and returns the bytes of the copy left on the target. It
-// reports true when the collection was gone: before the copy began, or during
-// it, and then the copy is removed.
+// reports true when the collection didn't have its name for all of it: that copy
+// isn't whole, and the caller removes it or copies the collection again.
 func (c *Clone) copyOnce(
 	ctx context.Context, copyManager *CopyManager, abort func(error), ns namespaceInfo,
 ) (uint64, bool, error) {
 	copied, err := c.doCollectionClone(ctx, copyManager, abort, ns)
-
-	// The copy returned with every insert batch of it: none can recreate
-	// the collection after the drop its reader met, without the catalog
-	// entry catch-up matches the source drop by. Its bytes and placement
-	// charge go with it, as a renamed collection's do. The drop can be of
-	// another collection that took the name: the caller still resolves the
-	// task's own by UUID and copies it again if it survives.
-	if errors.Is(err, errDroppedDuringCopy) {
-		err = c.forgetDroppedCollection(ctx, ns.Namespace, ns.UUID)
-		if err != nil {
-			return 0, false, err
-		}
-
-		c.forgetCopied(ns, copied)
-
-		return 0, true, nil
-	}
 
 	if errors.As(err, &NamespaceNotFoundError{}) {
 		return copied, true, nil
@@ -870,17 +857,9 @@ func (c *Clone) doCollectionClone(
 
 	startedAt := time.Now()
 
-	capturedAt, err := c.sourceTime(ctx, mdb.ClusterTime)
+	capturedAt, err := c.captureCopyTime(ctx, ns.Database)
 	if err != nil {
-		return 0, errors.Wrap(err, "get source cluster time")
-	}
-
-	// Catch-up skips a DDL up to capturedAt as part of the copy. One can take a
-	// cluster time before capturedAt and still be open, so the copy must wait for
-	// it. See PCSM-408.
-	err = mdb.WaitForOpenWrites(ctx, c.source)
-	if err != nil {
-		return 0, errors.Wrap(err, "wait for open source writes")
+		return 0, err
 	}
 
 	spec, err := c.taskCollectionSpec(ctx, task)
@@ -917,6 +896,32 @@ func (c *Clone) doCollectionClone(
 	progress.logCloned(time.Since(startedAt))
 
 	return progress.size, nil
+}
+
+// captureCopyTime returns the cluster time at which the copy of a collection of
+// database db begins. Catch-up skips a DDL up to it as part of the copy. One that
+// took an earlier cluster time can still be open, so it returns only once those
+// are over, and the copy includes them. See PCSM-408.
+func (c *Clone) captureCopyTime(ctx context.Context, db string) (bson.Timestamp, error) {
+	capturedAt, err := c.sourceTime(ctx, mdb.ClusterTime)
+	if err != nil {
+		return bson.Timestamp{}, errors.Wrap(err, "get source cluster time")
+	}
+
+	err = mdb.WaitForOpenWrites(ctx, c.source)
+	if err != nil {
+		return bson.Timestamp{}, errors.Wrap(err, "wait for open source writes")
+	}
+
+	// movePrimary creates a collection anew long before it replaces the old one.
+	// With a copy of the old one in between, catch-up skips the create, and then
+	// every event of the new one. After the move the task doesn't find the old one.
+	err = mdb.WaitForMovePrimary(ctx, c.source, db)
+	if err != nil {
+		return bson.Timestamp{}, errors.Wrap(err, "wait for movePrimary")
+	}
+
+	return capturedAt, nil
 }
 
 // taskCollectionSpec reads the source collection task copies. It returns
@@ -979,8 +984,8 @@ func (c *Clone) createOnTarget(ctx context.Context, ns catalog.Namespace, spec *
 
 	lg.Infof("Collection %q created", ns.String())
 
-	if c.targetIsSharded {
-		return c.shardCollection(ctx, ns)
+	if c.targetIsSharded && spec.UUID != nil {
+		return c.shardCollection(ctx, ns, spec.UUID)
 	}
 
 	return nil
@@ -1123,6 +1128,11 @@ func (c *Clone) copyDestination(
 	}
 
 	if name == "" {
+		err = c.checkNotMoved(ctx, copied)
+		if err != nil {
+			return catalog.Namespace{}, false, err
+		}
+
 		lg.Infof("Copy of a collection dropped on the source is removed from %q", ns)
 
 		err = c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
@@ -1159,7 +1169,7 @@ func (c *Clone) checkCopyMove(ns, dest catalog.Namespace) error {
 func (c *Clone) createIndexes(ctx context.Context, ns catalog.Namespace) error {
 	indexes, err := mdb.ListIndexes(ctx, c.source, ns.Database, ns.Collection)
 	if errors.Is(err, mdb.ErrNotFound) {
-		return errors.Wrap(errDroppedDuringCopy, ns.Collection)
+		return errors.Wrap(NamespaceNotFoundError{ns.Database, ns.Collection}, "list indexes")
 	}
 
 	if err != nil {
@@ -1237,18 +1247,24 @@ func partitionIndexes(
 	return builtIndexes, incompleteIndexes
 }
 
-// shardCollection replicates the source's sharding for ns onto the target:
-// it shards the target collection with the same key and, for ranged keys,
-// pre-splits the empty collection unless pre-splitting is disabled.
-func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace) error {
+// shardCollection replicates the sharding of the source collection with uuid
+// onto its copy under ns: it shards the target collection with the same key and,
+// for ranged keys, pre-splits the empty collection unless pre-splitting is
+// disabled. By name it could find the unique shard key of another collection,
+// under which the target refuses documents as duplicates.
+func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace, uuid *bson.Binary) error {
 	lg := log.Ctx(ctx) // the task's, which names ns
 
-	shInfo, err := mdb.GetCollectionShardingInfo(ctx, c.source, ns.Database, ns.Collection)
-	if err != nil && !errors.Is(err, mdb.ErrNotFound) {
+	shInfo, err := mdb.GetShardingInfoByUUID(ctx, c.source, uuid)
+	if errors.Is(err, mdb.ErrNotFound) {
+		return c.checkNoChunks(ctx, ns, uuid)
+	}
+
+	if err != nil {
 		return errors.Wrap(err, "get sharding info")
 	}
 
-	if shInfo == nil || !shInfo.IsSharded() {
+	if !shInfo.IsSharded() {
 		return nil // source collection is unsharded — nothing to replicate
 	}
 
@@ -1283,6 +1299,23 @@ func (c *Clone) shardCollection(ctx context.Context, ns catalog.Namespace) error
 		// possibly partially split or moved, and the balancer evens it out so cloning
 		// can continue.
 		lg.Warnf("Pre-split of %q failed, keeping the native chunk layout: %v", ns.String(), err)
+	}
+
+	return nil
+}
+
+// checkNoChunks returns [NamespaceNotFoundError] when the source collection with
+// uuid, which config.collections doesn't list, has chunks: it is being renamed or
+// dropped. MongoDB 6.0 renames a sharded collection by removing its entry and
+// inserting it again.
+func (c *Clone) checkNoChunks(ctx context.Context, ns catalog.Namespace, uuid *bson.Binary) error {
+	chunks, err := mdb.GetChunks(ctx, c.source, uuid)
+	if err != nil {
+		return errors.Wrap(err, "get chunks")
+	}
+
+	if len(chunks) > 0 {
+		return NamespaceNotFoundError{ns.Database, ns.Collection}
 	}
 
 	return nil
@@ -1348,7 +1381,7 @@ func (p *copyProgress) settle(update CopyProgressUpdate) {
 	case mdb.IsCollectionDropped(err):
 		lg.Warnf("Collection %q has been dropped during clone: %s", ns, err)
 
-		p.notFound = errors.Wrap(errDroppedDuringCopy, ns.Collection)
+		p.notFound = errors.Wrap(NamespaceNotFoundError{ns.Database, ns.Collection}, ns.Collection)
 
 	case mdb.IsCollectionRenamed(err):
 		lg.Warnf("Collection %q has been renamed during clone: %s", ns, err)
@@ -1360,7 +1393,7 @@ func (p *copyProgress) settle(update CopyProgressUpdate) {
 		lg.Warnf("Timeseries is not supported (%q)", ns)
 
 	case errors.As(err, &NamespaceNotFoundError{}):
-		lg.Warnf("Collection %q not found before its copy began: %s", ns, err)
+		lg.Warnf("Collection %q not found during clone: %s", ns, err)
 
 		p.notFound = errors.Wrap(err, ns.Collection)
 
@@ -1419,23 +1452,18 @@ func (p *copyProgress) err() error {
 	return p.notFound
 }
 
-// errDroppedDuringCopy is a copy whose reader met a drop under its name. The
-// task removes the copy once the copy returned, never before: an insert batch
-// still in flight would recreate the collection. Only the copy's own reads
-// prove the drop: a source UUID gone by the time the task looks it up can be
-// a movePrimary, which leaves the copy current. They open the name, so the
-// drop can be of another collection that took it: the task then resolves its
-// own by UUID.
-var errDroppedDuringCopy = errors.New("collection dropped during its copy")
+var errMovedDuringClone = errors.New("movePrimary moved the database during the clone, " +
+	"and the collection can't be found again: a new migration is needed")
 
-// forgetDroppedCollection drops from the target, and from the size estimate,
-// a collection dropped on the source while it was being copied. A failed drop
-// fails the clone: a collision there is a write the migration may not make, and a
-// copy left behind would be met as occupied.
-func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespace, uuid *bson.Binary) error {
+// forgetGoneCollection drops from the target, and from the size estimate, the
+// copy of a collection that was dropped on the source while it was being copied.
+// The copy has returned: no insert batch of it can recreate the collection. A
+// failed drop fails the clone: a collision there is a write the migration may not
+// make, and a copy left behind would be met as occupied.
+func (c *Clone) forgetGoneCollection(ctx context.Context, ns namespaceInfo, copied uint64) error {
 	lg := log.Ctx(ctx) // the task's, which names ns
 
-	if c.ownsCopy(ns, uuid) {
+	if c.ownsCopy(ns.Namespace, ns.UUID) {
 		err := c.catalog.DropCollection(ctx, ns.Database, ns.Collection)
 		if err != nil {
 			return errors.Wrapf(err, "drop collection %q", ns)
@@ -1443,6 +1471,8 @@ func (c *Clone) forgetDroppedCollection(ctx context.Context, ns catalog.Namespac
 
 		lg.Infof("Collection %q has been dropped on target", ns)
 	}
+
+	c.forgetCopied(ns, copied)
 
 	// update estimated size
 	c.lock.Lock()
@@ -1473,11 +1503,33 @@ func (c *Clone) nameToCopyAgain(ctx context.Context, ns namespaceInfo, missing b
 	}
 
 	name, err = c.settledSourceName(ctx, ns, name)
-	if err == nil && name == "" {
-		log.Ctx(ctx).Warnf("Collection %s not found", ns.Namespace)
+	if err != nil || name != "" {
+		return name, err
 	}
 
-	return name, err
+	log.Ctx(ctx).Warnf("Collection %s not found", ns.Namespace)
+
+	if missing && ns.UUID != nil {
+		return "", c.checkNotMoved(ctx, ns)
+	}
+
+	return "", nil
+}
+
+// checkNotMoved fails when movePrimary ran on the database of ns since the start
+// of the clone. It gives an unsharded collection a new UUID, so a collection that
+// is gone may be there still, under any name, and only a new clone finds it.
+func (c *Clone) checkNotMoved(ctx context.Context, ns namespaceInfo) error {
+	moved, err := mdb.PrimaryMovedSince(ctx, c.source, ns.Database, c.startTS)
+	if err != nil {
+		return errors.Wrapf(err, "check for a movePrimary: %s", ns)
+	}
+
+	if moved {
+		return errors.Wrap(errMovedDuringClone, ns.String())
+	}
+
+	return nil
 }
 
 // settledSourceName returns what currentSourceName says once it says the same
@@ -1683,13 +1735,13 @@ func (c *Clone) forgetCopied(ns namespaceInfo, copied uint64) {
 }
 
 // ownsCopy reports whether the target copy under ns is the one a task copied
-// from the source collection with uuid. A view, which has no UUID, is its
-// task's own.
+// from the source collection with uuid, or from a view, which has none. A copy
+// without one is the task's too: it gets it once it is created.
 func (c *Clone) ownsCopy(ns catalog.Namespace, uuid *bson.Binary) bool {
 	copied, ok := c.catalog.CollectionUUID(ns.Database, ns.Collection)
 	if !ok {
 		return false
 	}
 
-	return uuid == nil || copied == nil || bytes.Equal(copied.Data, uuid.Data)
+	return copied == nil || uuid != nil && bytes.Equal(copied.Data, uuid.Data)
 }

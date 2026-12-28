@@ -33,7 +33,7 @@ func BenchmarkRead(b *testing.B) {
 	}
 	defer mc.Disconnect(ctx) //nolint:errcheck // The benchmark is done; nothing depends on it.
 
-	stats, _ := mdb.GetCollStats(ctx, mc, ns.Database, ns.Collection)
+	stats, _ := mdb.GetCollStats(ctx, mc, ns.Database, ns.Collection, nil)
 	b.Logf("read size %s\n", humanize.Bytes(uint64(stats.Size))) //nolint:gosec // A collection size is not negative.
 
 	if stats.AvgObjSize == 0 {

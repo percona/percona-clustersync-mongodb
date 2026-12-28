@@ -252,14 +252,16 @@ func TestCloneThenRepl_SourceDropDuringCopy(t *testing.T) {
 }
 
 // replacementHooks runs the source writes of
-// [TestCloneThenRepl_ReplacementDroppedDuringCopy] at the clone's commands.
+// [TestCloneThenRepl_ReplacedDuringCopy] at the clone's commands.
 type replacementHooks struct {
 	source *mongo.Client
 	db     string
-	// err receives the outcome of the rename and replacement, then of the drop.
+	// replace takes the name a from the collection being copied.
+	replace func(ctx context.Context, source *mongo.Client, db string) error
+	// err receives the outcome of replace.
 	err chan error
 
-	specChecked, replaced, dropped atomic.Bool
+	specChecked, replaced atomic.Bool
 }
 
 func (h *replacementHooks) started(ctx context.Context, e *event.CommandStartedEvent) {
@@ -279,60 +281,55 @@ func (h *replacementHooks) started(ctx context.Context, e *event.CommandStartedE
 		if coll == "a" {
 			h.copyOpened(ctx)
 		}
-
-	case "getMore":
-		coll, _ := e.Command.Lookup("collection").StringValueOK()
-		if coll == "a" {
-			h.copyContinued(ctx)
-		}
 	}
 }
 
-// copyOpened replaces a when the task's reader first opens it.
+// copyOpened replaces a when the task first reads from it after that check.
 func (h *replacementHooks) copyOpened(ctx context.Context) {
 	if h.specChecked.Load() && h.replaced.CompareAndSwap(false, true) {
-		h.err <- h.replace(ctx)
+		h.err <- h.replace(ctx, h.source, h.db)
 	}
 }
 
-// replace renames a to b and creates a new a.
-func (h *replacementHooks) replace(ctx context.Context) error {
-	// 2 KB documents: the replacement's reader needs a getMore after its
-	// first 16 MB batch.
-	const replacementDocs = 10_000
-	pad := strings.Repeat("x", 2000)
-
-	err := cloneWindowRenameColl(ctx, h.source, h.db, "a", "b")
+// renameAndReplace renames a to b and creates a new a.
+func renameAndReplace(ctx context.Context, source *mongo.Client, db string) error {
+	err := cloneWindowRenameColl(ctx, source, db, "a", "b")
 	if err != nil {
 		return err
 	}
 
-	docs := make([]any, 0, replacementDocs)
-	for id := range replacementDocs {
-		docs = append(docs, bson.D{{Key: "_id", Value: fmt.Sprintf("r%05d", id)}, {Key: "pad", Value: pad}})
-	}
-
-	_, err = h.source.Database(h.db).Collection("a").InsertMany(ctx, docs)
+	_, err = source.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs([]string{"r1", "r2"}))
 
 	return errors.Wrap(err, "insert the replacement")
 }
 
-// copyContinued drops the replacement at the reader's first getMore on it.
-func (h *replacementHooks) copyContinued(ctx context.Context) {
-	if h.replaced.Load() && h.dropped.CompareAndSwap(false, true) {
-		h.err <- h.source.Database(h.db).Collection("a").Drop(ctx)
+// dropAndRotate drops a, and renames the next collection with that name to b
+// before it creates another one.
+func dropAndRotate(ctx context.Context, source *mongo.Client, db string) error {
+	a := source.Database(db).Collection("a")
+
+	err := a.Drop(ctx)
+	if err != nil {
+		return errors.Wrap(err, "drop a")
 	}
+
+	_, err = a.InsertMany(ctx, cloneWindowDocs([]string{"n1", "n2"}))
+	if err != nil {
+		return errors.Wrap(err, "insert the next collection")
+	}
+
+	return renameAndReplace(ctx, source, db)
 }
 
-// TestCloneThenRepl_ReplacementDroppedDuringCopy renames a to b right after
-// the clone task checked a still holds its collection, and creates a new a:
-// the task's reader opens the replacement by name and meets its drop. The
-// task removed the copy and stopped, so its own collection, now b, was never
-// copied, and catch-up cannot bring back b's documents from before the
-// anchor.
+// TestCloneThenRepl_ReplacedDuringCopy gives the name a to another collection
+// right after the clone task checked that a still holds its own. The task must
+// leave the other one to catch-up: with a copy of it, catch-up takes the
+// collections that had the name before it for history and skips their events. The
+// task's own collection it follows to b, whose documents from before the anchor
+// catch-up can't bring back.
 //
 //nolint:paralleltest // One source/target container pair shared by serial subtests.
-func TestCloneThenRepl_ReplacementDroppedDuringCopy(t *testing.T) {
+func TestCloneThenRepl_ReplacedDuringCopy(t *testing.T) {
 	require.NoError(t, util.CtxWithTimeout(t.Context(), 6*time.Minute, func(ctx context.Context) error {
 		sourceURI := newReplTestReplicaSet(ctx, t)
 		source := connectReplTestClient(ctx, t, sourceURI, nil)
@@ -344,9 +341,13 @@ func TestCloneThenRepl_ReplacementDroppedDuringCopy(t *testing.T) {
 			catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
 			catalog.CollisionDropDatabases, catalog.CollisionDropCollections,
 		} {
-			t.Run(string(resolution), func(t *testing.T) {
-				testReplacementDroppedDuringCopy(ctx, t, source, sourceURI, targetURI, ver, resolution,
-					fmt.Sprintf("replacement_drop_%d", i))
+			t.Run("renamed/"+string(resolution), func(t *testing.T) {
+				testReplacedDuringCopy(ctx, t, source, sourceURI, targetURI, ver, resolution,
+					fmt.Sprintf("replaced_%d", i), renameAndReplace)
+			})
+			t.Run("dropped/"+string(resolution), func(t *testing.T) {
+				testReplacedDuringCopy(ctx, t, source, sourceURI, targetURI, ver, resolution,
+					fmt.Sprintf("rotated_%d", i), dropAndRotate)
 			})
 		}
 
@@ -354,16 +355,17 @@ func TestCloneThenRepl_ReplacementDroppedDuringCopy(t *testing.T) {
 	}))
 }
 
-func testReplacementDroppedDuringCopy(
+func testReplacedDuringCopy(
 	ctx context.Context, t *testing.T, source *mongo.Client, sourceURI, targetURI string, ver mdb.ServerVersion,
 	resolution catalog.CollisionResolution, db string,
+	replace func(ctx context.Context, source *mongo.Client, db string) error,
 ) {
 	t.Helper()
 
 	_, err := source.Database(db).Collection("a").InsertMany(ctx, cloneWindowDocs(cloneWindowU1IDs))
 	require.NoError(t, err)
 
-	hooks := &replacementHooks{source: source, db: db, err: make(chan error, 2)}
+	hooks := &replacementHooks{source: source, db: db, replace: replace, err: make(chan error, 1)}
 	target := connectReplTestClient(ctx, t, targetURI, nil)
 	f := &collisionFixture{
 		t: t, source: source, target: target,
@@ -378,9 +380,8 @@ func testReplacementDroppedDuringCopy(
 		&clone.Options{Parallelism: 1, ReadWorkers: 1}, false)
 	require.NoError(t, c.Start(ctx))
 	awaitSignal(ctx, t, c.Done(), "clone did not finish")
-	require.True(t, hooks.dropped.Load(), "the reader never met the replacement's drop")
-	require.NoError(t, <-hooks.err, "rename a and create the replacement")
-	require.NoError(t, <-hooks.err, "drop the replacement")
+	require.True(t, hooks.replaced.Load(), "the task never opened its collection")
+	require.NoError(t, <-hooks.err, "replace a")
 	status := c.Status()
 	require.NoError(t, status.Err)
 
