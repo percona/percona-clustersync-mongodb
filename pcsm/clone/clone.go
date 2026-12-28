@@ -698,15 +698,8 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 
 	cloneLogger.Debugf("NumParallelCollections: %d", numParallelCollections)
 
-	// One attempt-wide context for the manager and every collection. Inserts
-	// run on the manager's context, not the collection's, so the first fatal
-	// error cancels them too and the failing task can drain its progress and
-	// return. The execution's own context is left alone: cancellation there ends the
-	// tenure, cancellation here is a failure.
-	attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
-	defer cancelAttempt(nil)
-
-	copyManager := NewCopyManager(attemptCtx, c.source, c.target, c.resolver, CopyManagerOptions{
+	//nolint:contextcheck // The insert workers take the context of the copy they work for.
+	copyManager := NewCopyManager(c.source, c.target, c.resolver, CopyManagerOptions{
 		WriteConcern:       c.options.WriteConcern,
 		NumReadWorkers:     c.options.ReadWorkers,
 		NumInsertWorkers:   c.options.InsertWorkers,
@@ -715,29 +708,16 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 	})
 	defer copyManager.Close()
 
-	eg, grpCtx := errgroup.WithContext(attemptCtx)
+	eg, grpCtx := errgroup.WithContext(ctx)
 	eg.SetLimit(numParallelCollections)
 
 	for _, task := range namespaces {
 		eg.Go(func() error {
-			return c.cloneTask(grpCtx, copyManager, cancelAttempt, task)
+			return c.cloneTask(grpCtx, copyManager, task)
 		})
 	}
 
-	err := eg.Wait()
-
-	// A fatal error aborts the attempt with itself as the cause. A sibling
-	// task can return the resulting cancellation before the failing task has
-	// drained its progress, and the group keeps whichever returned first; on a
-	// live execution, report the cause rather than the cancellation.
-	if ctx.Err() == nil && errors.Is(err, context.Canceled) {
-		cause := context.Cause(attemptCtx)
-		if !errors.Is(cause, context.Canceled) {
-			err = cause
-		}
-	}
-
-	return err
+	return eg.Wait() //nolint:wrapcheck // The tasks wrap their errors.
 }
 
 // cloneTask copies one clone inventory entry to completion, following a rename of
@@ -747,11 +727,9 @@ func (c *Clone) doClone(ctx context.Context, namespaces []namespaceInfo) error {
 // ctx carries the clone's logger, which names no namespace. The task scopes
 // it to the name it copies, and again from ctx once it follows a rename, so a
 // line names the collection once, under its current name.
-func (c *Clone) cloneTask(
-	ctx context.Context, copyManager *CopyManager, abort func(error), task namespaceInfo,
-) error {
+func (c *Clone) cloneTask(ctx context.Context, copyManager *CopyManager, task namespaceInfo) error {
 	for {
-		next, renamed, err := c.cloneUnderName(ctx, copyManager, abort, task)
+		next, renamed, err := c.cloneUnderName(ctx, copyManager, task)
 		if err != nil || !renamed {
 			return err
 		}
@@ -765,14 +743,10 @@ func (c *Clone) cloneTask(
 // under the new name and true: the collection is to be cloned again.
 // Otherwise the task is committed.
 func (c *Clone) cloneUnderName(
-	ctx context.Context, copyManager *CopyManager, abort func(error), ns namespaceInfo,
+	ctx context.Context, copyManager *CopyManager, ns namespaceInfo,
 ) (namespaceInfo, bool, error) {
 	lg := log.Ctx(ctx).With(nsAttrs(c.resolver, ns.Namespace)...)
 	ctx = lg.WithContext(ctx)
-
-	// The attempt is aborted with the error this task returns, so a sibling's
-	// cancellation cannot stand in for it.
-	abortTask := func(cause error) { abort(errors.Wrap(cause, ns.String())) }
 
 	// A task works on its target name alone: a sibling whose collection was
 	// renamed onto it waits for it, then works on the migration's own copy.
@@ -783,69 +757,42 @@ func (c *Clone) cloneUnderName(
 	defer release()
 
 	for {
-		copied, missing, err := c.copyOnce(ctx, copyManager, abortTask, ns)
+		copied, err := c.copyOnce(ctx, copyManager, ns)
 		if err != nil {
 			return ns, false, errors.Wrap(err, ns.String())
 		}
 
 		// Resolve the inventory's collection generation by UUID after each copy.
-		name, err := c.nameToCopyAgain(ctx, ns, missing)
+		name, err := c.nameToCopyAgain(ctx, ns, copied.Lost)
 		if err != nil {
 			return ns, false, err
 		}
 
 		switch name {
 		case "":
-			if missing {
-				return ns, false, c.forgetGoneCollection(ctx, ns, copied)
+			if copied.Lost {
+				return ns, false, c.forgetGoneCollection(ctx, ns, copied.Bytes)
 			}
 
-			c.commitTask(ctx, ns, copied)
+			c.commitTask(ctx, ns, copied.Bytes)
 
 			return ns, false, nil
 
 		case ns.Collection:
 			lg.Infof("Collection %s is back under its name; copying it again", ns.Namespace)
 
-			c.forgetCopied(ns, copied)
+			c.forgetCopied(ns, copied.Bytes)
 
 		default:
-			return c.followRename(ctx, ns, name, copied)
+			return c.followRename(ctx, ns, name, copied.Bytes)
 		}
 	}
 }
 
-// copyOnce copies ns and returns the bytes of the copy left on the target. It
-// reports true when the collection didn't have its name for all of it: that copy
-// isn't whole, and the caller removes it or copies the collection again.
-func (c *Clone) copyOnce(
-	ctx context.Context, copyManager *CopyManager, abort func(error), ns namespaceInfo,
-) (uint64, bool, error) {
-	copied, err := c.doCollectionClone(ctx, copyManager, abort, ns)
-
-	if errors.As(err, &NamespaceNotFoundError{}) {
-		return copied, true, nil
-	}
-
-	if err != nil {
-		return 0, false, err
-	}
-
-	return copied, false, nil
-}
-
-// doCollectionClone copies one collection and returns the bytes it added to
-// copiedSize, so the caller can roll them back when the task fails. On the
-// first fatal progress error it aborts the attempt but keeps draining the
-// progress channel to closure, so no producer blocks on a send.
-func (c *Clone) doCollectionClone(
-	ctx context.Context,
-	copyManager *CopyManager,
-	abort func(error),
-	task namespaceInfo,
-) (uint64, error) {
+// copyOnce copies ns. A copy that is lost isn't whole, and the caller removes it
+// or copies the collection again.
+func (c *Clone) copyOnce(ctx context.Context, copyManager *CopyManager, ns namespaceInfo) (CopyResult, error) {
 	lg := log.Ctx(ctx) // the task's, which names ns
-	ns := task.Namespace
 
 	c.lock.Lock()
 	nsSize := c.sizeMap[ns.String()]
@@ -857,19 +804,58 @@ func (c *Clone) doCollectionClone(
 
 	startedAt := time.Now()
 
+	spec, err := c.beginCopy(ctx, ns)
+	if errors.As(err, &NamespaceNotFoundError{}) {
+		lg.Warnf("Collection %q not found during clone: %s", ns, err)
+
+		return CopyResult{Lost: true}, nil
+	}
+
+	if err != nil {
+		return CopyResult{}, err
+	}
+
+	progress := &copyProgress{lg: lg, ns: ns.Namespace, loggedAt: time.Now()}
+
+	copied, err := copyManager.Copy(ctx, ns.Namespace, spec, func(documents int, size uint64) {
+		c.copiedSize.Add(size)
+		progress.add(documents, size)
+	})
+
+	progress.logPending()
+
+	switch {
+	case errors.Is(err, context.Canceled):
+		lg.Warnf("Copy documents for collection %q is canceled: %s", ns, err)
+	case err != nil:
+		lg.Errorf(err, "Failed to copy documents for collection %q", ns) // QA matches this line
+	case !copied.Lost:
+		lg.With(log.Size(copied.Bytes), log.Count(copied.Documents), log.Elapsed(time.Since(startedAt))).
+			Infof("Collection %q cloned: %s in %s (%d documents processed)",
+				ns, humanize.Bytes(copied.Bytes),
+				time.Since(startedAt).Round(time.Second), copied.Documents)
+	}
+
+	return copied, err
+}
+
+// beginCopy creates the target collection for the copy of ns, records in the
+// catalog what is copied into it, and returns the source collection to read. It
+// returns [NamespaceNotFoundError] when the source collection isn't under ns.
+func (c *Clone) beginCopy(ctx context.Context, ns namespaceInfo) (*mdb.CollectionSpecification, error) {
 	capturedAt, err := c.captureCopyTime(ctx, ns.Database)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 
-	spec, err := c.taskCollectionSpec(ctx, task)
+	spec, err := c.taskCollectionSpec(ctx, ns)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 
-	err = c.createOnTarget(ctx, ns, spec)
+	err = c.createOnTarget(ctx, ns.Namespace, spec)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 
 	c.catalog.SetCollectionTimestamp(ctx, ns.Database, ns.Collection, capturedAt)
@@ -878,24 +864,7 @@ func (c *Clone) doCollectionClone(
 		c.catalog.SetCollectionUUID(ctx, ns.Database, ns.Collection, spec.UUID)
 	}
 
-	progress := &copyProgress{lg: lg, ns: ns, abort: abort, loggedAt: time.Now()}
-
-	for update := range copyManager.Start(ctx, ns, spec) {
-		if progress.add(update) {
-			c.copiedSize.Add(update.SizeBytes)
-		}
-	}
-
-	progress.logPending()
-
-	err = progress.err()
-	if err != nil {
-		return progress.size, err
-	}
-
-	progress.logCloned(time.Since(startedAt))
-
-	return progress.size, nil
+	return spec, nil
 }
 
 // captureCopyTime returns the cluster time at which the copy of a collection of
@@ -1321,97 +1290,23 @@ func (c *Clone) checkNoChunks(ctx context.Context, ns catalog.Namespace, uuid *b
 	return nil
 }
 
-// copyProgress adds up the progress updates of one collection's copy and
-// settles its outcome.
+// copyProgress logs the progress of one collection's copy.
 type copyProgress struct {
-	lg    log.Logger
-	ns    catalog.Namespace
-	abort func(error)
-
-	count int64
-	size  uint64
+	lg log.Logger
+	ns catalog.Namespace
 
 	// Progress since the last log line.
 	pendingCount int64
 	pendingSize  uint64
 	loggedAt     time.Time
-
-	// After the first fatal error the attempt is aborted and the channel is
-	// drained to closure: a producer parked on a send would otherwise pin the
-	// manager's collectionsWg and Close would never return. Later errors are
-	// the abort's own fallout; later byte counts are inserts that landed and
-	// are rolled back by the caller.
-	fatal error
-
-	// A collection that vanished under this name before its copy began or
-	// during it (renamed or dropped) is the task's own outcome, not the
-	// attempt's: the caller resolves it while the other collections keep
-	// copying.
-	notFound error
 }
 
-// add reports whether it counted update. An error after the fatal one is not.
-func (p *copyProgress) add(update CopyProgressUpdate) bool {
-	if update.Err != nil {
-		if p.fatal != nil {
-			return false
-		}
-
-		p.settle(update)
-	}
-
-	p.count += int64(update.Count)
-	p.size += update.SizeBytes
-	p.pendingCount += int64(update.Count)
-	p.pendingSize += update.SizeBytes
+func (p *copyProgress) add(documents int, size uint64) {
+	p.pendingCount += int64(documents)
+	p.pendingSize += size
 
 	if p.pendingSize >= humanize.GByte {
 		p.logPending()
-	}
-
-	return true
-}
-
-// settle records the outcome the error of update means for the copy, and aborts
-// the attempt on a fatal one.
-func (p *copyProgress) settle(update CopyProgressUpdate) {
-	lg, ns, err := p.lg, p.ns, update.Err
-
-	switch {
-	case mdb.IsCollectionDropped(err):
-		lg.Warnf("Collection %q has been dropped during clone: %s", ns, err)
-
-		p.notFound = errors.Wrap(NamespaceNotFoundError{ns.Database, ns.Collection}, ns.Collection)
-
-	case mdb.IsCollectionRenamed(err):
-		lg.Warnf("Collection %q has been renamed during clone: %s", ns, err)
-
-		// The copy is not whole, even if the source takes the rename back.
-		p.notFound = errors.Wrap(NamespaceNotFoundError{ns.Database, ns.Collection}, ns.Collection)
-
-	case errors.Is(err, catalog.ErrTimeseriesUnsupported):
-		lg.Warnf("Timeseries is not supported (%q)", ns)
-
-	case errors.As(err, &NamespaceNotFoundError{}):
-		lg.Warnf("Collection %q not found during clone: %s", ns, err)
-
-		p.notFound = errors.Wrap(err, ns.Collection)
-
-	default:
-		updateLog := lg.With(
-			log.Size(update.SizeBytes),
-			log.Count(int64(update.Count)),
-			log.Elapsed(time.Since(p.loggedAt)),
-		)
-
-		if errors.Is(err, context.Canceled) {
-			updateLog.Warnf("Copy documents for collection %q is canceled: %s", ns, err)
-		} else {
-			updateLog.Errorf(err, "Failed to copy documents for collection %q", ns)
-		}
-
-		p.fatal = errors.Wrap(err, ns.Collection)
-		p.abort(p.fatal)
 	}
 }
 
@@ -1432,24 +1327,6 @@ func (p *copyProgress) logPending() {
 	p.pendingSize = 0
 	p.pendingCount = 0
 	p.loggedAt = now
-}
-
-func (p *copyProgress) logCloned(elapsed time.Duration) {
-	p.lg.With(
-		log.Size(p.size),
-		log.Count(p.count),
-		log.Elapsed(elapsed),
-	).Infof("Collection %q cloned: %s in %s (%d documents processed)",
-		p.ns, humanize.Bytes(p.size),
-		elapsed.Round(time.Second), p.count)
-}
-
-func (p *copyProgress) err() error {
-	if p.fatal != nil {
-		return p.fatal
-	}
-
-	return p.notFound
 }
 
 var errMovedDuringClone = errors.New("movePrimary moved the database during the clone, " +

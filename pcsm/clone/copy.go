@@ -47,27 +47,21 @@ type CopyManager struct {
 	resolver sel.Resolver       // resolves the target database of a source database
 	options  CopyManagerOptions // user-defined options for the clone process
 
-	insertTaskCh  chan insertTask // channel for insert batch tasks
-	close         func()          // function to stop workers and clean up resources
-	collectionsWg sync.WaitGroup  // tracks active collections being processed
-	insertWg      sync.WaitGroup  // tracks insert workers until they exit
-	readSem       chan struct{}   // semaphore to limit concurrent read workers
+	insertTaskCh chan insertTask // channel for insert batch tasks
+	insertWg     sync.WaitGroup  // tracks insert workers until they exit
+	readSem      chan struct{}   // semaphore to limit concurrent read workers
 }
 
-// CopyGetCollSpecFunc defines a function type that retrieves a collection's specification,
-// including its type and options, required during the clone operation.
-type CopyGetCollSpecFunc func(ctx context.Context) (*mdb.CollectionSpecification, error)
-
-// CopyProgressUpdate represents the result of a clone operation update, including any error,
-// the size of data transferred in bytes, and the number of documents processed.
-type CopyProgressUpdate struct {
-	// Err is the error encountered during the operation, if any.
-	Err error
-	// SizeBytes is the size of documents processed in bytes.
-	SizeBytes uint64
-	// Count is the number of documents processed. A successful batch counts all
-	// its documents, including those that were already on the target.
-	Count int
+// CopyResult tells what a copy did to the target.
+type CopyResult struct {
+	// Documents is the number of documents of the batches that landed, those that
+	// were on the target already included.
+	Documents int64
+	// Bytes is the size of these documents.
+	Bytes uint64
+	// Lost reports that the name didn't hold the collection for every read, because
+	// of a drop or a rename. The copy isn't whole then.
+	Lost bool
 }
 
 // CopyManagerOptions configures the behavior of CopyManager.
@@ -138,15 +132,10 @@ func (o *CopyManagerOptions) applyDefaults() {
 }
 
 // NewCopyManager starts the insert workers of a clone attempt. A namespace given
-// to [CopyManager.Start] is a source namespace: its documents are read from the
+// to [CopyManager.Copy] is a source namespace: its documents are read from the
 // source and inserted into the same collection of the target database that
 // resolver gives for its database.
-func NewCopyManager(
-	ctx context.Context,
-	source, target *mongo.Client,
-	resolver sel.Resolver,
-	opts CopyManagerOptions,
-) *CopyManager {
+func NewCopyManager(source, target *mongo.Client, resolver sel.Resolver, opts CopyManagerOptions) *CopyManager {
 	opts.applyDefaults()
 
 	lg := log.New("copy")
@@ -160,8 +149,6 @@ func NewCopyManager(
 	}
 	lg.Infof("Config: ReadBatchSizeBytes: %d (%s)", opts.ReadBatchSizeBytes,
 		humanize.Bytes(uint64(opts.ReadBatchSizeBytes))) //nolint:gosec // applyDefaults raised it to the minimum.
-
-	insertCtx, cancelInsert := context.WithCancel(ctx)
 
 	cm := &CopyManager{
 		source:   source,
@@ -181,60 +168,46 @@ func NewCopyManager(
 			lg.Tracef("Insert Worker %d has started", id+1)
 
 			for t := range cm.insertTaskCh {
-				l := lg.With(nsAttrs(cm.resolver, t.Namespace)...)
-				cm.insertBatch(l.WithContext(insertCtx), t)
+				ctx := lg.With(nsAttrs(cm.resolver, t.session.ns)...).WithContext(t.session.insertCtx)
+				t.session.inserted(t.batch, cm.insertBatch(ctx, t.session.ns, t.batch))
 			}
-		})
-	}
-
-	var once sync.Once
-	cm.close = func() {
-		once.Do(func() {
-			cancelInsert()
-			cm.collectionsWg.Wait()
-			close(cm.readSem)
-			close(cm.insertTaskCh)
-			cm.insertWg.Wait()
 		})
 	}
 
 	return cm
 }
 
-// insertBatch inserts a batch of documents into the target collection: the
-// task's collection in the target database its source database resolves to.
-// Duplicate key errors do not fail the batch, and a successful batch reports
-// all its documents as processed. The result of the insertion is sent back via
-// the OnDone callback.
-func (cm *CopyManager) insertBatch(ctx context.Context, task insertTask) {
+// Close stops the insert workers. No [CopyManager.Copy] may be running.
+func (cm *CopyManager) Close() {
+	close(cm.insertTaskCh)
+	cm.insertWg.Wait()
+}
+
+// insertBatch inserts a batch of documents of source collection ns into the same
+// collection of the target database its source database resolves to. Duplicate
+// key errors do not fail the batch.
+func (cm *CopyManager) insertBatch(ctx context.Context, ns catalog.Namespace, batch readBatch) error {
 	zl := log.Ctx(ctx).Unwrap()
 
 	startedAt := time.Now()
 
-	collection := cm.target.Database(cm.resolver.Target(task.Namespace.Database)).
-		Collection(task.Namespace.Collection, options.Collection().SetWriteConcern(cm.options.WriteConcern))
+	collection := cm.target.Database(cm.resolver.Target(ns.Database)).
+		Collection(ns.Collection, options.Collection().SetWriteConcern(cm.options.WriteConcern))
 
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		_, err := collection.InsertMany(ctx, task.Documents, insertOptions)
+		_, err := collection.InsertMany(ctx, batch.Documents, insertOptions)
 
-		return errors.Wrapf(err, "insert batch: id %d, doc count %d", task.ID, len(task.Documents))
+		return errors.Wrapf(err, "insert batch: id %d, doc count %d", batch.ID, len(batch.Documents))
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-
-	count := len(task.Documents)
-
 	if err != nil {
 		var bulkError mongo.BulkWriteException
 		if !errors.As(err, &bulkError) || bulkError.WriteConcernError != nil {
-			task.OnDone(CopyProgressUpdate{Err: err})
-
-			return
+			return err //nolint:wrapcheck // Wrapped above.
 		}
 
 		for _, e := range bulkError.WriteErrors {
 			if !mongo.IsDuplicateKeyError(e) {
-				task.OnDone(CopyProgressUpdate{Err: err})
-
-				return
+				return err //nolint:wrapcheck // Wrapped above.
 			}
 		}
 
@@ -244,131 +217,110 @@ func (cm *CopyManager) insertBatch(ctx context.Context, task insertTask) {
 		// previous segment's last. They can't be told apart.
 		zl.Trace().
 			Str("err", err.Error()).
-			Uint32("id", task.ID).
-			Int("size_bytes", task.SizeBytes).
+			Uint32("id", batch.ID).
+			Int("size_bytes", batch.SizeBytes).
 			Int("duplicates", len(bulkError.WriteErrors)).
 			Dur("elapsed", time.Since(startedAt).Round(time.Millisecond)).
-			Msgf("insert batch %d", task.ID)
+			Msgf("insert batch %d", batch.ID)
 	}
 
 	elapsed := time.Since(startedAt)
 
 	zl.Trace().
-		Uint32("id", task.ID).
-		Int("size_bytes", task.SizeBytes).
-		Int("count", count).
+		Uint32("id", batch.ID).
+		Int("size_bytes", batch.SizeBytes).
+		Int("count", len(batch.Documents)).
 		Dur("elapsed", elapsed.Round(time.Millisecond)).
-		Msgf("inserted batch %d", task.ID)
+		Msgf("inserted batch %d", batch.ID)
 
-	metrics.AddCopyInsertSize(uint64(task.SizeBytes)) //nolint:gosec // A sum of lengths is not negative.
-	metrics.AddCopyInsertDocumentCount(len(task.Documents))
+	metrics.AddCopyInsertSize(uint64(batch.SizeBytes)) //nolint:gosec // A sum of lengths is not negative.
+	metrics.AddCopyInsertDocumentCount(len(batch.Documents))
 	metrics.SetCopyInsertBatchDurationSeconds(elapsed)
 
-	task.OnDone(CopyProgressUpdate{
-		SizeBytes: uint64(task.SizeBytes), //nolint:gosec // A sum of lengths is not negative.
-		Count:     count,
-	})
+	return nil
 }
 
-// Close gracefully stops all background workers and releases resources held by the CopyManager.
-// It waits for all active copy operations to complete before shutting down.
-func (cm *CopyManager) Close() {
-	cm.close()
-}
-
-// Start begins a copy operation for the specified namespace.
-// It launches asynchronous workers to read from the source collection and insert into the target
-// collection.
-// It returns a channel of CopyProgressUpdate values that report progress or errors from the
-// operation.
-func (cm *CopyManager) Start(
+// Copy copies the documents of the collection spec describes from ns, and returns
+// once every read and insert of it has ended. Without an error every batch it read
+// has landed, also when the collection is lost: none can land after the caller
+// removed the copy. The first error ends the reads and the inserts.
+//
+// onInsert gets the number of documents and the size in bytes of each batch that
+// landed, one batch at a time.
+func (cm *CopyManager) Copy(
 	ctx context.Context,
-	namespace catalog.Namespace,
+	ns catalog.Namespace,
 	spec *mdb.CollectionSpecification,
-) <-chan CopyProgressUpdate {
-	progressUpdateCh := make(chan CopyProgressUpdate)
-
-	cm.collectionsWg.Add(1)
-	go func() {
-		defer func() {
-			close(progressUpdateCh)
-			cm.collectionsWg.Done()
-		}()
-
-		lg := log.New("copy").With(nsAttrs(cm.resolver, namespace)...)
-		err := cm.copyCollection(lg.WithContext(ctx), namespace, spec, progressUpdateCh)
-		if err != nil {
-			progressUpdateCh <- CopyProgressUpdate{Err: err}
-		}
-	}()
-
-	return progressUpdateCh
-}
-
-func (cm *CopyManager) copyCollection(
-	ctx context.Context,
-	namespace catalog.Namespace,
-	spec *mdb.CollectionSpecification,
-	progressUpdateCh chan<- CopyProgressUpdate,
-) error {
+	onInsert func(documents int, size uint64),
+) (CopyResult, error) {
 	switch spec.Type {
 	case mdb.TypeTimeseries:
-		return catalog.ErrTimeseriesUnsupported
+		return CopyResult{}, catalog.ErrTimeseriesUnsupported
 	case mdb.TypeView:
-		return nil
+		return CopyResult{}, nil
 	}
 
-	isCapped, _ := spec.Options.Lookup("capped").BooleanOK()
+	ctx = log.New("copy").With(nsAttrs(cm.resolver, ns)...).WithContext(ctx)
 
-	session := newCollectionCopySession(ctx, namespace, isCapped)
+	session := newCollectionCopySession(ctx, ns, spec, onInsert)
+	defer session.cancelInserts()
 
-	var nextSegment nextSegmentFunc
+	nextSegment, err := cm.openSegments(ctx, session, spec)
+	switch {
+	case errors.Is(err, errEOC):
+		return CopyResult{}, nil
 
-	if isCapped { //nolint:nestif // Each branch creates its segmenter; both stop at an empty collection.
-		segmenter, err := NewCappedSegmenter(ctx,
-			cm.source, namespace, spec.UUID, cm.options.ReadBatchSizeBytes)
-		if err != nil {
-			if errors.Is(err, errEOC) {
-				return nil
-			}
+	case err != nil:
+		session.readFailed(errors.Wrap(err, "create segmenter"))
 
-			return errors.Wrap(err, "create capped segmenter")
-		}
+	default:
+		log.Ctx(ctx).Infof("Copying collection %s.%s", ns.Database, ns.Collection)
 
-		nextSegment = segmenter.Next
-	} else {
-		segmenter, err := NewSegmenter(ctx, cm.source, namespace, spec.UUID, SegmentOptions{
-			SegmentSizeBytes: cm.options.SegmentSizeBytes,
-			BatchSizeBytes:   cm.options.ReadBatchSizeBytes,
-			AutoSegmentCount: cm.options.NumReadWorkers,
-		})
-		if err != nil {
-			if errors.Is(err, errEOC) {
-				return nil
-			}
+		//nolint:contextcheck // The dispatcher takes its context from the session.
+		go cm.runReadDispatcher(session, nextSegment)
+		go cm.runInsertDispatcher(session)
 
-			return errors.Wrap(err, "create segmenter")
-		}
-
-		nextSegment = segmenter.Next
-
-		session.activeSegmentsWg.Add(1)
-
-		go segmenter.sendNaNIDDocs(session)
+		session.waitAndCleanup()
 	}
 
-	log.Ctx(ctx).Infof("Copying collection %s.%s", namespace.Database, namespace.Collection)
+	if session.err != nil {
+		return session.result, session.err
+	}
 
-	//nolint:contextcheck // The dispatcher inherits this collection's context through session.ctx.
-	go cm.runReadDispatcher(session, nextSegment, progressUpdateCh)
-	go cm.runInsertDispatcher(session, progressUpdateCh)
+	// Normal exhaustion also ends the session, so only the caller's context tells
+	// a finished copy from a canceled one: a cancel landing between segments ends
+	// the copy without any producer reporting an error.
+	return session.result, errors.Wrap(ctx.Err(), "copy collection")
+}
 
-	session.waitAndCleanup()
+// openSegments returns what gives the segments of the session's collection in
+// turn. It returns errEOC when the collection is empty.
+func (cm *CopyManager) openSegments(
+	ctx context.Context, session *collectionCopySession, spec *mdb.CollectionSpecification,
+) (nextSegmentFunc, error) {
+	if session.isCapped {
+		segmenter, err := NewCappedSegmenter(ctx, cm.source, session.ns, spec.UUID, cm.options.ReadBatchSizeBytes)
+		if err != nil {
+			return nil, err
+		}
 
-	// Normal exhaustion also cancels the session, so only the collection
-	// context tells a finished copy from a canceled one: a cancel landing
-	// between segments ends the copy without any producer reporting an error.
-	return errors.Wrap(ctx.Err(), "copy collection")
+		return segmenter.Next, nil
+	}
+
+	segmenter, err := NewSegmenter(ctx, cm.source, session.ns, spec.UUID, SegmentOptions{
+		SegmentSizeBytes: cm.options.SegmentSizeBytes,
+		BatchSizeBytes:   cm.options.ReadBatchSizeBytes,
+		AutoSegmentCount: cm.options.NumReadWorkers,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	session.activeSegmentsWg.Add(1)
+
+	go segmenter.sendNaNIDDocs(session)
+
+	return segmenter.Next, nil
 }
 
 // runReadDispatcher manages segment distribution to read workers.
@@ -378,7 +330,6 @@ func (cm *CopyManager) copyCollection(
 func (cm *CopyManager) runReadDispatcher(
 	session *collectionCopySession,
 	nextSegment nextSegmentFunc,
-	progressUpdateCh chan<- CopyProgressUpdate,
 ) {
 	defer close(session.dispatcherDone)
 
@@ -399,23 +350,19 @@ func (cm *CopyManager) runReadDispatcher(
 		if err != nil {
 			<-cm.readSem
 
-			switch {
-			case errors.Is(err, errEOC):
+			if errors.Is(err, errEOC) {
 				session.activeSegmentsWg.Wait() // wait all readers finish
-			case errors.Is(err, context.Canceled):
-				return // read stopped. progress channel could be already closed
-			default:
-				progressUpdateCh <- CopyProgressUpdate{Err: errors.Wrap(err, "next segment")}
+				session.cancelReads()
+			} else {
+				session.readFailed(errors.Wrap(err, "next segment"))
 			}
-
-			session.cancel()
 
 			return
 		}
 
 		session.activeSegmentsWg.Add(1)
 
-		go cm.runReadWorker(ctx, session, cursor, progressUpdateCh)
+		go cm.runReadWorker(ctx, session, cursor)
 
 		if session.isCapped {
 			// For capped collections, wait for each segment to complete
@@ -432,7 +379,6 @@ func (cm *CopyManager) runReadWorker(
 	ctx context.Context,
 	session *collectionCopySession,
 	cursor *mongo.Cursor,
-	progressUpdateCh chan<- CopyProgressUpdate,
 ) {
 	defer func() {
 		<-cm.readSem
@@ -446,38 +392,27 @@ func (cm *CopyManager) runReadWorker(
 	}()
 
 	err := session.readSegment(ctx, cursor)
-	if errors.Is(err, context.Canceled) && session.ctx.Err() != nil {
-		return // Another reader reported why it stopped the session, or copyCollection reports the cancel.
-	}
-
 	if err != nil {
-		progressUpdateCh <- CopyProgressUpdate{Err: errors.Wrap(err, "read worker")}
-
-		session.cancel()
+		session.readFailed(errors.Wrap(err, "read worker"))
 	}
 }
 
 // runInsertDispatcher receives read batches and dispatches them to the insert worker pool.
 // For capped collections, it waits for each insert to complete before processing the next
 // batch to maintain document order.
-func (cm *CopyManager) runInsertDispatcher(
-	session *collectionCopySession,
-	progressUpdateCh chan<- CopyProgressUpdate,
-) {
+func (cm *CopyManager) runInsertDispatcher(session *collectionCopySession) {
 	defer close(session.allBatchesSentCh)
 
 	for batch := range session.readBatchCh {
 		session.activeInsertsWg.Add(1)
 
-		cm.insertTaskCh <- insertTask{
-			Namespace: session.ns,
-			ID:        batch.ID,
-			SizeBytes: batch.SizeBytes,
-			Documents: batch.Documents,
-			OnDone: func(update CopyProgressUpdate) {
-				progressUpdateCh <- update
-				session.activeInsertsWg.Done()
-			},
+		// The inserts of other collections can hold every worker for as long as the
+		// target stalls. A copy that failed must not wait for one: the other
+		// copies are canceled once it returned.
+		select {
+		case cm.insertTaskCh <- insertTask{session: session, batch: batch}:
+		case <-session.insertCtx.Done():
+			session.activeInsertsWg.Done()
 		}
 
 		if session.isCapped {
@@ -509,13 +444,28 @@ type collectionCopySession struct {
 	batchID   atomic.Uint32 // unique batch ID generator
 	segmentID atomic.Uint32 // unique segment ID generator
 
-	// Lifecycle
-	ctx    context.Context //nolint:containedctx // ctx is needed for session lifecycle management
-	cancel context.CancelFunc
+	// The reads run on ctx, the inserts on insertCtx, its parent. A lost collection
+	// ends only the reads.
+	ctx           context.Context //nolint:containedctx // The session's goroutines share its lifetime.
+	cancelReads   context.CancelFunc
+	insertCtx     context.Context //nolint:containedctx // See ctx.
+	cancelInserts context.CancelFunc
+
+	lock     sync.Mutex
+	onInsert func(documents int, size uint64)
+	result   CopyResult
+	err      error // the first one
 }
 
-func newCollectionCopySession(ctx context.Context, ns catalog.Namespace, isCapped bool) *collectionCopySession {
-	sessionCtx, cancel := context.WithCancel(ctx)
+func newCollectionCopySession(
+	ctx context.Context,
+	ns catalog.Namespace,
+	spec *mdb.CollectionSpecification,
+	onInsert func(documents int, size uint64),
+) *collectionCopySession {
+	insertCtx, cancelInserts := context.WithCancel(ctx)
+	readCtx, cancelReads := context.WithCancel(insertCtx)
+	isCapped, _ := spec.Options.Lookup("capped").BooleanOK()
 
 	return &collectionCopySession{
 		ns:               ns,
@@ -525,9 +475,64 @@ func newCollectionCopySession(ctx context.Context, ns catalog.Namespace, isCappe
 		dispatcherDone:   make(chan struct{}),
 		activeSegmentsWg: &sync.WaitGroup{},
 		activeInsertsWg:  &sync.WaitGroup{},
-		ctx:              sessionCtx,
-		cancel:           cancel,
+		ctx:              readCtx,
+		cancelReads:      cancelReads,
+		insertCtx:        insertCtx,
+		cancelInserts:    cancelInserts,
+		onInsert:         onInsert,
 	}
+}
+
+// readFailed ends the reads for err: the collection is lost, or the copy fails.
+func (s *collectionCopySession) readFailed(err error) {
+	if errors.Is(err, context.Canceled) && s.ctx.Err() != nil {
+		return // Another worker reported why the reads ended, or Copy reports the cancel.
+	}
+
+	if !mdb.IsCollectionDropped(err) && !mdb.IsCollectionRenamed(err) && !errors.As(err, &NamespaceNotFoundError{}) {
+		s.fail(err)
+
+		return
+	}
+
+	log.Ctx(s.ctx).Warnf("Collection %q was dropped or renamed during clone: %s", s.ns, err)
+
+	s.lock.Lock()
+	s.result.Lost = true
+	s.lock.Unlock()
+
+	s.cancelReads()
+}
+
+// inserted takes the outcome of the insert of batch.
+func (s *collectionCopySession) inserted(batch readBatch, err error) {
+	defer s.activeInsertsWg.Done()
+
+	if err != nil {
+		s.fail(err)
+
+		return
+	}
+
+	size := uint64(batch.SizeBytes) //nolint:gosec // A sum of lengths is not negative.
+
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	s.result.Documents += int64(len(batch.Documents))
+	s.result.Bytes += size
+	s.onInsert(len(batch.Documents), size)
+}
+
+// fail ends the reads and the inserts. Later errors are what that causes.
+func (s *collectionCopySession) fail(err error) {
+	s.lock.Lock()
+	if s.err == nil {
+		s.err = err
+	}
+	s.lock.Unlock()
+
+	s.cancelInserts()
 }
 
 // nextBatchID returns the next unique batch ID for this session.
@@ -631,12 +636,8 @@ type readBatch struct {
 
 // insertTask represents a batch of documents to be inserted into the target collection.
 type insertTask struct {
-	Namespace catalog.Namespace
-	ID        uint32
-	Documents []any
-	SizeBytes int
-
-	OnDone func(CopyProgressUpdate)
+	session *collectionCopySession
+	batch   readBatch
 }
 
 //nolint:gochecknoglobals // Read-only; the driver takes options as a pointer.
