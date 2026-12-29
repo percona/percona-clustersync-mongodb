@@ -6,8 +6,9 @@ import bson
 import requests
 from pymongo import MongoClient
 
-# default HTTP request read timeout (in seconds)
-DFL_REQ_TIMEOUT = 5
+# default HTTP request read timeout (in seconds). Must exceed the server's
+# ServerResponseTimeout (5s): without a target primary, /status takes that long.
+DFL_REQ_TIMEOUT = 10
 
 
 class WaitTimeoutError(Exception):
