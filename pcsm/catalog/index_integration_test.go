@@ -18,6 +18,50 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
 
+func TestCreateIndexes_Version1(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		opts CreateCollectionOptions
+	}{
+		{name: "simple"},
+		{name: "collated", opts: CreateCollectionOptions{Collation: mustMarshal(t, bson.D{{"locale", "en"}})}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			client := connectToMongoDB(t)
+			defer func() { _ = client.Disconnect(ctx) }()
+
+			db := testDB + "_create_v1_" + tt.name
+			coll := "users"
+			indexName := "email_1"
+			defer func() { _ = client.Database(db).Drop(ctx) }()
+
+			cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+			require.NoError(t, cat.CreateCollection(ctx, db, coll, &tt.opts))
+
+			err := cat.CreateIndexes(ctx, db, coll, []*mdb.IndexSpecification{{
+				Name:         indexName,
+				KeysDocument: mustMarshal(t, bson.D{{"email", 1}}),
+				Version:      1,
+			}})
+			require.NoError(t, err)
+
+			require.False(t, catalogIndexByName(t, cat, db, coll, indexName).Unsuccessful())
+
+			created := listedIndexByName(t, ctx, client, db, coll, indexName)
+			require.NotNil(t, created)
+			require.EqualValues(t, 1, created.Version)
+			require.Nil(t, created.Collation)
+		})
+	}
+}
+
 func TestFinalizeUnsuccessfulIndexes_RecreatesCurrentSourceSpec(t *testing.T) {
 	t.Parallel()
 

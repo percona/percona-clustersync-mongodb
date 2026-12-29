@@ -254,10 +254,14 @@ def test_modify_unhide(t: Testing, phase: Runner.Phase):
 
 
 @pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
-def test_modify_ttl(t: Testing, phase: Runner.Phase):
-    index_name = t.source["db_1"]["coll_1"].create_index({"i": 1}, expireAfterSeconds=123)
+@pytest.mark.parametrize("version", [1, 2])
+def test_modify_ttl(t: Testing, phase: Runner.Phase, version: int):
+    index_name = t.source["db_1"]["coll_1"].create_index(
+        {"i": 1}, expireAfterSeconds=123, v=version
+    )
 
     indexes = t.source["db_1"]["coll_1"].index_information()
+    assert indexes[index_name]["v"] == version
     assert indexes[index_name]["expireAfterSeconds"] == 123
 
     with t.run(phase):
