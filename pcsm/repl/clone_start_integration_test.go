@@ -77,12 +77,18 @@ func TestCloneThenRepl_CreateOpenAtCloneStart(t *testing.T) {
 					require.NoError(t, createCloneStartCollection(ctx, f.target, f.db, "en", "old", "stale"))
 				}
 
-				inventory := make(chan struct{})
-				listed := sync.OnceFunc(func() { close(inventory) })
+				// The clone waits for the create, or lists its inventory without it.
+				pastStart := make(chan struct{})
+				reached := sync.OnceFunc(func() { close(pastStart) })
 				cloneSource := connectReplTestClient(ctx, t, sourceURI, &event.CommandMonitor{
+					Started: func(_ context.Context, e *event.CommandStartedEvent) {
+						if waitsForOpenWrites(e) {
+							reached()
+						}
+					},
 					Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) {
 						if e.CommandName == "listDatabases" {
-							listed()
+							reached()
 						}
 					},
 				})
@@ -104,11 +110,7 @@ func TestCloneThenRepl_CreateOpenAtCloneStart(t *testing.T) {
 				f.insert(ctx, source, f.control, "marker", "clock")
 				releaseNote()
 
-				// A clone that doesn't wait for the create lists its inventory now.
-				select {
-				case <-inventory:
-				case <-time.After(time.Second):
-				}
+				awaitSignal(ctx, t, pastStart, "the clone neither waited nor listed its inventory")
 				releaseCreate()
 				require.NoError(t, awaitSignal(ctx, t, created, "the held create did not finish"))
 				require.NoError(t, awaitSignal(ctx, t, started, "the clone did not start"))
@@ -220,40 +222,27 @@ func TestCloneThenRepl_DDLOpenAtCollectionCopy(t *testing.T) {
 				// Empty, so that createIndexes builds the index in one step.
 				require.NoError(t, createCloneStartCollection(ctx, source, f.db, "fr", "x"))
 
-				// Each copy captures its cluster time with a ping. All of them wait
-				// here until the DDL is held.
-				capturing := make(chan struct{})
-				reached := sync.OnceFunc(func() { close(capturing) })
-				held := make(chan struct{})
-				var armed atomic.Bool
-				cloneSource := connectReplTestClient(ctx, t, sourceURI, &event.CommandMonitor{
-					Started: func(ctx context.Context, e *event.CommandStartedEvent) {
-						if !armed.Load() || e.CommandName != "ping" {
-							return
-						}
-						reached()
-						select {
-						case <-held:
-						case <-ctx.Done():
-						}
-					},
-				})
+				// All copies wait here until the DDL is held.
+				gate := newCopyGate()
+				cloneSource := connectReplTestClient(ctx, t, sourceURI, gate.monitor())
 				c := newCloneStartClone(cloneSource, f, f.db+".*")
 				awaitDDL, releaseDDL := holdAtFailpoint(ctx, t, source, openDDLFailpoint,
 					bson.D{{Key: "collectionNS", Value: f.db + ".a"}})
 
-				armed.Store(true)
+				gate.armed.Store(true)
 				require.NoError(t, c.Start(ctx))
-				awaitSignal(ctx, t, capturing, "the clone did not capture a cluster time")
+				awaitSignal(ctx, t, gate.capturing, "the clone did not capture a cluster time")
 				done := make(chan error, 1)
 				go func() { done <- tc.run(ctx, source.Database(f.db)) }()
 				awaitDDL()
-				close(held)
+				close(gate.opened)
 
-				// A clone that doesn't wait for the DDL finishes the copy now.
+				// The copy waits for the DDL, or the clone finishes without it.
 				select {
+				case <-gate.waiting:
 				case <-c.Done():
-				case <-time.After(time.Second):
+				case <-ctx.Done():
+					require.FailNow(t, "the clone neither waited nor finished", ctx.Err().Error())
 				}
 				releaseDDL()
 				require.NoError(t, awaitSignal(ctx, t, done, "the held DDL did not finish"))
@@ -407,6 +396,53 @@ func newCloneStartCloneWithOptions(
 ) *clone.Clone {
 	return clone.NewClone(source, f.target, f.cat,
 		sel.Unmapped(sel.NewScope([]string{include, f.control + ".marker"}, nil)), opts, false)
+}
+
+// copyGate holds the copies of a clone where each captures its cluster time, with
+// a ping, until opened is closed.
+type copyGate struct {
+	armed     atomic.Bool // the gate lets every ping through before
+	opened    chan struct{}
+	capturing chan struct{} // closed once a copy is held
+	waiting   chan struct{} // closed once a copy that was let through waits for open writes
+}
+
+func newCopyGate() *copyGate {
+	return &copyGate{
+		opened:    make(chan struct{}),
+		capturing: make(chan struct{}),
+		waiting:   make(chan struct{}),
+	}
+}
+
+// monitor returns the monitor for the clone's source client.
+func (g *copyGate) monitor() *event.CommandMonitor {
+	capturing := sync.OnceFunc(func() { close(g.capturing) })
+	waiting := sync.OnceFunc(func() { close(g.waiting) })
+	var captured atomic.Bool // false for the wait before the clone inventory
+
+	return &event.CommandMonitor{Started: func(ctx context.Context, e *event.CommandStartedEvent) {
+		if captured.Load() && waitsForOpenWrites(e) {
+			waiting()
+		}
+		if !g.armed.Load() || e.CommandName != "ping" {
+			return
+		}
+		capturing()
+		select {
+		case <-g.opened:
+			captured.Store(true)
+		case <-ctx.Done():
+		}
+	}}
+}
+
+// waitsForOpenWrites tells the note of [mdb.WaitForOpenWrites] from the one that
+// advances the cluster time, which waits for nothing on a source with w: 1.
+func waitsForOpenWrites(cmd *event.CommandStartedEvent) bool {
+	w, _ := cmd.Command.Lookup("writeConcern", "w").StringValueOK()
+
+	return cmd.CommandName == "appendOplogNote" && w == "majority"
 }
 
 // holdAtFailpoint arms failpoint name. await returns once a command is held at
