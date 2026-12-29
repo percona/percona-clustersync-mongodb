@@ -654,9 +654,7 @@ def test_clone_with_nan_id_document(t: Testing):
         r.start()
         r.wait_for_clone_completed()
 
-    sourceDocCount = t.source["db_1"]["coll_1"].count_documents({})
-    targetDocCount = t.target["db_1"]["coll_1"].count_documents({})
-    assert sourceDocCount == targetDocCount
+    t.compare_all()
 
 
 def test_clone_with_nan_id_document_multi_id_types(t: Testing):
@@ -675,9 +673,7 @@ def test_clone_with_nan_id_document_multi_id_types(t: Testing):
         r.start()
         r.wait_for_clone_completed()
 
-    sourceDocCount = t.source["db_1"]["coll_1"].count_documents({})
-    targetDocCount = t.target["db_1"]["coll_1"].count_documents({})
-    assert sourceDocCount == targetDocCount
+    t.compare_all()
 
 
 @pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])

@@ -96,8 +96,8 @@ func TestVacate_ChecksTheTargetNamespaceOfTheMove(t *testing.T) {
 		// whether the migration sharded it.
 		copies map[string]*bson.Binary
 		shard  map[string]bool
-		// lookups are the source's answers, in order: the name of the moved
-		// collection, then the name of the one in the way.
+		// lookups are the source's answers, in order: to the lookup of the moved
+		// collection, then to that of the one in the way.
 		lookups     []bson.D
 		wantErr     string
 		wantRenamed []string
@@ -105,7 +105,7 @@ func TestVacate_ChecksTheTargetNamespaceOfTheMove(t *testing.T) {
 		{
 			name:    "a copy in the way at a name too long for the target",
 			copies:  map[string]*bson.Binary{"a.c": moved, "a." + overBoth: inTheWay},
-			lookups: []bson.D{mockCollectionNamed(overBoth, moved), mockCollectionNamed("", nil)},
+			lookups: append(mockSettledName(overBoth, moved), mockSettledName("", nil)...),
 			wantErr: "is 256 bytes long, the limit is 255",
 		},
 		{
@@ -113,21 +113,21 @@ func TestVacate_ChecksTheTargetNamespaceOfTheMove(t *testing.T) {
 			targetSharded: true,
 			copies:        map[string]*bson.Binary{"a.c": moved},
 			shard:         map[string]bool{"a.c": true},
-			lookups:       []bson.D{mockCollectionNamed(shardedOnly, moved)},
+			lookups:       mockSettledName(shardedOnly, moved),
 			wantErr:       "is 241 bytes long, the limit is 235",
 		},
 		{
 			name:          "an unsharded copy at the same name",
 			targetSharded: true,
 			copies:        map[string]*bson.Binary{"a.c": moved},
-			lookups:       []bson.D{mockCollectionNamed(shardedOnly, moved)},
+			lookups:       mockSettledName(shardedOnly, moved),
 			wantRenamed:   []string{"a.c -> a." + shardedOnly},
 		},
 		{
 			name:        "a sharded copy on a replica set target",
 			copies:      map[string]*bson.Binary{"a.c": moved},
 			shard:       map[string]bool{"a.c": true},
-			lookups:     []bson.D{mockCollectionNamed(shardedOnly, moved)},
+			lookups:     mockSettledName(shardedOnly, moved),
 			wantRenamed: []string{"a.c -> a." + shardedOnly},
 		},
 	} {
@@ -142,11 +142,12 @@ func TestVacate_ChecksTheTargetNamespaceOfTheMove(t *testing.T) {
 
 			err := c.vacateForeignCopy(t.Context(), catalog.Namespace{Database: "a", Collection: "c"}, task)
 
-			lookups := 0
+			var asked []string
 			for _, cmd := range sent.all() {
-				require.Equal(t, "listCollections", cmd.Name, "the source is asked for the name only")
-				lookups++
+				asked = append(asked, cmd.Name)
 			}
+			require.Equal(t, []string{"listCollections", "appendOplogNote", "listCollections"}, asked,
+				"the source is asked for the settled name of the moved collection only")
 
 			if tt.wantErr == "" {
 				require.NoError(t, err)
@@ -158,7 +159,6 @@ func TestVacate_ChecksTheTargetNamespaceOfTheMove(t *testing.T) {
 
 			require.ErrorContains(t, err, "check target namespaces: invalid namespace mapping")
 			require.ErrorContains(t, err, tt.wantErr)
-			assert.Equal(t, 1, lookups, "the copy in the way was looked up")
 			assert.Empty(t, cat.dropped, "a copy was dropped")
 			assert.Empty(t, cat.renamed, "a copy was moved")
 		})
@@ -177,9 +177,9 @@ func TestVacate_LookupRetryLogsItsHop(t *testing.T) {
 	require.NoError(t, err)
 
 	task, moved, inTheWay := testUUID(1), testUUID(2), testUUID(3)
-	source, _ := newWireMockClient(t, mockCollectionNamed("d", moved), bson.D{
+	source, _ := newWireMockClient(t, append(mockSettledName("d", moved), bson.D{
 		{"ok", 0}, {"code", 117}, {"codeName", "ConflictingOperationInProgress"}, {"errmsg", "conflicting"},
-	})
+	})...)
 	cat := &vacateCatalog{
 		uuids:   map[string]*bson.Binary{"a.c": moved, "a.d": inTheWay},
 		sharded: map[string]bool{},
@@ -223,7 +223,8 @@ func TestVacate_EachHopLogsItsOwnNamespace(t *testing.T) {
 	require.NoError(t, err)
 
 	task, moved, inTheWay := testUUID(1), testUUID(2), testUUID(3)
-	source, _ := newWireMockClient(t, mockCollectionNamed("d", moved), mockCollectionNamed("", nil))
+	source, _ := newWireMockClient(t, append(append(mockSettledName("d", moved), mockSettledName("", nil)...),
+		mockCursor("config.databases"))...) // a.d is gone, and no movePrimary ran
 	cat := &vacateCatalog{
 		uuids:   map[string]*bson.Binary{"a.c": moved, "a.d": inTheWay},
 		sharded: map[string]bool{},
@@ -270,6 +271,12 @@ func testUUID(b byte) *bson.Binary {
 	data[15] = b
 
 	return &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: data}
+}
+
+// mockSettledName is the source's answers to a lookup that settles: the same
+// name before and after the wait for open writes.
+func mockSettledName(name string, uuid *bson.Binary) []bson.D {
+	return []bson.D{mockCollectionNamed(name, uuid), mockOK(), mockCollectionNamed(name, uuid)}
 }
 
 // mockCollectionNamed is the source's answer to a lookup of a collection by

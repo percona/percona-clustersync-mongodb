@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,27 +47,21 @@ type CopyManager struct {
 	resolver sel.Resolver       // resolves the target database of a source database
 	options  CopyManagerOptions // user-defined options for the clone process
 
-	insertTaskCh  chan insertTask // channel for insert batch tasks
-	close         func()          // function to stop workers and clean up resources
-	collectionsWg sync.WaitGroup  // tracks active collections being processed
-	insertWg      sync.WaitGroup  // tracks insert workers until they exit
-	readSem       chan struct{}   // semaphore to limit concurrent read workers
+	insertTaskCh chan insertTask // channel for insert batch tasks
+	insertWg     sync.WaitGroup  // tracks insert workers until they exit
+	readSem      chan struct{}   // semaphore to limit concurrent read workers
 }
 
-// CopyGetCollSpecFunc defines a function type that retrieves a collection's specification,
-// including its type and options, required during the clone operation.
-type CopyGetCollSpecFunc func(ctx context.Context) (*mdb.CollectionSpecification, error)
-
-// CopyProgressUpdate represents the result of a clone operation update, including any error,
-// the size of data transferred in bytes, and the number of documents processed.
-type CopyProgressUpdate struct {
-	// Err is the error encountered during the operation, if any.
-	Err error
-	// SizeBytes is the size of documents processed in bytes.
-	SizeBytes uint64
-	// Count is the number of documents processed. A successful batch counts all
-	// its documents, including those that were already on the target.
-	Count int
+// CopyResult tells what a copy did to the target.
+type CopyResult struct {
+	// Documents is the number of documents of the batches that landed, those that
+	// were on the target already included.
+	Documents int64
+	// Bytes is the size of these documents.
+	Bytes uint64
+	// Lost reports that the name didn't hold the collection for every read, because
+	// of a drop or a rename. The copy isn't whole then.
+	Lost bool
 }
 
 // CopyManagerOptions configures the behavior of CopyManager.
@@ -139,15 +132,10 @@ func (o *CopyManagerOptions) applyDefaults() {
 }
 
 // NewCopyManager starts the insert workers of a clone attempt. A namespace given
-// to [CopyManager.Start] is a source namespace: its documents are read from the
+// to [CopyManager.Copy] is a source namespace: its documents are read from the
 // source and inserted into the same collection of the target database that
 // resolver gives for its database.
-func NewCopyManager(
-	ctx context.Context,
-	source, target *mongo.Client,
-	resolver sel.Resolver,
-	opts CopyManagerOptions,
-) *CopyManager {
+func NewCopyManager(source, target *mongo.Client, resolver sel.Resolver, opts CopyManagerOptions) *CopyManager {
 	opts.applyDefaults()
 
 	lg := log.New("copy")
@@ -161,8 +149,6 @@ func NewCopyManager(
 	}
 	lg.Infof("Config: ReadBatchSizeBytes: %d (%s)", opts.ReadBatchSizeBytes,
 		humanize.Bytes(uint64(opts.ReadBatchSizeBytes))) //nolint:gosec // applyDefaults raised it to the minimum.
-
-	insertCtx, cancelInsert := context.WithCancel(ctx)
 
 	cm := &CopyManager{
 		source:   source,
@@ -182,60 +168,46 @@ func NewCopyManager(
 			lg.Tracef("Insert Worker %d has started", id+1)
 
 			for t := range cm.insertTaskCh {
-				l := lg.With(nsAttrs(cm.resolver, t.Namespace)...)
-				cm.insertBatch(l.WithContext(insertCtx), t)
+				ctx := lg.With(nsAttrs(cm.resolver, t.session.ns)...).WithContext(t.session.insertCtx)
+				t.session.inserted(t.batch, cm.insertBatch(ctx, t.session.ns, t.batch))
 			}
-		})
-	}
-
-	var once sync.Once
-	cm.close = func() {
-		once.Do(func() {
-			cancelInsert()
-			cm.collectionsWg.Wait()
-			close(cm.readSem)
-			close(cm.insertTaskCh)
-			cm.insertWg.Wait()
 		})
 	}
 
 	return cm
 }
 
-// insertBatch inserts a batch of documents into the target collection: the
-// task's collection in the target database its source database resolves to.
-// Duplicate key errors do not fail the batch, and a successful batch reports
-// all its documents as processed. The result of the insertion is sent back via
-// the OnDone callback.
-func (cm *CopyManager) insertBatch(ctx context.Context, task insertTask) {
+// Close stops the insert workers. No [CopyManager.Copy] may be running.
+func (cm *CopyManager) Close() {
+	close(cm.insertTaskCh)
+	cm.insertWg.Wait()
+}
+
+// insertBatch inserts a batch of documents of source collection ns into the same
+// collection of the target database its source database resolves to. Duplicate
+// key errors do not fail the batch.
+func (cm *CopyManager) insertBatch(ctx context.Context, ns catalog.Namespace, batch readBatch) error {
 	zl := log.Ctx(ctx).Unwrap()
 
 	startedAt := time.Now()
 
-	collection := cm.target.Database(cm.resolver.Target(task.Namespace.Database)).
-		Collection(task.Namespace.Collection, options.Collection().SetWriteConcern(cm.options.WriteConcern))
+	collection := cm.target.Database(cm.resolver.Target(ns.Database)).
+		Collection(ns.Collection, options.Collection().SetWriteConcern(cm.options.WriteConcern))
 
 	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		_, err := collection.InsertMany(ctx, task.Documents, insertOptions)
+		_, err := collection.InsertMany(ctx, batch.Documents, insertOptions)
 
-		return errors.Wrapf(err, "insert batch: id %d, doc count %d", task.ID, len(task.Documents))
+		return errors.Wrapf(err, "insert batch: id %d, doc count %d", batch.ID, len(batch.Documents))
 	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-
-	count := len(task.Documents)
-
 	if err != nil {
 		var bulkError mongo.BulkWriteException
 		if !errors.As(err, &bulkError) || bulkError.WriteConcernError != nil {
-			task.OnDone(CopyProgressUpdate{Err: err})
-
-			return
+			return err //nolint:wrapcheck // Wrapped above.
 		}
 
 		for _, e := range bulkError.WriteErrors {
 			if !mongo.IsDuplicateKeyError(e) {
-				task.OnDone(CopyProgressUpdate{Err: err})
-
-				return
+				return err //nolint:wrapcheck // Wrapped above.
 			}
 		}
 
@@ -245,131 +217,110 @@ func (cm *CopyManager) insertBatch(ctx context.Context, task insertTask) {
 		// previous segment's last. They can't be told apart.
 		zl.Trace().
 			Str("err", err.Error()).
-			Uint32("id", task.ID).
-			Int("size_bytes", task.SizeBytes).
+			Uint32("id", batch.ID).
+			Int("size_bytes", batch.SizeBytes).
 			Int("duplicates", len(bulkError.WriteErrors)).
 			Dur("elapsed", time.Since(startedAt).Round(time.Millisecond)).
-			Msgf("insert batch %d", task.ID)
+			Msgf("insert batch %d", batch.ID)
 	}
 
 	elapsed := time.Since(startedAt)
 
 	zl.Trace().
-		Uint32("id", task.ID).
-		Int("size_bytes", task.SizeBytes).
-		Int("count", count).
+		Uint32("id", batch.ID).
+		Int("size_bytes", batch.SizeBytes).
+		Int("count", len(batch.Documents)).
 		Dur("elapsed", elapsed.Round(time.Millisecond)).
-		Msgf("inserted batch %d", task.ID)
+		Msgf("inserted batch %d", batch.ID)
 
-	metrics.AddCopyInsertSize(uint64(task.SizeBytes)) //nolint:gosec // A sum of lengths is not negative.
-	metrics.AddCopyInsertDocumentCount(len(task.Documents))
+	metrics.AddCopyInsertSize(uint64(batch.SizeBytes)) //nolint:gosec // A sum of lengths is not negative.
+	metrics.AddCopyInsertDocumentCount(len(batch.Documents))
 	metrics.SetCopyInsertBatchDurationSeconds(elapsed)
 
-	task.OnDone(CopyProgressUpdate{
-		SizeBytes: uint64(task.SizeBytes), //nolint:gosec // A sum of lengths is not negative.
-		Count:     count,
-	})
+	return nil
 }
 
-// Close gracefully stops all background workers and releases resources held by the CopyManager.
-// It waits for all active copy operations to complete before shutting down.
-func (cm *CopyManager) Close() {
-	cm.close()
-}
-
-// Start begins a copy operation for the specified namespace.
-// It launches asynchronous workers to read from the source collection and insert into the target
-// collection.
-// It returns a channel of CopyProgressUpdate values that report progress or errors from the
-// operation.
-func (cm *CopyManager) Start(
+// Copy copies the documents of the collection spec describes from ns, and returns
+// once every read and insert of it has ended. Without an error every batch it read
+// has landed, also when the collection is lost: none can land after the caller
+// removed the copy. The first error ends the reads and the inserts.
+//
+// onInsert gets the number of documents and the size in bytes of each batch that
+// landed, one batch at a time.
+func (cm *CopyManager) Copy(
 	ctx context.Context,
-	namespace catalog.Namespace,
+	ns catalog.Namespace,
 	spec *mdb.CollectionSpecification,
-) <-chan CopyProgressUpdate {
-	progressUpdateCh := make(chan CopyProgressUpdate)
-
-	cm.collectionsWg.Add(1)
-	go func() {
-		defer func() {
-			close(progressUpdateCh)
-			cm.collectionsWg.Done()
-		}()
-
-		lg := log.New("copy").With(nsAttrs(cm.resolver, namespace)...)
-		err := cm.copyCollection(lg.WithContext(ctx), namespace, spec, progressUpdateCh)
-		if err != nil {
-			progressUpdateCh <- CopyProgressUpdate{Err: err}
-		}
-	}()
-
-	return progressUpdateCh
-}
-
-func (cm *CopyManager) copyCollection(
-	ctx context.Context,
-	namespace catalog.Namespace,
-	spec *mdb.CollectionSpecification,
-	progressUpdateCh chan<- CopyProgressUpdate,
-) error {
+	onInsert func(documents int, size uint64),
+) (CopyResult, error) {
 	switch spec.Type {
 	case mdb.TypeTimeseries:
-		return catalog.ErrTimeseriesUnsupported
+		return CopyResult{}, catalog.ErrTimeseriesUnsupported
 	case mdb.TypeView:
-		return nil
+		return CopyResult{}, nil
 	}
 
-	isCapped, _ := spec.Options.Lookup("capped").BooleanOK()
+	ctx = log.New("copy").With(nsAttrs(cm.resolver, ns)...).WithContext(ctx)
 
-	session := newCollectionCopySession(ctx, namespace, isCapped)
+	session := newCollectionCopySession(ctx, ns, spec, onInsert)
+	defer session.cancelInserts()
 
-	var nextSegment nextSegmentFunc
+	nextSegment, err := cm.openSegments(ctx, session, spec)
+	switch {
+	case errors.Is(err, errEOC):
+		return CopyResult{}, nil
 
-	if isCapped { //nolint:nestif // Each branch creates its segmenter; both stop at an empty collection.
-		segmenter, err := NewCappedSegmenter(ctx,
-			cm.source, namespace, cm.options.ReadBatchSizeBytes)
-		if err != nil {
-			if errors.Is(err, errEOC) {
-				return nil
-			}
+	case err != nil:
+		session.readFailed(errors.Wrap(err, "create segmenter"))
 
-			return errors.Wrap(err, "create capped segmenter")
-		}
+	default:
+		log.Ctx(ctx).Infof("Copying collection %s.%s", ns.Database, ns.Collection)
 
-		nextSegment = segmenter.Next
-	} else {
-		segmenter, err := NewSegmenter(ctx, cm.source, namespace, SegmentOptions{
-			SegmentSizeBytes: cm.options.SegmentSizeBytes,
-			BatchSizeBytes:   cm.options.ReadBatchSizeBytes,
-			AutoSegmentCount: cm.options.NumReadWorkers,
-		})
-		if err != nil {
-			if errors.Is(err, errEOC) {
-				return nil
-			}
+		//nolint:contextcheck // The dispatcher takes its context from the session.
+		go cm.runReadDispatcher(session, nextSegment)
+		go cm.runInsertDispatcher(session)
 
-			return errors.Wrap(err, "create segmenter")
-		}
-
-		nextSegment = segmenter.Next
-
-		session.activeSegmentsWg.Add(1)
-
-		go segmenter.handleNanIDDoc(session)
+		session.waitAndCleanup()
 	}
 
-	log.Ctx(ctx).Infof("Copying collection %s.%s", namespace.Database, namespace.Collection)
+	if session.err != nil {
+		return session.result, session.err
+	}
 
-	//nolint:contextcheck // The dispatcher inherits this collection's context through session.ctx.
-	go cm.runReadDispatcher(session, nextSegment, progressUpdateCh)
-	go cm.runInsertDispatcher(session, progressUpdateCh)
+	// Normal exhaustion also ends the session, so only the caller's context tells
+	// a finished copy from a canceled one: a cancel landing between segments ends
+	// the copy without any producer reporting an error.
+	return session.result, errors.Wrap(ctx.Err(), "copy collection")
+}
 
-	session.waitAndCleanup()
+// openSegments returns what gives the segments of the session's collection in
+// turn. It returns errEOC when the collection is empty.
+func (cm *CopyManager) openSegments(
+	ctx context.Context, session *collectionCopySession, spec *mdb.CollectionSpecification,
+) (nextSegmentFunc, error) {
+	if session.isCapped {
+		segmenter, err := NewCappedSegmenter(ctx, cm.source, session.ns, spec.UUID, cm.options.ReadBatchSizeBytes)
+		if err != nil {
+			return nil, err
+		}
 
-	// Normal exhaustion also cancels the session, so only the collection
-	// context tells a finished copy from a canceled one: a cancel landing
-	// between segments ends the copy without any producer reporting an error.
-	return errors.Wrap(ctx.Err(), "copy collection")
+		return segmenter.Next, nil
+	}
+
+	segmenter, err := NewSegmenter(ctx, cm.source, session.ns, spec.UUID, SegmentOptions{
+		SegmentSizeBytes: cm.options.SegmentSizeBytes,
+		BatchSizeBytes:   cm.options.ReadBatchSizeBytes,
+		AutoSegmentCount: cm.options.NumReadWorkers,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	session.activeSegmentsWg.Add(1)
+
+	go segmenter.sendNaNIDDocs(session)
+
+	return segmenter.Next, nil
 }
 
 // runReadDispatcher manages segment distribution to read workers.
@@ -379,7 +330,6 @@ func (cm *CopyManager) copyCollection(
 func (cm *CopyManager) runReadDispatcher(
 	session *collectionCopySession,
 	nextSegment nextSegmentFunc,
-	progressUpdateCh chan<- CopyProgressUpdate,
 ) {
 	defer close(session.dispatcherDone)
 
@@ -400,23 +350,19 @@ func (cm *CopyManager) runReadDispatcher(
 		if err != nil {
 			<-cm.readSem
 
-			switch {
-			case errors.Is(err, errEOC):
+			if errors.Is(err, errEOC) {
 				session.activeSegmentsWg.Wait() // wait all readers finish
-			case errors.Is(err, context.Canceled):
-				return // read stopped. progress channel could be already closed
-			default:
-				progressUpdateCh <- CopyProgressUpdate{Err: errors.Wrap(err, "next segment")}
+				session.cancelReads()
+			} else {
+				session.readFailed(errors.Wrap(err, "next segment"))
 			}
-
-			session.cancel()
 
 			return
 		}
 
 		session.activeSegmentsWg.Add(1)
 
-		go cm.runReadWorker(ctx, session, cursor, progressUpdateCh)
+		go cm.runReadWorker(ctx, session, cursor)
 
 		if session.isCapped {
 			// For capped collections, wait for each segment to complete
@@ -433,7 +379,6 @@ func (cm *CopyManager) runReadWorker(
 	ctx context.Context,
 	session *collectionCopySession,
 	cursor *mongo.Cursor,
-	progressUpdateCh chan<- CopyProgressUpdate,
 ) {
 	defer func() {
 		<-cm.readSem
@@ -448,33 +393,26 @@ func (cm *CopyManager) runReadWorker(
 
 	err := session.readSegment(ctx, cursor)
 	if err != nil {
-		progressUpdateCh <- CopyProgressUpdate{Err: errors.Wrap(err, "read worker")}
-
-		session.cancel()
+		session.readFailed(errors.Wrap(err, "read worker"))
 	}
 }
 
 // runInsertDispatcher receives read batches and dispatches them to the insert worker pool.
 // For capped collections, it waits for each insert to complete before processing the next
 // batch to maintain document order.
-func (cm *CopyManager) runInsertDispatcher(
-	session *collectionCopySession,
-	progressUpdateCh chan<- CopyProgressUpdate,
-) {
+func (cm *CopyManager) runInsertDispatcher(session *collectionCopySession) {
 	defer close(session.allBatchesSentCh)
 
 	for batch := range session.readBatchCh {
 		session.activeInsertsWg.Add(1)
 
-		cm.insertTaskCh <- insertTask{
-			Namespace: session.ns,
-			ID:        batch.ID,
-			SizeBytes: batch.SizeBytes,
-			Documents: batch.Documents,
-			OnDone: func(update CopyProgressUpdate) {
-				progressUpdateCh <- update
-				session.activeInsertsWg.Done()
-			},
+		// The inserts of other collections can hold every worker for as long as the
+		// target stalls. A copy that failed must not wait for one: the other
+		// copies are canceled once it returned.
+		select {
+		case cm.insertTaskCh <- insertTask{session: session, batch: batch}:
+		case <-session.insertCtx.Done():
+			session.activeInsertsWg.Done()
 		}
 
 		if session.isCapped {
@@ -506,13 +444,28 @@ type collectionCopySession struct {
 	batchID   atomic.Uint32 // unique batch ID generator
 	segmentID atomic.Uint32 // unique segment ID generator
 
-	// Lifecycle
-	ctx    context.Context //nolint:containedctx // ctx is needed for session lifecycle management
-	cancel context.CancelFunc
+	// The reads run on ctx, the inserts on insertCtx, its parent. A lost collection
+	// ends only the reads.
+	ctx           context.Context //nolint:containedctx // The session's goroutines share its lifetime.
+	cancelReads   context.CancelFunc
+	insertCtx     context.Context //nolint:containedctx // See ctx.
+	cancelInserts context.CancelFunc
+
+	lock     sync.Mutex
+	onInsert func(documents int, size uint64)
+	result   CopyResult
+	err      error // the first one
 }
 
-func newCollectionCopySession(ctx context.Context, ns catalog.Namespace, isCapped bool) *collectionCopySession {
-	sessionCtx, cancel := context.WithCancel(ctx)
+func newCollectionCopySession(
+	ctx context.Context,
+	ns catalog.Namespace,
+	spec *mdb.CollectionSpecification,
+	onInsert func(documents int, size uint64),
+) *collectionCopySession {
+	insertCtx, cancelInserts := context.WithCancel(ctx)
+	readCtx, cancelReads := context.WithCancel(insertCtx)
+	isCapped, _ := spec.Options.Lookup("capped").BooleanOK()
 
 	return &collectionCopySession{
 		ns:               ns,
@@ -522,9 +475,64 @@ func newCollectionCopySession(ctx context.Context, ns catalog.Namespace, isCappe
 		dispatcherDone:   make(chan struct{}),
 		activeSegmentsWg: &sync.WaitGroup{},
 		activeInsertsWg:  &sync.WaitGroup{},
-		ctx:              sessionCtx,
-		cancel:           cancel,
+		ctx:              readCtx,
+		cancelReads:      cancelReads,
+		insertCtx:        insertCtx,
+		cancelInserts:    cancelInserts,
+		onInsert:         onInsert,
 	}
+}
+
+// readFailed ends the reads for err: the collection is lost, or the copy fails.
+func (s *collectionCopySession) readFailed(err error) {
+	if errors.Is(err, context.Canceled) && s.ctx.Err() != nil {
+		return // Another worker reported why the reads ended, or Copy reports the cancel.
+	}
+
+	if !mdb.IsCollectionDropped(err) && !mdb.IsCollectionRenamed(err) && !errors.As(err, &NamespaceNotFoundError{}) {
+		s.fail(err)
+
+		return
+	}
+
+	log.Ctx(s.ctx).Warnf("Collection %q was dropped or renamed during clone: %s", s.ns, err)
+
+	s.lock.Lock()
+	s.result.Lost = true
+	s.lock.Unlock()
+
+	s.cancelReads()
+}
+
+// inserted takes the outcome of the insert of batch.
+func (s *collectionCopySession) inserted(batch readBatch, err error) {
+	defer s.activeInsertsWg.Done()
+
+	if err != nil {
+		s.fail(err)
+
+		return
+	}
+
+	size := uint64(batch.SizeBytes) //nolint:gosec // A sum of lengths is not negative.
+
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	s.result.Documents += int64(len(batch.Documents))
+	s.result.Bytes += size
+	s.onInsert(len(batch.Documents), size)
+}
+
+// fail ends the reads and the inserts. Later errors are what that causes.
+func (s *collectionCopySession) fail(err error) {
+	s.lock.Lock()
+	if s.err == nil {
+		s.err = err
+	}
+	s.lock.Unlock()
+
+	s.cancelInserts()
 }
 
 // nextBatchID returns the next unique batch ID for this session.
@@ -628,12 +636,8 @@ type readBatch struct {
 
 // insertTask represents a batch of documents to be inserted into the target collection.
 type insertTask struct {
-	Namespace catalog.Namespace
-	ID        uint32
-	Documents []any
-	SizeBytes int
-
-	OnDone func(CopyProgressUpdate)
+	session *collectionCopySession
+	batch   readBatch
 }
 
 //nolint:gochecknoglobals // Read-only; the driver takes options as a pointer.
@@ -645,12 +649,12 @@ var insertOptions = options.InsertMany().SetOrdered(false).SetBypassDocumentVali
 // types.
 type Segmenter struct {
 	lock        sync.Mutex
-	mcoll       *mongo.Collection
+	source      sourceCollection
 	segmentSize int64
 	batchSize   int32
 	keyRanges   []keyRange
 	currIDRange keyRange
-	nanDoc      bson.Raw // document with NaN _id, if any
+	nanDocs     []bson.Raw // the documents with a numeric NaN _id, which no key range matches
 }
 
 type keyRange struct {
@@ -678,6 +682,81 @@ type SegmentOptions struct {
 	AutoSegmentCount int
 }
 
+// sourceCollection reads the documents of one generation of a source collection:
+// the one with uuid, while it has the name of coll. Each read returns
+// [NamespaceNotFoundError] when the name holds another generation or none, which
+// a read by name takes for an empty collection.
+type sourceCollection struct {
+	coll *mongo.Collection
+	uuid *bson.Binary
+}
+
+// read opens a cursor on what pipeline returns.
+func (s sourceCollection) read(
+	ctx context.Context, pipeline mongo.Pipeline, opts *options.AggregateOptionsBuilder,
+) (*mongo.Cursor, error) {
+	cur, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) (*mongo.Cursor, error) {
+		return s.coll.Aggregate(ctx, pipeline, opts, mdb.GuardUUID(s.uuid))
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+
+	return cur, s.notFound(err)
+}
+
+// all decodes everything pipeline returns into results.
+func (s sourceCollection) all(ctx context.Context, pipeline mongo.Pipeline, results any) error {
+	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
+		cur, err := s.coll.Aggregate(ctx, pipeline, mdb.GuardUUID(s.uuid))
+		if err != nil {
+			return err //nolint:wrapcheck // The callers wrap it, after the retries.
+		}
+
+		return cur.All(ctx, results)
+	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+
+	return s.notFound(err)
+}
+
+// idAt returns the _id of the document after the first skip ones that match
+// filter, by _id in order. There is [mongo.ErrNoDocuments] when they are fewer.
+func (s sourceCollection) idAt(ctx context.Context, filter bson.D, order int, skip int64) (segmentKey, error) {
+	var docs []bson.Raw
+
+	err := s.all(ctx, mongo.Pipeline{
+		matchStage(filter),
+		sortByIDStage(order),
+		{{"$skip", skip}},
+		{{"$limit", 1}},
+		{{"$project", bson.D{{"_id", 1}}}},
+	}, &docs)
+	if err != nil {
+		return nilSegmentID, err
+	}
+
+	if len(docs) == 0 {
+		return nilSegmentID, mongo.ErrNoDocuments
+	}
+
+	return docs[0].Lookup("_id"), nil
+}
+
+// notFound returns the error of a read, [NamespaceNotFoundError] when the name
+// held another generation or none.
+func (s sourceCollection) notFound(err error) error {
+	if mdb.IsCollectionUUIDMismatch(err) {
+		return NamespaceNotFoundError{s.coll.Database().Name(), s.coll.Name()}
+	}
+
+	return err
+}
+
+func matchStage(filter bson.D) bson.D {
+	return bson.D{{"$match", filter}}
+}
+
+func sortByIDStage(order int) bson.D {
+	return bson.D{{"$sort", bson.D{{"_id", order}}}}
+}
+
 // NewSegmenter initializes a Segmenter for a given MongoDB namespace.
 // It uses collection statistics to compute the segment size and read batch size.
 // Based on the _id value distribution, it creates one or more key ranges:
@@ -688,9 +767,10 @@ func NewSegmenter(
 	ctx context.Context,
 	m *mongo.Client,
 	ns catalog.Namespace,
+	uuid *bson.Binary,
 	opts SegmentOptions,
 ) (*Segmenter, error) {
-	stats, err := mdb.GetCollStats(ctx, m, ns.Database, ns.Collection)
+	stats, err := mdb.GetCollStats(ctx, m, ns.Database, ns.Collection, uuid)
 	if err != nil {
 		if errors.Is(err, mdb.ErrNotFound) {
 			return nil, NamespaceNotFoundError{ns.Database, ns.Collection}
@@ -704,42 +784,56 @@ func NewSegmenter(
 	}
 
 	segmentSize, batchSize := segmentSizes(ctx, ns, stats, opts)
-	mcoll := m.Database(ns.Database).Collection(ns.Collection)
+	source := sourceCollection{m.Database(ns.Database).Collection(ns.Collection), uuid}
 
-	idKeyRange, nanDoc, err := getIDKeyRange(ctx, mcoll)
+	nanDocs, err := getNaNIDDocs(ctx, source)
 	if err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return nil, errEOC // empty collection
-		}
+		return nil, errors.Wrap(err, "get documents with NaN _id")
+	}
 
-		return nil, errors.Wrap(err, "get ID key range")
+	keyRanges, err := getKeyRanges(ctx, source)
+	if err != nil {
+		return nil, err
 	}
 
 	segmenter := &Segmenter{
-		mcoll:       mcoll,
+		source:      source,
 		segmentSize: segmentSize,
 		batchSize:   batchSize,
-		currIDRange: idKeyRange,
-		nanDoc:      *nanDoc,
+		nanDocs:     nanDocs,
 	}
 
-	if idKeyRange.Min.Type == idKeyRange.Max.Type {
-		return segmenter, nil
-	}
-
-	multiTypeIDkeyRanges, err := getMultiTypeIDKeyRanges(ctx, mcoll)
-	if err != nil {
-		return nil, errors.Wrap(err, "get ID key range by type")
-	}
-
-	if len(multiTypeIDkeyRanges) == 0 {
+	switch {
+	case len(keyRanges) != 0:
+		segmenter.currIDRange = keyRanges[0]
+		segmenter.keyRanges = keyRanges[1:]
+	case len(nanDocs) == 0:
 		return nil, errEOC // empty collection
 	}
 
-	segmenter.currIDRange = multiTypeIDkeyRanges[0]
-	segmenter.keyRanges = multiTypeIDkeyRanges[1:]
-
 	return segmenter, nil
+}
+
+// getKeyRanges returns the _id ranges that cover every document of source but
+// those with a NaN _id: one, or one for each BSON type when there are several.
+// There is none when source has no such document.
+func getKeyRanges(ctx context.Context, source sourceCollection) ([]keyRange, error) {
+	idKeyRange, err := getIDKeyRange(ctx, source)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, errors.Wrap(err, "get ID key range")
+	}
+
+	if idKeyRange.Min.Type == idKeyRange.Max.Type {
+		return []keyRange{idKeyRange}, nil
+	}
+
+	keyRanges, err := getMultiTypeIDKeyRanges(ctx, source)
+
+	return keyRanges, errors.Wrap(err, "get ID key range by type")
 }
 
 // segmentSizes returns the number of documents in a segment and in a read batch
@@ -787,91 +881,59 @@ func segmentSizes(
 	return segmentSize, batchSize
 }
 
-// getIDKeyRange returns the minimum and maximum _id values in the collection.
-// It uses two FindOne operations with sort directions of 1 (ascending) and -1 (descending)
+// getNaNIDDocs returns the documents of source whose _id is a numeric NaN. The
+// unique index on _id allows one. A sharded collection has that index on each
+// shard, so it can hold more.
+func getNaNIDDocs(ctx context.Context, source sourceCollection) ([]bson.Raw, error) {
+	var docs []bson.Raw
+
+	err := source.all(ctx, mongo.Pipeline{matchStage(bson.D{{"_id", math.NaN()}})}, &docs)
+
+	return docs, errors.Wrap(err, "query")
+}
+
+// getIDKeyRange returns the minimum and maximum _id values in the collection,
+// apart from a numeric NaN.
+// It reads the first _id with sort directions of 1 (ascending) and -1 (descending)
 // to determine the full _id range. This is used to define the collection boundaries
 // when the _id type is uniform across all documents.
-func getIDKeyRange(ctx context.Context, mcoll *mongo.Collection) (keyRange, *bson.Raw, error) {
-	minIDOptions := options.FindOne().SetSort(bson.D{{"_id", 1}}).SetProjection(bson.D{{"_id", 1}})
+func getIDKeyRange(ctx context.Context, source sourceCollection) (keyRange, error) {
+	notNaN := bson.D{{"_id", bson.D{{"$ne", math.NaN()}}}}
 
-	minRaw, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-		return mcoll.FindOne(ctx, bson.D{}, minIDOptions).Raw()
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	minKey, err := source.idAt(ctx, notNaN, 1, 0)
 	if err != nil {
-		return keyRange{}, nil, errors.Wrap(err, "min _id")
+		return keyRange{}, errors.Wrap(err, "min _id")
 	}
 
-	nanDoc := bson.Raw{}
-
-	if strings.Contains(minRaw.Lookup("_id").DebugString(), "NaN") {
-		nanDoc = minRaw
-
-		minRaw, err = mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-			return mcoll.FindOne(ctx, bson.D{}, minIDOptions.SetSkip(1)).Raw()
-		}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-		if err != nil {
-			return keyRange{}, nil, errors.Wrap(err, "min _id (skip NaN)")
-		}
-	}
-
-	maxIDOptions := options.FindOne().SetSort(bson.D{{"_id", -1}}).SetProjection(bson.D{{"_id", 1}})
-
-	maxRaw, err := mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-		return mcoll.FindOne(ctx, bson.D{}, maxIDOptions).Raw()
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	maxKey, err := source.idAt(ctx, notNaN, -1, 0)
 	if err != nil {
-		return keyRange{}, nil, errors.Wrap(err, "max _id")
+		return keyRange{}, errors.Wrap(err, "max _id")
 	}
 
-	if strings.Contains(maxRaw.Lookup("_id").DebugString(), "NaN") {
-		nanDoc = maxRaw
-
-		maxRaw, err = mdb.RunWithRetryVal(ctx, func(ctx context.Context) (bson.Raw, error) {
-			return mcoll.FindOne(ctx, bson.D{}, maxIDOptions.SetSkip(1)).Raw()
-		}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-		if err != nil {
-			return keyRange{}, nil, errors.Wrap(err, "max _id (skip NaN)")
-		}
-	}
-
-	ret := keyRange{
-		Min: minRaw.Lookup("_id"),
-		Max: maxRaw.Lookup("_id"),
-	}
-
-	return ret, &nanDoc, nil
+	return keyRange{Min: minKey, Max: maxKey}, nil
 }
 
 // getMultiTypeIDKeyRanges returns a slice of keyRange grouped by the BSON type of the _id field.
 // It performs an aggregation that groups documents by _id type, computing the min and max _id
 // for each group. This allows the Segmenter to handle collections with heterogeneous _id types
 // by processing each type range sequentially.
-func getMultiTypeIDKeyRanges(ctx context.Context, mcoll *mongo.Collection) ([]keyRange, error) {
+func getMultiTypeIDKeyRanges(ctx context.Context, source sourceCollection) ([]keyRange, error) {
 	var keyRanges []keyRange
 
-	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		cur, err := mcoll.Aggregate(ctx,
-			mongo.Pipeline{
-				// Match only numeric types that are not NaN
-				bson.D{{"$match", bson.D{
-					{"$expr", bson.D{
-						// Only allow if _id is not NaN
-						{"$ne", bson.A{"$_id", bson.D{{"$literal", math.NaN()}}}},
-					}},
-				}}},
-				// Group by type and find min/max
-				bson.D{{"$group", bson.D{
-					{"_id", bson.D{{"type", bson.D{{"$type", "$_id"}}}}},
-					{"minKey", bson.D{{"$min", "$_id"}}},
-					{"maxKey", bson.D{{"$max", "$_id"}}},
-				}}},
-			})
-		if err != nil {
-			return err //nolint:wrapcheck // Wrapped below, after the retries.
-		}
-
-		return cur.All(ctx, &keyRanges)
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	err := source.all(ctx, mongo.Pipeline{
+		matchStage(bson.D{
+			{"$expr", bson.D{
+				// Only allow if _id is not NaN
+				{"$ne", bson.A{"$_id", bson.D{{"$literal", math.NaN()}}}},
+			}},
+		}),
+		// Group by type and find min/max
+		bson.D{{"$group", bson.D{
+			{"_id", bson.D{{"type", bson.D{{"$type", "$_id"}}}}},
+			{"minKey", bson.D{{"$min", "$_id"}}},
+			{"maxKey", bson.D{{"$max", "$_id"}}},
+		}}},
+	}, &keyRanges)
 	if err != nil {
 		return nil, errors.Wrap(err, "query")
 	}
@@ -924,7 +986,7 @@ func (seg *Segmenter) Next(ctx context.Context) (*mongo.Cursor, error) {
 
 // doNext executes a query for the next logical segment within the current key range.
 // It determines the upper bound of the segment using findSegmentMaxKey,
-// and issues a Find for [_id >= Min, _id <= Max]. It updates the current range
+// and reads [_id >= Min, _id <= Max]. It updates the current range
 // so that the next call progresses to the next segment.
 //
 // Returns:
@@ -940,19 +1002,13 @@ func (seg *Segmenter) doNext(ctx context.Context) (*mongo.Cursor, error) {
 		return nil, errors.Wrap(err, "find segment max _id")
 	}
 
-	log.New("seg").With(log.NS(seg.mcoll.Database().Name(), seg.mcoll.Name())).
+	log.New("seg").With(log.NS(seg.source.coll.Database().Name(), seg.source.coll.Name())).
 		Tracef("[%v <=> %v]", seg.currIDRange.Min, maxKey)
 
-	var cur *mongo.Cursor
-
-	err = mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		var inner error
-		cur, inner = seg.mcoll.Find(ctx,
-			bson.D{{"_id", bson.D{{"$gte", seg.currIDRange.Min}, {"$lte", maxKey}}}},
-			options.Find().SetSort(bson.D{{"_id", 1}}).SetBatchSize(seg.batchSize))
-
-		return inner //nolint:wrapcheck // Wrapped below, after the retries.
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	cur, err := seg.source.read(ctx, mongo.Pipeline{
+		matchStage(bson.D{{"_id", bson.D{{"$gte", seg.currIDRange.Min}, {"$lte", maxKey}}}}),
+		sortByIDStage(1),
+	}, options.Aggregate().SetBatchSize(seg.batchSize))
 	if err != nil {
 		return nil, errors.Wrap(err, "query")
 	}
@@ -975,48 +1031,30 @@ func (seg *Segmenter) findSegmentMaxKey(
 	minKey segmentKey,
 	maxKey segmentKey,
 ) (segmentKey, error) {
-	var raw bson.Raw
-
-	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		var inner error
-		raw, inner = seg.mcoll.FindOne(
-			ctx,
-			bson.D{{"_id", bson.D{{"$gt", minKey}, {"$lte", maxKey}}}},
-			options.FindOne().
-				SetSort(bson.D{{"_id", 1}}).
-				SetSkip(seg.segmentSize).
-				SetProjection(bson.D{{"_id", 1}}),
-		).Raw()
-
-		return inner //nolint:wrapcheck // ErrNoDocuments is checked below; doNext wraps the rest.
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
-	if err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return maxKey, nil
-		}
-
-		return nilSegmentID, err //nolint:wrapcheck // doNext wraps it.
+	key, err := seg.source.idAt(ctx, bson.D{{"_id", bson.D{{"$gt", minKey}, {"$lte", maxKey}}}}, 1, seg.segmentSize)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return maxKey, nil
 	}
 
-	return raw.Lookup("_id"), nil
+	return key, err
 }
 
-// handleNanIDDoc sends a document with NaN _id to the readBatchCh channel if
-// it exists. It is a tracked producer like a segment reader: the caller adds
-// it to activeSegmentsWg so cleanup cannot close readBatchCh under its send.
-func (seg *Segmenter) handleNanIDDoc(
+// sendNaNIDDocs sends the documents with a NaN _id to the readBatchCh channel
+// if there are any. It is a tracked producer like a segment reader: the caller
+// adds it to activeSegmentsWg so cleanup cannot close readBatchCh under its send.
+func (seg *Segmenter) sendNaNIDDocs(
 	session *collectionCopySession,
 ) {
 	defer session.activeSegmentsWg.Done()
 
-	if len(seg.nanDoc) == 0 {
+	if len(seg.nanDocs) == 0 {
 		return
 	}
 
-	batch := readBatch{
-		ID:        session.nextBatchID(),
-		Documents: []any{seg.nanDoc},
-		SizeBytes: len(seg.nanDoc),
+	batch := readBatch{ID: session.nextBatchID()}
+	for _, doc := range seg.nanDocs {
+		batch.Documents = append(batch.Documents, doc)
+		batch.SizeBytes += len(doc)
 	}
 
 	select {
@@ -1030,7 +1068,7 @@ func (seg *Segmenter) handleNanIDDoc(
 // It returns a single forward-only cursor over the entire collection ordered by $natural.
 type CappedSegmenter struct {
 	lock      sync.Mutex
-	mcoll     *mongo.Collection
+	source    sourceCollection
 	batchSize int32
 	endOfColl bool
 }
@@ -1043,9 +1081,10 @@ func NewCappedSegmenter(
 	ctx context.Context,
 	m *mongo.Client,
 	ns catalog.Namespace,
+	uuid *bson.Binary,
 	batchSizeBytes int32,
 ) (*CappedSegmenter, error) {
-	stats, err := mdb.GetCollStats(ctx, m, ns.Database, ns.Collection)
+	stats, err := mdb.GetCollStats(ctx, m, ns.Database, ns.Collection, uuid)
 	if err != nil {
 		if errors.Is(err, mdb.ErrNotFound) {
 			return nil, NamespaceNotFoundError{ns.Database, ns.Collection}
@@ -1071,10 +1110,9 @@ func NewCappedSegmenter(
 
 	//nolint:gosec // At most batchSizeBytes, an int32.
 	batchSize := int32(min(int64(batchSizeBytes)/stats.AvgObjSize, math.MaxInt32))
-	mcoll := m.Database(ns.Database).Collection(ns.Collection)
 
 	cs := &CappedSegmenter{
-		mcoll:     mcoll,
+		source:    sourceCollection{m.Database(ns.Database).Collection(ns.Collection), uuid},
 		batchSize: batchSize,
 	}
 
@@ -1089,15 +1127,8 @@ func (cs *CappedSegmenter) Next(ctx context.Context) (*mongo.Cursor, error) {
 		return nil, errEOC
 	}
 
-	var cur *mongo.Cursor
-
-	err := mdb.RunWithRetry(ctx, func(ctx context.Context) error {
-		var inner error
-		cur, inner = cs.mcoll.Find(ctx, bson.D{},
-			options.Find().SetHint(bson.D{{"$natural", 1}}).SetBatchSize(cs.batchSize))
-
-		return inner //nolint:wrapcheck // Wrapped below, after the retries.
-	}, mdb.DefaultRetryInterval, mdb.DefaultMaxRetries)
+	cur, err := cs.source.read(ctx, mongo.Pipeline{},
+		options.Aggregate().SetHint(bson.D{{"$natural", 1}}).SetBatchSize(cs.batchSize))
 	if err != nil {
 		return nil, errors.Wrap(err, "query")
 	}

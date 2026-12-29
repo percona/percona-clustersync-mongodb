@@ -10,6 +10,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
+	"github.com/percona/percona-clustersync-mongodb/mdb"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/sel"
 )
@@ -125,8 +126,8 @@ func (s *shardedCatalog) ShardCollection(_ context.Context, db, coll string, _ b
 func TestShardCollection_ChecksTheShardedLimitBeforeSending(t *testing.T) {
 	t.Parallel()
 
-	resolver, err := sel.NewResolver(nil, nil, map[string]string{"a": strings.Repeat("t", 30)})
-	require.NoError(t, err)
+	resolver, resolverErr := sel.NewResolver(nil, nil, map[string]string{"a": strings.Repeat("t", 30)})
+	require.NoError(t, resolverErr)
 
 	// 30 + 1 + 210 = 241 bytes on the target: over the sharded limit only.
 	shardedOnly := catalog.Namespace{Database: "a", Collection: strings.Repeat("c", 210)}
@@ -157,7 +158,14 @@ func TestShardCollection_ChecksTheShardedLimitBeforeSending(t *testing.T) {
 		{
 			name:   "unsharded on the source, over the sharded limit",
 			ns:     shardedOnly,
-			source: []bson.D{mockCursor("config.collections")},
+			source: []bson.D{mockCursor("config.collections"), mockCursor("config.chunks")},
+		},
+		{
+			// As in the middle of a rename on MongoDB 6.0. The caller copies it again.
+			name:    "sharded on the source, without an entry for now",
+			ns:      atLimit,
+			source:  []bson.D{mockCursor("config.collections"), mockChunks(mdb.ChunkInfo{Shard: "s1"})},
+			wantErr: NamespaceNotFoundError{atLimit.Database, atLimit.Collection}.Error(),
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -168,7 +176,7 @@ func TestShardCollection_ChecksTheShardedLimitBeforeSending(t *testing.T) {
 			cat := &shardedCatalog{}
 			c := NewClone(source, target, cat, resolver, &Options{SkipPresplit: true}, true)
 
-			err := c.shardCollection(t.Context(), tt.ns)
+			err := c.shardCollection(t.Context(), tt.ns, &bson.Binary{Subtype: bson.TypeBinaryUUID, Data: make([]byte, 16)})
 			if tt.wantErr == "" {
 				require.NoError(t, err)
 			} else {

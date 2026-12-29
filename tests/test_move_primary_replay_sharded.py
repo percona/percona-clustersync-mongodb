@@ -8,22 +8,29 @@ resolves DML write-target namespaces by UUID before worker routing. These tests
 exercise that full path end to end: movePrimary -> phantom create/drop DDL ->
 replay skip -> source/target parity.
 
+A move during the clone is another matter: the clone fails when it can't find a
+collection again (``test_move_primary_during_clone_fails``,
+``test_move_primary_running_at_clone_start_fails``).
+
 CI vs. local scope (design option c): only ``test_move_primary_steady_state_parity``
-(4a) is non-slow and is collected by the tracked sharded CI lane on every
-version pair (including the pre-8 bug surface). The slow scenarios
-(concurrent writes, mixed sharded/unsharded, double-move replay) are
-local/``--runslow`` hardening and are NOT run in CI.
+(4a) and the tests of a move during the clone are non-slow and are collected by the
+tracked sharded CI lane on every version pair (including the pre-8 bug surface).
+The slow scenarios (concurrent writes, mixed sharded/unsharded, double-move replay)
+are local/``--runslow`` hardening and are NOT run in CI.
 """
 
 import itertools
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import pytest
+from pymongo import MongoClient
 from pymongo.errors import OperationFailure, WriteError
 from testing import Testing, compare_namespace
 
-from pcsm import Runner
+from pcsm import PCSM, Runner
 
 # MongoDB rejects writes to a namespace while its movePrimary critical section is
 # in progress (MovePrimaryInProgress, code 319). The concurrent-writes test
@@ -104,6 +111,113 @@ def test_move_primary_steady_state_parity(t: Testing):
     t.compare_all_sharded()
     compare_namespace(t.source, t.target, db, coll)
     assert t.source[db][coll].count_documents({}) == 55
+
+
+@contextmanager
+def _blocked(client, command, ns, seconds):
+    """Block ``command`` on ``ns`` for ``seconds``, sent by another server too.
+
+    Yields a function that waits until one is blocked. Leaving the context lets
+    the next ones pass, not one that is blocked already.
+    """
+    armed = client.admin.command(
+        {
+            "configureFailPoint": "failCommand",
+            "mode": "alwaysOn",
+            "data": {
+                "failCommands": [command],
+                "namespace": ns,
+                "blockConnection": True,
+                "blockTimeMS": seconds * 1000,
+                "failInternalCommands": True,
+            },
+        }
+    )
+    try:
+        yield lambda: client.admin.command(
+            {
+                "waitForFailPoint": "failCommand",
+                "timesEntered": armed["count"] + 1,
+                "maxTimeMS": 30_000,
+            }
+        )
+    finally:
+        client.admin.command({"configureFailPoint": "failCommand", "mode": "off"})
+
+
+def _assert_failed_on_move(t: Testing, r: Runner, ns: str):
+    r.wait_for_state(PCSM.State.FAILED)
+    _, status = t.pcsm.raw_status()
+    assert "movePrimary" in status["error"] and ns in status["error"], status
+
+
+# A migration whose clone failed requires a full reset, so the tests that end with
+# one run on a server of their own, stopped afterwards.
+_own_pcsm = pytest.mark.parametrize("managed_pcsm_args", [[]], indirect=True)
+
+
+@_own_pcsm
+@pytest.mark.parametrize("copying", [False, True], ids=["before_its_copy", "during_its_copy"])
+@pytest.mark.timeout(180)
+def test_move_primary_during_clone_fails(t: Testing, managed_pcsm_args, copying: bool):  # noqa: ARG001
+    """movePrimary before the copy of an unsharded collection is whole fails the clone.
+
+    The collection has a new UUID, so the clone can't tell it from one that was
+    dropped, or that another one replaced. It used to go on without the collection.
+    """
+    db = "mp_db"
+    first = "mp_first"
+    padding = "x" * (1 << 20)
+
+    t.source.admin.command("enableSharding", db)
+    target_shard, _ = _pick_target_shard(t.source.get_database("config"), db)
+    # More than one 16 MB batch, so the copy of docs needs a getMore.
+    t.source[db]["docs"].insert_many([{"_id": i, "p": padding} for i in range(20)])
+    # The largest collection is copied first.
+    t.source[first]["docs"].insert_many([{"_id": i, "p": padding} for i in range(30)])
+
+    # Hold the clone in the copy of docs, or in the one before it.
+    held = (t.source, "getMore", f"{db}.docs") if copying else (t.target, "insert", f"{first}.docs")
+
+    r = t.run(Runner.Phase.MANUAL, wait_timeout=60, options={"clone_num_parallel_collections": 1})
+    with _blocked(*held, seconds=15) as wait_until_blocked:
+        r.start()
+        wait_until_blocked()
+        t.source.admin.command("movePrimary", db, to=target_shard)
+
+    _assert_failed_on_move(t, r, f"{db}.docs")
+
+
+@_own_pcsm
+@pytest.mark.timeout(180)
+def test_move_primary_running_at_clone_start_fails(t: Testing, managed_pcsm_args):  # noqa: ARG001
+    """A copy that would begin during a movePrimary waits for it, then fails the clone.
+
+    The new collection is created at the beginning of the move. With a copy taken
+    after that, change replication took the create for history: it lost the writes
+    after the move, and with a source before 8.0 the whole collection.
+    """
+    db = "mp_db"
+    config_db = t.source.get_database("config")
+
+    t.source.admin.command("enableSharding", db)
+    target_shard, primary = _pick_target_shard(config_db, db)
+    t.source[db]["docs"].insert_many([{"_id": i} for i in range(50)])
+
+    # The new primary reads the documents from the old one, with a find.
+    host = config_db.shards.find_one({"_id": primary})["host"].split("/", 1)[1]
+    r = t.run(Runner.Phase.MANUAL, wait_timeout=60)
+    with (
+        MongoClient(f"mongodb://{host}", directConnection=True) as old_primary,
+        ThreadPoolExecutor() as pool,
+        _blocked(old_primary, "find", f"{db}.docs", seconds=10) as wait_until_blocked,
+    ):
+        move = pool.submit(t.source.admin.command, "movePrimary", db, to=target_shard)
+        wait_until_blocked()
+        r.start()
+        move.result(timeout=60)
+
+    _assert_failed_on_move(t, r, f"{db}.docs")
 
 
 @pytest.mark.slow

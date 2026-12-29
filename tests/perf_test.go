@@ -220,7 +220,7 @@ func copyDocuments(b *testing.B, source, target *mongo.Client, db, coll string) 
 	ctx, cancel := context.WithCancel(b.Context())
 	defer cancel()
 
-	collStats, err := mdb.GetCollStats(ctx, source, db, coll)
+	collStats, err := mdb.GetCollStats(ctx, source, db, coll, nil)
 	if err != nil {
 		return 0, errors.Wrap(err, "collStats")
 	}

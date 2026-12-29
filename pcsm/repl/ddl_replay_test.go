@@ -836,6 +836,44 @@ func TestMatchDDLGeneration_CloneCopiedAfterTheEvent(t *testing.T) {
 		"a rename after the copy acts on the copy's name")
 }
 
+// A view has no source UUID, so its events go by name. One older than the copy
+// of a collection that took the name must not reach that copy.
+func TestMatchDDLGeneration_CollectionTookViewName(t *testing.T) {
+	t.Parallel()
+
+	copiedAt := bson.Timestamp{T: 30}
+	for _, tt := range []struct {
+		name string
+		held *bson.Binary // the UUID the catalog holds under the name
+		ts   uint32
+		want generation
+	}{
+		{name: "before the copy", held: testUUID(1), ts: 20, want: generationSkipped},
+		{name: "at the time of the copy", held: testUUID(1), ts: 30, want: generationSkipped},
+		{name: "after the copy", held: testUUID(1), ts: 40, want: generationActs},
+		{name: "after the clone window", held: testUUID(1), ts: 60, want: generationActs},
+		{name: "no collection under the name", ts: 20, want: generationActs},
+	} {
+		for _, op := range []OperationType{Create, Modify, Drop} {
+			t.Run(tt.name+"/"+string(op), func(t *testing.T) {
+				t.Parallel()
+
+				r := &Repl{
+					catalog: &mockCatalog{
+						collectionUUIDResult: tt.held, collectionUUIDExists: tt.held != nil, addedAt: copiedAt,
+					},
+					cloneFinishTS: bson.Timestamp{T: 50},
+				}
+
+				assert.Equal(t, tt.want, r.matchDDLGeneration(nil, &ChangeEvent{
+					OperationType: op, ClusterTime: bson.Timestamp{T: tt.ts},
+					Namespace: catalog.Namespace{Database: "shop", Collection: "v"},
+				}))
+			})
+		}
+	}
+}
+
 // A rename attempt whose reply is lost is followed by an attempt judged as a
 // replay of the pending event: applied, it sends nothing more.
 func TestApplyDDL_RetryAfterLostReplyIsJudgedAsReplay(t *testing.T) {

@@ -31,7 +31,7 @@ var integrationURI string //nolint:gochecknoglobals // test fixture set by TestM
 func TestMain(m *testing.M) {
 	ctx := context.Background()
 
-	mongod, uri, err := startMongod(ctx)
+	mongod, uri, err := startMongod(ctx, "--setParameter", "enableTestCommands=1")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 

@@ -6,11 +6,20 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/percona/percona-clustersync-mongodb/config"
 	"github.com/percona/percona-clustersync-mongodb/errors"
 	"github.com/percona/percona-clustersync-mongodb/log"
 	"github.com/percona/percona-clustersync-mongodb/util"
+)
+
+const (
+	// lockRetryInterval is the first delay before an oplog note that didn't get
+	// its lock is written again.
+	lockRetryInterval = 100 * time.Millisecond
+	// maxLockRetryInterval is the longest such delay.
+	maxLockRetryInterval = time.Second
 )
 
 // errMissingClusterTime is returned when the cluster time is missing.
@@ -47,6 +56,54 @@ func AdvanceClusterTime(ctx context.Context, m *mongo.Client) (bson.Timestamp, e
 	}
 
 	return bson.Timestamp{T: t, I: i}, nil
+}
+
+// WaitForOpenWrites waits for every write that took its cluster time before the
+// call to commit, on every shard. A write takes its cluster time first and
+// commits later, so the cluster time alone can be past one no reader sees yet.
+// A majority acknowledges an oplog note only once every write before it is
+// committed. The write concern is explicit: a cluster can default to w: 1,
+// which waits for nothing.
+//
+// The majority also settles what was read before the call: the source can't roll
+// it back anymore, or has done so and the next read shows it.
+//
+// MongoDB 6.0 updates its in-memory catalog only after the commit, so a listing
+// right after the wait can still miss a DDL if the server stalls in between. 7.0
+// and 8.0 list every committed one.
+//
+// The note is sent through [RunRepeatable].
+func WaitForOpenWrites(ctx context.Context, m *mongo.Client) error {
+	return RunRepeatable(ctx, func(ctx context.Context) error {
+		return m.Database("admin").RunCommand(ctx, bson.D{
+			{"appendOplogNote", 1},
+			{"data", bson.D{{"msg", "pcsm:wait"}}},
+			{"writeConcern", bson.D{{"w", "majority"}}},
+		}).Err()
+	})
+}
+
+// RunRepeatable runs fn, which sends a command that is safe to repeat, until the
+// server takes it. [ClusterTime] and [AdvanceClusterTime] make one attempt: a
+// caller that can't go on without their time runs them with it.
+//
+// The server gives an oplog note 1ms to take its lock, then fails it with
+// LockFailed. An fsyncLock causes that, and on 6.0 a source that runs out of
+// write tickets, which is common under load. Reads still work then, so it is
+// retried until it clears or ctx ends.
+//
+// mongos writes the note to every shard and answers FailedToSatisfyReadPreference
+// when one has no primary for 20s. That is retried as well, a few times: the
+// caller's collection can be on another shard. So is what the driver retries for
+// its own reads, but not for a command it runs as is.
+func RunRepeatable(ctx context.Context, fn func(context.Context) error) error {
+	return runWithRetry(ctx, func(ctx context.Context) error {
+		return RetryWithBackoff(ctx, func() error {
+			return fn(ctx)
+		}, func(err error) bool {
+			return !isMongoCommandError(err, "LockFailed")
+		}, lockRetryInterval, maxLockRetryInterval, 0)
+	}, DefaultRetryInterval, DefaultMaxRetries, isRepeatableCommandTransient)
 }
 
 // Hello represents the result of the db.hello() command. Returns by [SayHello].
@@ -162,9 +219,26 @@ func GetDBStats(ctx context.Context, m *mongo.Client, dbName string) (*DBStats, 
 	}, DefaultRetryInterval, DefaultMaxRetries)
 }
 
-// GetCollStats retrieves statistics for a specific collection.
-func GetCollStats(ctx context.Context, m *mongo.Client, db, coll string) (*CollStats, error) {
-	stats, err := collStatsFromStorageStats(ctx, m, db, coll)
+// GuardUUID makes an aggregate fail with CollectionUUIDMismatch (see
+// [IsCollectionUUIDMismatch]) unless its collection is the one with uuid. Without
+// it, a read under a name the collection lost returns nothing, or the documents
+// of the one that took the name. A nil uuid guards nothing.
+//
+// The driver's Find has no such option. This one is marked internal, so an
+// upgrade of the driver can take it away: TestGuardUUID fails then.
+func GuardUUID(uuid *bson.Binary) *options.AggregateOptionsBuilder {
+	opts := options.Aggregate()
+	if uuid != nil {
+		opts.SetCustom(bson.M{"collectionUUID": uuid}) //nolint:staticcheck // See above.
+	}
+
+	return opts
+}
+
+// GetCollStats retrieves statistics for a specific collection. With a uuid it
+// returns [ErrNotFound] when coll holds another collection than the one with it.
+func GetCollStats(ctx context.Context, m *mongo.Client, db, coll string, uuid *bson.Binary) (*CollStats, error) {
+	stats, err := collStatsFromStorageStats(ctx, m, db, coll, uuid)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +249,7 @@ func GetCollStats(ctx context.Context, m *mongo.Client, db, coll string) (*CollS
 		log.Ctx(ctx).Debugf("Collection %s.%s has avgObjSize=0 from $collStats (possibly stale metadata). "+
 			"Falling back to document-based bsonSize aggregation for accurate stats", db, coll)
 
-		stats, err = collStatsFromDocsAggregation(ctx, m, db, coll)
+		stats, err = collStatsFromDocsAggregation(ctx, m, db, coll, uuid)
 		if err != nil {
 			return nil, err
 		}
@@ -188,7 +262,9 @@ func GetCollStats(ctx context.Context, m *mongo.Client, db, coll string) (*CollS
 }
 
 // collStatsFromStorageStats retrieves statistics for a specific collection using $collStats.
-func collStatsFromStorageStats(ctx context.Context, m *mongo.Client, db, coll string) (*CollStats, error) {
+func collStatsFromStorageStats(
+	ctx context.Context, m *mongo.Client, db, coll string, uuid *bson.Binary,
+) (*CollStats, error) {
 	p := mongo.Pipeline{
 		{{"$collStats", bson.D{{"storageStats", bson.D{}}}}},
 		{{"$project", bson.D{
@@ -203,7 +279,7 @@ func collStatsFromStorageStats(ctx context.Context, m *mongo.Client, db, coll st
 	err := RunWithRetry(ctx, func(ctx context.Context) error {
 		stats = &CollStats{}
 
-		cur, err := m.Database(db).Collection(coll).Aggregate(ctx, p)
+		cur, err := m.Database(db).Collection(coll).Aggregate(ctx, p, GuardUUID(uuid))
 		if err != nil {
 			return err //nolint:wrapcheck // NamespaceNotFound is checked below, the rest wrapped.
 		}
@@ -232,7 +308,7 @@ func collStatsFromStorageStats(ctx context.Context, m *mongo.Client, db, coll st
 			return nil, ErrNotFound
 		}
 
-		if IsNamespaceNotFound(err) {
+		if IsNamespaceNotFound(err) || IsCollectionUUIDMismatch(err) {
 			return nil, errors.Wrap(ErrNotFound, "$collStats")
 		}
 
@@ -243,7 +319,9 @@ func collStatsFromStorageStats(ctx context.Context, m *mongo.Client, db, coll st
 }
 
 // collStatsFromDocsAggregation retrieves statistics for a specific collection by aggregating document sizes.
-func collStatsFromDocsAggregation(ctx context.Context, m *mongo.Client, db, coll string) (*CollStats, error) {
+func collStatsFromDocsAggregation(
+	ctx context.Context, m *mongo.Client, db, coll string, uuid *bson.Binary,
+) (*CollStats, error) {
 	p := mongo.Pipeline{
 		bson.D{{"$group", bson.D{
 			{"_id", nil},
@@ -265,7 +343,7 @@ func collStatsFromDocsAggregation(ctx context.Context, m *mongo.Client, db, coll
 		stats = &CollStats{}
 		empty = false
 
-		cur, err := m.Database(db).Collection(coll).Aggregate(ctx, p)
+		cur, err := m.Database(db).Collection(coll).Aggregate(ctx, p, GuardUUID(uuid))
 		if err != nil {
 			return err //nolint:wrapcheck // NamespaceNotFound is checked below, the rest wrapped.
 		}
@@ -292,7 +370,7 @@ func collStatsFromDocsAggregation(ctx context.Context, m *mongo.Client, db, coll
 		return cur.Decode(stats)
 	}, DefaultRetryInterval, DefaultMaxRetries)
 	if err != nil {
-		if IsNamespaceNotFound(err) {
+		if IsNamespaceNotFound(err) || IsCollectionUUIDMismatch(err) {
 			err = ErrNotFound
 		}
 

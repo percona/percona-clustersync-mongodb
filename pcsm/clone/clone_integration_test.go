@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/event"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
@@ -22,6 +25,7 @@ import (
 	"github.com/percona/percona-clustersync-mongodb/pcsm/catalog"
 	"github.com/percona/percona-clustersync-mongodb/pcsm/clone"
 	"github.com/percona/percona-clustersync-mongodb/sel"
+	"github.com/percona/percona-clustersync-mongodb/util"
 )
 
 // sourceURI is a single-node replica set (needed for the oplog); targetURI is a
@@ -152,8 +156,8 @@ func containerURI(ctx context.Context, container testcontainers.Container) (stri
 
 // TestClone_DoesNotLoseInflightWrite is the clone-path regression gate for
 // PCSM-241. It runs the real clone, so startTS is captured by clone.go itself:
-// the test FAILS with ping (mdb.ClusterTime) and PASSES with appendOplogNote
-// (mdb.AdvanceClusterTime).
+// the test FAILS with ping (mdb.ClusterTime) alone and PASSES when an
+// appendOplogNote (mdb.WaitForOpenWrites) follows the capture.
 //
 // A write must be seen by the clone scan or by the change stream that starts at
 // startTS; startTS is inclusive, so any write with oplog ts < startTS that the
@@ -262,8 +266,8 @@ func TestClone_DoesNotLoseInflightWrite(t *testing.T) {
 
 	require.Containsf(t, replicated, "lostDoc",
 		"DATA LOSS (PCSM-241): in-flight write lostDoc was neither cloned nor replicated "+
-			"(its oplog ts < startTS %v); clone.go must capture startTS with appendOplogNote, "+
-			"not ping", startTS)
+			"(its oplog ts < startTS %v); clone.go must wait for open writes after it "+
+			"captures startTS", startTS)
 }
 
 const (
@@ -371,4 +375,70 @@ func includeResolver(t *testing.T, include ...string) sel.Resolver {
 	require.NoError(t, err)
 
 	return resolver
+}
+
+// TestClone_RetriesSourceTimes fails each command that only reads or advances
+// the source's cluster time once. Nothing is lost by sending it again, and the
+// last one runs when every document is copied (PCSM-408).
+//
+//nolint:paralleltest // Server-wide failpoint on the shared source.
+func TestClone_RetriesSourceTimes(t *testing.T) {
+	require.NoError(t, util.CtxWithTimeout(t.Context(), time.Minute, func(ctx context.Context) error {
+		admin := connect(ctx, t, sourceURI)
+		defer func() { _ = admin.Disconnect(ctx) }()
+
+		target := connect(ctx, t, targetURI)
+		defer func() { _ = target.Disconnect(ctx) }()
+
+		sourceVer, err := mdb.Version(ctx, admin)
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name    string
+			command string
+			nth     int32 // of the clone's commands of that name
+			fail    bson.E
+		}{
+			// As under an fsyncLock, which a backup takes.
+			{"the start's, on a locked source", "appendOplogNote", 1, bson.E{"errorCode", 107}},
+			{"a copy's, on a lost connection", "ping", 1, bson.E{"closeConnection", true}},
+			{"the finish's, on a lost connection", "ping", 2, bson.E{"closeConnection", true}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				db := uniqueDB("times")
+				dropAfter(t, []*mongo.Client{admin, target}, db) //nolint:contextcheck // Cleanup outlives ctx.
+				seedPadded(ctx, t, admin.Database(db).Collection("a"), 10, 64)
+
+				var (
+					started atomic.Bool
+					sent    atomic.Int32
+				)
+				source := connectWithMonitor(ctx, t, sourceURI, &event.CommandMonitor{
+					Started: func(_ context.Context, cmd *event.CommandStartedEvent) {
+						if !started.Load() || cmd.CommandName != tc.command || sent.Add(1) != tc.nth {
+							return
+						}
+						assert.NoError(t, admin.Database("admin").RunCommand(ctx, bson.D{
+							{"configureFailPoint", "failCommand"},
+							{"mode", bson.D{{"times", 1}}},
+							{"data", bson.D{{"failCommands", bson.A{tc.command}}, tc.fail}},
+						}).Err())
+					},
+				})
+				defer func() { _ = source.Disconnect(ctx) }()
+
+				c := clone.NewClone(source, target,
+					catalog.NewCatalog(source, target, sourceVer, catalog.CollisionFailDatabases, sel.Resolver{}),
+					includeResolver(t, db+".*"), &clone.Options{Parallelism: 1}, false)
+				started.Store(true)
+				require.NoError(t, c.Start(ctx))
+				awaitClone(ctx, t, c.Done(), "clone did not finish")
+				require.NoError(t, c.Status().Err)
+				assert.Greater(t, sent.Load(), tc.nth, "the failed command was not sent again")
+				assert.Equal(t, int64(10), countDocs(ctx, t, target.Database(db).Collection("a")))
+			})
+		}
+
+		return nil
+	}))
 }

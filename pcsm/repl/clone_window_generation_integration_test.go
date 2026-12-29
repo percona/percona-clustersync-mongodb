@@ -38,7 +38,7 @@ const (
 	// inventory lists any collection.
 	cloneWindowBeforeInventory cloneWindowPoint = iota
 	// cloneWindowBeforeCopy fires on the copy's listCollections {name: "a"}
-	// (doCollectionClone's GetCollectionSpec): after the inventory, before the
+	// (taskCollectionSpec's GetCollectionSpec): after the inventory, before the
 	// task reads the collection it was given.
 	cloneWindowBeforeCopy
 )
