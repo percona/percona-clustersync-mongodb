@@ -45,8 +45,8 @@ func TestClone_SourceRollsBackDDL(t *testing.T) {
 		target := connect(ctx, t, targetURI)
 		defer func() { _ = target.Disconnect(ctx) }()
 
-		sourceVer, err := mdb.Version(ctx, admin)
-		require.NoError(t, err)
+		sourceVer, versionErr := mdb.Version(ctx, admin)
+		require.NoError(t, versionErr)
 
 		for _, tc := range []struct {
 			name    string
@@ -307,8 +307,8 @@ func TestClone_VacatedCopySurvives(t *testing.T) {
 		target := connect(ctx, t, targetURI)
 		defer func() { _ = target.Disconnect(ctx) }()
 
-		sourceVer, err := mdb.Version(ctx, admin)
-		require.NoError(t, err)
+		sourceVer, versionErr := mdb.Version(ctx, admin)
+		require.NoError(t, versionErr)
 
 		for _, tc := range []struct {
 			name  string

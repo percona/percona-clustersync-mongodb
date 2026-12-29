@@ -203,9 +203,9 @@ func TestCloneThenRepl_DDLOpenAtCollectionCopy(t *testing.T) {
 				}).Err()
 			}},
 			{name: "createIndexes", run: func(ctx context.Context, db *mongo.Database) error {
-				_, err := db.Collection("a").Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "y", Value: 1}}})
+				_, createErr := db.Collection("a").Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "y", Value: 1}}})
 
-				return err //nolint:wrapcheck // Only asserted.
+				return createErr //nolint:wrapcheck // Only asserted.
 			}},
 			{name: "dropIndexes", run: func(ctx context.Context, db *mongo.Database) error {
 				return db.Collection("a").Indexes().DropOne(ctx, "x_1")
@@ -522,8 +522,8 @@ func readCloneStartDatabase(
 	ids := cloneWindowState(ctx, t, client, db)
 	got := make(map[string]cloneStartCollection, len(specs))
 	for _, spec := range specs {
-		indexes, err := client.Database(db).Collection(spec.Name).Indexes().ListSpecifications(ctx)
-		require.NoError(t, err)
+		indexes, listErr := client.Database(db).Collection(spec.Name).Indexes().ListSpecifications(ctx)
+		require.NoError(t, listErr)
 
 		coll := cloneStartCollection{Options: spec.Options.String(), IDs: ids[spec.Name]}
 		for _, index := range indexes {

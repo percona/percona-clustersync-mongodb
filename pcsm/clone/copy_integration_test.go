@@ -140,8 +140,8 @@ func TestCopyCountsProcessedDocuments(t *testing.T) {
 //
 //nolint:paralleltest // Shares the source and target containers.
 func TestCopy_NaNInID(t *testing.T) {
-	decimalNaN, err := bson.ParseDecimal128("NaN")
-	require.NoError(t, err)
+	decimalNaN, parseErr := bson.ParseDecimal128("NaN")
+	require.NoError(t, parseErr)
 
 	for _, tt := range []struct {
 		name string
@@ -188,8 +188,8 @@ func TestCopy_NaNInID(t *testing.T) {
 			require.False(t, copied.Lost)
 
 			contents := func(m *mongo.Client) []string {
-				cur, err := m.Database(ns.Database).Collection(ns.Collection).Find(ctx, bson.D{})
-				require.NoError(t, err)
+				cur, findErr := m.Database(ns.Database).Collection(ns.Collection).Find(ctx, bson.D{})
+				require.NoError(t, findErr)
 				var docs []bson.Raw
 				require.NoError(t, cur.All(ctx, &docs))
 

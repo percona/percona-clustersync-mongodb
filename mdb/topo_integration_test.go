@@ -26,12 +26,12 @@ func TestWaitForOpenWrites_SourceRefusesNote(t *testing.T) {
 
 	setupCtx := context.Background()
 
-	mongod, uri, err := startMongod(setupCtx, "--replSet", "rs0", "--setParameter", "enableTestCommands=1")
+	mongod, uri, startErr := startMongod(setupCtx, "--replSet", "rs0", "--setParameter", "enableTestCommands=1")
 	if mongod != nil {
 		t.Cleanup(func() { _ = mongod.Terminate(context.Background()) })
 	}
 
-	require.NoError(t, err)
+	require.NoError(t, startErr)
 
 	require.NoError(t, util.CtxWithTimeout(t.Context(), time.Minute, func(ctx context.Context) error {
 		client, err := mongo.Connect(options.Client().ApplyURI(uri).SetDirect(true))
@@ -47,9 +47,9 @@ func TestWaitForOpenWrites_SourceRefusesNote(t *testing.T) {
 			{"members", bson.A{bson.D{{"_id", 0}, {"host", "localhost:27017"}}}},
 		}}}).Err())
 		require.Eventually(t, func() bool {
-			hello, err := SayHello(ctx, client)
+			hello, helloErr := SayHello(ctx, client)
 
-			return err == nil && hello.IsWritablePrimary
+			return helloErr == nil && hello.IsWritablePrimary
 		}, 30*time.Second, 100*time.Millisecond)
 
 		// As a backup does. The server fails the note at once, it doesn't wait for the lock.
@@ -60,8 +60,8 @@ func TestWaitForOpenWrites_SourceRefusesNote(t *testing.T) {
 			go func() { waited <- WaitForOpenWrites(ctx, client) }()
 
 			select {
-			case err := <-waited:
-				assert.Fail(t, "the wait ended while the source was locked", "%v", err)
+			case waitErr := <-waited:
+				assert.Fail(t, "the wait ended while the source was locked", "%v", waitErr)
 				waited <- nil
 			case <-time.After(time.Second):
 			}

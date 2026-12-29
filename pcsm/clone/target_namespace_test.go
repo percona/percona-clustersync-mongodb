@@ -126,8 +126,8 @@ func (s *shardedCatalog) ShardCollection(_ context.Context, db, coll string, _ b
 func TestShardCollection_ChecksTheShardedLimitBeforeSending(t *testing.T) {
 	t.Parallel()
 
-	resolver, err := sel.NewResolver(nil, nil, map[string]string{"a": strings.Repeat("t", 30)})
-	require.NoError(t, err)
+	resolver, resolverErr := sel.NewResolver(nil, nil, map[string]string{"a": strings.Repeat("t", 30)})
+	require.NoError(t, resolverErr)
 
 	// 30 + 1 + 210 = 241 bytes on the target: over the sharded limit only.
 	shardedOnly := catalog.Namespace{Database: "a", Collection: strings.Repeat("c", 210)}
