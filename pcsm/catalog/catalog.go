@@ -720,7 +720,8 @@ func (c *Catalog) CreateIndexes(
 
 // deferIndexOptions returns a copy of index with the options that only finalize
 // applies left out, and with the simple collation spelled out when the source
-// has none.
+// has none. A version 1 index has no collation, and the server refuses one that
+// names any, simple included.
 func deferIndexOptions(lg log.Logger, index *mdb.IndexSpecification) (*mdb.IndexSpecification, error) {
 	spec := *index
 
@@ -744,7 +745,7 @@ func deferIndexOptions(lg log.Logger, index *mdb.IndexSpecification) (*mdb.Index
 		lg.Info("Create hidden index as unhidden: " + index.Name)
 	}
 
-	if index.Collation == nil {
+	if index.Collation == nil && index.Version != 1 {
 		lg.Info("Create index with missing collation, setting simple collation: " + index.Name)
 
 		collation, err := bson.Marshal(bson.D{{"locale", "simple"}})
