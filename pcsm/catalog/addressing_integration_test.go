@@ -4,7 +4,6 @@ package catalog //nolint:testpackage // Integration tests inspect unexported cat
 
 import (
 	"context"
-	"math"
 	"slices"
 	"testing"
 
@@ -290,7 +289,7 @@ func runAddressingSequence(t *testing.T, a *addressing, resolver sel.Resolver, s
 	assert.Equal(t, srcItems, catalogIndexByName(t, cat, src, "items", "ttl_1").Namespace)
 	require.NotNil(t, a.index(t, dst, "plain_1"))
 	require.NotNil(t, a.index(t, dst, "ttl_1"))
-	assert.EqualValues(t, math.MaxInt32, *a.index(t, dst, "ttl_1").ExpireAfterSeconds)
+	assert.Nil(t, a.index(t, dst, "ttl_1").ExpireAfterSeconds)
 
 	// collMod: capped size.
 	newSize := int64(8192)
@@ -332,14 +331,13 @@ func runAddressingSequence(t *testing.T, a *addressing, resolver sel.Resolver, s
 	assert.Equal(t, "items", commands[0].Lookup("collMod").StringValue())
 	assert.Equal(t, level, a.collectionSpec(t, dst, "items").Options.Lookup("validationLevel").StringValue())
 
-	// collMod: index. The target keeps the widened TTL until finalize; the
-	// catalog entry of the source database takes the new value.
+	// An index change sends nothing: only the catalog entry of the source
+	// database takes the new value.
 	newTTL := int64(7200)
-	require.NoError(t, cat.ModifyIndex(ctx, src, "items", &ModifyIndexOption{Name: "ttl_1", ExpireAfterSeconds: &newTTL}))
-	commands = a.expect(t, "modify index", addressed{"collMod", dst})
-	assert.Equal(t, "ttl_1", commands[0].Lookup("index", "name").StringValue())
+	cat.ModifyIndex(ctx, src, "items", &ModifyIndexOption{Name: "ttl_1", ExpireAfterSeconds: &newTTL})
+	a.expect(t, "modify index")
 	assert.Equal(t, newTTL, *catalogIndexByName(t, cat, src, "items", "ttl_1").ExpireAfterSeconds)
-	assert.EqualValues(t, math.MaxInt32, *a.index(t, dst, "ttl_1").ExpireAfterSeconds)
+	assert.Nil(t, a.index(t, dst, "ttl_1").ExpireAfterSeconds)
 
 	// Drop index.
 	require.NoError(t, cat.DropIndex(ctx, src, "items", "plain_1"))

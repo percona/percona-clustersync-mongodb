@@ -104,49 +104,76 @@ func TestDropAndRecreateIndex_KeepsSimpleCollation(t *testing.T) {
 	assert.Nil(t, recreated.Collation)
 }
 
-// The target misses an index that failed to create. Finalize creates it from the
-// catalog, which has to hold what the source changed until then.
-func TestModifyIndex_MissingOnTarget(t *testing.T) {
+// A TTL index on the target would delete documents that the source keeps, so an
+// index gets its TTL at finalize: with the value the source has by then, also when
+// the target doesn't have the index until then.
+func TestFinalize_SetsIndexTTL(t *testing.T) {
 	t.Parallel()
 
-	ctx := t.Context()
-	client := connectToMongoDB(t)
-	defer func() { _ = client.Disconnect(ctx) }()
+	seconds := func(v int64) *int64 { return &v }
 
-	db := testDB + "_modify_missing"
-	coll := "sessions"
-	indexName := "seen_at_1"
-
-	defer func() { _ = client.Database(db).Drop(ctx) }()
-
-	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
-	require.NoError(t, cat.CreateCollection(ctx, db, coll, &CreateCollectionOptions{}))
-
-	oldTTL := int64(3600)
-	seedFailedIndex(cat, db, coll, &mdb.IndexSpecification{
-		Name:               indexName,
-		KeysDocument:       mustMarshal(t, bson.D{{"seen_at", 1}}),
-		Version:            2,
-		ExpireAfterSeconds: &oldTTL,
-	})
-
-	for _, ttl := range []int64{7200, 10800} {
-		require.NoError(t, cat.ModifyIndex(ctx, db, coll,
-			&ModifyIndexOption{Name: indexName, ExpireAfterSeconds: &ttl}))
-		assert.Equal(t, ttl, *catalogIndexByName(t, cat, db, coll, indexName).ExpireAfterSeconds)
+	tests := []struct {
+		name    string
+		failed  bool
+		created *int64
+		changes []int64
+		want    int64
+	}{
+		{name: "unchanged", created: seconds(3600), want: 3600},
+		{name: "changed", created: seconds(3600), changes: []int64{7200, 10800}, want: 10800},
+		{name: "added", changes: []int64{7200}, want: 7200},
+		{name: "changed_after_failing", failed: true, created: seconds(3600), changes: []int64{7200, 10800}, want: 10800},
 	}
 
-	report, err := cat.Finalize(ctx)
-	require.NoError(t, err)
-	require.Empty(t, report)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	created := listedIndexByName(t, ctx, client, db, coll, indexName)
-	require.NotNil(t, created)
-	assert.EqualValues(t, 10800, *created.ExpireAfterSeconds)
+			ctx := t.Context()
+			client := connectToMongoDB(t)
+			defer func() { _ = client.Disconnect(ctx) }()
 
-	ttl := int64(60)
-	err = cat.ModifyIndex(ctx, db, coll, &ModifyIndexOption{Name: "unknown_1", ExpireAfterSeconds: &ttl})
-	require.True(t, mdb.IsIndexNotFound(err), "an index the catalog doesn't hold stays an error: %v", err)
+			db := testDB + "_ttl_" + tt.name
+			coll := "sessions"
+			indexName := "seen_at_1"
+
+			defer func() { _ = client.Database(db).Drop(ctx) }()
+
+			cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+			require.NoError(t, cat.CreateCollection(ctx, db, coll, &CreateCollectionOptions{}))
+
+			spec := &mdb.IndexSpecification{
+				Name:               indexName,
+				KeysDocument:       mustMarshal(t, bson.D{{"seen_at", 1}}),
+				Version:            2,
+				ExpireAfterSeconds: tt.created,
+			}
+			if tt.failed {
+				seedFailedIndex(cat, db, coll, spec)
+			} else {
+				require.NoError(t, cat.CreateIndexes(ctx, db, coll, []*mdb.IndexSpecification{spec}))
+			}
+
+			for _, ttl := range tt.changes {
+				cat.ModifyIndex(ctx, db, coll, &ModifyIndexOption{Name: indexName, ExpireAfterSeconds: &ttl})
+			}
+
+			before := listedIndexByName(t, ctx, client, db, coll, indexName)
+			require.Equal(t, tt.failed, before == nil)
+			if before != nil {
+				require.Nil(t, before.ExpireAfterSeconds, "no TTL before finalize")
+			}
+
+			report, err := cat.Finalize(ctx)
+			require.NoError(t, err)
+			require.Empty(t, report)
+
+			after := listedIndexByName(t, ctx, client, db, coll, indexName)
+			require.NotNil(t, after)
+			require.NotNil(t, after.ExpireAfterSeconds)
+			assert.Equal(t, tt.want, *after.ExpireAfterSeconds)
+		})
+	}
 }
 
 //nolint:paralleltest,tparallel // The subtests change one index in turn.

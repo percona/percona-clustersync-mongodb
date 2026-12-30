@@ -330,17 +330,9 @@ def test_internal_create_many_props(t: Testing, phase: Runner.Phase):
 
         if phase == Runner.Phase.APPLY:
             pcsm.wait_for_current_optime()
-            target_index = t.wait_target_index(
-                "db_1",
-                "coll_1",
-                index_name,
-                predicate=lambda idx: idx.get("expireAfterSeconds") == (2**31) - 1,
-            )
+            target_index = t.wait_target_index("db_1", "coll_1", index_name)
             for prop in options:
-                if prop == "expireAfterSeconds":
-                    assert target_index["expireAfterSeconds"] == (2**31) - 1
-                else:
-                    assert not target_index.get(prop)
+                assert prop not in target_index
 
     t.compare_all()
 
@@ -383,17 +375,9 @@ def test_internal_modify_many_props(t: Testing, phase: Runner.Phase):
 
         if phase == Runner.Phase.APPLY:
             pcsm.wait_for_current_optime()
-            target_index = t.wait_target_index(
-                "db_1",
-                "coll_1",
-                index_name,
-                predicate=lambda idx: idx.get("expireAfterSeconds") == (2**31) - 1,
-            )
+            target_index = t.wait_target_index("db_1", "coll_1", index_name)
             for prop in modify_options:
-                if prop == "expireAfterSeconds":
-                    assert target_index["expireAfterSeconds"] == (2**31) - 1
-                else:
-                    assert not target_index.get(prop)
+                assert prop not in target_index
 
     t.compare_all()
 
@@ -439,16 +423,11 @@ def test_internal_modify_index_props_complex(t: Testing, phase: Runner.Phase):
 
         if phase == Runner.Phase.APPLY:
             pcsm.wait_for_current_optime()
-            target_index = t.wait_target_index(
-                "db_1",
-                "coll_1",
-                index_name,
-                predicate=lambda idx: idx.get("expireAfterSeconds") == (2**31) - 1,
-            )
+            target_index = t.wait_target_index("db_1", "coll_1", index_name)
             assert "prepareUnique" not in target_index
             assert "unique" not in target_index
             assert "hidden" not in target_index
-            assert target_index["expireAfterSeconds"] == (2**31) - 1
+            assert "expireAfterSeconds" not in target_index
 
         t.source["db_1"].command(
             {
@@ -469,16 +448,11 @@ def test_internal_modify_index_props_complex(t: Testing, phase: Runner.Phase):
 
         if phase == Runner.Phase.APPLY:
             pcsm.wait_for_current_optime()
-            target_index = t.wait_target_index(
-                "db_1",
-                "coll_1",
-                index_name,
-                predicate=lambda idx: idx.get("expireAfterSeconds") == (2**31) - 1,
-            )
+            target_index = t.wait_target_index("db_1", "coll_1", index_name)
             assert "prepareUnique" not in target_index
             assert "unique" not in target_index
             assert "hidden" not in target_index
-            assert target_index["expireAfterSeconds"] == (2**31) - 1
+            assert "expireAfterSeconds" not in target_index
 
     target_index = t.source["db_1"]["coll_1"].index_information()[index_name]
     assert target_index["unique"]

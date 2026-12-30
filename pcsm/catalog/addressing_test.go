@@ -87,7 +87,6 @@ func TestGatedSendsAddressResolvedTarget(t *testing.T) {
 	keys := mustMarshalDocument(t, bson.D{{"value", 1}})
 	size := int64(4096)
 	level := "moderate"
-	ttl := int64(60)
 
 	for _, tt := range []struct {
 		command string
@@ -117,9 +116,6 @@ func TestGatedSendsAddressResolvedTarget(t *testing.T) {
 		}},
 		{"collMod", func(ctx context.Context, cat *Catalog, db string) error {
 			return cat.ModifyValidation(ctx, db, "items", nil, &level, nil)
-		}},
-		{"collMod", func(ctx context.Context, cat *Catalog, db string) error {
-			return cat.ModifyIndex(ctx, db, "items", &ModifyIndexOption{Name: "value_1", ExpireAfterSeconds: &ttl})
 		}},
 		{"dropIndexes", func(ctx context.Context, cat *Catalog, db string) error {
 			return cat.DropIndex(ctx, db, "items", "value_1")

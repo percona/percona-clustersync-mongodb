@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/hex"
 	"maps"
-	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -715,7 +714,8 @@ func (c *Catalog) CreateIndexes(
 }
 
 // deferIndexOptions returns a copy of index with the options that only finalize
-// applies left out.
+// applies left out. No expireAfterSeconds replaces the source's until then: with
+// the highest one the target still deletes documents dated before 1958.
 func deferIndexOptions(lg log.Logger, index *mdb.IndexSpecification) *mdb.IndexSpecification {
 	spec := *index
 
@@ -730,8 +730,8 @@ func deferIndexOptions(lg log.Logger, index *mdb.IndexSpecification) *mdb.IndexS
 	}
 
 	if index.ExpireAfterSeconds != nil {
-		spec.ExpireAfterSeconds = new(int64(math.MaxInt32))
-		lg.Info("Create TTL index with modified expireAfterSeconds value: " + index.Name)
+		spec.ExpireAfterSeconds = nil
+		lg.Info("Create TTL index without expireAfterSeconds: " + index.Name)
 	}
 
 	if isSet(index.Hidden) {
@@ -1101,28 +1101,14 @@ func (c *Catalog) ModifyValidation(
 	return c.runModify(ctx, Namespace{Database: db, Collection: coll}, modify)
 }
 
-// ModifyIndex modifies an index in the target MongoDB. The change of an index the
-// target doesn't have goes to the catalog only, which finalize creates it from.
-func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *ModifyIndexOption) error {
+// ModifyIndex records the change of an index in the catalog. It sends nothing to
+// the target, finalize applies the options.
+func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *ModifyIndexOption) {
 	index := c.getIndexFromCatalog(db, coll, mods.Name)
-
-	if mods.ExpireAfterSeconds != nil {
-		err := c.sendMaxIndexTTL(ctx, db, coll, mods.Name)
-		if index != nil && mdb.IsIndexNotFound(err) {
-			log.Ctx(ctx).Warn(err.Error())
-
-			err = nil
-		}
-
-		if err != nil {
-			return err
-		}
-	}
-
 	if index == nil {
 		log.Ctx(ctx).Errorf(nil, "index %q not found", mods.Name)
 
-		return nil
+		return
 	}
 
 	// The spec is shared with the catalog entry: edit it under the lock a
@@ -1146,29 +1132,6 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 	if mods.ExpireAfterSeconds != nil {
 		index.ExpireAfterSeconds = mods.ExpireAfterSeconds
 	}
-
-	return nil
-}
-
-// sendMaxIndexTTL makes an index of the target a TTL index with the highest
-// expireAfterSeconds; finalize sets the source's.
-func (c *Catalog) sendMaxIndexTTL(ctx context.Context, db, coll, index string) error {
-	cmd := bson.D{
-		{"collMod", coll},
-		{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-		{"index", bson.D{
-			{"name", index},
-			{"expireAfterSeconds", math.MaxInt32},
-		}},
-	}
-
-	modify := func(ctx context.Context, target *mongo.Database) error {
-		err := target.RunCommand(ctx, cmd).Err()
-
-		return errors.Wrapf(err, "modify index %s.%s.%s", db, coll, index)
-	}
-
-	return c.runModify(ctx, Namespace{Database: db, Collection: coll}, modify)
 }
 
 // Rename applies a source collection rename on the target MongoDB. The old

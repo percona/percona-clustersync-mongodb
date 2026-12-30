@@ -226,7 +226,10 @@ type mockCatalog struct {
 	// created again before shardCollection.
 	retriedBeforeSharding bool
 
-	modifyIndexErr error
+	modifyCappedErr error
+
+	// indexChanges are the ModifyIndex calls.
+	indexChanges []*catalog.ModifyIndexOption
 
 	renameCalls int
 
@@ -451,12 +454,12 @@ func (m *mockCatalog) ClaimCollection(ctx context.Context, ns catalog.Namespace,
 	return nil
 }
 
-func (m *mockCatalog) ModifyIndex(_ context.Context, _, _ string, _ *catalog.ModifyIndexOption) error {
-	return m.modifyIndexErr
+func (m *mockCatalog) ModifyIndex(_ context.Context, _, _ string, mods *catalog.ModifyIndexOption) {
+	m.indexChanges = append(m.indexChanges, mods)
 }
 
 func (m *mockCatalog) ModifyCappedCollection(_ context.Context, _, _ string, _, _ *int64) error {
-	return nil
+	return m.modifyCappedErr
 }
 
 func (m *mockCatalog) ModifyView(_ context.Context, _, _, _ string, _ any) error {
@@ -1152,15 +1155,13 @@ func TestApplyDDLChange_InvalidOptions(t *testing.T) {
 
 	invalidOptions := mongo.CommandError{Code: 72, Name: "InvalidOptions", Message: "refused"}
 	ns := catalog.Namespace{Database: "db", Collection: "coll"}
-	ttl := int64(60)
+	size := int64(4096)
 
 	shard := &ChangeEvent{OperationType: ShardCollection, Namespace: ns, Event: ShardCollectionEvent{
 		OperationDescription: shardCollectionOpDesc{ShardKey: bson.D{{Key: "x", Value: 1}}},
 	}}
 	modify := &ChangeEvent{OperationType: Modify, Namespace: ns, Event: ModifyEvent{
-		OperationDescription: modifyOpDesc{
-			Index: &catalog.ModifyIndexOption{Name: "x_1", ExpireAfterSeconds: &ttl},
-		},
+		OperationDescription: modifyOpDesc{CappedSize: &size},
 	}}
 
 	tests := []struct {
@@ -1169,7 +1170,7 @@ func TestApplyDDLChange_InvalidOptions(t *testing.T) {
 		cat     *mockCatalog
 		wantErr bool
 	}{
-		{name: "collMod", change: modify, cat: &mockCatalog{modifyIndexErr: invalidOptions}},
+		{name: "collMod", change: modify, cat: &mockCatalog{modifyCappedErr: invalidOptions}},
 		{name: "shardCollection", change: shard, cat: &mockCatalog{shardCollectionErr: invalidOptions}, wantErr: true},
 	}
 

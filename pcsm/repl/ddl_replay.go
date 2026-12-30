@@ -180,9 +180,10 @@ func (r *Repl) ddlTargetDatabases(change *ChangeEvent) ([]string, bool) {
 	return nil, false
 }
 
-// modifySends reports whether doModify sends a command for opts.
-// An index change sends collMod only for its TTL; the other index options are
-// recorded in the catalog and applied at finalize.
+// modifySends reports whether doModify sends a command for opts, or has to be
+// saved as if it did. An index change sends none: it is recorded in the catalog
+// and applied at finalize. A new TTL is saved nevertheless: finalizing with the old
+// one makes the target delete documents written after the change.
 func modifySends(opts *modifyOpDesc) bool {
 	if opts.ChangeStreamPreAndPostImages != nil ||
 		opts.Validator != nil || opts.ValidationLevel != nil || opts.ValidationAction != nil {

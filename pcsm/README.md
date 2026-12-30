@@ -215,7 +215,8 @@ before.
 
 Every DDL event that sends a command to the target is saved twice with the
 workers drained: before it is sent, with the resume token of the event before
-it and the target state it acts on, and after it, with its own token. A restore
+it and the target state it acts on, and after it, with its own token. A TTL change
+of an index is saved the same way, although only finalize sends it. A restore
 resumes right before the pending event and replays only it, after checking
 whether the target already reflects it; a partial rename or one whose names are
 both gone stops the migration. Change replication resumes from a saved token with
@@ -339,7 +340,7 @@ migration fails before sending the command for which the namespace is too long, 
   limit when the migration sharded the collection on a sharded target. The new name
   of a rename out of scope under `failDbs` and `failColls` isn't checked: the
   migration only drops its copy under the old name. An event that sends nothing, such
-  as a time-series create, isn't checked.
+  as a time-series create, isn't checked, except for a TTL change of an index.
 
 Each event is checked on its own. A collection the source shards after the
 clone's inventory, 236 to 255 bytes on the target, passes at its create, which

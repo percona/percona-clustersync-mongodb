@@ -82,7 +82,8 @@ type targetDatabaseClaims interface {
 
 // collectionModifier applies collMod changes to target collections, views and indexes.
 type collectionModifier interface {
-	ModifyIndex(ctx context.Context, db, coll string, mods *catalog.ModifyIndexOption) error
+	// ModifyIndex records the change in the catalog, for finalize.
+	ModifyIndex(ctx context.Context, db, coll string, mods *catalog.ModifyIndexOption)
 	ModifyCappedCollection(ctx context.Context, db, coll string, sizeBytes, maxDocs *int64) error
 	ModifyView(ctx context.Context, db, view, viewOn string, pipeline any) error
 	ModifyChangeStreamPreAndPostImages(ctx context.Context, db, coll string, enabled bool) error
@@ -2403,9 +2404,7 @@ func (r *Repl) doModify(ctx context.Context, ns catalog.Namespace, event *Modify
 
 	switch {
 	case opts.Index != nil:
-		err = r.catalog.ModifyIndex(ctx, ns.Database, ns.Collection, opts.Index)
-
-		return errors.Wrapf(err, "Modify index: %s", opts.Index.Name)
+		r.catalog.ModifyIndex(ctx, ns.Database, ns.Collection, opts.Index)
 
 	case opts.CappedSize != nil || opts.CappedMax != nil:
 		return r.modifyCapped(ctx, ns, opts)

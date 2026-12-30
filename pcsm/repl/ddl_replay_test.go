@@ -165,22 +165,100 @@ func TestApplyDDL_DDLSendingNothingIsNotSaved(t *testing.T) {
 		return nil
 	})
 
-	raw, err := bson.Marshal(bson.D{
-		{Key: "_id", Value: testToken(bson.Timestamp{T: 20}, 1)},
-		{Key: "operationType", Value: Modify},
-		{Key: "clusterTime", Value: bson.Timestamp{T: 20}},
-		{Key: "ns", Value: bson.D{{Key: "db", Value: "shop"}, {Key: "coll", Value: "a"}}},
-		{Key: "operationDescription", Value: bson.D{
-			{Key: "index", Value: bson.D{{Key: "name", Value: "x_1"}, {Key: "hidden", Value: true}}},
-		}},
-	})
-	require.NoError(t, err)
-	change := &ChangeEvent{RawData: raw}
-	require.NoError(t, parseEventHeader(raw, &change.EventHeader))
+	ts := bson.Timestamp{T: 20}
+	change := indexChange(t, ts, testToken(ts, 1), nil, bson.E{Key: "hidden", Value: true})
 
 	require.True(t, r.applyDDL(t.Context(), change))
 	assert.Zero(t, saves, "a collMod that only changes the catalog is not checkpointed")
 	assert.Nil(t, r.Checkpoint().ResumeToken)
+}
+
+// Finalize sets the TTL of the catalog. A restored checkpoint that holds the old
+// one next to documents written after the change would let the target delete them,
+// so the change is saved before the events after it, although it sends nothing.
+func TestApplyDDL_TTLChangeIsSaved(t *testing.T) {
+	t.Parallel()
+
+	predTS, ddlTS := bson.Timestamp{T: 20, I: 1}, bson.Timestamp{T: 20, I: 2}
+	predecessor, own := testToken(predTS, 1), testToken(ddlTS, 2)
+	saveErr := errors.New("checkpoint outcome could not be confirmed")
+
+	for name, failing := range map[string]bool{"acknowledged": false, "unacknowledged": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cat := &mockCatalog{}
+			r := newDDLTestRepl(t, cat)
+			r.lastHandled, r.lastHandledTS = predecessor, predTS
+
+			var tokens []bson.Raw
+			var changesAtSave []int
+			r.SetCheckpointSaver(func(context.Context) error {
+				tokens = append(tokens, r.Checkpoint().ResumeToken)
+				changesAtSave = append(changesAtSave, len(cat.indexChanges))
+				if failing && len(cat.indexChanges) != 0 {
+					return saveErr
+				}
+
+				return nil
+			})
+
+			change := indexChange(t, ddlTS, own, nil, bson.E{Key: "expireAfterSeconds", Value: int64(86400)})
+			require.Equal(t, !failing, r.applyDDL(t.Context(), change), "no event after it runs without the save")
+
+			require.Len(t, cat.indexChanges, 1)
+			assert.EqualValues(t, 86400, *cat.indexChanges[0].ExpireAfterSeconds)
+			assert.Equal(t, []int{0, 1}, changesAtSave)
+			assert.Equal(t, []bson.Raw{predecessor, own}, tokens)
+			if failing {
+				require.ErrorIs(t, r.Status().Err, saveErr)
+			}
+		})
+	}
+}
+
+// Writes of an unknown source collection inside the clone window are skipped, so
+// the target can hold old dates. A TTL set on it would delete their documents.
+func TestApplyDDL_TTLChangeOfUnknownGenerationFails(t *testing.T) {
+	t.Parallel()
+
+	for _, resolution := range []catalog.CollisionResolution{
+		catalog.CollisionFailDatabases, catalog.CollisionFailCollections,
+	} {
+		for name, placed := range map[string]bson.Timestamp{
+			"moved after the clone window":  {T: 25},
+			"moved inside the clone window": {T: 5},
+		} {
+			t.Run(string(resolution)+"/"+name, func(t *testing.T) {
+				t.Parallel()
+
+				cat := &movedCatalog{mockCatalog: &mockCatalog{resolution: resolution}, uuid: testUUID(1)}
+				r := newDDLTestRepl(t, cat)
+				cat.pool = func() *workerPool { return r.pool }
+				r.sourceIsSharded = true
+				r.cloneFinishTS = bson.Timestamp{T: 10}
+				r.uuidMap = cat.UUIDMap()
+				r.placementTime = func(context.Context, string) (bson.Timestamp, error) { return placed, nil }
+				r.SetCheckpointSaver(func(context.Context) error { return nil })
+
+				ts := bson.Timestamp{T: 30}
+				change := indexChange(t, ts, testToken(ts, 1), testUUID(2),
+					bson.E{Key: "expireAfterSeconds", Value: int64(60)})
+				ok := r.applyDDL(t.Context(), change)
+
+				if placed.After(r.cloneFinishTS) {
+					require.True(t, ok)
+					assert.Len(t, cat.indexChanges, 1)
+
+					return
+				}
+
+				require.False(t, ok)
+				require.ErrorContains(t, r.Status().Err, "belongs to a collection the migration never created or copied")
+				assert.Empty(t, cat.indexChanges)
+			})
+		}
+	}
 }
 
 func TestApplyDDL_ReplayedRename(t *testing.T) {
@@ -1022,6 +1100,32 @@ func renameChange(t *testing.T, ts bson.Timestamp, id bson.Raw, toDB, to string)
 			{Key: "to", Value: bson.D{{Key: "db", Value: toDB}, {Key: "coll", Value: to}}},
 		}},
 	})
+	require.NoError(t, err)
+
+	change := &ChangeEvent{RawData: raw}
+	require.NoError(t, parseEventHeader(raw, &change.EventHeader))
+
+	return change
+}
+
+// indexChange builds the source event of a collMod of the index x_1 of shop.a.
+func indexChange(t *testing.T, ts bson.Timestamp, id bson.Raw, uuid *bson.Binary, option bson.E) *ChangeEvent {
+	t.Helper()
+
+	event := bson.D{
+		{Key: "_id", Value: id},
+		{Key: "operationType", Value: Modify},
+		{Key: "clusterTime", Value: ts},
+		{Key: "ns", Value: bson.D{{Key: "db", Value: "shop"}, {Key: "coll", Value: "a"}}},
+		{Key: "operationDescription", Value: bson.D{
+			{Key: "index", Value: bson.D{{Key: "name", Value: "x_1"}, option}},
+		}},
+	}
+	if uuid != nil {
+		event = append(event, bson.E{Key: "collectionUUID", Value: uuid})
+	}
+
+	raw, err := bson.Marshal(event)
 	require.NoError(t, err)
 
 	change := &ChangeEvent{RawData: raw}
