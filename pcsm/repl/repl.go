@@ -36,6 +36,9 @@ type Catalog interface {
 	UUIDMap() catalog.UUIDMap
 	CollectionSharded(db, coll string) (bool, bool)
 	DropIndex(ctx context.Context, db, coll, index string) error
+	// RetryShardKeyIndexes creates the indexes of db.coll again that failed to
+	// create and start with shardKey.
+	RetryShardKeyIndexes(ctx context.Context, db, coll string, shardKey bson.D) error
 	Rename(ctx context.Context, db, coll, toDB, toColl string) error
 }
 
@@ -2208,12 +2211,14 @@ func filterDDLError(lg log.Logger, op OperationType, err error) error {
 	// recreated as non-capped, etc.). These errors are treated as benign;
 	// the filter also applies after the clone window.
 	// IsInvalidOptions covers collMod on collections that no longer match
-	// the expected type (e.g. collMod capped on a non-capped collection).
+	// the expected type (e.g. collMod capped on a non-capped collection). A
+	// shardCollection refused with it, for a missing index, would leave the
+	// collection unsharded.
 	// IsDatabaseDropPending covers concurrent database drops during
 	// change-stream catchup.
 	if mdb.IsNamespaceNotFound(err) ||
 		mdb.IsIndexNotFound(err) ||
-		mdb.IsInvalidOptions(err) ||
+		(mdb.IsInvalidOptions(err) && op != ShardCollection) ||
 		mdb.IsDatabaseDropPending(err) {
 		lg.Warn(err.Error())
 
@@ -2482,7 +2487,18 @@ func (r *Repl) applyShardCollection(ctx context.Context, change *ChangeEvent) er
 
 	event := change.Event.(ShardCollectionEvent) //nolint:forcetypeassert // DDL parsing supplied the shardCollection body.
 
-	err := r.catalog.ShardCollection(ctx,
+	// The shard key can need an index that failed to create. The retry comes
+	// first, not after a refusal: a replay finds the collection sharded, with
+	// the index still failed in the restored catalog.
+	err := r.catalog.RetryShardKeyIndexes(ctx,
+		change.Namespace.Database,
+		change.Namespace.Collection,
+		event.OperationDescription.ShardKey)
+	if err != nil {
+		return err //nolint:wrapcheck // Classified and wrapped by applyDDLChange.
+	}
+
+	err = r.catalog.ShardCollection(ctx,
 		change.Namespace.Database,
 		change.Namespace.Collection,
 		event.OperationDescription.ShardKey,

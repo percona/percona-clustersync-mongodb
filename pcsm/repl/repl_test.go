@@ -220,6 +220,13 @@ type mockCatalog struct {
 	uuidMapCalls int
 
 	shardCollectionCalled bool
+	shardCollectionErr    error
+
+	// retriedBeforeSharding is set when the failed indexes of the shard key were
+	// created again before shardCollection.
+	retriedBeforeSharding bool
+
+	modifyIndexErr error
 
 	renameCalls int
 
@@ -322,6 +329,12 @@ func (m *mockCatalog) CreateIndexes(_ context.Context, _, _ string, _ []*mdb.Ind
 
 func (m *mockCatalog) ShardCollection(_ context.Context, _, _ string, _ bson.D, _ bool) error {
 	m.shardCollectionCalled = true
+
+	return m.shardCollectionErr
+}
+
+func (m *mockCatalog) RetryShardKeyIndexes(_ context.Context, _, _ string, _ bson.D) error {
+	m.retriedBeforeSharding = !m.shardCollectionCalled
 
 	return nil
 }
@@ -439,7 +452,7 @@ func (m *mockCatalog) ClaimCollection(ctx context.Context, ns catalog.Namespace,
 }
 
 func (m *mockCatalog) ModifyIndex(_ context.Context, _, _ string, _ *catalog.ModifyIndexOption) error {
-	return nil
+	return m.modifyIndexErr
 }
 
 func (m *mockCatalog) ModifyCappedCollection(_ context.Context, _, _ string, _, _ *int64) error {
@@ -1127,6 +1140,54 @@ func TestApplyDDLChange_ShardCollection_SkipsOnRSTarget(t *testing.T) {
 			err := r.applyDDLChange(t.Context(), change, nil)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantCalled, cat.shardCollectionCalled)
+			assert.Equal(t, tt.wantCalled, cat.retriedBeforeSharding)
+		})
+	}
+}
+
+// A collMod refused with InvalidOptions says that the collection has changed its
+// type since. A shardCollection refused with it leaves the collection unsharded.
+func TestApplyDDLChange_InvalidOptions(t *testing.T) {
+	t.Parallel()
+
+	invalidOptions := mongo.CommandError{Code: 72, Name: "InvalidOptions", Message: "refused"}
+	ns := catalog.Namespace{Database: "db", Collection: "coll"}
+	ttl := int64(60)
+
+	shard := &ChangeEvent{OperationType: ShardCollection, Namespace: ns, Event: ShardCollectionEvent{
+		OperationDescription: shardCollectionOpDesc{ShardKey: bson.D{{Key: "x", Value: 1}}},
+	}}
+	modify := &ChangeEvent{OperationType: Modify, Namespace: ns, Event: ModifyEvent{
+		OperationDescription: modifyOpDesc{
+			Index: &catalog.ModifyIndexOption{Name: "x_1", ExpireAfterSeconds: &ttl},
+		},
+	}}
+
+	tests := []struct {
+		name    string
+		change  *ChangeEvent
+		cat     *mockCatalog
+		wantErr bool
+	}{
+		{name: "collMod", change: modify, cat: &mockCatalog{modifyIndexErr: invalidOptions}},
+		{name: "shardCollection", change: shard, cat: &mockCatalog{shardCollectionErr: invalidOptions}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			r := &Repl{catalog: tt.cat, targetIsSharded: true}
+
+			err := r.applyDDLChange(t.Context(), tt.change, nil)
+			if !tt.wantErr {
+				require.NoError(t, err)
+
+				return
+			}
+
+			require.True(t, mdb.IsInvalidOptions(err), "got: %v", err)
+			assert.ErrorContains(t, err, string(tt.change.OperationType))
 		})
 	}
 }

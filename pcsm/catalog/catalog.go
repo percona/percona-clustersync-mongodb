@@ -821,6 +821,44 @@ func (c *Catalog) addCreatedIndexes(
 	}
 }
 
+// RetryShardKeyIndexes creates the indexes of db.coll again that failed to create
+// and start with shardKey: the index that one of them conflicted with can be gone.
+// One that fails again stays failed.
+func (c *Catalog) RetryShardKeyIndexes(ctx context.Context, db, coll string, shardKey bson.D) error {
+	var failed []*mdb.IndexSpecification
+
+	c.lock.RLock()
+	for _, index := range c.Databases[db].Collections[coll].Indexes {
+		if index.Failed && startsWithFields(index.KeysDocument, shardKey) {
+			failed = append(failed, index.IndexSpecification)
+		}
+	}
+	c.lock.RUnlock()
+
+	if len(failed) == 0 {
+		return nil
+	}
+
+	return c.CreateIndexes(ctx, db, coll, failed)
+}
+
+// startsWithFields reports whether the keys of an index start with the fields of
+// shardKey, in their order.
+func startsWithFields(keys bson.Raw, shardKey bson.D) bool {
+	elements, err := keys.Elements()
+	if err != nil || len(elements) < len(shardKey) {
+		return false
+	}
+
+	for i, field := range shardKey {
+		if elements[i].Key() != field.Key {
+			return false
+		}
+	}
+
+	return true
+}
+
 // AddIncompleteIndexes adds indexes in the catalog but do not create them on the target cluster.
 // The indexes have set [indexCatalogEntry.Incomplete] flag.
 func (c *Catalog) AddIncompleteIndexes(
