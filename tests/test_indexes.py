@@ -544,6 +544,21 @@ def test_continue_creating_indexes_if_some_fail(t: Testing, phase: Runner.Phase)
     t.compare_all()
 
 
+@pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
+def test_failed_index_keeps_simple_collation(t: Testing, phase: Runner.Phase):
+    """The target refuses the second index until finalize: unique ones are created non-unique."""
+    with t.run(phase):
+        t.source["db_1"].create_collection("coll_1", collation={"locale": "en"})
+        t.source["db_1"]["coll_1"].create_index(
+            {"i": 1}, name="idx_1", collation={"locale": "simple"}
+        )
+        t.source["db_1"]["coll_1"].create_index(
+            {"i": 1}, name="idx_2", unique=True, collation={"locale": "simple"}
+        )
+
+    t.compare_all()
+
+
 def test_pcsm_95_drop_index_for_non_existing_namespace(t: Testing):
     t.source["db_0"]["coll_0"].create_index([("i", 1)])
 

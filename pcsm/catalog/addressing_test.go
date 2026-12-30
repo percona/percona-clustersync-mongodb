@@ -171,8 +171,8 @@ func TestTargetIndexSpec(t *testing.T) {
 		assert.NotSame(t, spec, sent)
 		assert.Equal(t, "dst.items", sent.Namespace)
 		assert.Equal(t, "src.items", spec.Namespace, "the stored specification is not changed")
-		sent.Namespace = spec.Namespace
-		assert.Equal(t, spec, sent, "nothing but the namespace differs")
+		sent.Namespace, sent.Collation = spec.Namespace, spec.Collation
+		assert.Equal(t, spec, sent, "nothing but the namespace and the collation differs")
 	})
 
 	t.Run("the target namespace is the collection sent to", func(t *testing.T) {
@@ -188,18 +188,38 @@ func TestTargetIndexSpec(t *testing.T) {
 
 		spec := &mdb.IndexSpecification{Name: "value_1"}
 
-		assert.Same(t, spec, mappedPair.targetIndexSpec(spec, "items"))
-		assert.Empty(t, spec.Namespace)
+		assert.Empty(t, mappedPair.targetIndexSpec(spec, "items").Namespace)
 	})
 
-	t.Run("a database that keeps its name sends the specification as it is", func(t *testing.T) {
+	t.Run("a database that keeps its name sends the namespace as it is", func(t *testing.T) {
 		t.Parallel()
 
 		spec := &mdb.IndexSpecification{Name: "value_1", Namespace: "src.before_rename"}
 
-		assert.Same(t, spec, samePair.targetIndexSpec(spec, "items"))
-		assert.Equal(t, "src.before_rename", spec.Namespace)
+		assert.Equal(t, "src.before_rename", samePair.targetIndexSpec(spec, "items").Namespace)
 	})
+
+	simple := bson.Raw(mustMarshalDocument(t, bson.D{{"locale", "simple"}}))
+	french := bson.Raw(mustMarshalDocument(t, bson.D{{"locale", "fr"}}))
+
+	for _, tt := range []struct {
+		name string
+		spec mdb.IndexSpecification
+		want bson.Raw
+	}{
+		{"no collation is sent as the simple one", mdb.IndexSpecification{Version: 2}, simple},
+		{"a collation is kept", mdb.IndexSpecification{Version: 2, Collation: french}, french},
+		{"a version 1 index has none", mdb.IndexSpecification{Version: 1}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			stored := tt.spec
+
+			assert.Equal(t, tt.want, samePair.targetIndexSpec(&tt.spec, "items").Collation)
+			assert.Equal(t, stored, tt.spec, "the stored specification is not changed")
+		})
+	}
 }
 
 func TestPairTargetNSForReport(t *testing.T) {

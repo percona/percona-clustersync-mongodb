@@ -14,6 +14,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/percona/percona-clustersync-mongodb/errors"
@@ -687,12 +688,7 @@ func (c *Catalog) CreateIndexes(
 			continue // already created
 		}
 
-		spec, err := deferIndexOptions(lg, index)
-		if err != nil {
-			return errors.Wrapf(err, "index %s.%s.%s", db, coll, index.Name)
-		}
-
-		idxs = append(idxs, spec)
+		idxs = append(idxs, deferIndexOptions(lg, index))
 	}
 
 	if len(idxs) == 0 {
@@ -719,9 +715,8 @@ func (c *Catalog) CreateIndexes(
 }
 
 // deferIndexOptions returns a copy of index with the options that only finalize
-// applies left out, and with the simple collation spelled out when the source
-// has none.
-func deferIndexOptions(lg log.Logger, index *mdb.IndexSpecification) (*mdb.IndexSpecification, error) {
+// applies left out.
+func deferIndexOptions(lg log.Logger, index *mdb.IndexSpecification) *mdb.IndexSpecification {
 	spec := *index
 
 	switch { // unique and prepareUnique are mutually exclusive.
@@ -744,18 +739,7 @@ func deferIndexOptions(lg log.Logger, index *mdb.IndexSpecification) (*mdb.Index
 		lg.Info("Create hidden index as unhidden: " + index.Name)
 	}
 
-	if index.Collation == nil {
-		lg.Info("Create index with missing collation, setting simple collation: " + index.Name)
-
-		collation, err := bson.Marshal(bson.D{{"locale", "simple"}})
-		if err != nil {
-			return nil, errors.Wrap(err, "marshal simple collation")
-		}
-
-		spec.Collation = collation
-	}
-
-	return &spec, nil
+	return &spec
 }
 
 // sendCreateIndexes creates indexes on the target one by one and returns the
@@ -1709,18 +1693,26 @@ func (p databasePair) withTargetNS(lg log.Logger, coll string) log.Logger {
 	return lg.With(log.TargetNS(p.target, coll))
 }
 
-// targetIndexSpec returns spec as it is sent to collection coll of the target
-// database of p. The server ignores the ns of an index specification, but a
-// specification that names its source namespace is sent naming the target
-// one: as a copy, so the catalog entry keeps what the source returned. A
-// specification without a namespace is sent as it is.
+// targetIndexSpec returns a copy of spec as it is sent to collection coll of the
+// target database of p; the catalog entry keeps what the source returned.
+//
+// The server ignores the ns of an index specification, but one that names its
+// source namespace is sent naming the target one.
+//
+// The source lists an index with the simple collation without any, and the target
+// gives an index sent that way the default collation of its collection: the simple
+// one is spelled out. A version 1 index has no collation, and the server refuses
+// one that names any.
 func (p databasePair) targetIndexSpec(spec *mdb.IndexSpecification, coll string) *mdb.IndexSpecification {
-	if spec.Namespace == "" || !p.mapped() {
-		return spec
+	sent := *spec
+
+	if spec.Namespace != "" && p.mapped() {
+		sent.Namespace = p.target + "." + coll
 	}
 
-	sent := *spec
-	sent.Namespace = p.target + "." + coll
+	if spec.Collation == nil && spec.Version != 1 {
+		sent.Collation = bson.Raw(bsoncore.NewDocumentBuilder().AppendString("locale", "simple").Build())
+	}
 
 	return &sent
 }

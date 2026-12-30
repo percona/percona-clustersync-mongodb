@@ -84,6 +84,77 @@ func TestFinalizeUnsuccessfulIndexes_RecreatesCurrentSourceSpec(t *testing.T) {
 	}
 }
 
+// The source lists an index with the simple collation without one, and the target
+// would give an index created that way the default collation of its collection.
+func TestFinalizeUnsuccessfulIndexes_KeepsSimpleCollation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		opts  *options.IndexOptionsBuilder
+		entry indexCatalogEntry
+	}{
+		{
+			name:  "failed",
+			opts:  options.Index().SetCollation(&options.Collation{Locale: "simple"}),
+			entry: indexCatalogEntry{Failed: true},
+		},
+		{
+			name:  "incomplete",
+			opts:  options.Index().SetCollation(&options.Collation{Locale: "simple"}),
+			entry: indexCatalogEntry{Incomplete: true},
+		},
+		{
+			// The server refuses a version 1 index that names a collation.
+			name:  "failed_v1",
+			opts:  options.Index().SetVersion(1),
+			entry: indexCatalogEntry{Failed: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			source := connectToMongoDB(t)
+			defer func() { _ = source.Disconnect(ctx) }()
+			target := connectToTargetMongoDB(t)
+			defer func() { _ = target.Disconnect(ctx) }()
+
+			db := testDB + "_finalize_simple_" + tt.name
+			coll := "users"
+			indexName := "email_1"
+			defer func() { _ = source.Database(db).Drop(ctx) }()
+			defer func() { _ = target.Database(db).Drop(ctx) }()
+
+			collated := options.CreateCollection().SetCollation(&options.Collation{Locale: "en"})
+			require.NoError(t, source.Database(db).CreateCollection(ctx, coll, collated))
+			require.NoError(t, target.Database(db).CreateCollection(ctx, coll, collated))
+
+			_, err := source.Database(db).Collection(coll).Indexes().CreateOne(ctx, mongo.IndexModel{
+				Keys:    bson.D{{"email", 1}},
+				Options: tt.opts.SetName(indexName),
+			})
+			require.NoError(t, err)
+
+			listed := listedIndexByName(t, ctx, source, db, coll, indexName)
+			require.Nil(t, listed.Collation, "the source lists no collation")
+
+			tt.entry.IndexSpecification = listed
+			cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+			seedUnsuccessfulIndex(cat, db, coll, tt.entry)
+
+			report := cat.finalizeUnsuccessful(ctx)
+
+			require.Empty(t, report)
+			require.Equal(t, listed, listedIndexByName(t, ctx, target, db, coll, indexName))
+			require.Nil(t, catalogIndexByName(t, cat, db, coll, indexName).Collation,
+				"the catalog keeps what the source returned")
+		})
+	}
+}
+
 func TestFinalizeUnsuccessfulIndexes_ReportsMissingSourceIndex(t *testing.T) {
 	t.Parallel()
 

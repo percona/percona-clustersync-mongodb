@@ -76,6 +76,34 @@ func TestDropAndRecreateIndex(t *testing.T) {
 	})
 }
 
+func TestDropAndRecreateIndex_KeepsSimpleCollation(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := connectToMongoDB(t)
+	defer func() { _ = client.Disconnect(ctx) }()
+
+	db := testDB + "_drop_recreate_simple"
+	coll := "collated"
+	indexName := "email_1"
+
+	defer func() { _ = client.Database(db).Drop(ctx) }()
+
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+	require.NoError(t, cat.CreateCollection(ctx, db, coll,
+		&CreateCollectionOptions{Collation: mustMarshal(t, bson.D{{"locale", "en"}})}))
+	require.NoError(t, cat.CreateIndexes(ctx, db, coll, []*mdb.IndexSpecification{
+		{Name: indexName, KeysDocument: mustMarshal(t, bson.D{{"email", 1}}), Version: 2},
+	}))
+	require.Nil(t, listedIndexByName(t, ctx, client, db, coll, indexName).Collation)
+
+	require.NoError(t, cat.dropAndRecreateIndex(ctx, db, coll, indexName))
+
+	recreated := listedIndexByName(t, ctx, client, db, coll, indexName)
+	require.NotNil(t, recreated)
+	assert.Nil(t, recreated.Collation)
+}
+
 //nolint:paralleltest,tparallel // The subtests change one index in turn.
 func TestDoModifyIndexOption(t *testing.T) {
 	t.Parallel()
