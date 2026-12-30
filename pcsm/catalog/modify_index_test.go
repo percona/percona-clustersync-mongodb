@@ -76,6 +76,106 @@ func TestDropAndRecreateIndex(t *testing.T) {
 	})
 }
 
+func TestDropAndRecreateIndex_KeepsSimpleCollation(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := connectToMongoDB(t)
+	defer func() { _ = client.Disconnect(ctx) }()
+
+	db := testDB + "_drop_recreate_simple"
+	coll := "collated"
+	indexName := "email_1"
+
+	defer func() { _ = client.Database(db).Drop(ctx) }()
+
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+	require.NoError(t, cat.CreateCollection(ctx, db, coll,
+		&CreateCollectionOptions{Collation: mustMarshal(t, bson.D{{"locale", "en"}})}))
+	require.NoError(t, cat.CreateIndexes(ctx, db, coll, []*mdb.IndexSpecification{
+		{Name: indexName, KeysDocument: mustMarshal(t, bson.D{{"email", 1}}), Version: 2},
+	}))
+	require.Nil(t, listedIndexByName(t, ctx, client, db, coll, indexName).Collation)
+
+	require.NoError(t, cat.dropAndRecreateIndex(ctx, db, coll, indexName))
+
+	recreated := listedIndexByName(t, ctx, client, db, coll, indexName)
+	require.NotNil(t, recreated)
+	assert.Nil(t, recreated.Collation)
+}
+
+// A TTL index on the target would delete documents that the source keeps, so an
+// index gets its TTL at finalize: with the value the source has by then, also when
+// the target doesn't have the index until then.
+func TestFinalize_SetsIndexTTL(t *testing.T) {
+	t.Parallel()
+
+	seconds := func(v int64) *int64 { return &v }
+
+	tests := []struct {
+		name    string
+		failed  bool
+		created *int64
+		changes []int64
+		want    int64
+	}{
+		{name: "unchanged", created: seconds(3600), want: 3600},
+		{name: "changed", created: seconds(3600), changes: []int64{7200, 10800}, want: 10800},
+		{name: "added", changes: []int64{7200}, want: 7200},
+		{name: "changed_after_failing", failed: true, created: seconds(3600), changes: []int64{7200, 10800}, want: 10800},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			client := connectToMongoDB(t)
+			defer func() { _ = client.Disconnect(ctx) }()
+
+			db := testDB + "_ttl_" + tt.name
+			coll := "sessions"
+			indexName := "seen_at_1"
+
+			defer func() { _ = client.Database(db).Drop(ctx) }()
+
+			cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+			require.NoError(t, cat.CreateCollection(ctx, db, coll, &CreateCollectionOptions{}))
+
+			spec := &mdb.IndexSpecification{
+				Name:               indexName,
+				KeysDocument:       mustMarshal(t, bson.D{{"seen_at", 1}}),
+				Version:            2,
+				ExpireAfterSeconds: tt.created,
+			}
+			if tt.failed {
+				seedFailedIndex(cat, db, coll, spec)
+			} else {
+				require.NoError(t, cat.CreateIndexes(ctx, db, coll, []*mdb.IndexSpecification{spec}))
+			}
+
+			for _, ttl := range tt.changes {
+				cat.ModifyIndex(ctx, db, coll, &ModifyIndexOption{Name: indexName, ExpireAfterSeconds: &ttl})
+			}
+
+			before := listedIndexByName(t, ctx, client, db, coll, indexName)
+			require.Equal(t, tt.failed, before == nil)
+			if before != nil {
+				require.Nil(t, before.ExpireAfterSeconds, "no TTL before finalize")
+			}
+
+			report, err := cat.Finalize(ctx)
+			require.NoError(t, err)
+			require.Empty(t, report)
+
+			after := listedIndexByName(t, ctx, client, db, coll, indexName)
+			require.NotNil(t, after)
+			require.NotNil(t, after.ExpireAfterSeconds)
+			assert.Equal(t, tt.want, *after.ExpireAfterSeconds)
+		})
+	}
+}
+
 //nolint:paralleltest,tparallel // The subtests change one index in turn.
 func TestDoModifyIndexOption(t *testing.T) {
 	t.Parallel()

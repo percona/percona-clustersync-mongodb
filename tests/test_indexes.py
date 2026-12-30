@@ -330,17 +330,9 @@ def test_internal_create_many_props(t: Testing, phase: Runner.Phase):
 
         if phase == Runner.Phase.APPLY:
             pcsm.wait_for_current_optime()
-            target_index = t.wait_target_index(
-                "db_1",
-                "coll_1",
-                index_name,
-                predicate=lambda idx: idx.get("expireAfterSeconds") == (2**31) - 1,
-            )
+            target_index = t.wait_target_index("db_1", "coll_1", index_name)
             for prop in options:
-                if prop == "expireAfterSeconds":
-                    assert target_index["expireAfterSeconds"] == (2**31) - 1
-                else:
-                    assert not target_index.get(prop)
+                assert prop not in target_index
 
     t.compare_all()
 
@@ -383,17 +375,9 @@ def test_internal_modify_many_props(t: Testing, phase: Runner.Phase):
 
         if phase == Runner.Phase.APPLY:
             pcsm.wait_for_current_optime()
-            target_index = t.wait_target_index(
-                "db_1",
-                "coll_1",
-                index_name,
-                predicate=lambda idx: idx.get("expireAfterSeconds") == (2**31) - 1,
-            )
+            target_index = t.wait_target_index("db_1", "coll_1", index_name)
             for prop in modify_options:
-                if prop == "expireAfterSeconds":
-                    assert target_index["expireAfterSeconds"] == (2**31) - 1
-                else:
-                    assert not target_index.get(prop)
+                assert prop not in target_index
 
     t.compare_all()
 
@@ -439,16 +423,11 @@ def test_internal_modify_index_props_complex(t: Testing, phase: Runner.Phase):
 
         if phase == Runner.Phase.APPLY:
             pcsm.wait_for_current_optime()
-            target_index = t.wait_target_index(
-                "db_1",
-                "coll_1",
-                index_name,
-                predicate=lambda idx: idx.get("expireAfterSeconds") == (2**31) - 1,
-            )
+            target_index = t.wait_target_index("db_1", "coll_1", index_name)
             assert "prepareUnique" not in target_index
             assert "unique" not in target_index
             assert "hidden" not in target_index
-            assert target_index["expireAfterSeconds"] == (2**31) - 1
+            assert "expireAfterSeconds" not in target_index
 
         t.source["db_1"].command(
             {
@@ -469,16 +448,11 @@ def test_internal_modify_index_props_complex(t: Testing, phase: Runner.Phase):
 
         if phase == Runner.Phase.APPLY:
             pcsm.wait_for_current_optime()
-            target_index = t.wait_target_index(
-                "db_1",
-                "coll_1",
-                index_name,
-                predicate=lambda idx: idx.get("expireAfterSeconds") == (2**31) - 1,
-            )
+            target_index = t.wait_target_index("db_1", "coll_1", index_name)
             assert "prepareUnique" not in target_index
             assert "unique" not in target_index
             assert "hidden" not in target_index
-            assert target_index["expireAfterSeconds"] == (2**31) - 1
+            assert "expireAfterSeconds" not in target_index
 
     target_index = t.source["db_1"]["coll_1"].index_information()[index_name]
     assert target_index["unique"]
@@ -539,6 +513,33 @@ def test_continue_creating_indexes_if_some_fail(t: Testing, phase: Runner.Phase)
             {"i": 1, "j": 1},
             collation={"locale": "en_US"},
             name="idx_3",
+        )
+
+    t.compare_all()
+
+
+@pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
+def test_failed_index_keeps_simple_collation(t: Testing, phase: Runner.Phase):
+    """The target refuses the second index until finalize: unique ones are created non-unique."""
+    with t.run(phase):
+        t.source["db_1"].create_collection("coll_1", collation={"locale": "en"})
+        t.source["db_1"]["coll_1"].create_index(
+            {"i": 1}, name="idx_1", collation={"locale": "simple"}
+        )
+        t.source["db_1"]["coll_1"].create_index(
+            {"i": 1}, name="idx_2", unique=True, collation={"locale": "simple"}
+        )
+
+    t.compare_all()
+
+
+def test_failed_index_keeps_ttl_change(t: Testing):
+    t.source["db_1"]["coll_1"].create_index({"i": 1}, name="idx_1", unique=True)
+    t.source["db_1"]["coll_1"].create_index({"i": 1}, name="idx_2", expireAfterSeconds=123)
+
+    with t.run(Runner.Phase.APPLY):
+        t.source["db_1"].command(
+            {"collMod": "coll_1", "index": {"name": "idx_2", "expireAfterSeconds": 432}}
         )
 
     t.compare_all()

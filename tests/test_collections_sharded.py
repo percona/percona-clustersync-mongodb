@@ -6,7 +6,7 @@ import pytest
 import testing
 from testing import Testing
 
-from pcsm import Runner
+from pcsm import PCSM, Runner
 
 
 @pytest.mark.parametrize("phase", [Runner.Phase.APPLY, Runner.Phase.CLONE])
@@ -27,6 +27,43 @@ def test_shard_unique_collection(t: Testing, phase: Runner.Phase):
         t.source["db_1"].create_collection("coll_1")
         t.source.admin.command("shardCollection", "db_1.coll_1", key={"a": 1}, unique=True)
         t.source.admin.command("shardCollection", "db_1.coll_2", key={"a": 1, "b": 1}, unique=True)
+
+    t.compare_all_sharded()
+
+
+def test_shard_collection_on_failed_index(t: Testing):
+    """The target refuses idx_2 while it has idx_1, which is created non-unique."""
+    t.source["db_1"]["coll_1"].insert_many({"_id": i, "a": i} for i in range(100))
+    t.source["db_1"]["coll_1"].create_index({"a": 1}, name="idx_1", unique=True)
+    t.source["db_1"]["coll_1"].create_index({"a": 1}, name="idx_2")
+
+    with t.run(Runner.Phase.APPLY):
+        t.source["db_1"]["coll_1"].drop_index("idx_1")
+        t.source.admin.command("shardCollection", "db_1.coll_1", key={"a": 1})
+
+    t.compare_all_sharded()
+
+
+def test_shard_collection_without_index_on_target(t: Testing):
+    """A refused shardCollection fails the migration, and a resume applies it again."""
+    t.source["db_1"]["coll_1"].insert_many({"_id": i, "a": i} for i in range(100))
+    t.source["db_1"]["coll_1"].create_index({"a": 1}, name="idx_1")
+
+    runner = t.run(Runner.Phase.MANUAL)
+    runner.start()
+    runner.wait_for_initial_sync()
+
+    t.target["db_1"]["coll_1"].drop_index("idx_1")
+    t.source.admin.command("shardCollection", "db_1.coll_1", key={"a": 1})
+
+    runner.wait_for_state(PCSM.State.FAILED)
+    error = t.pcsm.raw_status()[1]["error"]
+    assert "shardCollection" in error
+    assert "InvalidOptions" in error
+
+    t.target["db_1"]["coll_1"].create_index({"a": 1}, name="idx_1")
+    t.pcsm.resume(from_failure=True)
+    runner.finalize()
 
     t.compare_all_sharded()
 

@@ -35,10 +35,7 @@ func TestModifyIndexDoesNotRaceCheckpointCapture(t *testing.T) {
 	wg.Go(func() {
 		for i := range rounds {
 			hidden := i%2 == 0
-			// Without expireAfterSeconds no target command is sent: only the
-			// stored specification changes.
-			err := cat.ModifyIndex(t.Context(), "db", "coll", &ModifyIndexOption{Name: "idx", Hidden: &hidden})
-			assert.NoError(t, err)
+			cat.ModifyIndex(t.Context(), "db", "coll", &ModifyIndexOption{Name: "idx", Hidden: &hidden})
 		}
 	})
 

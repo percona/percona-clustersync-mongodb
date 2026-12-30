@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -81,6 +82,158 @@ func TestFinalizeUnsuccessfulIndexes_RecreatesCurrentSourceSpec(t *testing.T) {
 			require.False(t, catalogEntry.Unsuccessful())
 			assertPartialFilter(t, catalogEntry.IndexSpecification, "active")
 		})
+	}
+}
+
+// The source lists an index with the simple collation without one, and the target
+// would give an index created that way the default collation of its collection.
+func TestFinalizeUnsuccessfulIndexes_KeepsSimpleCollation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		opts  *options.IndexOptionsBuilder
+		entry indexCatalogEntry
+	}{
+		{
+			name:  "failed",
+			opts:  options.Index().SetCollation(&options.Collation{Locale: "simple"}),
+			entry: indexCatalogEntry{Failed: true},
+		},
+		{
+			name:  "incomplete",
+			opts:  options.Index().SetCollation(&options.Collation{Locale: "simple"}),
+			entry: indexCatalogEntry{Incomplete: true},
+		},
+		{
+			// The server refuses a version 1 index that names a collation.
+			name:  "failed_v1",
+			opts:  options.Index().SetVersion(1),
+			entry: indexCatalogEntry{Failed: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			source := connectToMongoDB(t)
+			defer func() { _ = source.Disconnect(ctx) }()
+			target := connectToTargetMongoDB(t)
+			defer func() { _ = target.Disconnect(ctx) }()
+
+			db := testDB + "_finalize_simple_" + tt.name
+			coll := "users"
+			indexName := "email_1"
+			defer func() { _ = source.Database(db).Drop(ctx) }()
+			defer func() { _ = target.Database(db).Drop(ctx) }()
+
+			collated := options.CreateCollection().SetCollation(&options.Collation{Locale: "en"})
+			require.NoError(t, source.Database(db).CreateCollection(ctx, coll, collated))
+			require.NoError(t, target.Database(db).CreateCollection(ctx, coll, collated))
+
+			_, err := source.Database(db).Collection(coll).Indexes().CreateOne(ctx, mongo.IndexModel{
+				Keys:    bson.D{{"email", 1}},
+				Options: tt.opts.SetName(indexName),
+			})
+			require.NoError(t, err)
+
+			listed := listedIndexByName(t, ctx, source, db, coll, indexName)
+			require.Nil(t, listed.Collation, "the source lists no collation")
+
+			tt.entry.IndexSpecification = listed
+			cat := NewCatalog(source, target, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+			seedUnsuccessfulIndex(cat, db, coll, tt.entry)
+
+			report := cat.finalizeUnsuccessful(ctx)
+
+			require.Empty(t, report)
+			require.Equal(t, listed, listedIndexByName(t, ctx, target, db, coll, indexName))
+			require.Nil(t, catalogIndexByName(t, cat, db, coll, indexName).Collation,
+				"the catalog keeps what the source returned")
+		})
+	}
+}
+
+// A unique index is created as non-unique, so a second index on the same keys is
+// refused until the first one is gone.
+func TestRetryShardKeyIndexes(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := connectToTargetMongoDB(t)
+	defer func() { _ = client.Disconnect(ctx) }()
+
+	db := testDB + "_retry_shard_key"
+	coll := "users"
+	shardKey := bson.D{{"email", 1}}
+	defer func() { _ = client.Database(db).Drop(ctx) }()
+
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+	require.NoError(t, cat.CreateCollection(ctx, db, coll, &CreateCollectionOptions{}))
+	require.NoError(t, cat.RetryShardKeyIndexes(ctx, db, coll, shardKey), "no index at all")
+
+	unique := true
+	keys := mustMarshal(t, shardKey)
+	require.NoError(t, cat.CreateIndexes(ctx, db, coll, []*mdb.IndexSpecification{
+		{Name: "first", KeysDocument: keys, Version: 2, Unique: &unique},
+		{Name: "second", KeysDocument: keys, Version: 2},
+	}))
+	require.True(t, catalogIndexByName(t, cat, db, coll, "second").Failed)
+
+	require.NoError(t, cat.RetryShardKeyIndexes(ctx, db, coll, shardKey))
+	require.True(t, catalogIndexByName(t, cat, db, coll, "second").Failed, "the first index still exists")
+
+	require.NoError(t, cat.DropIndex(ctx, db, coll, "first"))
+	require.NoError(t, cat.RetryShardKeyIndexes(ctx, db, coll, shardKey))
+	require.False(t, catalogIndexByName(t, cat, db, coll, "second").Unsuccessful())
+	require.NotNil(t, listedIndexByName(t, ctx, client, db, coll, "second"))
+
+	// A replayed event runs on a catalog from before the first attempt.
+	cat.Databases[db].Collections[coll].Indexes[0].Failed = true
+	require.NoError(t, cat.RetryShardKeyIndexes(ctx, db, coll, shardKey))
+	require.False(t, catalogIndexByName(t, cat, db, coll, "second").Unsuccessful())
+}
+
+// An index the shard key doesn't need stays failed: finalize creates it, with the
+// options it has on the source.
+func TestRetryShardKeyIndexes_OnlySupportingOnes(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := connectToTargetMongoDB(t)
+	defer func() { _ = client.Disconnect(ctx) }()
+
+	db := testDB + "_retry_shard_key_only"
+	coll := "users"
+	defer func() { _ = client.Database(db).Drop(ctx) }()
+
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+	require.NoError(t, cat.CreateCollection(ctx, db, coll, &CreateCollectionOptions{}))
+
+	tests := []struct {
+		name    string
+		keys    bson.D
+		created bool
+	}{
+		{"same", bson.D{{"a", 1}, {"b", 1}}, true},
+		{"longer", bson.D{{"a", 1}, {"b", 1}, {"c", 1}}, true},
+		{"shorter", bson.D{{"a", 1}}, false},
+		{"reversed", bson.D{{"b", 1}, {"a", 1}}, false},
+		{"unrelated", bson.D{{"seen_at", 1}}, false},
+	}
+
+	for _, tt := range tests {
+		seedFailedIndex(cat, db, coll,
+			&mdb.IndexSpecification{Name: tt.name, KeysDocument: mustMarshal(t, tt.keys), Version: 2})
+	}
+
+	require.NoError(t, cat.RetryShardKeyIndexes(ctx, db, coll, bson.D{{"a", 1}, {"b", 1}}))
+
+	for _, tt := range tests {
+		assert.Equal(t, tt.created, !catalogIndexByName(t, cat, db, coll, tt.name).Failed, tt.name)
+		assert.Equal(t, tt.created, listedIndexByName(t, ctx, client, db, coll, tt.name) != nil, tt.name)
 	}
 }
 
