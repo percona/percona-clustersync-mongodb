@@ -104,6 +104,51 @@ func TestDropAndRecreateIndex_KeepsSimpleCollation(t *testing.T) {
 	assert.Nil(t, recreated.Collation)
 }
 
+// The target misses an index that failed to create. Finalize creates it from the
+// catalog, which has to hold what the source changed until then.
+func TestModifyIndex_MissingOnTarget(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	client := connectToMongoDB(t)
+	defer func() { _ = client.Disconnect(ctx) }()
+
+	db := testDB + "_modify_missing"
+	coll := "sessions"
+	indexName := "seen_at_1"
+
+	defer func() { _ = client.Database(db).Drop(ctx) }()
+
+	cat := NewCatalog(client, client, mdb.ServerVersion{}, CollisionDropCollections, sel.Resolver{})
+	require.NoError(t, cat.CreateCollection(ctx, db, coll, &CreateCollectionOptions{}))
+
+	oldTTL := int64(3600)
+	seedFailedIndex(cat, db, coll, &mdb.IndexSpecification{
+		Name:               indexName,
+		KeysDocument:       mustMarshal(t, bson.D{{"seen_at", 1}}),
+		Version:            2,
+		ExpireAfterSeconds: &oldTTL,
+	})
+
+	for _, ttl := range []int64{7200, 10800} {
+		require.NoError(t, cat.ModifyIndex(ctx, db, coll,
+			&ModifyIndexOption{Name: indexName, ExpireAfterSeconds: &ttl}))
+		assert.Equal(t, ttl, *catalogIndexByName(t, cat, db, coll, indexName).ExpireAfterSeconds)
+	}
+
+	report, err := cat.Finalize(ctx)
+	require.NoError(t, err)
+	require.Empty(t, report)
+
+	created := listedIndexByName(t, ctx, client, db, coll, indexName)
+	require.NotNil(t, created)
+	assert.EqualValues(t, 10800, *created.ExpireAfterSeconds)
+
+	ttl := int64(60)
+	err = cat.ModifyIndex(ctx, db, coll, &ModifyIndexOption{Name: "unknown_1", ExpireAfterSeconds: &ttl})
+	require.True(t, mdb.IsIndexNotFound(err), "an index the catalog doesn't hold stays an error: %v", err)
+}
+
 //nolint:paralleltest,tparallel // The subtests change one index in turn.
 func TestDoModifyIndexOption(t *testing.T) {
 	t.Parallel()

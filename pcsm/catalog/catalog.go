@@ -1063,31 +1063,24 @@ func (c *Catalog) ModifyValidation(
 	return c.runModify(ctx, Namespace{Database: db, Collection: coll}, modify)
 }
 
-// ModifyIndex modifies an index in the target MongoDB.
+// ModifyIndex modifies an index in the target MongoDB. The change of an index the
+// target doesn't have goes to the catalog only, which finalize creates it from.
 func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *ModifyIndexOption) error {
+	index := c.getIndexFromCatalog(db, coll, mods.Name)
+
 	if mods.ExpireAfterSeconds != nil {
-		cmd := bson.D{
-			{"collMod", coll},
-			{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
-			{"index", bson.D{
-				{"name", mods.Name},
-				{"expireAfterSeconds", math.MaxInt32},
-			}},
+		err := c.sendMaxIndexTTL(ctx, db, coll, mods.Name)
+		if index != nil && mdb.IsIndexNotFound(err) {
+			log.Ctx(ctx).Warn(err.Error())
+
+			err = nil
 		}
 
-		modify := func(ctx context.Context, target *mongo.Database) error {
-			err := target.RunCommand(ctx, cmd).Err()
-
-			return errors.Wrapf(err, "modify index %s.%s.%s", db, coll, mods.Name)
-		}
-
-		err := c.runModify(ctx, Namespace{Database: db, Collection: coll}, modify)
 		if err != nil {
 			return err
 		}
 	}
 
-	index := c.getIndexFromCatalog(db, coll, mods.Name)
 	if index == nil {
 		log.Ctx(ctx).Errorf(nil, "index %q not found", mods.Name)
 
@@ -1117,6 +1110,27 @@ func (c *Catalog) ModifyIndex(ctx context.Context, db, coll string, mods *Modify
 	}
 
 	return nil
+}
+
+// sendMaxIndexTTL makes an index of the target a TTL index with the highest
+// expireAfterSeconds; finalize sets the source's.
+func (c *Catalog) sendMaxIndexTTL(ctx context.Context, db, coll, index string) error {
+	cmd := bson.D{
+		{"collMod", coll},
+		{writeConcernOption, bson.D{{"w", majorityWriteConcern}}},
+		{"index", bson.D{
+			{"name", index},
+			{"expireAfterSeconds", math.MaxInt32},
+		}},
+	}
+
+	modify := func(ctx context.Context, target *mongo.Database) error {
+		err := target.RunCommand(ctx, cmd).Err()
+
+		return errors.Wrapf(err, "modify index %s.%s.%s", db, coll, index)
+	}
+
+	return c.runModify(ctx, Namespace{Database: db, Collection: coll}, modify)
 }
 
 // Rename applies a source collection rename on the target MongoDB. The old

@@ -559,6 +559,18 @@ def test_failed_index_keeps_simple_collation(t: Testing, phase: Runner.Phase):
     t.compare_all()
 
 
+def test_failed_index_keeps_ttl_change(t: Testing):
+    t.source["db_1"]["coll_1"].create_index({"i": 1}, name="idx_1", unique=True)
+    t.source["db_1"]["coll_1"].create_index({"i": 1}, name="idx_2", expireAfterSeconds=123)
+
+    with t.run(Runner.Phase.APPLY):
+        t.source["db_1"].command(
+            {"collMod": "coll_1", "index": {"name": "idx_2", "expireAfterSeconds": 432}}
+        )
+
+    t.compare_all()
+
+
 def test_pcsm_95_drop_index_for_non_existing_namespace(t: Testing):
     t.source["db_0"]["coll_0"].create_index([("i", 1)])
 
